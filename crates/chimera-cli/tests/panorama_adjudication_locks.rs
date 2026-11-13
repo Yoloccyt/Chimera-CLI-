@@ -42,7 +42,7 @@ async fn u20_metrics_dump_env_path() {
     std::env::set_var("CHIMERA_METRICS_DUMP_PATH", &dump);
 
     let ctx = build(&ChimeraConfig::default()).expect("组合根装配应成功");
-    let _handles = spawn_experience_loop(ctx.bus, std::sync::Arc::new(ctx.engine), false)
+    let _handles = spawn_experience_loop(ctx.bus, std::sync::Arc::new(ctx.engine), false, true)
         .await
         .expect("经验闭环装配应成功");
 

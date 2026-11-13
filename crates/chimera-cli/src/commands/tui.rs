@@ -280,6 +280,7 @@ pub async fn execute_with_ctx(
         bus.clone(),
         Arc::clone(&engine),
         config.enable_strategy_cap,
+        config.monitoring.prometheus.enabled,
     )
     .await
     {

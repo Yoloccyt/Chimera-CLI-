@@ -124,6 +124,7 @@ pub async fn spawn_experience_loop(
     nexus_bus: EventBus,
     engine: Arc<QuestEngine>,
     enable_strategy_cap: bool,
+    prometheus_enabled: bool,
 ) -> anyhow::Result<ExperienceLoopHandles> {
     let mut join_handles: Vec<JoinHandle<()>> = Vec::new();
 
@@ -208,7 +209,7 @@ pub async fn spawn_experience_loop(
         }));
 
         // 5b/5c. O-1+O-3 可观测装配(行为与原内联逐字一致;抽 fn 守 fn-length 棘轮)。
-        attach_observability(&nexus_bus, &mut handles);
+        attach_observability(&nexus_bus, prometheus_enabled, &mut handles);
         // 6. 协调度量订阅器(修复 metrics_sync 孤儿:P2-1 三重悖论推理悖论红线)
         handles.push(quest_engine::spawn_metrics_subscriber(
             Arc::clone(&engine),
@@ -394,7 +395,22 @@ fn spawn_card_persistence_subscriber(
 /// Prometheus 指标落盘导出。从 `spawn_experience_loop` 抽出入独立 fn 以守
 /// fn-length 棘轮(≤200)，行为与原内联逐字一致：5b 默认仅在有真实丢弃时
 /// 告警⇒零常态变化；5c 未设 `CHIMERA_METRICS_DUMP_PATH` 则不 spawn。
-fn attach_observability(nexus_bus: &EventBus, join_handles: &mut Vec<JoinHandle<()>>) {
+/// N9：metrics dump 触发判据（纯函数，可测）。`prometheus.enabled` 是总开关
+/// （默认 true 保持现状）；env `CHIMERA_METRICS_DUMP_PATH` 提供落盘路径。
+/// 二者皆满足才返回路径；enabled=false 即使设 env 也不 dump（死配置真实生效）。
+fn metrics_dump_path(prometheus_enabled: bool, env_path: Option<String>) -> Option<String> {
+    if prometheus_enabled {
+        env_path
+    } else {
+        None
+    }
+}
+
+fn attach_observability(
+    nexus_bus: &EventBus,
+    prometheus_enabled: bool,
+    join_handles: &mut Vec<JoinHandle<()>>,
+) {
     // 5b. EfficiencyMonitor:闭合 ADR-191 D3 —— 周期采样 Critical 旁路丢弃计数,
     //     计数增加时发布 `CriticalEventDropped`(metric_name=CRITICAL_DROPPED_METRIC_NAME),
     //     由 TUI `CriticalDroppedSync` 消费。start_event_subscriber 内部先同步 subscribe
@@ -417,7 +433,8 @@ fn attach_observability(nexus_bus: &EventBus, join_handles: &mut Vec<JoinHandle<
     //     CHIMERA_METRICS_DUMP_PATH 则周期(5s)把 bus.logger().render_metrics() 写该
     //     文件(供无 HTTP 环境抓取/巡检);未设=不 spawn,零常态行为变化。用 tokio::fs::write
     //     异步写不在 publish 热路径同步导出(红线);先取 owned String 避免 &borrow 跨 await。
-    if let Ok(dump_path) = std::env::var("CHIMERA_METRICS_DUMP_PATH") {
+    let env_path = std::env::var("CHIMERA_METRICS_DUMP_PATH").ok();
+    if let Some(dump_path) = metrics_dump_path(prometheus_enabled, env_path) {
         let dump_bus = nexus_bus.clone();
         join_handles.push(tokio::spawn(async move {
             let mut it = tokio::time::interval(Duration::from_secs(5));
@@ -492,6 +509,23 @@ pub fn spawn_card_generation_trigger(
 mod tests {
     use super::*;
 
+    /// N9：prometheus.enabled 是 metrics dump 总开关（默认 true 保持现状）。
+    /// enabled=false 即使设 env 路径也不 dump（死配置真实生效）；无路径不 dump。
+    #[test]
+    fn metrics_dump_respects_prometheus_enabled() {
+        assert_eq!(
+            metrics_dump_path(true, Some("/tmp/m.prom".into())),
+            Some("/tmp/m.prom".into()),
+            "enabled=true + 路径 ⇒ dump"
+        );
+        assert_eq!(
+            metrics_dump_path(false, Some("/tmp/m.prom".into())),
+            None,
+            "enabled=false ⇒ 即使设 env 也不 dump（config 总开关生效）"
+        );
+        assert_eq!(metrics_dump_path(true, None), None, "无路径 ⇒ 不 dump");
+    }
+
     #[test]
     fn experience_db_path_is_under_chimera_home() {
         let path = experience_db_path();
@@ -506,7 +540,7 @@ mod tests {
         let bus = EventBus::new();
         let engine = Arc::new(QuestEngine::new(bus.clone()));
         // 测试场景用内存降级路径无关紧要:SQLite 失败自动降级
-        let handles = spawn_experience_loop(bus.clone(), Arc::clone(&engine), false)
+        let handles = spawn_experience_loop(bus.clone(), Arc::clone(&engine), false, true)
             .await
             .expect("装配成功");
 
@@ -533,7 +567,7 @@ mod tests {
         // ADR-179);未注入路径中性 0.5 的口径在 efficiency-monitor 单元测试覆盖
         let bus = EventBus::new();
         let engine = Arc::new(QuestEngine::new(bus.clone()));
-        let handles = spawn_experience_loop(bus, Arc::clone(&engine), false)
+        let handles = spawn_experience_loop(bus, Arc::clone(&engine), false, true)
             .await
             .expect("装配成功");
 
@@ -552,7 +586,7 @@ mod tests {
         // Wave 3 源头接线验证:PredictionVerified → 卡片生成 → 卡片总线 → 双流持久化
         let bus = EventBus::new();
         let engine = Arc::new(QuestEngine::new(bus.clone()));
-        let handles = spawn_experience_loop(bus.clone(), Arc::clone(&engine), false)
+        let handles = spawn_experience_loop(bus.clone(), Arc::clone(&engine), false, true)
             .await
             .expect("装配成功");
 
@@ -627,7 +661,7 @@ mod tests {
         let bus = EventBus::new();
         let mut rx = bus.subscribe();
         let engine = Arc::new(QuestEngine::new(bus.clone()));
-        let handles = spawn_experience_loop(bus.clone(), Arc::clone(&engine), true)
+        let handles = spawn_experience_loop(bus.clone(), Arc::clone(&engine), true, true)
             .await
             .expect("装配成功");
 
@@ -666,7 +700,7 @@ mod tests {
         let bus = EventBus::new();
         let mut rx = bus.subscribe();
         let engine = Arc::new(QuestEngine::new(bus.clone()));
-        let handles = spawn_experience_loop(bus.clone(), Arc::clone(&engine), false)
+        let handles = spawn_experience_loop(bus.clone(), Arc::clone(&engine), false, true)
             .await
             .expect("装配成功");
 
