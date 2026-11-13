@@ -270,6 +270,8 @@ pub async fn execute_with_ctx(
             // 句柄不触发惰性打开：wiki 平面未开时落盘写显式降级标记。
             Some(ctx.workflow.l5_registry_source()),
             Some(Arc::clone(&ctx.sched)),
+            // N9：`monitoring.prometheus.enabled` 作为 metrics dump 总开关（死配置转正）。
+            config.monitoring.prometheus.enabled,
         )
     );
     // WHY 下划线前缀持有:绑定存活至函数结束,保持后台任务与 Arc 句柄生命周期。

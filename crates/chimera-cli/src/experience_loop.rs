@@ -217,6 +217,7 @@ pub async fn spawn_experience_loop_with_l5_metrics(
         evolution,
         l5_source,
         None,
+        true,
     )
     .await
 }
@@ -231,6 +232,7 @@ pub async fn spawn_experience_loop_with_scheduler(
     evolution: crate::composition::EvolutionFeedbackPlane,
     l5_source: Option<crate::composition::L5RegistrySource>,
     scheduler: Option<Arc<mas_sched::SimplePeerScheduler>>,
+    prometheus_enabled: bool,
 ) -> anyhow::Result<ExperienceLoopHandles> {
     let mut join_handles: Vec<JoinHandle<()>> = Vec::new();
 
@@ -262,6 +264,7 @@ pub async fn spawn_experience_loop_with_scheduler(
         Arc::clone(&evolution.state),
         l5_source,
         scheduler,
+        prometheus_enabled,
     );
 
     // 5. 并行汇合:storage 打开 ↔ 订阅器群装配(任一失败即整装配失败)。
@@ -313,6 +316,7 @@ async fn spawn_bus_sidecars(
     // W-V8 P5 / ADR-372：L5 指标 registry 只读句柄（落盘导出追加编码用）。
     l5_source: Option<crate::composition::L5RegistrySource>,
     scheduler: Option<Arc<mas_sched::SimplePeerScheduler>>,
+    prometheus_enabled: bool,
 ) -> anyhow::Result<(Arc<efficiency_monitor::RuntimeAuditor>, Vec<JoinHandle<()>>)> {
     let mut handles: Vec<JoinHandle<()>> = Vec::new();
 
@@ -348,7 +352,7 @@ async fn spawn_bus_sidecars(
         }
     }));
 
-    attach_observability(&nexus_bus, l5_source, scheduler, &mut handles);
+    attach_observability(&nexus_bus, prometheus_enabled, l5_source, scheduler, &mut handles);
     handles.push(quest_engine::spawn_metrics_subscriber(
         Arc::clone(&engine),
         &nexus_bus,
@@ -645,8 +649,20 @@ pub async fn dump_metrics_once_with_scheduler(
 /// Prometheus 指标落盘导出。从 `spawn_experience_loop` 抽出入独立 fn 以守
 /// fn-length 棘轮(≤200)，行为与原内联逐字一致：5b 默认仅在有真实丢弃时
 /// 告警⇒零常态变化；5c 未设 `CHIMERA_METRICS_DUMP_PATH` 则不 spawn。
+/// N9：metrics dump 触发判据（纯函数，可测）。`prometheus.enabled` 是总开关
+/// （默认 true 保持现状）；env `CHIMERA_METRICS_DUMP_PATH` 提供落盘路径。
+/// 二者皆满足才返回路径；enabled=false 即使设 env 也不 dump（死配置真实生效）。
+fn metrics_dump_path(prometheus_enabled: bool, env_path: Option<String>) -> Option<String> {
+    if prometheus_enabled {
+        env_path
+    } else {
+        None
+    }
+}
+
 fn attach_observability(
     nexus_bus: &EventBus,
+    prometheus_enabled: bool,
     l5_source: Option<crate::composition::L5RegistrySource>,
     scheduler: Option<Arc<mas_sched::SimplePeerScheduler>>,
     join_handles: &mut Vec<JoinHandle<()>>,
@@ -675,7 +691,9 @@ fn attach_observability(
     //     tokio::fs::write 异步写不在 publish 热路径同步导出(红线);先取 owned String
     //     避免 &borrow 跨 await。L5 句柄是 `Arc<OnceLock<..>>` 的廉价克隆,平面晚于
     //     本任务打开时下一 tick 自动带上 L5 段(未打开则写显式降级标记)。
-    if std::env::var("CHIMERA_METRICS_DUMP_PATH").is_ok() {
+    // N9：`prometheus.enabled` 为总开关（默认 true 保持现状）；enabled=false 即使设 env 也不 dump。
+    let env_path = std::env::var("CHIMERA_METRICS_DUMP_PATH").ok();
+    if metrics_dump_path(prometheus_enabled, env_path).is_some() {
         let dump_bus = nexus_bus.clone();
         let dump_scheduler = scheduler;
         join_handles.push(tokio::spawn(async move {
@@ -768,6 +786,23 @@ mod tests {
     /// 测试用进化反馈接线束：独立实例（测试隔离，不共享进程组合根 plane）。
     fn test_evolution_plane() -> crate::composition::EvolutionFeedbackPlane {
         crate::composition::EvolutionFeedbackPlane::for_test()
+    }
+
+    /// N9：prometheus.enabled 是 metrics dump 总开关（默认 true 保持现状）。
+    /// enabled=false 即使设 env 路径也不 dump（死配置真实生效）；无路径不 dump。
+    #[test]
+    fn metrics_dump_respects_prometheus_enabled() {
+        assert_eq!(
+            metrics_dump_path(true, Some("/tmp/m.prom".into())),
+            Some("/tmp/m.prom".into()),
+            "enabled=true + 路径 ⇒ dump"
+        );
+        assert_eq!(
+            metrics_dump_path(false, Some("/tmp/m.prom".into())),
+            None,
+            "enabled=false ⇒ 即使设 env 也不 dump（config 总开关生效）"
+        );
+        assert_eq!(metrics_dump_path(true, None), None, "无路径 ⇒ 不 dump");
     }
 
     #[test]
