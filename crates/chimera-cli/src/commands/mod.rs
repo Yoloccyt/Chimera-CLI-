@@ -45,8 +45,10 @@ pub mod grep;
 pub mod help;
 /// LLM Provider 管理子命令(Task 2 of spec)
 pub mod llm;
+
 /// MCP 量子网格管理子命令(Task 1.8)
 pub mod mcp;
+pub mod metrics;
 /// 议会审议子命令
 pub mod parliament;
 /// Quest 管理子命令
@@ -265,6 +267,8 @@ pub async fn dispatch(cli: &Cli, cfg: &ChimeraConfig) -> Result<()> {
                 cost::execute(cfg, cli.json).await
             }
         }
+        // N9：只读查看 metrics dump 快照，不消费 ctx/perm。
+        Some(Commands::Metrics) => metrics::execute(cli.json).await,
         None => {
             // 无子命令:默认启动 TUI 交互界面(默认启用 v3-engine,非协议模式)
             // --help/--version 由 Clap 在 Cli::parse() 阶段内置处理,不会进入此分支

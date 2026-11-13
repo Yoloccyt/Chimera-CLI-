@@ -552,6 +552,9 @@ chimera cost                                   # 人类可读价格向量\n  \
 chimera --json cost                            # JSON envelope(供脚本消费)"
     )]
     Cost,
+    /// 查看 Prometheus 文本指标（N9）：读取 CHIMERA_METRICS_DUMP_PATH 落盘快照并打印。
+    /// 只读、无副作用；未配置时给出启用指引。
+    Metrics,
 }
 
 /// Quest 子命令动作
