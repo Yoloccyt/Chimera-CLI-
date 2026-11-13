@@ -105,6 +105,7 @@ pub fn plan(cmd: Option<&Commands>) -> CommandPlan {
             | Completions { .. }
             | Config { .. }
             | Cost
+            | Metrics
             | Grep { .. }
             | Audit { .. }
             | Llm { .. }
@@ -171,6 +172,7 @@ mod tests {
                 CommandClass::NoContext,
             ),
             (Some(Commands::Cost), CommandClass::NoContext),
+            (Some(Commands::Metrics), CommandClass::NoContext),
             (
                 Some(Commands::Wiki {
                     query: Some("x".into()),
