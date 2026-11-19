@@ -327,6 +327,8 @@ fn lookup_table_2(key: &str) -> Option<&'static str> {
         "status.fps" => "FPS",
         "status.frame" => "Frame",
         "status.ratio" => "Ratio",
+        // W-H-TUI(ADR-327):hook audit segment label
+        "status.hooks" => "Hooks",
         "status.theme" => "Theme",
         "status.layout" => "Layout",
         "status.chat_pending" => "Chat lands in M3b",

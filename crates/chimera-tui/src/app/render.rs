@@ -672,7 +672,21 @@ impl TuiApp {
                 .bg(self.theme_accent())
                 .add_modifier(Modifier::BOLD),
         );
-        let line = Line::from(vec![span, badge]);
+        let mut line_spans = vec![span, badge];
+        // W-H-TUI(ADR-327)：hook 审计计数段——仅注入 provider 后追加（默认构建
+        // 无 hooks feature ⇒ 不注入 ⇒ 状态栏零变化）。每帧 poll Relaxed 计数，
+        // 静默帧复用路径的字节级重绘同步覆盖本段。
+        if let Some(provider) = &self.hook_audit_provider {
+            let stats = provider.hook_audit_stats();
+            line_spans.push(Span::styled(
+                crate::panels::hook_audit::status_segment(stats),
+                Style::default()
+                    .fg(fg)
+                    .bg(self.theme_accent())
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+        let line = Line::from(line_spans);
         let paragraph = Paragraph::new(line);
         paragraph.render(area, buf);
     }

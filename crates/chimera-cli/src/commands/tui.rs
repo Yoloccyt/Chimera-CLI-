@@ -208,6 +208,13 @@ pub async fn execute_with_ctx(
         app.install_bench_provider(std::sync::Arc::new(
             crate::bench_provider::StaticBenchProvider,
         ));
+        // W-H-TUI（ADR-327）：hook 审计计数注入状态栏（--features hooks 门控；
+        // 非 hooks 构建零代码零符号——状态栏零变化）。Pre 拒否/Post 审计数
+        // 每帧 poll（进程级 Relaxed 计数），静默帧复用路径同步重绘。
+        #[cfg(feature = "hooks")]
+        app.install_hook_audit_provider(std::sync::Arc::new(
+            crate::tool_plane::hooked_provider::TuiHookAuditStatsProvider,
+        ));
 
         // Quest 编排器保留(EventBus 双向控制: TUI ↔ 编排器回环)
         let engine = crate::composition::build_engine(&bus);
@@ -309,6 +316,13 @@ pub async fn execute_with_ctx(
             &handles.mlc,
         ))));
     }
+
+    // W-H-TUI（ADR-327）：hook 审计计数注入状态栏（--features hooks 门控；
+    // 非 hooks 构建零代码零符号——状态栏零变化）。与 protocol 分支同源装配。
+    #[cfg(feature = "hooks")]
+    app.install_hook_audit_provider(std::sync::Arc::new(
+        crate::tool_plane::hooked_provider::TuiHookAuditStatsProvider,
+    ));
 
     // §16.1 L9 组件装配(Phase 10 审计修复 Wave 2):Ambient Mode 后台常驻订阅器 +
     // Quest 生命周期组件桥。WHY 抽成 spawn_l9_sidecars：本函数是组合根装配序列，

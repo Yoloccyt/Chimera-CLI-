@@ -153,6 +153,8 @@ pub const SEED_KEYS: &[&str] = &[
     "status.fps",
     "status.frame",
     "status.ratio",
+    // W-H-TUI(ADR-327):hook 审计计数段 label（注入 provider 后渲染）
+    "status.hooks",
     "status.theme",
     "status.layout",
     "status.chat_pending",
@@ -681,6 +683,8 @@ fn lookup_table_2(key: &str) -> Option<&'static str> {
         "status.fps" => "帧率",
         "status.frame" => "帧数",
         "status.ratio" => "占比",
+        // W-H-TUI(ADR-327):hook 审计计数段 label
+        "status.hooks" => "Hooks拒/审",
         "status.theme" => "主题",
         "status.layout" => "布局",
         // PS-2(F-1):协议握手回执(参数由 app/state.rs 拼接,见 tr 惯例)

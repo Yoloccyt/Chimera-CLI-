@@ -50,6 +50,24 @@ pub fn hook_audit_stats() -> (u64, u64) {
     )
 }
 
+/// TUI 状态栏 hook 审计计数提供者 — chimera-cli 适配器（L10→L10 同层，
+/// D-1 依赖倒置：chimera-tui 只定义统计对与 trait，feature 知识留在本面）。
+///
+/// WHY 零尺寸 struct：计数是进程级 `static AtomicU64`（本模块内），provider
+/// 无状态、`Copy` 即可派发——`render_status_bar` 每帧 poll 时零分配。
+#[derive(Debug, Default, Clone, Copy)]
+pub struct TuiHookAuditStatsProvider;
+
+impl chimera_tui::panels::HookAuditStatsProvider for TuiHookAuditStatsProvider {
+    fn hook_audit_stats(&self) -> chimera_tui::panels::HookAuditStats {
+        let (pre_denied, post_total) = hook_audit_stats();
+        chimera_tui::panels::HookAuditStats {
+            pre_denied,
+            post_total,
+        }
+    }
+}
+
 /// 默认 hook 挂载文件路径 — `~/.chimera/hooks.toml`（跨平台 home 展开与
 /// `crate::config::default_config_path` 同款惯例：HOME → USERPROFILE → "."）
 #[must_use]

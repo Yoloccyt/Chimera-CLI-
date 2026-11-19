@@ -47,6 +47,9 @@ pub mod bench;
 /// v2.3 §(b.6)/§(b.2):黑板浏览面板(MLC 协作态投影按 epistemic 过滤)
 pub mod blackboard;
 pub mod budget;
+/// W-H-TUI(ADR-327):hook 审计计数状态段(trait 注入,状态栏追加段;
+/// 不新增 PanelId——数据经 provider 注入状态栏追加段)
+pub mod hook_audit;
 pub mod chat;
 pub mod chtc;
 pub mod clv_vector;
@@ -88,6 +91,7 @@ pub mod timeline;
 
 pub use bench::{BenchPanel, BenchStats, BenchStatsProvider};
 pub use blackboard::{BlackboardPanel, BoardItem};
+pub use hook_audit::{HookAuditStats, HookAuditStatsProvider};
 pub use budget::BudgetPanel;
 pub use chat::ChatPanel;
 pub use chtc::ChtcPanel;
