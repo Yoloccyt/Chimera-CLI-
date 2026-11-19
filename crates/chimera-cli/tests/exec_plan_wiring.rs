@@ -10,7 +10,7 @@
 //!
 //! 说明：全部经库函数（`execute_plan_with_ctx` / `run_plan_with_failures`）驱动，
 //! 仅 stdin 用例走 `CARGO_BIN_EXE_chimera` 以避免进程内伪造 stdin。
-
+#![allow(deprecated)] // W4b(ADR-325 D6): legacy `execute` deprecated 一版本窗, 夹具直调保留
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::Path;

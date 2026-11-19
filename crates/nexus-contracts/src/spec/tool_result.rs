@@ -183,6 +183,24 @@ impl std::fmt::Display for ToolExecStatus {
     }
 }
 
+/// 四层派发错误 → typed 终态 —— 单一映射真值（W4b / ADR-325 D6）。
+///
+/// WHY 放 L0：`DispatchError` 与 [`ToolExecStatus`] 都是本模块家族的类型，
+/// 变体对变体的映射只有一种正确形态（Policy→Denied / Sandbox→SandboxBlocked /
+/// Route→Routed / Transport→Provider）；散在 L7/L10 各写一份迟早漂移
+/// （`from_legacy_err` 的前缀解析就是当初缺单一真值的代价）。
+impl From<crate::spec::tool_dispatch::DispatchError> for ToolExecStatus {
+    fn from(err: crate::spec::tool_dispatch::DispatchError) -> Self {
+        use crate::spec::tool_dispatch::DispatchError;
+        match err {
+            DispatchError::Policy(msg) => Self::Denied(DispatchError::Policy(msg)),
+            DispatchError::Sandbox(msg) => Self::SandboxBlocked(DispatchError::Sandbox(msg)),
+            DispatchError::Route(msg) => Self::Routed(DispatchError::Route(msg)),
+            DispatchError::Transport(msg) => Self::Provider(DispatchError::Transport(msg)),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -251,12 +269,38 @@ mod tests {
         assert!(matches!(r.status, ToolExecStatus::Provider(_)));
     }
 
+    #[test]
+    fn dispatch_error_maps_to_layer_typed_status() {
+        // From<DispatchError>（W4b）：变体对变体单一映射——四环 typed 覆盖与
+        // InProc 桥接的共同消费面，任何变体错位都会在这里红。
+        use crate::spec::tool_dispatch::DispatchError;
+        assert!(matches!(
+            ToolExecStatus::from(DispatchError::Policy("m".into())),
+            ToolExecStatus::Denied(DispatchError::Policy(m)) if m == "m"
+        ));
+        assert!(matches!(
+            ToolExecStatus::from(DispatchError::Sandbox("m".into())),
+            ToolExecStatus::SandboxBlocked(DispatchError::Sandbox(m)) if m == "m"
+        ));
+        assert!(matches!(
+            ToolExecStatus::from(DispatchError::Route("m".into())),
+            ToolExecStatus::Routed(DispatchError::Route(m)) if m == "m"
+        ));
+        assert!(matches!(
+            ToolExecStatus::from(DispatchError::Transport("m".into())),
+            ToolExecStatus::Provider(DispatchError::Transport(m)) if m == "m"
+        ));
+    }
+
     proptest::proptest! {
         /// 四层前缀不变量:任一 `layer:msg` 形态解析后 error_text 与
         /// DispatchError Display 逐字一致(归因不丢)。
         #[test]
         fn four_layer_prefix_roundtrip(layer in 0u8..4, msg in ".*") {
-            let (prefix, variant): (&str, fn(String) -> DispatchError) = match layer {
+            // variant 构造器仅用于类型标注（真不变量是 error_text 与原文的
+            // 逐字回环——变体归属由 dispatch_error_maps_to_layer_typed_status
+            // 单测锁定），下划线抑制 1.97.0 clippy unused 假红。
+            let (prefix, _variant): (&str, fn(String) -> DispatchError) = match layer {
                 0 => ("policy:", DispatchError::Policy),
                 1 => ("sandbox:", DispatchError::Sandbox),
                 2 => ("route:", DispatchError::Route),
@@ -264,7 +308,6 @@ mod tests {
             };
             let legacy = format!("{prefix} {msg}");
             let r = ToolExecResult::from_legacy_err("c", &legacy);
-            let expected = variant(msg);
                 // 逐字回环:解析保真 ⇒ error_text 与 legacy 原文一致
             proptest::prop_assert_eq!(r.error_text(), legacy);
         }

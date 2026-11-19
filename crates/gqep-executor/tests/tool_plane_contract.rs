@@ -4,7 +4,7 @@
 //! registry uniqueness, policy outcomes, bounded scheduling, cancellation,
 //! UTF-8 payload truncation, batch order/isolation, metrics, and the legacy
 //! `ToolExecutor` compatibility surface.
-
+#![allow(deprecated)] // W4b(ADR-325 D6): legacy `execute` deprecated 一版本窗, 夹具直调保留
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test code idiom; E-5 targets production code
 #![forbid(unsafe_code)]
 

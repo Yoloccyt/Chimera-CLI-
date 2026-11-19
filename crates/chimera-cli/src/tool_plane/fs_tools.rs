@@ -100,6 +100,9 @@ impl ToolProvider for FsToolsProvider {
 }
 
 #[cfg(test)]
+// W1 遗留：测试模块 unwrap 惯例缺 allow 头，本地 clippy 1.97.0 -D warnings 假红
+// （CI 钉定 1.97.1 口径差异连带暴露），随 W4b 批次补齐（ADR-325 施工）。
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
     use std::path::PathBuf;

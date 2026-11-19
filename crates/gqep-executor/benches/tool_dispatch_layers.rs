@@ -37,6 +37,7 @@ impl ToolDispatcher for EchoTransport {
         Box::pin(async move {
             Ok(DispatchOutcome {
                 content_json: req.args_json.clone(),
+                truncated: false,
             })
         })
     }

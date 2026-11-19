@@ -16,6 +16,6 @@ pub use registry::ToolRegistry;
 pub use runtime::{ToolRuntime, ToolRuntimeConfig};
 pub use scheduler::{BoundedToolScheduler, SchedSnapshot, ToolPermit, ToolScheduler};
 pub use types::{
-    ToolDescriptor, ToolError, ToolInvocation, ToolOrigin, ToolOutcome, ToolPriority, ToolProvider,
-    ToolStatus,
+    tool_outcome_to_exec_result, ToolDescriptor, ToolError, ToolInvocation, ToolOrigin,
+    ToolOutcome, ToolPriority, ToolProvider, ToolStatus,
 };

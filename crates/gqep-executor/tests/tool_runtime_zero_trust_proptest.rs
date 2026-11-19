@@ -7,7 +7,7 @@
 //! WHY：`ToolRuntime` 是生产接线的唯一入口；若某条输入能穿过策略前置，
 //! 真实副作用已经发生。这里用任意输入把「零信任 = 全拒」锁成机器不变量，
 //! 而不是只依赖手写的几个样例。
-
+#![allow(deprecated)] // W4b(ADR-325 D6): legacy `execute` deprecated 一版本窗, 夹具直调保留
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test code idiom; E-5 targets production code
 #![forbid(unsafe_code)]
 

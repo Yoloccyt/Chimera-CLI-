@@ -22,9 +22,11 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use gqep_executor::tool_runtime::ToolRuntime;
+use gqep_executor::toolplan_runner::NodeExecCtx;
 use gqep_executor::{PlanGuards, PlanRunner, PlanSummary, ToolExecutor};
 use nexus_contracts::spec::tool_plan::ToolPlan;
 use nexus_contracts::tool_plan::{PlanError, SideEffectDecl};
+use nexus_contracts::tool_result::{ToolExecResult, ToolExecStatus};
 use scc_cache::{ContextEntry, ContextId};
 
 use crate::composition::AppContext;
@@ -184,8 +186,22 @@ pub struct RuntimeToolExecutor {
 
 #[async_trait]
 impl ToolExecutor for RuntimeToolExecutor {
+    // W4b（ADR-325 D6）：execute 已 deprecated——本层保留 legacy 面一个版本窗，
+    // 消费方一律走下方 typed 转发。
+    #[allow(deprecated)]
     async fn execute(&self, tool_name: &str, args_json: &str) -> Result<String, String> {
         ToolExecutor::execute(self.inner.as_ref(), tool_name, args_json).await
+    }
+
+    /// typed 终点转发（W4b / ADR-325 D6）：ctx 全穿透到四环链 typed 面
+    /// （截断标志与层型归因自此抵达计划层，`error_text` 文案契约见 V11 映射表）。
+    async fn execute_typed(
+        &self,
+        ctx: &NodeExecCtx<'_>,
+        tool_name: &str,
+        args_json: &str,
+    ) -> ToolExecResult {
+        ToolExecutor::execute_typed(self.inner.as_ref(), ctx, tool_name, args_json).await
     }
 
     /// 能力视图必须逐层转发到 [`ToolRuntime`]
@@ -219,6 +235,8 @@ pub struct OpTimeoutExecutor {
 
 #[async_trait]
 impl ToolExecutor for OpTimeoutExecutor {
+    // W4b（ADR-325 D6）：execute 已 deprecated——本层保留 legacy 面一个版本窗。
+    #[allow(deprecated)]
     async fn execute(&self, tool_name: &str, args_json: &str) -> Result<String, String> {
         match tokio::time::timeout(
             self.per_op_timeout,
@@ -231,6 +249,34 @@ impl ToolExecutor for OpTimeoutExecutor {
                 "tool op timeout after {}ms: {tool_name}",
                 self.per_op_timeout.as_millis()
             )),
+        }
+    }
+
+    /// typed 终点（W4b / ADR-325 D6）：单操作超时映射为
+    /// [`ToolExecStatus::Timeout`]（精确 deadline 归因）；内层失败/截断原样
+    /// 透传（ctx 全穿透）。超时文案由 legacy `tool op timeout after ...`
+    /// 收敛为 typed `timeout: {tool} after {n}ms`（V11 映射表登记）。
+    async fn execute_typed(
+        &self,
+        ctx: &NodeExecCtx<'_>,
+        tool_name: &str,
+        args_json: &str,
+    ) -> ToolExecResult {
+        let call_id = format!("{}-{}", ctx.plan.plan_id, ctx.node_id);
+        match tokio::time::timeout(
+            self.per_op_timeout,
+            self.inner.execute_typed(ctx, tool_name, args_json),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => ToolExecResult::failed(
+                call_id,
+                ToolExecStatus::Timeout {
+                    tool: tool_name.to_string(),
+                    deadline_ms: self.per_op_timeout.as_millis() as u64,
+                },
+            ),
         }
     }
 
@@ -259,6 +305,8 @@ struct CountingExecutor {
 
 #[async_trait]
 impl ToolExecutor for CountingExecutor {
+    // W4b（ADR-325 D6）：execute 已 deprecated——本层保留 legacy 面一个版本窗。
+    #[allow(deprecated)]
     async fn execute(&self, tool_name: &str, args_json: &str) -> Result<String, String> {
         match self.inner.execute(tool_name, args_json).await {
             Ok(value) => Ok(value),
@@ -267,6 +315,21 @@ impl ToolExecutor for CountingExecutor {
                 Err(err)
             }
         }
+    }
+
+    /// typed 终点（W4b / ADR-325 D6）：非 Ok 态计数后原样透传（ctx 全穿透），
+    /// 失败计数口径与 legacy `execute` 面（Err ⇒ 计数）一致。
+    async fn execute_typed(
+        &self,
+        ctx: &NodeExecCtx<'_>,
+        tool_name: &str,
+        args_json: &str,
+    ) -> ToolExecResult {
+        let result = self.inner.execute_typed(ctx, tool_name, args_json).await;
+        if !matches!(result.status, ToolExecStatus::Ok) {
+            self.failed.fetch_add(1, Ordering::Relaxed);
+        }
+        result
     }
 
     // 能力视图逐层转发（见 RuntimeToolExecutor 的同名方法注释）
@@ -501,6 +564,8 @@ fn write_scc_entry(ctx: &AppContext, summary: &PlanSummary, failed_nodes: usize)
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
+// W4b（ADR-325 D6）：legacy `execute` 已 deprecated 一个版本窗，本夹具直调保留
+#[allow(deprecated)]
 mod tests {
     use super::*;
     use proptest::prelude::*;

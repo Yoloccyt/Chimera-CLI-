@@ -6,7 +6,7 @@
 //!
 //! 使用 20ms 服务时间而非 2ms：Windows 定时器粒度约 15.6ms（R12 实测），
 //! 2ms 的 sleep 会全部落进同一跳，测不出重叠。
-
+#![allow(deprecated)] // W4b(ADR-325 D6): legacy `execute` deprecated 一版本窗, 夹具直调保留
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 #![forbid(unsafe_code)]
 

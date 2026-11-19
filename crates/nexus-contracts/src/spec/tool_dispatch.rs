@@ -85,6 +85,11 @@ impl<'a> DispatchRequestRef<'a> {
 pub struct DispatchOutcome {
     /// 工具输出（JSON 字符串）
     pub content_json: String,
+    /// 输出在执行器侧被载荷上界截断 —— W4b（ADR-325 D6）加性字段：传输面
+    /// 透传执行器的截断标志，层间熔断据此恢复细粒度判定（W2 登记的熔断点
+    /// 后移问题，`exec_plan_truncation` 测试 prescribed 的翻回路径）。
+    /// 桥接层无法感知截断时置 `false`（保守：不谎报截断）。
+    pub truncated: bool,
 }
 
 /// 派发错误 — 按装饰器层归因

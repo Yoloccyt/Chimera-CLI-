@@ -255,3 +255,98 @@ pub trait ToolProvider: Send + Sync {
         cancel: CancellationToken,
     ) -> Result<String, ToolError>;
 }
+
+/// [`ToolOutcome`] 终态 → L0 类型化结果 —— **单一映射真值**（W4b / ADR-325 D6）。
+///
+/// L7 持有 [`ToolOutcome`]（tool_plane 执行的终态），L0 持有
+/// `ToolExecResult`（执行器边界的 typed 终点）；本函数是两者之间唯一的
+/// 变体映射：`truncated` / `call_id` 直传（零解析损失——层间熔断细粒度
+/// 判定的数据面），`AskRequired` 的审批文案在此定形（归 Policy 层）。
+///
+/// WHY 放 L7 而非 L0：[`ToolOutcome`] 是 L7 类型，L0 不得上探（依赖铁律）；
+/// WHY `pub`：chimera-cli 统一适配器（L10）同源复用——两份映射迟早漂移。
+pub fn tool_outcome_to_exec_result(
+    outcome: ToolOutcome,
+    call_id: &str,
+) -> nexus_contracts::tool_result::ToolExecResult {
+    use nexus_contracts::tool_result::ToolExecStatus;
+    let (status, payload) = match outcome.status {
+        ToolStatus::Ok => (ToolExecStatus::Ok, outcome.payload),
+        ToolStatus::NotFound => (
+            ToolExecStatus::Routed(nexus_contracts::tool_dispatch::DispatchError::Route(
+                format!("tool not found: {}", outcome.tool),
+            )),
+            None,
+        ),
+        ToolStatus::InvalidArgs => (
+            ToolExecStatus::InvalidArgs {
+                tool: outcome.tool.clone(),
+                reason: outcome.error.clone().unwrap_or_default(),
+            },
+            None,
+        ),
+        ToolStatus::Denied => (
+            ToolExecStatus::Denied(nexus_contracts::tool_dispatch::DispatchError::Policy(
+                outcome.error.clone().unwrap_or_default(),
+            )),
+            None,
+        ),
+        ToolStatus::AskRequired => (
+            ToolExecStatus::Denied(nexus_contracts::tool_dispatch::DispatchError::Policy(
+                // WHY 保留 outcome.error 而非代换通用文案：error 是 runtime/
+                // provider 自算的拦截原因（policy 层 `ask_required: execpolicy…` /
+                // provider 层 `mcp tool requires explicit approval`）——代换会把
+                // 真归因丢在映射边界（V11 教训，run_plan_invocation 实测红）。
+                // error 缺席时才回退通用文案（fail-closed 方向不变）。
+                outcome.error.clone().unwrap_or_else(|| {
+                    format!(
+                        "approval required for {} (write-class or undeclared MCP tool)",
+                        outcome.tool
+                    )
+                }),
+            )),
+            None,
+        ),
+        ToolStatus::Timeout => (
+            ToolExecStatus::Timeout {
+                tool: outcome.tool.clone(),
+                deadline_ms: outcome.duration_ms,
+            },
+            None,
+        ),
+        ToolStatus::Cancelled => (
+            ToolExecStatus::Cancelled {
+                tool: outcome.tool.clone(),
+            },
+            None,
+        ),
+        ToolStatus::Overloaded => (
+            ToolExecStatus::Routed(nexus_contracts::tool_dispatch::DispatchError::Route(
+                format!(
+                    "overloaded for {}: {}",
+                    outcome.tool,
+                    outcome.error.unwrap_or_default()
+                ),
+            )),
+            None,
+        ),
+        ToolStatus::Skipped => (
+            ToolExecStatus::Routed(nexus_contracts::tool_dispatch::DispatchError::Route(
+                format!("tool call skipped: {}", outcome.tool),
+            )),
+            None,
+        ),
+        ToolStatus::ProviderError => (
+            ToolExecStatus::Provider(nexus_contracts::tool_dispatch::DispatchError::Transport(
+                outcome.error.clone().unwrap_or_default(),
+            )),
+            None,
+        ),
+    };
+    if let ToolExecStatus::Ok = status {
+        nexus_contracts::tool_result::ToolExecResult::ok(call_id, payload.unwrap_or_default())
+            .with_truncated(outcome.truncated)
+    } else {
+        nexus_contracts::tool_result::ToolExecResult::failed(call_id, status)
+    }
+}

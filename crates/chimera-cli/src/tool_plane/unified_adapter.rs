@@ -34,13 +34,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use gqep_executor::tool_plane::{
-    ToolDescriptor, ToolInvocation, ToolOrigin, ToolOutcome, ToolPriority, ToolRuntime, ToolStatus,
+    tool_outcome_to_exec_result, ToolDescriptor, ToolInvocation, ToolOrigin, ToolOutcome,
+    ToolPriority, ToolRuntime, ToolStatus,
 };
 use gqep_executor::toolplan_runner::NodeExecCtx;
 use gqep_executor::ToolExecutor;
 use nexus_contracts::tool_name::{canonical_name, parse_tool_name, ParsedToolName};
 use nexus_contracts::tool_plan::SideEffectDecl;
-use nexus_contracts::tool_result::{ToolExecResult, ToolExecStatus};
+use nexus_contracts::tool_result::ToolExecResult;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::ChimeraConfig;
@@ -143,84 +144,6 @@ impl UnifiedExecutorAdapter {
         };
         let outcome = self.plane.invoke(invocation, cancel).await;
         map_outcome(outcome)
-    }
-}
-
-/// [`ToolOutcome`] 终态 → 类型化结果（W4 精确映射——零前缀解析损失，
-/// `truncated`/`call_id` 直传）。与 [`map_outcome`] 同源双形态：后者是
-/// legacy 文案（`execute` 路径），前者是类型化终点（`execute_typed` 路径）。
-fn map_outcome_typed(outcome: ToolOutcome, call_id: &str) -> ToolExecResult {
-    use gqep_executor::tool_plane::ToolStatus;
-    let (status, payload) = match outcome.status {
-        ToolStatus::Ok => (ToolExecStatus::Ok, outcome.payload),
-        ToolStatus::NotFound => (
-            ToolExecStatus::Routed(nexus_contracts::tool_dispatch::DispatchError::Route(
-                format!("tool not found: {}", outcome.tool),
-            )),
-            None,
-        ),
-        ToolStatus::InvalidArgs => (
-            ToolExecStatus::InvalidArgs {
-                tool: outcome.tool.clone(),
-                reason: outcome.error.clone().unwrap_or_default(),
-            },
-            None,
-        ),
-        ToolStatus::Denied => (
-            ToolExecStatus::Denied(nexus_contracts::tool_dispatch::DispatchError::Policy(
-                outcome.error.clone().unwrap_or_default(),
-            )),
-            None,
-        ),
-        ToolStatus::AskRequired => (
-            ToolExecStatus::Denied(nexus_contracts::tool_dispatch::DispatchError::Policy(
-                format!(
-                    "approval required for {} (write-class or undeclared MCP tool)",
-                    outcome.tool
-                ),
-            )),
-            None,
-        ),
-        ToolStatus::Timeout => (
-            ToolExecStatus::Timeout {
-                tool: outcome.tool.clone(),
-                deadline_ms: outcome.duration_ms,
-            },
-            None,
-        ),
-        ToolStatus::Cancelled => (
-            ToolExecStatus::Cancelled {
-                tool: outcome.tool.clone(),
-            },
-            None,
-        ),
-        ToolStatus::Overloaded => (
-            ToolExecStatus::Routed(nexus_contracts::tool_dispatch::DispatchError::Route(
-                format!(
-                    "overloaded for {}: {}",
-                    outcome.tool,
-                    outcome.error.unwrap_or_default()
-                ),
-            )),
-            None,
-        ),
-        ToolStatus::Skipped => (
-            ToolExecStatus::Routed(nexus_contracts::tool_dispatch::DispatchError::Route(
-                format!("tool call skipped: {}", outcome.tool),
-            )),
-            None,
-        ),
-        ToolStatus::ProviderError => (
-            ToolExecStatus::Provider(nexus_contracts::tool_dispatch::DispatchError::Transport(
-                outcome.error.clone().unwrap_or_default(),
-            )),
-            None,
-        ),
-    };
-    if let ToolExecStatus::Ok = status {
-        ToolExecResult::ok(call_id, payload.unwrap_or_default()).with_truncated(outcome.truncated)
-    } else {
-        ToolExecResult::failed(call_id, status)
     }
 }
 
@@ -353,7 +276,9 @@ impl ToolExecutor for UnifiedExecutorAdapter {
             .cloned()
             .unwrap_or_else(CancellationToken::new);
         let outcome = self.plane.invoke(invocation, &cancel).await;
-        map_outcome_typed(outcome, &call_id)
+        // W4b（ADR-325 D6）：映射真值上移 L7（`tool_outcome_to_exec_result`），
+        // 本适配器与 gqep RuntimeExecutor 同源消费，禁止第二份变体映射。
+        tool_outcome_to_exec_result(outcome, &call_id)
     }
 
     /// 能力视图：tool_plane 注册表 descriptor 声明（LLM 面同源，单真值）。
@@ -363,6 +288,12 @@ impl ToolExecutor for UnifiedExecutorAdapter {
             .registry()
             .resolve(&canonical)
             .map(|(_, descriptor)| descriptor.side_effect)
+    }
+
+    /// 原生 typed 终点（W4b / ADR-325 D6）：`execute_typed` 直映 ToolOutcome，
+    /// 截断标志与层型归因零解析——桥接层据此走 typed 快径。
+    fn typed_terminal(&self) -> bool {
+        true
     }
 
     /// 路由表：tool_plane 注册表全集（canonical 名；含 MCP/echo/fs/process）。
@@ -398,6 +329,8 @@ fn legacy_call_id(tool_name: &str) -> String {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
+// W4b（ADR-325 D6）：legacy `execute`/`execute_node` deprecated 一版本窗，夹具直调保留
+#[allow(deprecated)]
 mod tests {
     use super::*;
     use std::sync::Arc as StdArc;

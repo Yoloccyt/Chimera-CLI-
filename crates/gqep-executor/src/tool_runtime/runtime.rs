@@ -307,6 +307,36 @@ impl ToolExecutor for ToolRuntime {
             .map(|view| view.declared_side_effects())
             .unwrap_or_default()
     }
+
+    /// typed 终点（W4b / ADR-325 D6）：四环 `DispatchError` 原生映射
+    /// （`From<DispatchError> for ToolExecStatus`，零前缀解析），成功路径
+    /// 随 [`DispatchOutcome`] **透传截断标志**——传输桥接（InProc）已升级为
+    /// typed 面，执行器侧的载荷截断自此可抵达计划层（层间熔断细粒度恢复）。
+    async fn execute_typed(
+        &self,
+        ctx: &crate::toolplan_runner::NodeExecCtx<'_>,
+        tool_name: &str,
+        args_json: &str,
+    ) -> nexus_contracts::tool_result::ToolExecResult {
+        let call_id = format!("{}-{}", ctx.plan.plan_id, ctx.node_id);
+        let req = DispatchRequest {
+            tool_name: tool_name.to_string(),
+            args_json: args_json.to_string(),
+        };
+        match self.dispatch(&req).await {
+            Ok(outcome) => {
+                nexus_contracts::tool_result::ToolExecResult::ok(call_id, outcome.content_json)
+                    .with_truncated(outcome.truncated)
+            }
+            Err(err) => nexus_contracts::tool_result::ToolExecResult::failed(call_id, err.into()),
+        }
+    }
+
+    /// 原生 typed 终点（W4b / ADR-325 D6）：四环 `DispatchError` 原生映射 +
+    /// 传输桥接（InProc）按 delegate 覆盖态分派 typed/legacy 快径。
+    fn typed_terminal(&self) -> bool {
+        true
+    }
 }
 
 /// 未接线执行器 — 本进程尚未接入真实工具执行器时的**恒拒绝**传输环
@@ -337,6 +367,8 @@ impl ToolExecutor for UnwiredToolExecutor {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
+// W4b（ADR-325 D6）：legacy `execute` deprecated 一版本窗，夹具直调保留
+#[allow(deprecated)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};

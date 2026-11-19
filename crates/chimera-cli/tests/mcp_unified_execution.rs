@@ -9,7 +9,7 @@
 //!    readonly 工具，返回 server 真实应答（非 2PC 模拟面的编造
 //!    `{success:true}`）——病灶 P2（语义伪造）根除的端到端有牙判据；
 //! 2. **写类 fail-closed**：无任何 readonly 证据的 MCP 工具在批路径（legacy
-//!    `execute`，无写放行位）显式失败（`policy: approval required`）——
+//!    `execute`，无写放行位）显式失败（provider 拦截文案归 Policy 层）——
 //!    修复前 2PC 模拟面对写类从不拦截（无审批概念），显式拒绝是 W2 的安全
 //!    收敛（ADR-32X 行为变化登记；恢复路径 = 声明配置或 policy 环 allow）；
 //! 3. **配置声明解锁**：`declared_side_effects` 显式声明 readonly 的工具
@@ -188,6 +188,9 @@ async fn unified_execution_end_to_end_contracts() {
 
     // ── 契约 2（写类 fail-closed）：mockn/deploy 无 hint、无声明、无放行位
     // ⇒ AskRequired（原 2PC 面对写类从不拦截）。
+    // W4b（V11 / ADR-325 D6）：InProc 桥接升级为 typed 面 —— 拒绝按真实层归因
+    // 回 `Policy` 变体（W2 期被一刀切盖成 `Transport` 的层型精度缺陷在此收口）；
+    // 文案为 provider 原生拦截原因（helper 保留 outcome.error，不做代换）。
     let result = four_ring
         .dispatch(&DispatchRequest {
             tool_name: "mcp.mockn.deploy".to_string(),
@@ -195,10 +198,10 @@ async fn unified_execution_end_to_end_contracts() {
         })
         .await;
     match &result {
-        Err(DispatchError::Transport(msg)) => {
+        Err(DispatchError::Policy(msg)) => {
             assert!(
-                msg.contains("policy: approval required"),
-                "无证据写类工具必须 fail-closed（AskRequired 归因），实际: {msg}"
+                msg.contains("requires explicit approval"),
+                "无证据写类工具必须 fail-closed（AskRequired 归因，provider 原生文案），实际: {msg}"
             );
         }
         Ok(outcome) => panic!(
@@ -206,13 +209,14 @@ async fn unified_execution_end_to_end_contracts() {
             outcome.content_json
         ),
         other => {
-            panic!("写类 fail-closed 应归因 Transport（adapter policy: 文案），实际: {other:?}")
+            panic!("写类 fail-closed 应归因 Policy 层（typed 精确归因），实际: {other:?}")
         }
     }
 
     // ── 契约 3（配置声明解锁）：mockd/deploy 同为无 hint 工具，但用户显式
     // 声明 readonly ⇒ 审批证据链放行；server 不应答 tools/call ⇒ 拿到的是
-    // 执行期错误而**不是** approval required（放行与执行分离的判据）。
+    // 执行期错误而**不是**审批拦截（放行与执行分离的判据；W4b typed 链下
+    // 拦截归 Policy 变体——落到 Transport 臂本身即证明未被审批拦截）。
     let result = four_ring
         .dispatch(&DispatchRequest {
             tool_name: "mcp.mockd.deploy".to_string(),
@@ -229,7 +233,7 @@ async fn unified_execution_end_to_end_contracts() {
         }
         Err(DispatchError::Transport(msg)) => {
             assert!(
-                !msg.contains("policy: approval required"),
+                !msg.contains("requires explicit approval"),
                 "用户显式声明 readonly ⇒ 审批证据链放行（错误只可能来自执行期，实际: {msg}）"
             );
         }

@@ -35,6 +35,7 @@ use futures::stream::FuturesUnordered;
 use futures::StreamExt;
 use nexus_contracts::tool_effects::{resolve_effect, SideEffectIndex};
 use nexus_contracts::tool_plan::{guards, PlanError, SideEffectDecl, ToolNode, ToolOp, ToolPlan};
+use nexus_contracts::tool_result::ToolExecStatus;
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
@@ -94,6 +95,16 @@ pub trait ToolExecutor: Send + Sync {
     ///
     /// # 返回
     /// 执行结果字符串（JSON 形态;失败返回 Err,由调用方按节点错误处理）
+    ///
+    /// # Deprecated（W4b / ADR-325 D6）
+    /// 消费方一律改走 [`Self::execute_typed`]（L0 `ToolExecResult` typed 终点，
+    /// 错误归因编译期保证 + 截断标志可传）。本方法保留一个版本窗供未迁移
+    /// 实现方经默认桥接回环（`from_legacy_err` 前缀解析脚手架），随后随
+    /// `from_legacy_err` 同批物理退役。
+    #[deprecated(
+        since = "2.30.0-omega",
+        note = "consume `execute_typed` (L0 typed 终点, ADR-325 D6); legacy String 面一个版本窗后随 from_legacy_err 退役"
+    )]
     async fn execute(&self, tool_name: &str, args_json: &str) -> Result<String, String>;
 
     /// 带节点上下文的执行入口 —— [`PlanRunner::run_with`] 实际调用的方法
@@ -112,12 +123,20 @@ pub trait ToolExecutor: Send + Sync {
     /// 编排层修复扩散成 10 处无关改动。默认实现 ⇒ legacy 执行器行为**逐位不变**，
     /// 只有真要把 `approved` / `call_id` / 取消令牌装配进真实调用的适配器
     /// （如 `tool_plane::runtime::RuntimeExecutor`）才覆盖本方法。
+    ///
+    /// # Deprecated（W4b / ADR-325 D6）
+    /// 同 [`Self::execute`]：消费方改走 [`Self::execute_typed`]（ctx 全穿透）。
+    #[deprecated(
+        since = "2.30.0-omega",
+        note = "consume `execute_typed` (L0 typed 终点, ADR-325 D6); 一个版本窗后退役"
+    )]
     async fn execute_node(
         &self,
         _ctx: &NodeExecCtx<'_>,
         tool_name: &str,
         args_json: &str,
     ) -> Result<String, String> {
+        #[allow(deprecated)]
         self.execute(tool_name, args_json).await
     }
 
@@ -137,6 +156,7 @@ pub trait ToolExecutor: Send + Sync {
         args_json: &str,
     ) -> nexus_contracts::tool_result::ToolExecResult {
         let call_id = format!("{}-{}", ctx.plan.plan_id, ctx.node_id);
+        #[allow(deprecated)]
         match self.execute_node(ctx, tool_name, args_json).await {
             Ok(payload) => nexus_contracts::tool_result::ToolExecResult::ok(call_id, payload),
             Err(err) => {
@@ -166,6 +186,19 @@ pub trait ToolExecutor: Send + Sync {
     /// 优先级：计划节点显式声明 > `capability_of` > 本方法 > 未知（按可能写）。
     fn declared_side_effects(&self) -> Vec<(String, SideEffectDecl)> {
         Vec::new()
+    }
+
+    /// 本执行器是否提供 **原生 typed 终点**（W4b / ADR-325 D6，默认 `false`）
+    ///
+    /// WHY 探测位而不是无条件走 `execute_typed`：未覆盖执行器经默认桥接回环
+    /// 会比 legacy `execute` 多付 **async_trait 装箱 + call_id 构造**的热路径税
+    /// （R4-1 分配棘轮实测 7→13）——桥接层（`InProcDispatcher`）据此分派：
+    /// 原生 typed 执行器（统一适配器 / RuntimeExecutor / 四环）走 typed 面
+    /// （截断标志与精确归因透传），其余走 legacy 快径（分配数逐位不变）。
+    /// 覆写了 [`Self::execute_typed`] 的实现方**必须**覆写本方法返回 `true`，
+    /// 否则桥接层不会走它的 typed 面（桥接快径优先）。
+    fn typed_terminal(&self) -> bool {
+        false
     }
 
     /// 本执行器可服务的工具名全集 —— 路由环（`RouteLayer`）的注册表来源
@@ -287,6 +320,19 @@ enum NodeFailure {
     Timeout,
     /// 外部取消
     Cancelled,
+}
+
+/// 单节点执行产物（W4b typed 消费的内聚形态，ADR-325 D6）
+///
+/// WHY 单独结构而不返回 `(String, bool)`：`executor_truncated` 与值必须
+/// **同源同传**——拆开传参或经两条通道回传都会丢单边（W2 登记的层间熔断
+/// 点后移，成因正是 legacy String 面把截断标志丢在了执行器边界）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NodeOutcome {
+    /// 节点值（成功载荷或 fail-soft 错误 JSON）
+    value: String,
+    /// 执行器侧载荷截断（typed 契约直传；数据算子与 legacy 桥接恒 `false`）
+    executor_truncated: bool,
 }
 
 /// 截断原因 — 区分「计划级熔断」与「回填预算超限」（ADR-268）
@@ -640,7 +686,7 @@ impl PlanRunner {
         env: &mut HashMap<String, String>,
         counters: &mut RunCounters,
         node: &ToolNode,
-        result: Result<String, NodeFailure>,
+        result: Result<NodeOutcome, NodeFailure>,
         fail_fast: bool,
     ) -> Result<(), PlanRunError> {
         counters.nodes_executed += 1;
@@ -648,7 +694,18 @@ impl PlanRunner {
             counters.tool_calls += 1;
         }
         let value = match result {
-            Ok(value) => value,
+            Ok(out) => {
+                // W4b（ADR-325 D6）：执行器侧载荷截断 ⇒ 真实输出规模 ≥ 载荷上界。
+                // 载荷上界与回填预算上界同源对齐（MAX_BUDGET_BYTES）时即预算触界，
+                // 按 halted 处理恢复层间熔断细粒度（V8 翻回）；`truncated` 标志
+                // 置位保证 --plan-strict 可见。载荷上界小于预算的配置下此判定
+                // 偏保守（提前熔断），方向 fail-closed 且可见，不谎报不漏记。
+                if out.executor_truncated {
+                    counters.truncated = true;
+                    counters.halted = true;
+                }
+                out.value
+            }
             // 非 fail-fast：错误作为节点结果，下游可见并自行处理（legacy fail-soft 语义）。
             Err(NodeFailure::Failed(error)) if !fail_fast => format!(r#"{{"error":{error:?}}}"#),
             Err(NodeFailure::Failed(error)) => {
@@ -697,7 +754,7 @@ impl PlanRunner {
         deadline: tokio::time::Instant,
         cancel: Option<&'a CancellationToken>,
         plan_ctx: PlanExecCtx<'a>,
-    ) -> (&'a ToolNode, Result<String, NodeFailure>) {
+    ) -> (&'a ToolNode, Result<NodeOutcome, NodeFailure>) {
         let result = tokio::select! {
             result = tokio::time::timeout_at(deadline, self.exec_node_ctx(node, &input, plan_ctx)) => result,
             _ = wait_cancel(cancel) => return (node, Err(NodeFailure::Cancelled)),
@@ -820,8 +877,12 @@ impl PlanRunner {
             // 每个节点用「前序节点已回填」的 env 计算输入（数据依赖需逐节点可见）
             let input = self.inputs_of(plan, env, &node.id);
             let out = self.exec_node(node, &input).await;
-            accumulate(node, out, env, tool_calls, nodes_executed);
-            if env.values().map(String::len).sum::<usize>() > self.guards.budget_bytes {
+            let exec_truncated = accumulate(node, out, env, tool_calls, nodes_executed);
+            // W4b：执行器侧截断视同预算触界（真实输出 ≥ 载荷上界，与回填预算
+            // 上界对齐——层间熔断细粒度恢复，V8 翻回）
+            if exec_truncated
+                || env.values().map(String::len).sum::<usize>() > self.guards.budget_bytes
+            {
                 return true;
             }
         }
@@ -855,7 +916,10 @@ impl PlanRunner {
                     Err(_) => {
                         return (
                             node_ref,
-                            r#"{"error":"concurrency gate closed"}"#.to_string(),
+                            NodeOutcome {
+                                value: r#"{"error":"concurrency gate closed"}"#.to_string(),
+                                executor_truncated: false,
+                            },
                         );
                     }
                 };
@@ -864,47 +928,94 @@ impl PlanRunner {
             });
         }
         while let Some((node, out)) = tasks.next().await {
-            accumulate(&node, out, env, tool_calls, nodes_executed);
-            // 回填预算守卫:环境累积超限即截断（与串行层完全同口径）
-            if env.values().map(String::len).sum::<usize>() > self.guards.budget_bytes {
+            let exec_truncated = accumulate(&node, out, env, tool_calls, nodes_executed);
+            // 回填预算守卫:环境累积超限即截断（与串行层完全同口径；
+            // W4b：执行器侧截断同判，见 exec_layer_serial 注释）
+            if exec_truncated
+                || env.values().map(String::len).sum::<usize>() > self.guards.budget_bytes
+            {
                 return true;
             }
         }
         false
     }
 
-    /// 执行单个节点（数据算子 / 工具调用）
-    async fn exec_node(&self, node: &ToolNode, input: &str) -> String {
+    /// 执行单个节点（数据算子 / 工具调用）—— legacy `run` 路径
+    ///
+    /// W4b（ADR-325 D6）：工具调用改走 [`ToolExecutor::execute_typed`]——
+    /// ctx 为 **legacy 合成形**（`approve_writes=false` + `side_effect=None`），
+    /// 与旧 `execute` 路径的审批口径逐位一致；fail-soft 语义不变（Err 经
+    /// `error_text` 逐字回环后折叠成节点错误 JSON）。
+    async fn exec_node(&self, node: &ToolNode, input: &str) -> NodeOutcome {
         match node.op {
             ToolOp::ToolCall => {
                 // validate 已保证二者齐备;但缺字段不再靠 expect 不变量——
                 // 与下方执行失败同型 fail-soft(错误文本进节点结果，可审计不 panic)。
                 let Some(tool) = node.tool_name.as_deref() else {
-                    return r#"{"error":"missing tool_name"}"#.to_string();
+                    return NodeOutcome {
+                        value: r#"{"error":"missing tool_name"}"#.to_string(),
+                        executor_truncated: false,
+                    };
                 };
                 let Some(args) = node.args_json.as_deref() else {
-                    return r#"{"error":"missing args_json"}"#.to_string();
+                    return NodeOutcome {
+                        value: r#"{"error":"missing args_json"}"#.to_string(),
+                        executor_truncated: false,
+                    };
+                };
+                // legacy 合成 ctx：无计划身份（plan_id 固定），审批口径 = 旧
+                // `execute` 路径（无写放行位、无节点副作用声明）。
+                let ctx = NodeExecCtx {
+                    plan: PlanExecCtx {
+                        plan_id: "legacy",
+                        approve_writes: false,
+                        cancel: None,
+                    },
+                    node_id: &node.id,
+                    side_effect: None,
                 };
                 // 工具失败不 panic:错误文本作为节点结果（调用方审计）
-                match self.executor.execute(tool, args).await {
-                    Ok(s) => s,
-                    Err(e) => format!(r#"{{"error":{e:?}}}"#),
+                let result = self.executor.execute_typed(&ctx, tool, args).await;
+                match result.status {
+                    ToolExecStatus::Ok => NodeOutcome {
+                        value: result.payload.unwrap_or_default(),
+                        executor_truncated: result.truncated,
+                    },
+                    _ => NodeOutcome {
+                        value: format!(r#"{{"error":{:?}}}"#, result.error_text()),
+                        executor_truncated: false,
+                    },
                 }
             }
             ToolOp::Map => {
                 let field = node.field.as_deref().unwrap_or("");
-                map_field(input, field)
+                NodeOutcome {
+                    value: map_field(input, field),
+                    executor_truncated: false,
+                }
             }
             ToolOp::Filter => {
                 let pred = node.predicate.as_deref().unwrap_or("");
-                filter_by_predicate(input, pred)
+                NodeOutcome {
+                    value: filter_by_predicate(input, pred),
+                    executor_truncated: false,
+                }
             }
             ToolOp::Aggregate => {
                 let field = node.field.as_deref().unwrap_or("");
-                aggregate_field(input, field)
+                NodeOutcome {
+                    value: aggregate_field(input, field),
+                    executor_truncated: false,
+                }
             }
-            ToolOp::Limit => limit_input(input),
-            ToolOp::Sort => sort_by_field(input, node.field.as_deref().unwrap_or("")),
+            ToolOp::Limit => NodeOutcome {
+                value: limit_input(input),
+                executor_truncated: false,
+            },
+            ToolOp::Sort => NodeOutcome {
+                value: sort_by_field(input, node.field.as_deref().unwrap_or("")),
+                executor_truncated: false,
+            },
         }
     }
 
@@ -917,7 +1028,7 @@ impl PlanRunner {
     ///   [`ToolExecutor::execute_node`]。
     ///
     /// # 返回
-    /// - `Ok(String)`:执行结果;
+    /// - `Ok(NodeOutcome)`:执行结果（值 + 执行器侧截断标志）;
     /// - `Err(String)`:工具失败**或** ToolCall 缺字段。与 legacy 不同，这里不在内部把
     ///   错误折叠成 `{"error":...}` 节点结果 —— 是否终止由 `fail_fast` 决定，故折叠推迟到
     ///   [`Self::commit`]。
@@ -925,12 +1036,16 @@ impl PlanRunner {
     /// WHY 与 [`Self::exec_node`] 并存而不改它的签名:legacy `run` 的行为必须逐位不变
     /// （`tests/toolplan_concurrency_proptest.rs` 的不变量锁），其「Err 折叠成节点错误文本」
     /// 的 fail-soft 语义就在这里分叉。
+    ///
+    /// W4b（ADR-325 D6）：消费 [`ToolExecutor::execute_typed`]——typed 终点，
+    /// 非 Ok 态经 `error_text` 重构为 legacy 形态 Err（`from_legacy_err` 逐字
+    /// 回环 proptest 已锁，文案零变化），截断标志随 `NodeOutcome` 上行。
     async fn exec_node_ctx(
         &self,
         node: &ToolNode,
         input: &str,
         plan_ctx: PlanExecCtx<'_>,
-    ) -> Result<String, String> {
+    ) -> Result<NodeOutcome, String> {
         match node.op {
             ToolOp::ToolCall => {
                 // validate 已保证二者齐备，但缺字段仍 fail-soft（错误文本可审计、不 panic）。
@@ -945,16 +1060,35 @@ impl PlanRunner {
                     node_id: &node.id,
                     side_effect: node.side_effect,
                 };
-                self.executor.execute_node(&ctx, tool, args).await
+                let result = self.executor.execute_typed(&ctx, tool, args).await;
+                match result.status {
+                    ToolExecStatus::Ok => Ok(NodeOutcome {
+                        value: result.payload.unwrap_or_default(),
+                        executor_truncated: result.truncated,
+                    }),
+                    _ => Err(result.error_text()),
+                }
             }
-            ToolOp::Map => Ok(map_field(input, node.field.as_deref().unwrap_or(""))),
-            ToolOp::Filter => Ok(filter_by_predicate(
-                input,
-                node.predicate.as_deref().unwrap_or(""),
-            )),
-            ToolOp::Aggregate => Ok(aggregate_field(input, node.field.as_deref().unwrap_or(""))),
-            ToolOp::Limit => Ok(limit_input(input)),
-            ToolOp::Sort => Ok(sort_by_field(input, node.field.as_deref().unwrap_or(""))),
+            ToolOp::Map => Ok(NodeOutcome {
+                value: map_field(input, node.field.as_deref().unwrap_or("")),
+                executor_truncated: false,
+            }),
+            ToolOp::Filter => Ok(NodeOutcome {
+                value: filter_by_predicate(input, node.predicate.as_deref().unwrap_or("")),
+                executor_truncated: false,
+            }),
+            ToolOp::Aggregate => Ok(NodeOutcome {
+                value: aggregate_field(input, node.field.as_deref().unwrap_or("")),
+                executor_truncated: false,
+            }),
+            ToolOp::Limit => Ok(NodeOutcome {
+                value: limit_input(input),
+                executor_truncated: false,
+            }),
+            ToolOp::Sort => Ok(NodeOutcome {
+                value: sort_by_field(input, node.field.as_deref().unwrap_or("")),
+                executor_truncated: false,
+            }),
         }
     }
 
@@ -1166,18 +1300,24 @@ fn terminal_summary(plan: &ToolPlan, env: &HashMap<String, String>) -> String {
 ///
 /// WHY 抽公共函数:串行层与并发层必须共用同一回填口径,否则「层策略」会悄悄
 /// 改变统计计数与截断判定语义（等价性硬门槛:同计划不同并发度 `PlanSummary` 相等）。
+///
+/// # 返回
+/// `out.executor_truncated`（W4b）：执行器侧载荷截断标志——调用方按预算触界
+/// 同判（层间熔断细粒度恢复）。
 fn accumulate(
     node: &ToolNode,
-    out: String,
+    out: NodeOutcome,
     env: &mut HashMap<String, String>,
     tool_calls: &mut usize,
     nodes_executed: &mut usize,
-) {
+) -> bool {
     if node.op == ToolOp::ToolCall {
         *tool_calls += 1;
     }
     *nodes_executed += 1;
-    env.insert(node.id.clone(), out);
+    let executor_truncated = out.executor_truncated;
+    env.insert(node.id.clone(), out.value);
+    executor_truncated
 }
 
 /// 节点的有效副作用属性 —— 计划声明 > 执行器能力表 > 配置声明索引 > 未知

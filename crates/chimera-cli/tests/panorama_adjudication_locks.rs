@@ -78,12 +78,15 @@ fn u08_session_store_note_parity() {
 
 /// 锁 3（F-09）：`TuiActionProgressed` 无 request_id 是**刻意决策**——
 /// types.rs 注释段在场（防误判缺陷私加 request_id,ADR-259 D7）。
+/// W4b 期路径订正（方案外收获 #6，ADR-322 漏改）：事件目录已迁
+/// `nexus-events`（ADR-322），注释段权威位置随之迁移——本锁原指
+/// `event-bus/src/types.rs` 旧路径在干净树上必红（存量红，非本轮引入）。
 #[test]
 fn f09_no_producer_is_deliberate() {
-    let types = src_of("crates/event-bus/src/types.rs");
+    let types = src_of("crates/nexus-events/src/types/interface.rs");
     assert!(
         types.contains("本变体**不携带** `request_id`"),
-        "F-09 刻意决策注释段应在场（types.rs TuiActionProgressed）"
+        "F-09 刻意决策注释段应在场（nexus-events interface.rs TuiActionProgressed）"
     );
     assert!(
         types.contains("再以独立 ADR 补充"),

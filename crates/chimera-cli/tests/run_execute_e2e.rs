@@ -252,6 +252,7 @@ fn outcome_with(results: Vec<Result<DispatchOutcome, DispatchError>>) -> BatchOu
 fn ok_outcome(content: &str) -> Result<DispatchOutcome, DispatchError> {
     Ok(DispatchOutcome {
         content_json: content.to_string(),
+        truncated: false,
     })
 }
 

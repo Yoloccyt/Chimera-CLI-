@@ -412,6 +412,43 @@ impl ToolExecutor for RuntimeExecutor {
         };
         self.invoke_with(invocation, &cancel).await
     }
+
+    /// Typed entry (W4b / ADR-325 D6): same approval derivation and call-id
+    /// scheme as [`Self::execute_node`], but the terminal is the L0
+    /// [`ToolExecResult`] — truncation survives the trip (layer-level
+    /// circuit-breaker fine-grained recovery) and error attribution needs no
+    /// prefix parsing.
+    async fn execute_typed(
+        &self,
+        ctx: &NodeExecCtx<'_>,
+        tool_name: &str,
+        args_json: &str,
+    ) -> nexus_contracts::tool_result::ToolExecResult {
+        let approved = ctx.plan.approve_writes || ctx.side_effect != Some(SideEffectDecl::Write);
+        let invocation = ToolInvocation {
+            call_id: format!("{}-{}", ctx.plan.plan_id, ctx.node_id),
+            tool: tool_name.to_string(),
+            args_json: args_json.to_string(),
+            timeout_ms: None,
+            priority: ToolPriority::Normal,
+            origin: super::types::ToolOrigin::Cli,
+            quest_id: None,
+            task_id: None,
+            approved,
+        };
+        let cancel = match ctx.plan.cancel {
+            Some(parent) => parent.child_token(),
+            None => self.root_cancel.clone(),
+        };
+        let call_id = invocation.call_id.clone();
+        let outcome = self.runtime.invoke(invocation, &cancel).await;
+        super::types::tool_outcome_to_exec_result(outcome, &call_id)
+    }
+
+    /// 原生 typed 终点（W4b / ADR-325 D6）：`execute_typed` 直映 ToolOutcome。
+    fn typed_terminal(&self) -> bool {
+        true
+    }
 }
 
 impl RuntimeExecutor {

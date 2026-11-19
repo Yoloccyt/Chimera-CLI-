@@ -63,13 +63,16 @@ async fn unregistered_server_fails_with_route_text() {
     };
     let result = ctx.tool_runtime.dispatch(&req).await;
     match &result {
-        Err(DispatchError::Transport(msg)) => {
+        // W4b（V11 / ADR-325 D6）：typed 链下注册表 miss 按真实层归因回
+        // `Route` 变体（W2 期被 InProc 一刀切盖成 `Transport` 的层型精度
+        // 缺陷在此收口；"tool not found" 语义段保留）。
+        Err(DispatchError::Route(msg)) => {
             assert!(
-                msg.contains("route: tool not found"),
+                msg.contains("tool not found"),
                 "错误文案须携带 route 语义段（tool_plane 注册表 miss 归因），实际: {msg}"
             );
         }
-        other => panic!("未注册 server 应归因 Transport（adapter route: 文案），实际: {other:?}"),
+        other => panic!("未注册 server 应归因 Route 层（typed 精确归因），实际: {other:?}"),
     }
 }
 
@@ -90,9 +93,10 @@ async fn url_server_fails_loud_not_fake_success() {
     };
     let result = ctx.tool_runtime.dispatch(&req).await;
     match &result {
-        Err(DispatchError::Transport(msg)) => {
+        // W4b（V11）：typed 链下归因 Route 变体（层型精度收口，语义不变）。
+        Err(DispatchError::Route(msg)) => {
             assert!(
-                msg.contains("route: tool not found"),
+                msg.contains("tool not found"),
                 "url 型 server 必须 fail-loud（不再伪造 success:true），实际: {msg}"
             );
         }
@@ -100,13 +104,14 @@ async fn url_server_fails_loud_not_fake_success() {
             "url 型 server 不得返回模拟成功（病灶 P2 已根除），实得: {:?}",
             outcome.content_json
         ),
-        other => panic!("url 型 fail-loud 应归因 Transport，实际: {other:?}"),
+        other => panic!("url 型 fail-loud 应归因 Route 层，实际: {other:?}"),
     }
 }
 
 /// 集成 3（W2 回归）：非 mcp 未知工具经 adapter → tool_plane 注册表 miss 失败。
-/// 原文案 `unknown builtin tool`（Composite builtin 分派）随模拟面退役；新文案
-/// `route: tool not found` 归因同源（transport 环把 delegate Err 包成 Transport）。
+/// 原文案 `unknown builtin tool`（Composite builtin 分派）随模拟面退役；
+/// W4b（V11）typed 链下归因 `Route` 变体（层型精度收口，"tool not found"
+/// 语义段保留）。
 #[tokio::test]
 async fn unknown_builtin_still_fails() {
     let cfg = config_with_mcp_server("docsrv", "http://192.0.2.55:8080");
@@ -117,13 +122,13 @@ async fn unknown_builtin_still_fails() {
     };
     let result = ctx.tool_runtime.dispatch(&req).await;
     match &result {
-        Err(DispatchError::Transport(msg)) => {
+        Err(DispatchError::Route(msg)) => {
             assert!(
-                msg.contains("route: tool not found"),
+                msg.contains("tool not found"),
                 "未知工具须携带 route 语义段，实际: {msg}"
             );
         }
-        other => panic!("unknown builtin 应归因 Transport，实际: {other:?}"),
+        other => panic!("unknown builtin 应归因 Route 层，实际: {other:?}"),
     }
 }
 
