@@ -30,6 +30,10 @@ use nexus_contracts::affinity::{
     AffinityMessage, AffinityOverrides, AffinityRequest, AffinityResponse, ContentBlock,
     MessageRole, OutputFormat, SamplingParams, ThinkingPreference, UsageReport,
 };
+use nexus_contracts::tool_admission::{
+    BatchPlan, BatchPolicy, BatchReport, CallOutcome, DenyReason, EffectClass, PlannedCall,
+};
+use nexus_contracts::tool_dispatch::DispatchRequest;
 use nexus_contracts::tool_effects::{resolve_effect_with_descriptor, SideEffectIndex};
 use nexus_contracts::tool_name::{canonical_name, parse_tool_name, ParsedToolName};
 use nexus_contracts::tool_plan::SideEffectDecl;
@@ -296,19 +300,34 @@ impl LlmToolLoop {
         outcome: &mut LlmLoopOutcome,
     ) -> Result<Vec<ContentBlock>, LlmLoopError> {
         let window = self.cfg.max_parallel_tools.max(1);
+        // W-U2（ADR-325 D4）：批准入载体——`BatchPolicy` 是三层额度的 **turn 层**
+        // 旋钮（max_in_flight 与旧 exec 闸同值 ⇒ 在飞数逐位不变）；`fail_fast=false`
+        // = LLM fail-soft（错误回喂模型而非终止批）；`deadline_ms=0` = 批级截止
+        // 由 turn/预算上限承担，不在此处重复设闸。
+        let plan = build_batch_plan(
+            calls,
+            side_effects,
+            declared,
+            BatchPolicy::new(self.cfg.max_parallel_tools, false, 0),
+        );
         let ask_sem = Arc::new(Semaphore::new(window));
         let exec_sem = Arc::new(Semaphore::new(window));
         // 计数发生在派发之前、逐条累加 ⇒ "派发了几条"与旧结构逐位相同（不是"执行了几条"）。
-        outcome.tool_calls = outcome.tool_calls.saturating_add(calls.len());
+        outcome.tool_calls = outcome.tool_calls.saturating_add(plan.calls.len());
 
         let mut futures = FuturesUnordered::new();
-        for (index, (id, name, input_json)) in calls.iter().enumerate() {
+        for planned in &plan.calls {
+            let seq = planned.seq as usize;
             let (ask_sem, exec_sem) = (Arc::clone(&ask_sem), Arc::clone(&exec_sem));
-            let (id, name, input_json) = (id.clone(), name.clone(), input_json.clone());
-            // W3b 四级真值源判定（源 1 恒 None；空 declared 索引 ⇒ 逐位退化为旧
-            // descriptor-only 查表）。未在工具表里(＝未知工具)按最严口径处理：写路径要审批。
-            let side_effect = resolve_llm_side_effect(&name, side_effects, declared)
-                .unwrap_or(SideEffectDecl::Write);
+            let id = calls[seq].0.clone();
+            let name = planned.req.tool_name.clone();
+            let input_json = planned.req.args_json.clone();
+            // 审批判定入参：`Unknown` 按「可能写」fail-closed（与 W3b 前口径一致）
+            let side_effect = match planned.effect {
+                EffectClass::ReadOnly => SideEffectDecl::ReadOnly,
+                EffectClass::Write | EffectClass::Unknown => SideEffectDecl::Write,
+            };
+            let approval_required = planned.approval_required;
             futures.push(async move {
                 let mut invocation = ToolInvocation {
                     call_id: id.clone(),
@@ -324,52 +343,93 @@ impl LlmToolLoop {
                 // WHY permit 跨 await 不触犯 §6.2「禁止持锁跨 await」：那条红线针对
                 // Mutex/DashMap/RwLock 的**写锁**（持锁期间不得阻塞），而 Semaphore 的
                 // permit 是设计上可持有的额度，只在本窗口内共享，不与其他路径互踩。
-                let _ask = match ask_sem.acquire_owned().await {
-                    Ok(permit) => permit,
-                    // 闭包内两把闸随 dispatch 存活，理论上不可达；仍按拒收口而不 unwrap
-                    Err(_) => return (index, denied_result(&invocation), true),
-                };
-                let allowed = approval.approve(&invocation, side_effect).await;
-                drop(_ask); // 立刻归还问人额度 ⇒ 下一条可以同时在问
-                if !allowed {
-                    return (index, denied_result(&invocation), true);
+                //
+                // ask 窗口只被 `approval_required` 调用占用（W-U2：只读直达 exec
+                // 窗口——CliApproval 对只读恒 true，行为等价且问人额度从此只被
+                // 真弹窗消费）。
+                if approval_required {
+                    let _ask = match ask_sem.acquire_owned().await {
+                        Ok(permit) => permit,
+                        // 闭包内两把闸随 dispatch 存活，理论上不可达；仍按拒收口而不 unwrap
+                        Err(_) => {
+                            return (seq, denied_result(&invocation), Some(DenyReason::Overloaded))
+                        }
+                    };
+                    let allowed = approval.approve(&invocation, side_effect).await;
+                    drop(_ask); // 立刻归还问人额度 ⇒ 下一条可以同时在问
+                    if !allowed {
+                        return (
+                            seq,
+                            denied_result(&invocation),
+                            Some(DenyReason::Policy("denied by approval".to_string())),
+                        );
+                    }
                 }
                 invocation.approved = true;
                 let _exec = match exec_sem.acquire_owned().await {
                     Ok(permit) => permit,
-                    Err(_) => return (index, denied_result(&invocation), true),
+                    Err(_) => return (seq, denied_result(&invocation), Some(DenyReason::Overloaded)),
                 };
                 let executed = self.runtime.invoke(invocation, cancel).await;
                 drop(_exec);
-                (index, executed, false)
+                (seq, executed, None)
             });
         }
 
         // 逐条收齐而不是 `collect`：与旧写法一样保留"取消优先"（biased）的语义。
-        let mut executed: Vec<ToolOutcome> = Vec::with_capacity(calls.len());
-        let mut denied = 0usize;
-        for _ in 0..calls.len() {
+        let mut executed: Vec<(usize, ToolOutcome, Option<DenyReason>)> =
+            Vec::with_capacity(plan.calls.len());
+        for _ in 0..plan.calls.len() {
             let next = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Err(cancelled(outcome)),
                 item = futures.next() => item,
             };
             match next {
-                Some((_index, result, was_denied)) => {
-                    executed.push(result);
-                    denied += usize::from(was_denied);
-                }
+                Some(triple) => executed.push(triple),
                 // 每条 future 必产出一个结果。拿到 None 说明有调用凭空消失 ——
                 // 这是「结果不许丢」的破口，走下面 attribute_results 的显式标记分支
                 // （运行时可见），不用 debug_assert（release 档会被编译掉 ⇒ 假绿）。
                 None => break,
             }
         }
-        outcome.denied_tool_calls = outcome.denied_tool_calls.saturating_add(denied);
 
+        // W-U2：L0 批回执——**四段守恒**（失败可见，不假装收敛）。
+        let report_outcomes: Vec<CallOutcome> = executed
+            .iter()
+            .map(|(seq, oc, denied)| match denied {
+                Some(reason) => CallOutcome::Denied {
+                    seq: *seq as u32,
+                    reason: reason.clone(),
+                },
+                None if oc.status == ToolStatus::Ok => CallOutcome::Succeeded {
+                    seq: *seq as u32,
+                    output: oc.payload.clone().unwrap_or_default(),
+                },
+                None => CallOutcome::Failed {
+                    seq: *seq as u32,
+                    error: oc.error.clone().unwrap_or_else(|| format!("{:?}", oc.status)),
+                },
+            })
+            .collect();
+        let report = BatchReport::new(report_outcomes, None);
+        if !report.is_conserved(plan.calls.len()) {
+            warn!(
+                expected = plan.calls.len(),
+                got = executed.len(),
+                "BatchReport 四段守恒失败：批内调用与回执数目不一致（派发/回执契约破口）"
+            );
+        }
+        let (_succeeded, _failed, denied_seg, _not_started) = report.segment_counts();
+        outcome.denied_tool_calls = outcome.denied_tool_calls.saturating_add(denied_seg);
+
+        // 槽位回填：保留 call_id 归位防御（乱序/缺条/批外 id 三条锁不动，V12 中
+        // 报告归因键平移 seq、槽位面 call_id 防御原样保留）。
+        let executed_outcomes: Vec<ToolOutcome> =
+            executed.into_iter().map(|(_, oc, _)| oc).collect();
         let mut slots: Vec<Option<ContentBlock>> = vec![None; calls.len()];
         let all: Vec<usize> = (0..calls.len()).collect();
-        attribute_results(&executed, &all, calls, &mut slots);
+        attribute_results(&executed_outcomes, &all, calls, &mut slots);
         // attribute_results 已保证每槽有内容；这里是防御性收尾，缺位显式标记而非静默丢。
         Ok(slots
             .into_iter()
@@ -487,6 +547,55 @@ fn resolve_llm_side_effect(
         // （同一张表填两源 = 双计，且会让源 3 永远无法生效——registry 值短路）
         _ => resolve_effect_with_descriptor(from_registry, declared_effect, None),
     }
+}
+
+/// LLM turn 批计划构造 —— L0 `tool_admission` 批准入载体（W-U2 / ADR-325 D4）
+///
+/// 纯函数：模型回发的平批 `(id, name, args)` → 结构化 [`BatchPlan`]。
+/// - `seq` = 批内声明序（= 调用下标；报告归因键，V12 从 call_id 平移——
+///   槽位面的 call_id 防御原样保留）；
+/// - `effect`: [`resolve_llm_side_effect`] 判定 → 三态分类
+///   （None = 未声明 → `Unknown` ⇒ 按可能写 fail-closed）；
+/// - `approval_required` = effect ≠ ReadOnly：CliApproval 对只读恒 `true`
+///   （approval.rs 实证），只读跳过 ask 窗口行为等价——问人额度从此只被
+///   真弹窗消费。
+///
+/// # 三层额度职责（ADR-325 D4，各旋钮单载体，禁止跨层写入）
+/// 1. **turn 层** = [`BatchPolicy::max_in_flight`]（本函数入参 policy，源自
+///    `CHIMERA_LLM_MAX_PARALLEL_TOOLS`）——LLM 单 turn 派发节流；
+/// 2. **provider 层** = `BoundedToolScheduler` lane+provider 双 Semaphore
+///    （tool_plane 内部，容量 = `min(config, descriptor)`，W5a 治理翻转）——
+///    provider 保护；
+/// 3. **计划层** = `PlanGuards::max_parallel`（PlanRunner `run_with` 窗口）——
+///    计划面在飞上界。
+fn build_batch_plan(
+    calls: &[(String, String, String)],
+    registry: &HashMap<&str, SideEffectDecl>,
+    declared: &SideEffectIndex,
+    policy: BatchPolicy,
+) -> BatchPlan {
+    let planned: Vec<PlannedCall> = calls
+        .iter()
+        .enumerate()
+        .map(|(seq, (_id, name, args_json))| {
+            let effect = match resolve_llm_side_effect(name, registry, declared) {
+                Some(SideEffectDecl::ReadOnly) => EffectClass::ReadOnly,
+                Some(SideEffectDecl::Write) => EffectClass::Write,
+                None => EffectClass::Unknown,
+            };
+            let approval_required = effect != EffectClass::ReadOnly;
+            PlannedCall::new(
+                seq as u32,
+                DispatchRequest {
+                    tool_name: name.clone(),
+                    args_json: args_json.clone(),
+                },
+                effect,
+                approval_required,
+            )
+        })
+        .collect();
+    BatchPlan::new(planned, policy)
 }
 
 /// 判定本轮该继续、收敛还是因上限停止
@@ -952,5 +1061,110 @@ mod tests {
             Some(SideEffectDecl::ReadOnly)
         );
         assert_eq!(resolve_llm_side_effect("ghost", &registry, &declared), None);
+    }
+
+    // === W-U2 批准入载体（build_batch_plan） ===
+
+    use nexus_contracts::tool_admission::EffectClass as WUEffect;
+
+    #[test]
+    fn batch_plan_seq_and_effect_mapping() {
+        // seq = 批内声明序；effect 三态映射（Unknown = 未知工具 fail-closed）；
+        // approval_required = effect ≠ ReadOnly。
+        let registry = registry_table(&[
+            ("echo.echo", SideEffectDecl::ReadOnly),
+            ("proc.exec", SideEffectDecl::Write),
+        ]);
+        let declared = SideEffectIndex::empty();
+        let calls = vec![
+            call("c0", "echo.echo"),
+            call("c1", "proc.exec"),
+            call("c2", "ghost.tool"),
+        ];
+        let plan = build_batch_plan(
+            &calls,
+            &registry,
+            &declared,
+            BatchPolicy::new(8, false, 0),
+        );
+        let effects: Vec<WUEffect> = plan.calls.iter().map(|c| c.effect).collect();
+        assert_eq!(
+            effects,
+            vec![WUEffect::ReadOnly, WUEffect::Write, WUEffect::Unknown],
+            "三态映射：只读/写/未知（未声明按可能写）"
+        );
+        for (seq, planned) in plan.calls.iter().enumerate() {
+            assert_eq!(planned.seq as usize, seq, "seq 必须等于批内下标（归因键）");
+            assert_eq!(planned.req.tool_name, calls[seq].1);
+            assert_eq!(planned.req.args_json, calls[seq].2);
+            assert_eq!(
+                planned.approval_required,
+                planned.effect != WUEffect::ReadOnly,
+                "approval_required = 非 ReadOnly（CliApproval 只读恒 true，行为等价）"
+            );
+        }
+        assert_eq!(plan.policy.max_in_flight, 8);
+        assert!(!plan.policy.fail_fast, "LLM fail-soft：错误回喂模型");
+        assert_eq!(plan.policy.deadline_ms, 0, "批级截止由 turn/预算承担");
+        assert_eq!(plan.read_safe_count(), 1);
+    }
+
+    #[test]
+    fn batch_plan_declared_readonly_flips_approval() {
+        // V10 × W-U2 组合面：用户 declared readonly 的 MCP 工具在批载体上
+        // 也表现为 ReadOnly ⇒ 不占 ask 窗口（与审批面行为一致）。
+        let registry = registry_table(&[("mcp:fsy/deploy", SideEffectDecl::Write)]);
+        let declared = SideEffectIndex::from_declarations(vec![(
+            "mcp:fsy/deploy".to_string(),
+            SideEffectDecl::ReadOnly,
+        )]);
+        let calls = vec![call("c0", "mcp:fsy/deploy")];
+        let plan = build_batch_plan(
+            &calls,
+            &registry,
+            &declared,
+            BatchPolicy::new(8, false, 0),
+        );
+        assert_eq!(plan.calls[0].effect, WUEffect::ReadOnly);
+        assert!(!plan.calls[0].approval_required);
+    }
+
+    proptest::proptest! {
+        /// 批载体不变量：任意工具名/声明矩阵下，seq 单调 == 下标、
+        /// approval_required ≡ effect ≠ ReadOnly、read_safe_count 与逐条计数一致。
+        #[test]
+        fn batch_plan_carrier_invariants(
+            tool_kinds in proptest::prelude::prop::collection::vec(0u8..3, 1..8usize),
+        ) {
+            // 0=只读内置 1=写内置 2=未知
+            let registry = registry_table(&[
+                ("echo.echo", SideEffectDecl::ReadOnly),
+                ("proc.exec", SideEffectDecl::Write),
+            ]);
+            let declared = SideEffectIndex::empty();
+            let calls: Vec<(String, String, String)> = tool_kinds
+                .iter()
+                .enumerate()
+                .map(|(i, k)| {
+                    let name = match k {
+                        0 => "echo.echo",
+                        1 => "proc.exec",
+                        _ => "ghost.tool",
+                    };
+                    (format!("c{i}"), name.to_string(), "{}".to_string())
+                })
+                .collect();
+            let plan = build_batch_plan(&calls, &registry, &declared, BatchPolicy::new(8, false, 0));
+            let mut read_safe = 0usize;
+            for (seq, planned) in plan.calls.iter().enumerate() {
+                proptest::prop_assert_eq!(planned.seq as usize, seq);
+                proptest::prop_assert_eq!(planned.approval_required, planned.effect != WUEffect::ReadOnly);
+                if planned.effect == WUEffect::ReadOnly {
+                    read_safe += 1;
+                }
+                proptest::prop_assert_eq!(&planned.req.tool_name, &calls[seq].1);
+            }
+            proptest::prop_assert_eq!(plan.read_safe_count(), read_safe);
+        }
     }
 }
