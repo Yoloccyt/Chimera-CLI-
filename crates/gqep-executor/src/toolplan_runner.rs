@@ -434,26 +434,121 @@ impl PlanRunner {
         self
     }
 
-    /// 执行计划 — 校验即拒（冲突计划 100% 拒绝）,分层解释执行
+    /// 执行计划 — 校验即拒（冲突计划 100% 拒绝），**统一依赖就绪内核**（W-U1 / ADR-326 D1）
     ///
-    /// # 执行模型（WI-16 门禁:无冲突层内并行）
-    /// DAG 按节点深度分层（Kahn 最长路径）;同层节点互无依赖（DAG 性质）,
-    /// 层间串行（数据依赖）。层内策略:只读/纯数据算子层经 `FuturesUnordered`
-    /// + `Semaphore` 有界并发;含「可能写」节点的层整层串行（不可重排、不可并发）。
+    /// # 执行模型（ADR-326）
+    /// 单内核 = 依赖就绪派发 + 写屏障独占窗口（原 `run_with` 机制，`dispatch_kernel`）；
+    /// 本入口叠加 legacy 公开契约：
+    /// - **软截止**（D2）：deadline 触界 → Ok + `truncated=true` + `truncation=PlanTimeout`
+    ///   （部分 env 摘要，CLI `--plan-strict` 退出码 4 链路逐字保留）；
+    /// - **终端聚合**（D3）：拓扑终端声明序倒序取第一个已执行（ADR-277 锁）；
+    /// - **逃生门**（D5）：`CHIMERA_PLAN_KERNEL=legacy` ⇒ 分层屏障内核
+    ///   [`Self::run_legacy_segmented`]（一个版本窗，回滚面）。
     ///
     /// # 返回
     /// - `Ok(PlanSummary)`:聚合结果回填（预算内截断）;
     /// - `Err(PlanError)`:校验失败（环/超步数/悬空边/不完整调用）——调用方
     ///   据此退化逐次调用（WI-16 回退路径）。
     pub async fn run(&self, plan: &ToolPlan) -> Result<PlanSummary, PlanError> {
+        if plan_kernel_legacy() {
+            return self.run_legacy_segmented(plan).await;
+        }
         let started = Instant::now();
         plan.validate(self.guards.max_steps)?;
-        // 只读模式:拒绝「非只读」节点（Plan 模式投影）
+        // 只读模式:拒绝「非只读」节点（Plan 模式投影）——判据逐字保留：
+        // 省略 `side_effect` 字段不得绕过只读模式（F-A21），未知按可能写保守。
+        if self.guards.readonly_only {
+            for n in &plan.nodes {
+                if n.op == ToolOp::ToolCall
+                    && effective_side_effect(
+                        n,
+                        self.executor.as_ref(),
+                        n.tool_name.as_deref().unwrap_or_default(),
+                        &self.declared_index,
+                    ) != Some(SideEffectDecl::ReadOnly)
+                {
+                    return Err(PlanError::IncompleteToolCall(n.id.clone()));
+                }
+            }
+        }
+        // legacy 契约的运行选项：无写放行（fail-closed）、无外部取消（`Cancelled`
+        // 臂结构不可达）、fail-soft（错误折叠为节点结果，`NodeFailed` 不可达）。
+        // 旋钮映射（ADR-326 D1 补遗，proptest 实测纠正）：legacy `concurrency`
+        // （`with_concurrency`，readonly_layer_respects_concurrency_bound 锁定）
+        // = 层内并发上界 → 统一内核的派发窗口 `max_parallel`——映射缺位会让
+        // with_concurrency(1) 的在飞峰值突破上界（实测红）。默认 8 与
+        // PlanGuards.max_parallel 基线同值，数字观感一致。
+        let opts = PlanRunOptions {
+            approve_writes: false,
+            max_parallel: self.concurrency,
+            ..PlanRunOptions::default()
+        };
+        let (env, counters, stop) =
+            self.dispatch_kernel(plan, &opts, true)
+                .await
+                .map_err(|e| match e {
+                    // 内核不校验（validate 已在本包装层完成）；防御臂保持 PlanError 面
+                    PlanRunError::Invalid(pe) => pe,
+                    other => {
+                        debug_assert!(
+                            false,
+                            "soft 内核（cancel=None + fail_fast=false）结构不可达: {other:?}"
+                        );
+                        PlanError::IncompleteToolCall(String::new())
+                    }
+                })?;
+        // 截断归因（D2）：软截止折断 → PlanTimeout；预算/执行器侧截断 → BudgetBytes
+        let (truncated, truncation) = match stop {
+            KernelExit::Completed => (
+                counters.truncated,
+                counters.truncated.then_some(TruncationReason::BudgetBytes),
+            ),
+            KernelExit::TimedOut { .. } | KernelExit::Cancelled { .. } => {
+                (true, Some(TruncationReason::PlanTimeout))
+            }
+            // fail_fast=false ⇒ 结构不可达；防御折断为截断口径（不谎报收敛）
+            KernelExit::NodeFailed { .. } => (true, Some(TruncationReason::BudgetBytes)),
+        };
+
+        // 聚合回填：取**拓扑终端**节点（无出边）中执行序最后的那一个（ADR-277）。
         //
-        // 判据改用有效属性（声明 > 能力表 > 未知）而非只看 `Some(Write)`:
-        // 旧判据下**省略 `side_effect` 字段即可绕过只读模式** —— 一个实际写文件的
-        // 工具在 Plan 模式里照样被执行，与「投影拒绝写」的既定语义相悖（F-A21）。
-        // 未知按可能写处理，与 `effective_side_effect` 同一保守口径。
+        // WHY 不能用 `plan.nodes.last()`：那是**声明序**末位，不保证是拓扑终端 ——
+        // 当末位声明节点有后继时，它会先于后继执行，于是旧实现把「中间节点」的
+        // 结果当成了计划输出（正确性缺陷，不是性能问题）。反向锁：
+        // `tests/toolplan_terminal_aggregation.rs::plan_summary_uses_topological_terminal`。
+        // 多终端时按**声明序倒序**取「已执行」的第一个 —— 不能按层序取：
+        // 层内顺序曾不确定（ADR-277 实测），声明序是唯一稳定的定序。
+        let summary = plan
+            .nodes
+            .iter()
+            .rev()
+            .filter(|n| !plan.edges.iter().any(|e| e.from == n.id))
+            .find_map(|n| env.get(n.id.as_str()).cloned())
+            .unwrap_or_else(|| "{}".into());
+        Ok(PlanSummary {
+            plan_id: plan.id.clone(),
+            summary,
+            tool_calls: counters.tool_calls,
+            nodes_executed: counters.nodes_executed,
+            duration_ms: started.elapsed().as_millis() as u64,
+            truncated,
+            truncation,
+        })
+    }
+
+    /// 逃生门内核（ADR-326 D5）—— legacy 分层屏障实现（Kahn 分层 + 层内三分支）
+    ///
+    /// 默认不达（`CHIMERA_PLAN_KERNEL=legacy` 才进入）；保留一个版本窗供回滚与
+    /// bench 对照，随后随 ADR-325 D6 退役节奏与 `compute_layers`/exec_layer
+    /// 家族同批物理删除。
+    ///
+    /// # 执行模型（WI-16 门禁:无冲突层内并行）
+    /// DAG 按节点深度分层（Kahn 最长路径）;同层节点互无依赖（DAG 性质）,
+    /// 层间串行（数据依赖）。层内策略:只读/纯数据算子层经 `FuturesUnordered`
+    /// + `Semaphore` 有界并发;含「可能写」节点的层整层串行（不可重排、不可并发）。
+    async fn run_legacy_segmented(&self, plan: &ToolPlan) -> Result<PlanSummary, PlanError> {
+        let started = Instant::now();
+        plan.validate(self.guards.max_steps)?;
         if self.guards.readonly_only {
             for n in &plan.nodes {
                 if n.op == ToolOp::ToolCall
@@ -496,16 +591,7 @@ impl PlanRunner {
             }
         }
 
-        // 聚合回填：取**拓扑终端**节点（无出边）中执行序最后的那一个（ADR-277）。
-        //
-        // WHY 不能用 `plan.nodes.last()`：那是**声明序**末位，不保证是拓扑终端 ——
-        // 当末位声明节点有后继时，它会先于后继执行，于是旧实现把「中间节点」的
-        // 结果当成了计划输出（正确性缺陷，不是性能问题）。反向锁：
-        // `tests/toolplan_terminal_aggregation.rs::plan_summary_uses_topological_terminal`。
-        // 多终端时按**声明序倒序**取「已执行」的第一个 —— 不能按层序取：
-        // `compute_layers` 的 frontier 由 HashMap 迭代构造，层内顺序不确定
-        // （本轮实测：同一计划在 c=1 与 c=2 下摘要有 50% 概率不同，
-        //  打红了 `readonly_dag_summary_equivalent`）。声明序是唯一稳定的定序。
+        // 聚合回填：拓扑终端声明序倒序（聚合注释见统一内核 `run`——D3 双策略）。
         let summary = plan
             .nodes
             .iter()
@@ -578,7 +664,48 @@ impl PlanRunner {
             }
         }
 
+        let (env, counters, _stop) = self.dispatch_kernel(plan, opts, false).await?;
+        Ok(PlanSummary {
+            plan_id: plan.id.clone(),
+            summary: terminal_summary(plan, &env),
+            tool_calls: counters.tool_calls,
+            nodes_executed: counters.nodes_executed,
+            duration_ms: started.elapsed().as_millis() as u64,
+            truncated: counters.truncated,
+            // 硬契约（ADR-326 D2）：deadline/取消/节点失败经内核 `Err` 面上行
+            //（上方 `?`），能走到摘要的只有 Completed/预算耗尽——
+            // 故摘要上的截断原因只可能是回填预算（ADR-268 的两个真值源在此不重不漏）。
+            truncation: counters.truncated.then_some(TruncationReason::BudgetBytes),
+        })
+    }
+
+    /// 统一派发内核（W-U1 / ADR-326 D1）——依赖就绪派发 + 写屏障独占 + 单点提交
+    ///
+    /// 全仓唯一的计划派发循环：`run`（软截止包装）与 `run_with`（硬契约）共用；
+    /// 终端聚合是包装层的纯函数（D3），内核只产出 env/counters/终止态。
+    ///
+    /// # 参数
+    /// - `soft_deadline=true`：deadline 触界（派发顶检查或节点 `timeout_at`）
+    ///   **折断**为 [`KernelExit::TimedOut`]——部分 env 保留，包装层构建软截止
+    ///   摘要（legacy `run` 契约，CLI `--plan-strict` 依赖）；`false`：
+    ///   `Err(PlanRunError::TimedOut/Cancelled)`（`run_with` 硬契约）。
+    ///
+    /// # 前置（调用方完成，内核不重复）
+    /// `ToolPlan::validate` + 只读投影已在包装层执行；`opts.fail_fast=false` 且
+    /// `opts.cancel=None` 时 [`KernelExit::NodeFailed`] / [`KernelExit::Cancelled`]
+    /// 结构不可达。
+    ///
+    /// # 返回
+    /// `(env, counters, kernel_started, stop)` —— 提交序列是 DAG 偏序的一条
+    /// 线性化（单点提交不变式见 [`Self::commit`]）。
+    async fn dispatch_kernel(
+        &self,
+        plan: &ToolPlan,
+        opts: &PlanRunOptions,
+        soft_deadline: bool,
+    ) -> Result<(HashMap<String, String>, RunCounters, KernelExit), PlanRunError> {
         // 一次性建图（O(V+E)）：调度只看依赖是否就绪，不再分批于「层」。
+        // （wrapper 已 validate ⇒ Duplicate/Unknown 不可达；`?` 经 From 防御）
         let mut graph = build_graph(plan)?;
         let preds = predecessor_map(plan);
         let timeout_ms = if opts.timeout_ms == 0 {
@@ -605,18 +732,31 @@ impl PlanRunner {
         };
 
         let mut in_flight: FuturesUnordered<_> = FuturesUnordered::new();
-        loop {
+        let mut stop = KernelExit::Completed;
+        'dispatch: loop {
             // 取消/deadline 的判定点放在**派发顶**：每提交一个节点就重判一次，
             // `completed` 语义 = 已提交节点数（与 `Ok` 分支的计数同源）。
             if cancel.is_some_and(CancellationToken::is_cancelled) {
-                return Err(PlanRunError::Cancelled {
+                stop = KernelExit::Cancelled {
                     completed: counters.nodes_executed,
-                });
+                };
+                if !soft_deadline {
+                    return Err(PlanRunError::Cancelled {
+                        completed: counters.nodes_executed,
+                    });
+                }
+                break 'dispatch;
             }
             if tokio::time::Instant::now() >= deadline {
-                return Err(PlanRunError::TimedOut {
+                stop = KernelExit::TimedOut {
                     completed: counters.nodes_executed,
-                });
+                };
+                if !soft_deadline {
+                    return Err(PlanRunError::TimedOut {
+                        completed: counters.nodes_executed,
+                    });
+                }
+                break 'dispatch;
             }
 
             // 窗口未满就把已就绪的节点发出去 —— 不再等整层。
@@ -643,32 +783,61 @@ impl PlanRunner {
             // 排空即提交：提交只发生在这个单所有者循环里，
             // 于是提交序列是 DAG 偏序的一条线性化 —— 节点的全部前驱在派发时已提交。
             let Some((node, result)) = in_flight.next().await else {
-                break;
+                break 'dispatch;
             };
-            self.commit(
+            if let Err(e) = self.commit(
                 &mut graph,
                 &mut env,
                 &mut counters,
                 node,
                 result,
                 opts.fail_fast,
-            )?;
+            ) {
+                match e {
+                    PlanRunError::TimedOut { completed } => {
+                        stop = KernelExit::TimedOut { completed };
+                        if !soft_deadline {
+                            return Err(PlanRunError::TimedOut { completed });
+                        }
+                        break 'dispatch;
+                    }
+                    PlanRunError::Cancelled { completed } => {
+                        stop = KernelExit::Cancelled { completed };
+                        if !soft_deadline {
+                            return Err(PlanRunError::Cancelled { completed });
+                        }
+                        break 'dispatch;
+                    }
+                    PlanRunError::NodeFailed {
+                        node_id,
+                        error,
+                        completed,
+                    } => {
+                        // fail_fast=false（legacy 契约）下结构不可达；防御折断为
+                        // stop（包装层按截断口径收敛，不谎报收敛）。
+                        if !soft_deadline {
+                            return Err(PlanRunError::NodeFailed {
+                                node_id: node_id.clone(),
+                                error: error.clone(),
+                                completed,
+                            });
+                        }
+                        stop = KernelExit::NodeFailed {
+                            node_id,
+                            error,
+                            completed,
+                        };
+                        break 'dispatch;
+                    }
+                    // commit 不产出 Invalid（校验在包装层）；防御上行
+                    other => return Err(other),
+                }
+            }
             if counters.halted {
-                break;
+                break 'dispatch; // 预算/执行器截断耗尽：counters.truncated 已置位
             }
         }
-
-        Ok(PlanSummary {
-            plan_id: plan.id.clone(),
-            summary: terminal_summary(plan, &env),
-            tool_calls: counters.tool_calls,
-            nodes_executed: counters.nodes_executed,
-            duration_ms: started.elapsed().as_millis() as u64,
-            truncated: counters.truncated,
-            // `run_with` 的 deadline 到期是 `Err(TimedOut)`，不会产出摘要，
-            // 故摘要上的截断原因只可能是回填预算（ADR-268 的两个真值源在此不重不漏）。
-            truncation: counters.truncated.then_some(TruncationReason::BudgetBytes),
-        })
+        Ok((env, counters, stop))
     }
 
     /// 提交一次节点完成 —— 计数、预算、环境、后继就绪四件事都只在这里发生
@@ -1110,6 +1279,43 @@ impl PlanRunner {
             format!("[{}]", parts.join(","))
         }
     }
+}
+
+/// 统一内核的终止态（W-U1 / ADR-326 D1）——聚合策略归包装层，内核只报告
+/// 「为何停止」。软/硬截止的翻译在 [`PlanRunner::dispatch_kernel`] 内完成。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum KernelExit {
+    /// 全部就绪节点提交完毕（含预算耗尽折断——`counters.truncated` 已置位）
+    Completed,
+    /// 计划级 deadline 触界（派发顶或节点 `timeout_at`）
+    TimedOut {
+        /// 终止前已提交节点数
+        completed: usize,
+    },
+    /// 外部取消（legacy `run` 传 `cancel=None` ⇒ 结构不可达）
+    Cancelled {
+        /// 终止前已提交节点数
+        completed: usize,
+    },
+    /// fail_fast 节点失败（legacy 契约 `fail_fast=false` ⇒ 结构不可达）
+    NodeFailed {
+        /// 失败节点
+        node_id: String,
+        /// 失败文本
+        error: String,
+        /// 终止前已提交节点数
+        completed: usize,
+    },
+}
+
+/// 逃生门读取（ADR-326 D5）：`CHIMERA_PLAN_KERNEL=legacy`（或 `layered`）⇒
+/// `run` 走分层屏障内核 [`PlanRunner::run_legacy_segmented`]（一个版本窗）。
+/// 未设/其他值 = unified（默认）。
+fn plan_kernel_legacy() -> bool {
+    matches!(
+        std::env::var("CHIMERA_PLAN_KERNEL").ok().as_deref(),
+        Some("legacy") | Some("layered")
+    )
 }
 
 /// 一次 `run_with` 运行的可变计数与预算状态（[`PlanRunner::commit`] 的唯一写入面）
