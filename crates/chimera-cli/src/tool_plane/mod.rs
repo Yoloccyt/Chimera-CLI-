@@ -6,6 +6,10 @@
 pub mod config;
 pub mod echo;
 pub mod fs_tools;
+// W-H（ADR-327）：Hook 审计链装饰器（nexus-hook L9 复活面）——`hooks` feature
+// 门控（默认 off：默认构建零装配符号，config 数据段无条件存在）
+#[cfg(feature = "hooks")]
+pub mod hooked_provider;
 pub mod mcp;
 pub mod mcp_connect;
 pub mod process;

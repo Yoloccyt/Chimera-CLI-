@@ -23,6 +23,10 @@ r2_island_repayment = [
     "dep:csn-substitutor", "dep:chtc-bridge",
     "dep:nexus-hook"
 ]
+# W-H(ADR-327):Hook 审计链复活——L10 HookedToolProvider 装饰器接线。
+# 默认 off:默认构建零 nexus-hook 装配符号(config 数据段无条件存在,执行面
+# 仅在 enabled=true + 本 feature 下注册),零默认行为变化。
+hooks = ["dep:nexus-hook"]
 
 [dependencies]
 # nexus-core:L1 核心类型(配置类型定义,向下依赖符合 §2.2 铁律)

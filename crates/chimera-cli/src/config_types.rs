@@ -64,6 +64,40 @@ pub struct ChimeraConfig {
     /// 封顶变更发布 `ParliamentStrategyCapChanged` 观测事件。
     #[serde(default)]
     pub enable_strategy_cap: bool,
+    /// Hook 审计链(W-H / ADR-327:nexus-hook L9 复活面,修订 ADR-229 D5)
+    ///
+    /// 默认 `enabled=false`:零默认行为变化(组合根不注册 HookedToolProvider);
+    /// `hooks` feature(--features hooks)门控执行面接线,数据段无条件存在
+    /// (serde 形状跨 feature 稳定,G-69 对拍门单一形态)。
+    #[serde(default)]
+    pub hooks: HooksConfig,
+}
+
+/// Hook 审计链设置(W-H / ADR-327)
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(default)]
+pub struct HooksConfig {
+    /// 审计链开关(默认 false:组合根不注册 HookedToolProvider,零行为)
+    pub enabled: bool,
+    /// hook 挂载 TOML 路径(None = `~/.chimera/hooks.toml`,格式见
+    /// nexus-hook `HookConfig::from_toml`:trust + [[pre_tool_use]]/[[post_tool_use]])
+    pub config_path: Option<String>,
+    /// 项目信任级别(trusted/ask/untrusted;nexus-hook 语义:仅 trusted 执行,
+    /// ask=未确认不执行 fail-closed,untrusted=一律不执行)
+    pub trust: String,
+    /// PreToolUse 触发预算(ms;超时=放行+warn,审计面故障不拦截执行,ADR-327 D3)
+    pub pre_timeout_ms: u64,
+}
+
+impl Default for HooksConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            config_path: None,
+            trust: "ask".to_string(),
+            pre_timeout_ms: 5_000,
+        }
+    }
 }
 
 /// Nexus 元信息

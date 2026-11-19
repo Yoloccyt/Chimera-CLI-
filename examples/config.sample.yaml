@@ -131,6 +131,19 @@ tool_policy:
   #   - pattern: "git push"
   #     action: "ask"
 
+hooks:
+  # ADR-327:Hook 审计链(nexus-hook L9 复活面,修订 ADR-229 D5)。
+  # enabled=false(默认) ⇒ 组合根不注册 HookedToolProvider,零行为;
+  # 需 --features hooks 构建面接线(enabled=true 才生效)。挂载 TOML 格式
+  # (默认 ~/.chimera/hooks.toml):trust = trusted/ask/untrusted(仅 trusted
+  # 执行,fail-closed) + [[pre_tool_use]]/[[post_tool_use]] 规则(可中断:
+  # Pre 非零退出码拒否该次工具调用)。Pre 触发预算 pre_timeout_ms 超时 =
+  # 放行 + warn(审计面故障不拦截执行);PostToolUse fire-and-forget 审计。
+  enabled: false
+  trust: "ask"
+  pre_timeout_ms: 5000
+  # config_path: "~/.chimera/hooks.toml"
+
 mcp:
   # ADR-255:默认不分发任何 server 条目。mcp-mesh 当前为私有 2PC TCP 帧协议
   # (ADR-253 §4),不实现 MCP JSON-RPC、无认证透传——标准 MCP 服务器
