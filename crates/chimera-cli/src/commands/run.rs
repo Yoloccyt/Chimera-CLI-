@@ -30,6 +30,8 @@ use gqep_executor::tool_runtime::{
     BatchLimits, BatchOutcome, DispatchError, DispatchOutcome, DispatchRequest,
 };
 use gqep_executor::MAX_GATHER_FANOUT;
+use nexus_contracts::tool_effects::SideEffectIndex;
+use nexus_contracts::tool_name::{canonical_name, parse_tool_name};
 use nexus_contracts::{MultimodalInput, Quest, UserIntent};
 use quest_engine::decompose::DependencyMode;
 use std::collections::HashMap;
@@ -641,6 +643,36 @@ pub async fn llm_answer(
     llm_answer_with(bus, prompt, &crate::llm::approval::CliApproval::new(*perm)).await
 }
 
+/// 用户 `omega.yaml declared_side_effects` → LLM 面查表索引（W3b 配置流打通）
+///
+/// WHY 键归一到 canonical 斜杠格式：LLM tools 表发布的是 `descriptor.name`
+/// （`mcp:<server>/<tool>`），而配置声明沿用计划面点号历史格式（omega.yaml 惯例，
+/// 见 `tool_effects.rs` SideEffectIndex 键格式说明）——不归一则 LLM 面按斜杠名
+/// 查表恒 miss，用户声明静默失效。解析失败的键原样透传（lookup miss ⇒ fail-closed）。
+fn declared_index_from_config(mcp: &crate::config_types::McpConfig) -> SideEffectIndex {
+    SideEffectIndex::from_declarations(mcp.declared_side_effects.iter().map(|entry| {
+        let key = match parse_tool_name(&entry.tool) {
+            Ok(parsed) => canonical_name(&parsed),
+            Err(_) => entry.tool.clone(),
+        };
+        (key, entry.effect)
+    }))
+}
+
+/// 灰度逃生门（ADR-325 D4 / L2 Round-2 方案 §7 W3b）
+///
+/// `CHIMERA_LLM_SIDE_EFFECT_RESOLVER=off`（或 `0`/`false`）⇒ declared 索引置空
+/// ⇒ `resolve_llm_side_effect` 逐位退化为旧 descriptor-only 判定（等价性由构造
+/// 保证：三级全空时 resolver 恰为单源查表，见 tool_loop.rs 锁测试）。默认开。
+fn llm_side_effect_resolver_enabled() -> bool {
+    !matches!(
+        std::env::var("CHIMERA_LLM_SIDE_EFFECT_RESOLVER")
+            .ok()
+            .as_deref(),
+        Some("off") | Some("0") | Some("false")
+    )
+}
+
 /// [`llm_answer`] 的审批注入版
 ///
 /// WHY 拆两层：CLI/chat 有 stdin 可以用 `CliApproval` 逐条问人，而 TUI 拥有终端
@@ -655,7 +687,21 @@ pub async fn llm_answer_with(
 
     // WHY 默认配置：build_llm_client 的口径走 env + 内置默认，
     // chat 的 repl_loop 与 TUI 编排器都只持 bus（Arc 廉价共享，同源事件面）
+    //
+    // W3b 配置流打通（L2 Round-2 §7 W3b / ADR-325 D4）：declared 副作用声明的
+    // 唯一权威源是用户配置面（omega.yaml + `CHIMERA_*` env），`ChimeraConfig::default()`
+    // 里恒为空集 ⇒ 四级判定的源 3 永远缺席。此处经 `config::load(None)` 取真实
+    // 配置**仅供 declared 索引**——刻意不把 loaded config 喂给 `build_llm_client`/
+    // `shared_tool_plane`：那会连带切换 LLM provider 选择与 MCP 发现面（装配
+    // OnceLock 首装配决定连接行为），属独立行为变化，不在本波范围。
     let config = ChimeraConfig::default();
+    let declared_index = if llm_side_effect_resolver_enabled() {
+        let loaded = crate::config::load(None)
+            .map_err(|e| ChimeraCliError::ConfigError(format!("配置加载失败: {e}")))?;
+        declared_index_from_config(&loaded.mcp)
+    } else {
+        SideEffectIndex::empty()
+    };
     let client = crate::composition::build_llm_client(&config)?;
     // ADR-234 S4：执行面进程内只装配一次，这里取的是共享实例；工具声明全集
     // 也是装配点取好的**借用**，不再每次应答重跑一遍 clone + sort。
@@ -671,6 +717,7 @@ pub async fn llm_answer_with(
         .run(
             prompt,
             plane.descriptors(),
+            &declared_index,
             &crate::call_budget::cancel_root().clone(),
             approval,
         )

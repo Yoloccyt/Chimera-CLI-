@@ -238,6 +238,9 @@ impl Harness {
             .block_on(chain.run(
                 "bench",
                 &self.descriptors,
+                // W3b：bench 无用户声明面 ⇒ 空索引（判定逐位退化为旧 descriptor-only，
+                // 基线数字不因真值源接线而漂移）
+                &nexus_contracts::tool_effects::SideEffectIndex::empty(),
                 &CancellationToken::new(),
                 &DenyWrites,
             ))

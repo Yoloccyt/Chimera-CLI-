@@ -30,6 +30,8 @@ use nexus_contracts::affinity::{
     AffinityMessage, AffinityOverrides, AffinityRequest, AffinityResponse, ContentBlock,
     MessageRole, OutputFormat, SamplingParams, ThinkingPreference, UsageReport,
 };
+use nexus_contracts::tool_effects::{resolve_effect_with_descriptor, SideEffectIndex};
+use nexus_contracts::tool_name::{canonical_name, parse_tool_name, ParsedToolName};
 use nexus_contracts::tool_plan::SideEffectDecl;
 use nexus_events::{EventMetadata, NexusEvent};
 use tokio::sync::Semaphore;
@@ -136,10 +138,18 @@ impl LlmToolLoop {
     }
 
     /// 跑完一条闭环
+    ///
+    /// # W3b 四级真值源（L2 Round-2 §7 W3b / ADR-325 D4）
+    ///
+    /// `declared` 是用户 `omega.yaml declared_side_effects` 的归一化索引（源 3）。
+    /// LLM 面没有计划节点（源 1 恒 None），判定经 [`resolve_llm_side_effect`]
+    /// 走 [`resolve_effect_with_descriptor`] 三参形态；空索引 ⇒ 判定逐位退化为
+    /// 旧 descriptor-only 行为（灰度逃生门的实现机制，见 `run.rs` 供给方注释）。
     pub async fn run(
         &self,
         prompt: &str,
         tools: &[ToolDescriptor],
+        declared: &SideEffectIndex,
         cancel: &CancellationToken,
         approval: &dyn ToolApproval,
     ) -> Result<LlmLoopOutcome, LlmLoopError> {
@@ -237,7 +247,14 @@ impl LlmToolLoop {
                 TurnStep::ContinueTools(calls) => {
                     last_text = super::tools::text_of(&response.blocks);
                     let results = self
-                        .dispatch(&calls, &side_effects, cancel, approval, &mut outcome)
+                        .dispatch(
+                            &calls,
+                            &side_effects,
+                            declared,
+                            cancel,
+                            approval,
+                            &mut outcome,
+                        )
                         .await?;
                     request.messages.push(AffinityMessage {
                         role: MessageRole::Tool,
@@ -273,6 +290,7 @@ impl LlmToolLoop {
         &self,
         calls: &[(String, String, String)],
         side_effects: &HashMap<&str, SideEffectDecl>,
+        declared: &SideEffectIndex,
         cancel: &CancellationToken,
         approval: &dyn ToolApproval,
         outcome: &mut LlmLoopOutcome,
@@ -287,10 +305,9 @@ impl LlmToolLoop {
         for (index, (id, name, input_json)) in calls.iter().enumerate() {
             let (ask_sem, exec_sem) = (Arc::clone(&ask_sem), Arc::clone(&exec_sem));
             let (id, name, input_json) = (id.clone(), name.clone(), input_json.clone());
-            // 未在工具表里(＝未知工具)按最严口径处理：写路径要审批
-            let side_effect = side_effects
-                .get(name.as_str())
-                .copied()
+            // W3b 四级真值源判定（源 1 恒 None；空 declared 索引 ⇒ 逐位退化为旧
+            // descriptor-only 查表）。未在工具表里(＝未知工具)按最严口径处理：写路径要审批。
+            let side_effect = resolve_llm_side_effect(&name, side_effects, declared)
                 .unwrap_or(SideEffectDecl::Write);
             futures.push(async move {
                 let mut invocation = ToolInvocation {
@@ -429,6 +446,47 @@ fn env_u64(name: &str, default: u64) -> u64 {
         .and_then(|value| value.parse().ok())
         .filter(|value| *value > 0)
         .unwrap_or(default)
+}
+
+/// LLM 面四级真值源判定 — 单一入口（W3b / L2 Round-2 方案 §7 W3b / ADR-325 D4）
+///
+/// LLM 面没有计划节点（源 1 恒 `None`），判定走 [`resolve_effect_with_descriptor`]。
+/// 源 2 / 源 4 的映射裁决（tool_plane 单描述符模型的证据切分）：
+///
+/// - `Plain`（内置 `echo.echo` / `fs.read` / `fs.list` / `proc.exec`）：
+///   `descriptor.side_effect` 是 provider const **强自报** ⇒ 归源 2 `capability`；
+/// - `Mcp`：`descriptor.side_effect` 是 server hints 派生**弱信号**
+///   （`trust_readonly_hints`，ADR-235 D1 默认 false ⇒ 无 hint 恒 Write）
+///   ⇒ 归源 4 `descriptor`，`capability` 恒 `None`；
+/// - 源 3 = 用户 `omega.yaml declared_side_effects` 索引（键已由供给方归一为
+///   canonical 斜杠格式，见 `run.rs::declared_index_from_config`）。
+///
+/// WHY 查找键先归一：模型偶发回发点号格式（`mcp.<s>.<t>`）也能命中注册表与
+/// 声明表——W1「双格式等价接受」契约的 LLM 面落地；旧行为下点号名 miss 表
+/// ⇒ 恒 Write，归一后命中真实声明（仅放宽误判场景，fail-closed 面不变）。
+///
+/// 皆无 ⇒ `None` ⇒ 调用方 `unwrap_or(Write)` fail-closed（既有语义不变）。
+fn resolve_llm_side_effect(
+    tool_name: &str,
+    registry: &HashMap<&str, SideEffectDecl>,
+    declared: &SideEffectIndex,
+) -> Option<SideEffectDecl> {
+    let parsed = parse_tool_name(tool_name);
+    let lookup_key = match &parsed {
+        Ok(name) => canonical_name(name),
+        Err(_) => tool_name.to_string(),
+    };
+    let from_registry = registry.get(lookup_key.as_str()).copied();
+    let declared_effect = declared.lookup(&lookup_key);
+    match parsed {
+        // MCP 描述符是 hints 弱信号 ⇒ 只配源 4；capability 让位给用户声明（源 3）
+        Ok(ParsedToolName::Mcp { .. }) => {
+            resolve_effect_with_descriptor(None, declared_effect, from_registry)
+        }
+        // 内置工具描述符是 provider const 强自报 ⇒ 归源 2；descriptor 源不再重放
+        // （同一张表填两源 = 双计，且会让源 3 永远无法生效——registry 值短路）
+        _ => resolve_effect_with_descriptor(from_registry, declared_effect, None),
+    }
 }
 
 /// 判定本轮该继续、收敛还是因上限停止
@@ -775,5 +833,124 @@ mod tests {
             texts[0], texts[1],
             "两条结果都必须进入历史，不能一条覆盖另一条: {texts:?}"
         );
+    }
+
+    // === W3b 四级真值源（resolve_llm_side_effect） ===
+
+    /// registry 表构造（键 = descriptor.name，canonical 斜杠/内置名）
+    fn registry_table<'a>(
+        entries: &[(&'a str, SideEffectDecl)],
+    ) -> HashMap<&'a str, SideEffectDecl> {
+        entries.iter().copied().collect()
+    }
+
+    #[test]
+    fn mcp_declared_readonly_overrides_hintless_write() {
+        // V10 核心场景：server 无 hint（registry 按 Write），用户显式声明 readonly
+        // ⇒ LLM 面按只读审批（旧行为 = Write 最严审批弹窗）。
+        let registry = registry_table(&[("mcp:fsy/deploy", SideEffectDecl::Write)]);
+        let declared = SideEffectIndex::from_declarations(vec![(
+            "mcp:fsy/deploy".to_string(),
+            SideEffectDecl::ReadOnly,
+        )]);
+        assert_eq!(
+            resolve_llm_side_effect("mcp:fsy/deploy", &registry, &declared),
+            Some(SideEffectDecl::ReadOnly),
+            "用户显式声明是比 server hints 更强的意图信号（tool_effects.rs 四级序源 3 > 源 4）"
+        );
+    }
+
+    #[test]
+    fn dotted_model_name_and_declaration_meet_at_canonical() {
+        // 模型回发点号格式 + 配置声明点号格式（omega.yaml 惯例，供给方归一为
+        // canonical 后存索引）⇒ 查找方归一后命中：两端各归一一次，中间全 canonical。
+        let registry = registry_table(&[("mcp:fsy/deploy", SideEffectDecl::Write)]);
+        let declared = SideEffectIndex::from_declarations(vec![(
+            "mcp:fsy/deploy".to_string(),
+            SideEffectDecl::ReadOnly,
+        )]);
+        assert_eq!(
+            resolve_llm_side_effect("mcp.fsy.deploy", &registry, &declared),
+            Some(SideEffectDecl::ReadOnly)
+        );
+    }
+
+    #[test]
+    fn mcp_without_declaration_stays_fail_closed() {
+        // 契约 2 等价面：无 hint、无声明 ⇒ registry Write（最严审批），不许静默放行
+        let registry = registry_table(&[("mcp:x/deploy", SideEffectDecl::Write)]);
+        let declared = SideEffectIndex::empty();
+        assert_eq!(
+            resolve_llm_side_effect("mcp:x/deploy", &registry, &declared),
+            Some(SideEffectDecl::Write)
+        );
+    }
+
+    #[test]
+    fn mcp_declared_write_cannot_loosen_hint_readonly() {
+        // 反向：server hints 判 ReadOnly（trust_readonly_hints=true）而用户声明 Write
+        // ⇒ 用户显式声明赢（源 3 > 源 4 的对称性——配置可收紧也可放宽）。
+        let registry = registry_table(&[("mcp:a/t", SideEffectDecl::ReadOnly)]);
+        let declared = SideEffectIndex::from_declarations(vec![(
+            "mcp:a/t".to_string(),
+            SideEffectDecl::Write,
+        )]);
+        assert_eq!(
+            resolve_llm_side_effect("mcp:a/t", &registry, &declared),
+            Some(SideEffectDecl::Write)
+        );
+    }
+
+    #[test]
+    fn builtin_plain_tools_keep_registry_truth() {
+        // 内置工具：descriptor 是 provider const 强自报 ⇒ 源 2 直通（逐位不变）；
+        // declared 对 Plain 也生效（registry miss 时兜底），但内置名恒命中 registry。
+        let registry = registry_table(&[
+            ("echo.echo", SideEffectDecl::ReadOnly),
+            ("proc.exec", SideEffectDecl::Write),
+        ]);
+        let declared = SideEffectIndex::empty();
+        assert_eq!(
+            resolve_llm_side_effect("echo.echo", &registry, &declared),
+            Some(SideEffectDecl::ReadOnly)
+        );
+        assert_eq!(
+            resolve_llm_side_effect("proc.exec", &registry, &declared),
+            Some(SideEffectDecl::Write)
+        );
+    }
+
+    #[test]
+    fn unknown_tool_resolves_none() {
+        // 未知工具（registry 与配置皆无）⇒ None ⇒ dispatch 的 unwrap_or(Write)
+        // fail-closed 收口（既有语义，此处只锁 None 形态）。
+        let registry = registry_table(&[]);
+        let declared = SideEffectIndex::empty();
+        assert_eq!(
+            resolve_llm_side_effect("ghost.tool", &registry, &declared),
+            None
+        );
+    }
+
+    #[test]
+    fn empty_declared_index_degrades_to_legacy_table() {
+        // 灰度逃生门（CHIMERA_LLM_SIDE_EFFECT_RESOLVER=off）的等价性构造：
+        // declared 置空 ⇒ 对 canonical 斜杠名与内置名**逐位等于**旧 descriptor-only
+        // 查表；点号名由「miss→Write」变「命中真实声明」——那属 V10 归一化面
+        // （W1 双格式等价契约的 LLM 落地），不在逃生门保证范围内。
+        let registry = registry_table(&[
+            ("mcp:a/t", SideEffectDecl::Write),
+            ("echo.echo", SideEffectDecl::ReadOnly),
+        ]);
+        let declared = SideEffectIndex::empty();
+        assert_eq!(
+            resolve_llm_side_effect("mcp:a/t", &registry, &declared),
+            Some(SideEffectDecl::Write)
+        );
+        assert_eq!(
+            resolve_llm_side_effect("echo.echo", &registry, &declared),
+            Some(SideEffectDecl::ReadOnly)
+        );
+        assert_eq!(resolve_llm_side_effect("ghost", &registry, &declared), None);
     }
 }

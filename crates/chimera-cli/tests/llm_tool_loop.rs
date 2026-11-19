@@ -18,6 +18,7 @@ use gqep_executor::tool_plane::{
     ToolRuntime, ToolRuntimeConfig,
 };
 use nexus_contracts::affinity::{AffinityResponse, ContentBlock, MessageRole};
+use nexus_contracts::tool_effects::SideEffectIndex;
 use nexus_contracts::tool_plan::SideEffectDecl;
 use tokio_util::sync::CancellationToken;
 
@@ -220,7 +221,13 @@ async fn loop_executes_tool_and_feeds_result_back() {
     let chain = LlmToolLoop::new(client.clone(), runtime, EventBus::new(), loop_config());
 
     let outcome = chain
-        .run("用一下工具", &tools, &CancellationToken::new(), &DenyWrites)
+        .run(
+            "用一下工具",
+            &tools,
+            &SideEffectIndex::empty(),
+            &CancellationToken::new(),
+            &DenyWrites,
+        )
         .await
         .expect("loop ok");
 
@@ -327,6 +334,7 @@ async fn loop_parallel_tool_calls_bounded() {
         .run(
             "并行",
             &provider.descriptors(),
+            &SideEffectIndex::empty(),
             &CancellationToken::new(),
             &DenyWrites,
         )
@@ -361,6 +369,7 @@ async fn loop_stops_at_max_turns() {
         .run(
             "一直要工具",
             &provider.descriptors(),
+            &SideEffectIndex::empty(),
             &CancellationToken::new(),
             &DenyWrites,
         )
@@ -387,6 +396,7 @@ async fn loop_stops_at_max_tool_calls() {
         .run(
             "两个就够",
             &provider.descriptors(),
+            &SideEffectIndex::empty(),
             &CancellationToken::new(),
             &DenyWrites,
         )
@@ -416,6 +426,7 @@ async fn loop_detects_repeated_tool_calls() {
         .run(
             "重复吧",
             &provider.descriptors(),
+            &SideEffectIndex::empty(),
             &CancellationToken::new(),
             &DenyWrites,
         )
@@ -454,6 +465,7 @@ async fn loop_preserves_thinking_blocks() {
         .run(
             "想想再答",
             &provider.descriptors(),
+            &SideEffectIndex::empty(),
             &CancellationToken::new(),
             &DenyWrites,
         )
@@ -495,6 +507,7 @@ async fn loop_unknown_tool_feeds_error_to_model() {
         .run(
             "调个不存在的",
             &provider.descriptors(),
+            &SideEffectIndex::empty(),
             &CancellationToken::new(),
             &DenyWrites,
         )
@@ -530,6 +543,7 @@ async fn loop_readonly_tools_auto_approved() {
         .run(
             "读一下",
             &provider.descriptors(),
+            &SideEffectIndex::empty(),
             &CancellationToken::new(),
             &DenyWrites,
         )
@@ -553,6 +567,7 @@ async fn loop_denied_write_is_not_executed() {
         .run(
             "写个文件",
             &provider.descriptors(),
+            &SideEffectIndex::empty(),
             &CancellationToken::new(),
             &DenyWrites,
         )
@@ -587,6 +602,7 @@ async fn loop_requires_approval_for_write_tools() {
         .run(
             "一读一写",
             &provider.descriptors(),
+            &SideEffectIndex::empty(),
             &CancellationToken::new(),
             &DenyWrites,
         )
@@ -635,6 +651,7 @@ async fn run_one_read_two_write(ask: &dyn ToolApproval) -> RunObs {
         .run(
             "一读两写",
             &provider.descriptors(),
+            &SideEffectIndex::empty(),
             &CancellationToken::new(),
             ask,
         )
@@ -769,7 +786,13 @@ async fn readonly_calls_run_while_write_is_still_awaiting_human() {
     let chain = LlmToolLoop::new(client, runtime, EventBus::new(), loop_config());
     let run = tokio::spawn(async move {
         chain
-            .run("三读一写", &descriptors, &CancellationToken::new(), &asker)
+            .run(
+                "三读一写",
+                &descriptors,
+                &SideEffectIndex::empty(),
+                &CancellationToken::new(),
+                &asker,
+            )
             .await
     });
 
@@ -888,7 +911,13 @@ async fn ask_window_bounds_outstanding_popups_on_both_sides() {
     cfg.max_tool_calls = 99;
     let chain = LlmToolLoop::new(client, runtime, EventBus::new(), cfg);
     let outcome = chain
-        .run("二十条写", &descriptors, &CancellationToken::new(), &asker)
+        .run(
+            "二十条写",
+            &descriptors,
+            &SideEffectIndex::empty(),
+            &CancellationToken::new(),
+            &asker,
+        )
         .await
         .expect("全拒也应正常收敛");
 
@@ -953,6 +982,7 @@ async fn batch_of_300_readonly_yields_zero_overloaded() {
         .run(
             "三百条只读",
             &provider.descriptors(),
+            &SideEffectIndex::empty(),
             &CancellationToken::new(),
             &DenyWrites,
         )
@@ -1028,6 +1058,7 @@ async fn dispatch_window_bounds_inflight_without_barrier() {
         .run(
             "八条慢只读",
             &provider.descriptors(),
+            &SideEffectIndex::empty(),
             &CancellationToken::new(),
             &DenyWrites,
         )
@@ -1105,6 +1136,7 @@ async fn results_are_attributed_by_call_id_under_concurrent_completion() {
         .run(
             "八条并发完成",
             &provider.descriptors(),
+            &SideEffectIndex::empty(),
             &CancellationToken::new(),
             &DenyWrites,
         )
@@ -1155,6 +1187,7 @@ async fn loop_budget_exceeded_publishes_event() {
         .run(
             "烧预算",
             &provider.descriptors(),
+            &SideEffectIndex::empty(),
             &CancellationToken::new(),
             &DenyWrites,
         )
@@ -1211,7 +1244,13 @@ async fn loop_cancels_mid_flight() {
 
     let started = std::time::Instant::now();
     let result = chain
-        .run("永远等下去", &provider.descriptors(), &cancel, &DenyWrites)
+        .run(
+            "永远等下去",
+            &provider.descriptors(),
+            &SideEffectIndex::empty(),
+            &cancel,
+            &DenyWrites,
+        )
         .await;
     assert!(
         started.elapsed() < Duration::from_millis(2_000),
@@ -1239,7 +1278,13 @@ async fn loop_cancel_drops_inflight_tools() {
 
     let started = std::time::Instant::now();
     let result = chain
-        .run("慢工具", &provider.descriptors(), &cancel, &DenyWrites)
+        .run(
+            "慢工具",
+            &provider.descriptors(),
+            &SideEffectIndex::empty(),
+            &cancel,
+            &DenyWrites,
+        )
         .await;
     let err = result.expect_err("在飞工具应被丢弃");
     assert!(err.is_cancelled(), "实际: {err}");

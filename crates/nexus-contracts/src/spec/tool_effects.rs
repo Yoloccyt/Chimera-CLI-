@@ -21,8 +21,9 @@
 //!
 //! # 消费面（W3/W3b）
 //!
-//! - PlanRunner：前三级（本波，判定结果逐位不变，仅查表 O(n)→O(1)）；
-//! - LLM tool_loop：3/4 级汇合（W3b，前置 = `llm_answer_with` 配置流打通）。
+//! - PlanRunner：前三级（W3 落地，判定结果逐位不变，仅查表 O(n)→O(1)）；
+//! - LLM tool_loop：3/4 级汇合（**W3b 已接线**，2026-11-19，ADR-325 D4；
+//!   `llm_answer_with` 配置流已打通，四级映射见 `tool_loop::resolve_llm_side_effect`）。
 
 use std::collections::HashMap;
 
