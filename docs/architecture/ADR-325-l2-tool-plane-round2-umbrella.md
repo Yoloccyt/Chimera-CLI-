@@ -21,6 +21,7 @@
 - **D5 审计链复活（修订 ADR-229 D5）**：nexus-hook PreToolUse/PostToolUse 执行面复活——L10 `HookedToolProvider` 装饰器挂 `UnifiedExecutorAdapter` 调用边界（**依赖铁律：hook 只挂 L10→L9，gqep-executor(L7) 不依赖 nexus-hook(L9)**）；`hook.*` 事件变体已在注册面（composition.rs:470-475），不新增事件变体；config 门控默认 off（零默认行为变化）；hook 超时不阻塞执行；PreToolUse deny = fail-closed。独立 ADR 落档（预案 ADR-327）。
 - **D6 typed 终点**：PlanRunner 主循环消费 `execute_typed`（L0 `ToolExecResult`），全实现逐个覆盖后 `execute`/`execute_node` deprecated 一个版本窗；`from_legacy_err` 前缀解析脚手架登记退役排期；文案兼容映射表随 ADR 登记。
 - **D7 2PC feature 门**：mcp-mesh 2PC 面（quantum/ + mesh execute_transaction/WAL）feature 门 `mcp-transaction` 化，默认关闭编译；`chimera mcp` 诊断面 cfg 门控降级提示；重开条件沿用上轮裁决（多 server 原子性真实场景 + server 侧自研参与者协议可用）。
+  > **⚠ 2026-11-19 W2R 实施期改判（历史文档只加注不改写）**：D7 前提失效——`quantum/superposition` 已随 ADR-284 升为生产出口（`superposition_query` + `participant_client` 基座），quantum 模块不再是纯死面；`Mesh` 结构体深度编织 2PC 字段（wal_store/participant_client/prepare_phase/事件发布），门化需把活面拆出 quantum 或大规模拆分 Mesh 结构，运行时收益为零（死面仅占编译树）。**改判：W2R 不做 feature 门化**，维持既有登记态（McpToolExecutor deprecated 面 + commands/mcp 诊断语义保留 + mcp-transaction 重开条件原文）；如未来需门化，前置 = superposition 迁出 quantum 独立模块（独立 ADR）。
 - **D8 文档口径**：方案文档与执行报告本地保留不入库；ADR 入库（`!docs/architecture/ADR-*.md` 豁免）；记忆按项目域存储更新并同步 `MEMORY.md` 索引。
 
 ## 3. 与 CI 域的正交性

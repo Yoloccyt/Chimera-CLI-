@@ -2058,3 +2058,42 @@ exclusive = ""
 note = "夹具证明 E1/E2 双向：use anyhow 必红且点名行号 / 缺 #[non_exhaustive] 必红且给出豁免键 / 带属性必绿 / pub struct *Error 同样受检 / 豁免台账命中必绿而其他类型仍红 / 登记项已消失必红 / 无理由的豁免行退 2 / 注释里的 anyhow 与 E3 痕迹不误报 / 仅 E3 命中退 0 且打印 WARN / #[cfg(test)] mod X; 外部测试文件不在扫描面 / 扫面低于地板与 crate 目录缺失退 2。夹具走生产同一 judge，不是另写一套。"
 ci_exempt = "纯静态只读门（零编译、零 cargo）；本次波次未接 CI workflow，收口时由 run_gate_manifest.py 承载（run_gate_manifest 覆盖本清单全部门）"
 
+[[gate]]
+id = "G-169"
+spec_ref = "ADR-325 D6（W1 双格式契约的机械守卫——三消费面一律经 L0 tool_name 归一）"
+cmd = "{python} scripts/check_tool_name_parity.py"
+expect = 0
+kind = "light"
+test_kind = "cross_crate"
+group = "tool-plane"
+concurrency = 4
+resource = "io"
+exclusive = ""
+note = "工具名双格式归一消费面：L0 本体（parse_tool_name/canonical_name）+ 统一适配器 + LLM 面查找键 + tool_plane 发布面校验；任一消费面私设第三套格式拆分即红（W1 病灶回潮哨兵）"
+
+[[gate]]
+id = "G-170"
+spec_ref = "ADR-325 D4（副作用真值源三消费面接线——W3b 病灶回潮哨兵）"
+cmd = "{python} scripts/check_side_effect_resolver_wiring.py"
+expect = 0
+kind = "light"
+test_kind = "cross_crate"
+group = "tool-plane"
+concurrency = 4
+resource = "io"
+exclusive = ""
+note = "副作用单一真值源（L0 tool_effects resolver）三消费面：PlanRunner 三级序 / LLM 四级序（Mcp+Plain 双形态）/ streaming 三级序（W-S 注入面）；反模式 = dispatch 直查旧 descriptor-only 表（W3b 断链形态）必红"
+
+[[gate]]
+id = "G-171"
+spec_ref = "ADR-327（hook 审计链复活面的门控纪律 + 依赖铁律机械守卫）"
+cmd = "{python} scripts/check_hook_wiring.py"
+expect = 0
+kind = "light"
+test_kind = "cross_crate"
+group = "tool-plane"
+concurrency = 4
+resource = "io"
+exclusive = ""
+note = "hook 链四契约：L10→L9 装饰器在位 / cfg(feature=\"hooks\") 门控 / from_config enabled=false⇒None 零默认 / HooksConfig 数据段无条件（G-69 单一形态）；反模式 = L7 及以下 crate import nexus_hook（向上违规）必红——8 个哨兵文件全查"
+

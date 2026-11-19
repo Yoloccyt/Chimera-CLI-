@@ -835,6 +835,25 @@ L1   Core ─────── nexus-core · event-bus · nexus-events · nexus
 
 ***
 
+### 3.11a L2 工具执行面（Round-2 统一内核收口，ADR-325/326/327；2026-11-19）
+
+> W-H/W7 批次（ADR-325 伞）收口后的工具执行面权威快照。历史演进见 `docs/reports/l2-tool-plane-refactor-plan-2026-11-17.md`（Round-1，本地）与 `ADR-325`（Round-2 伞）。
+
+| 面 | 权威载体 | 状态 |
+|---|---|---|
+| **调度内核（唯一）** | gqep `toolplan_runner.rs::dispatch_kernel`（依赖就绪派发 + 写屏障独占 + 单点提交） | ✅ W-U1/ADR-326：`run`(软截止+拓扑终端聚合) 与 `run_with`(硬契约+terminals 字典) 为薄包装；legacy 分层屏障 = `run_legacy_segmented` 逃生门（`CHIMERA_PLAN_KERNEL=legacy`，一版本窗） |
+| **typed 终点** | L0 `tool_result.rs`(ToolExecResult/ToolExecStatus 8 变体 + `From<DispatchError>`) | ✅ W4b：PlanRunner 双消费点 + InProc typed 桥接 + 四环/RuntimeExecutor/ExecPolicy/装饰器链全 typed；`execute/execute_node` deprecated 一版本窗 |
+| **批准入** | L0 `tool_admission.rs`(BatchPlan/BatchPolicy/BatchReport 四段守恒) | ✅ W-U2：tool_loop dispatch 消费（turn 层额度载体；三层额度=BatchPolicy/scheduler 双 Semaphore/PlanGuards，禁第四层） |
+| **副作用真值源** | L0 `tool_effects.rs`(三级/四级 resolver) | ✅ W3b/W-S：PlanRunner+LLM 面(双格式归一)+streaming 注入面三消费点全接（机械守卫 G-170） |
+| **MCP 真执行** | `tool_plane/unified_adapter.rs`(六职责) | ✅ Round-1 W2；typed 链端到端（mcp_unified_execution 三契约） |
+| **hook 审计链** | L10 `tool_plane/hooked_provider.rs`(HookedToolProvider/HookChain) | ✅ W-H/ADR-327：`hooks` feature 门控默认 off；Pre 拒否 fail-closed/基建故障放行/Post fire-and-forget；计数 `hook_audit_stats()` |
+| **max_concurrency** | `tool_plane/scheduler.rs`(lane+provider 双 Semaphore) | ✅ W5a 治理翻转（min(config, descriptor)） |
+| **机械守卫** | G-169(tool_name parity)/G-170(resolver wiring)/G-171(hook wiring) | ✅ W7 新门（tool-plane 组，纯文本校验零编译） |
+
+> 已退役面：legacy 分层屏障（W-U1 后仅逃生门可达）；2PC 模拟面（Round-1 W2 deprecated，`McpToolExecutor` 零生产装配）；`from_legacy_err` 前缀解析脚手架（typed 全覆盖后随下一版本窗退役）。2PC feature 门化**否决**（ADR-325 D7 实施期改判：superposition 生产化后 quantum 非纯死面）。
+
+***
+
 ### 3.12 已物理删除的 crate（唯一登记处；其他文档一律引用本节，勿各自复述）
 
 > 2026-09-22 由文档审计批次建立。判据：`git log --diff-filter=D --name-only -- 'crates/*/Cargo.toml'`
