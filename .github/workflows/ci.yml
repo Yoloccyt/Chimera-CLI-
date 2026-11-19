@@ -445,7 +445,10 @@ jobs:
   # 不设 continue-on-error:门控代码编译/测试失败必须阻塞合入。
   # ============================================================
   mca-feature:
-    name: check · test (--features mca)
+    # W-H(ADR-327):本 job 扩载为 feature 组合旁路——mca,hooks 双 feature
+    # 组合态(hooks 测试在默认编译里不存在,mod.rs cfg 门;cargo-hack
+    # --each-feature 只覆盖单 feature 生产码编译态,不覆盖测试态)。
+    name: check · test (--features mca,hooks)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -467,10 +470,11 @@ jobs:
         with:
           workspaces: '.'
           # WHY 独立缓存键: feature 集不同,target 产物与默认轨不可混用
+          # (键值保留 mca-feature 惯例名——现承载 mca,hooks 组合态,改键值即缓存失效)
           key: mca-feature
 
-      - name: Type check (workspace, --features mca)
-        run: cargo check --workspace --all-targets --features mca
+      - name: Type check (workspace, --features mca,hooks)
+        run: cargo check --workspace --all-targets --features mca,hooks
 
       - name: Install cargo-nextest
         # WHY 与 fmt job 对齐:Test 步骤改用 nextest 排除 stress(见其 WHY)
@@ -491,13 +495,14 @@ jobs:
       - name: Feature matrix check (cargo-hack)
         run: cargo hack check --workspace --each-feature --no-dev-deps --exclude chimera-e2e-tests
 
-      - name: Test (workspace, --features mca)
+      - name: Test (workspace, --features mca,hooks)
         # WHY nextest + 排除 stress(2026-08-19 修复):cargo test 串行跑全部 target
         # (含 35+ E2E + stress)在 2 核 runner 与其余 3 job 并行时资源竞争 flaky
         # (70d840f 轮 success / e50e626 轮 panic,同代码异结果);与 fmt job 的
         # ci-fast 档对齐,stress 由独立 stress.yml 承担;mca_quota_switch_e2e 在根
-        # package 仍被编译运行(feature 门控保留)。
-        run: cargo nextest run --workspace --features mca -E 'not binary(/stress/)' --no-fail-fast
+        # package 仍被编译运行(feature 门控保留)。W-H(ADR-327):hooks 5 测试
+        # 随 mca,hooks 组合态在此执行(默认编译里不存在,消除 CI 回归盲区)。
+        run: cargo nextest run --workspace --features mca,hooks -E 'not binary(/stress/)' --no-fail-fast
 
   # ============================================================
   # P1-7: repo-wiki CI benchmark 阈值断言(可选,不阻塞合并)
