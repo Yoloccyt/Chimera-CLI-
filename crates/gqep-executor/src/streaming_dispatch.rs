@@ -44,13 +44,13 @@ pub enum SideEffect {
 
 impl SideEffect {
     /// 从工具名推断分类 — 名称前缀约定:读类以 `read:` / `query:` / `search:` 开头
-    /// （接入方可按注册表覆盖;未识别默认 Write=保守,WI-07 同口径）
-    #[must_use]
-    /// 真值源登记(W6 / L2 方案 §2.6 D6 修正):本前缀表是**活代码**——
-    /// streaming 派发面自用(下方 dispatch 流);PlanRunner 路径的真值源已
-    /// 上移执行器 capability(W3 收敛 L0 resolver),但 streaming 面独立存在。
-    /// 退役前置 = streaming 派发面的真值源同款上移(独立批,行为面 = 流式
-    /// 读写分类),本处只登记不弃用(弃用活代码=自相矛盾)。
+    /// （未识别默认 Write=保守,WI-07 同口径）。
+    ///
+    /// # 真值源位次（W-S / ADR-325 D2，上轮 D6 登记的退役前置在此兑现）
+    /// 本前缀表自本批起**降级为第三级启发回退**——注入了
+    /// [`StreamingDispatcher::with_side_effect_resolver`] 的接入方，
+    /// capability 真值（tool_plane 注册表 descriptor）优先于此表；
+    /// 未接线时前缀表仍是唯一真值源（行为逐位不变，D6 登记原样成立）。
     pub fn classify(name: &str) -> Self {
         let lower = name.to_ascii_lowercase();
         if lower.starts_with("read:") || lower.starts_with("query:") || lower.starts_with("search:")
@@ -61,6 +61,13 @@ impl SideEffect {
         }
     }
 }
+
+/// 接入方注入的副作用真值源（W-S / ADR-325 D2）——capability 优先解析。
+///
+/// WHY 返回 `Option<SideEffect>` 而非直接 `SideEffect`：`None` = 本真值源
+/// 对该工具无声明（如未注册进 tool_plane 的流式产物），调用方回退下一级
+/// （前缀启发 → 保守 Write），与四级序「皆无 ⇒ 保守」的层级哲学一致。
+pub type SideEffectResolver = std::sync::Arc<dyn Fn(&str) -> Option<SideEffect> + Send + Sync>;
 
 /// 闭合的工具调用 — 已通过置信度门禁,待派发
 #[derive(Debug, Clone, PartialEq)]
@@ -99,19 +106,56 @@ impl DispatchOutcome {
 /// 实现:内部保留未消费缓冲,每轮 `feed` 循环查找完整块
 /// （start 标记 → 名字 → end 标记）,找到即校验产出;找不到完整块时
 /// 保留可能成为前缀的尾部继续累积。缓冲超限丢弃（防御性上限）。
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct StreamingDispatcher {
     /// 未消费缓冲（跨 chunk 累积）
     buffer: String,
     /// 累计丢弃块数（诊断）
     dropped_total: u64,
+    /// 接入方注入的副作用真值源（W-S 上移面）；`None` = 前缀表回退
+    /// （既有纯解析面零变化）。
+    ///
+    /// WHY `Option<Arc<dyn Fn>>` 而非泛型参数：本类型已是 `Debug+Default`
+    /// 公开面（零消费者期），加泛型会把所有既有引用形态（含根 re-export）
+    /// 变成 BREAKING；注入面是 W-S 新增能力，对象安全弧最省。
+    resolver: Option<SideEffectResolver>,
+}
+
+impl std::fmt::Debug for StreamingDispatcher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // SideEffectResolver（Arc<dyn Fn>）无 Debug；手工补齐派生面
+        f.debug_struct("StreamingDispatcher")
+            .field("buffer", &self.buffer)
+            .field("dropped_total", &self.dropped_total)
+            .field("resolver", &self.resolver.is_some())
+            .finish()
+    }
 }
 
 impl StreamingDispatcher {
-    /// 新建解析器
+    /// 新建解析器（无注入真值源 ⇒ 前缀表回退，既有行为逐位不变）
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 注入 capability 真值源（W-S / ADR-325 D2）——接入方把 tool_plane
+    /// 注册表 descriptor 的 `side_effect` 查询闭包传入；`None` 返回值的工具
+    /// 回退前缀启发 → 保守 Write。
+    #[must_use]
+    pub fn with_side_effect_resolver(mut self, resolver: SideEffectResolver) -> Self {
+        self.resolver = Some(resolver);
+        self
+    }
+
+    /// 副作用三级真值序（W-S）：注入 capability → 前缀启发 → 保守 Write。
+    fn resolve(&self, name: &str) -> SideEffect {
+        if let Some(resolver) = &self.resolver {
+            if let Some(effect) = resolver(name) {
+                return effect;
+            }
+        }
+        SideEffect::classify(name)
     }
 
     /// 喂入一个输出 chunk — 返回本 chunk 内闭合的工具调用
@@ -182,7 +226,7 @@ impl StreamingDispatcher {
                 let call = DispatchedCall {
                     name: name.clone(),
                     args_json,
-                    side_effect: SideEffect::classify(&name),
+                    side_effect: self.resolve(&name),
                     confidence: 1.0,
                 };
                 match call.side_effect {
@@ -311,6 +355,60 @@ mod tests {
             SideEffect::Write,
             "未识别默认保守"
         );
+    }
+
+    // === W-S 真值源上移（注入 capability 优先，ADR-325 D2） ===
+
+    #[test]
+    fn injected_resolver_overrides_prefix_table() {
+        // V16 核心场景：前缀表把 text.echo 误判 Write；注册表真值 ReadOnly
+        // ⇒ 注入后只读立即派发（misclassification 修复）。
+        let resolver: SideEffectResolver = std::sync::Arc::new(|name: &str| match name {
+            "text.echo" => Some(SideEffect::ReadOnly),
+            "proc.exec" => Some(SideEffect::Write),
+            _ => None,
+        });
+        let d = StreamingDispatcher::new().with_side_effect_resolver(resolver);
+        assert_eq!(d.resolve("text.echo"), SideEffect::ReadOnly);
+        assert_eq!(d.resolve("proc.exec"), SideEffect::Write);
+    }
+
+    #[test]
+    fn resolver_none_falls_back_to_prefix_heuristic() {
+        // resolver 未声明的工具回退前缀启发（层级哲学：显式 > capability >
+        // 启发 > 保守）——search: 前缀仍 ReadOnly，未识别 Write。
+        let resolver: SideEffectResolver = std::sync::Arc::new(|name: &str| match name {
+            "text.echo" => Some(SideEffect::ReadOnly),
+            _ => None,
+        });
+        let d = StreamingDispatcher::new().with_side_effect_resolver(resolver);
+        assert_eq!(d.resolve("search:docs"), SideEffect::ReadOnly);
+        assert_eq!(d.resolve("bash"), SideEffect::Write);
+    }
+
+    #[test]
+    fn unwired_dispatcher_is_byte_identical() {
+        // 未接线（无 resolver）⇒ 前缀表行为逐位不变（D6 登记原样成立）
+        let d = StreamingDispatcher::new();
+        assert_eq!(d.resolve("read:f"), SideEffect::ReadOnly);
+        assert_eq!(d.resolve("text.echo"), SideEffect::Write);
+    }
+
+    #[test]
+    fn injected_resolver_changes_dispatch_lane() {
+        // 行为面端到端：注入后 text.echo 块进 started_readonly（立即派发）
+        let resolver: SideEffectResolver = std::sync::Arc::new(|name: &str| match name {
+            "text.echo" => Some(SideEffect::ReadOnly),
+            _ => None,
+        });
+        let mut d = StreamingDispatcher::new().with_side_effect_resolver(resolver);
+        let out = d.feed("<|tool_start:text.echo|>{\"t\":\"hi\"}<|tool_end:text.echo|>");
+        assert_eq!(
+            out.started_readonly.len(),
+            1,
+            "capability 真值 ReadOnly ⇒ 立即派发（原前缀表误判 Write 延迟）"
+        );
+        assert_eq!(out.deferred_writes.len(), 0);
     }
 
     /// 缓冲超限丢弃 — 防御性上限防内存撑爆
