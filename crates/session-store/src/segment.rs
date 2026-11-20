@@ -200,6 +200,17 @@ impl SegmentWriter {
         // 回滚到批次前状态后,追加继续从快照处分配 offset,保持严格单调。
         let start_seq = self.next_seq;
         let start_row = self.row;
+        // WHY 记录批次起始文件位置（ADR-328 W4-1）：`write_all` 失败可能已写入部分字节，
+        // 回滚必须把文件截回此处**并复位游标**，否则同进程重试会把新记录写在残缺记录
+        // **之后**（段文件从此损坏）。游标位置 = 上一条完整记录末尾（`recover_tail`
+        // 在打开时已把游标定位到该点）。
+        let start_len = self
+            .file
+            .stream_position()
+            .map_err(|e| StoreError::Io {
+                context: format!("读取段文件 {} 当前写入位置失败", self.path.display()),
+                source: e,
+            })?;
         let mut buf = Vec::with_capacity(events.len() * 64);
         let mut offsets = Vec::with_capacity(events.len());
         // v2.3 §(b.5): 会话段落盘前拦截私钥/凭证/令牌类硬载荷(Block)。
@@ -225,7 +236,7 @@ impl SegmentWriter {
             if nexus_contracts::sensitive::scan(&String::from_utf8_lossy(&json), &scan_policy)
                 .is_blocked()
             {
-                self.rollback_batch(start_seq, start_row);
+                self.rollback_batch(start_seq, start_row, start_len);
                 return Err(StoreError::InvalidInput {
                     reason: format!(
                         "会话事件 seq={} 含敏感硬载荷(私钥/凭证/令牌),拒绝落盘",
@@ -246,7 +257,7 @@ impl SegmentWriter {
         // 测试注入:write_all 模拟失败（等价于真实 IO 错误,验证回滚路径）
         #[cfg(test)]
         if std::mem::take(&mut self.fail_write) {
-            self.rollback_batch(start_seq, start_row);
+            self.rollback_batch(start_seq, start_row, start_len);
             return Err(StoreError::Io {
                 context: format!(
                     "注入 write_all 失败(测试):追加 {} 条事件到 {}",
@@ -260,7 +271,7 @@ impl SegmentWriter {
             });
         }
         if let Err(e) = self.file.write_all(&buf) {
-            self.rollback_batch(start_seq, start_row);
+            self.rollback_batch(start_seq, start_row, start_len);
             return Err(StoreError::Io {
                 context: format!(
                     "追加 {} 条事件到 {} 失败",
@@ -273,7 +284,7 @@ impl SegmentWriter {
         // 测试注入:sync_all 模拟失败（验证回滚路径）
         #[cfg(test)]
         if std::mem::take(&mut self.fail_sync) {
-            self.rollback_batch(start_seq, start_row);
+            self.rollback_batch(start_seq, start_row, start_len);
             return Err(StoreError::Io {
                 context: format!(
                     "注入 sync_all 失败(测试):fsync 段文件 {}",
@@ -287,7 +298,7 @@ impl SegmentWriter {
         }
         // fsync 段尾部:append 返回 Ok 前必须落盘（不丢已确认事件）
         if let Err(e) = self.file.sync_all() {
-            self.rollback_batch(start_seq, start_row);
+            self.rollback_batch(start_seq, start_row, start_len);
             return Err(StoreError::Io {
                 context: format!("fsync 段文件 {} 失败", self.path.display()),
                 source: e,
@@ -297,16 +308,36 @@ impl SegmentWriter {
         Ok(offsets)
     }
 
-    /// 失败回滚 — 恢复 append_batch 批次前内存状态
+    /// 失败回滚 — 恢复 append_batch 批次前的**内存状态与文件长度**
     ///
-    /// 仅回滚内存状态（next_seq/row/fsync 标志）:磁盘未写入该批次,offset
-    /// 连续性由内存快照保证;真实 write_all 部分写入的极端场景由崩溃恢复
-    /// （[`Self::recover_tail`] 半条截断）兜底,调用方应在写失败后停止使用
-    /// 该 writer（或以 Err 传播中止本次写路径）。
-    fn rollback_batch(&mut self, start_seq: u64, start_row: u64) {
+    /// # WHY 必须同时回滚文件长度与游标（ADR-328 W4-1）
+    /// 旧实现只恢复 `next_seq`/`row`，**不动文件**：而 `write_all` 失败可能已写入
+    /// 部分字节，文件里留着半条记录、游标停在其后 ⇒ 同进程重试（失败批次回填队列
+    /// 后由下一次 flush 重试）会把新记录写在残缺记录**之后**，段文件从此损坏。
+    /// 崩溃恢复的 [`Self::recover_tail`] 只在**重开**时兜底，救不了同进程重试。
+    /// ⇒ 回滚必须把文件截回批次起点并复位游标，失败批次才可安全重试。
+    ///
+    /// 截断/定位失败**不掩盖**调用方的原始错误：调用方记录告警后仍返回原始 Err
+    /// （文件状态此时已不可信，但继续写只会扩大损坏面 —— 调用方应停止使用该 writer）。
+    fn rollback_batch(&mut self, start_seq: u64, start_row: u64, start_len: u64) {
         self.next_seq = start_seq;
         self.row = start_row;
         self.last_fsync_ok = false;
+        if let Err(e) = self.file.set_len(start_len) {
+            warn!(
+                "段文件 {} 回滚截断失败(长度 {} → {}): {e}",
+                self.path.display(),
+                start_len,
+                self.file.metadata().map(|m| m.len()).unwrap_or(0)
+            );
+            return;
+        }
+        if let Err(e) = self.file.seek(std::io::SeekFrom::Start(start_len)) {
+            warn!(
+                "段文件 {} 回滚游标复位失败(位置 {start_len}): {e}",
+                self.path.display()
+            );
+        }
     }
 
     /// 测试注入:设置下一次 append_batch 的失败点（仅测试编译,生产不可见）

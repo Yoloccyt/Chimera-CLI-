@@ -208,6 +208,26 @@ L1 公开面台账同批增长（`nexus-core pub_items 9→14, pub_fns 3→5`，
 
 
 
+### D6h — W4-1 施工事实：flush 失败不再丢批（2026-11-20）
+
+**病灶**：`CbmrWriter::flush_sync` 用 `std::mem::take(&mut pending.events)` 取出批次，此后任何失败路径（`?` 提前返回）都让这批事件**永久消失**——而 `append` 已向调用方返回 Ok（「入队成功」）。⇒「append 返回 Ok ⇒ 事件不丢」这条 crate 红线在失败路径上是破的。
+
+**计划处方与实况的偏离（按「修判据 > 加登记豁免」与正确性优先裁决）**：计划 §4.1 写的是「取出 + 失败回填**队头**」，隐含「整批回填」。实测该口径**不安全**：批次可能**部分持久化**（会话 A 已写进段文件，会话 B 失败）⇒ 整批回填会让 A 的事件被**再写一遍** ⇒ 段文件出现重复记录 ⇒ 回放流出现重复事件——**比丢失更糟**（丢失可被审计发现，重复会静默污染回放）。⇒ 裁决为**按持久化边界回填**：只回填「未持久化」的那部分。
+
+| 失败点 | 段文件状态 | 处置 |
+|---|---|---|
+| 分组 A 的段追加（`open_or_create` / `recover_session_state` / `append_batch`） | A 组未落盘 | A 组 + 其后各组 ⇒ **回填队头** |
+| SQLite 索引写入（`insert_flush_batch`） | **全部**事件已在段文件落盘 | **不回填**（回填即重复）；索引缺口由既有「段 fsync 与索引 insert 非原子」约束承接，崩溃后索引重建/续写幂等由 P2-T3 k-way 归并回放承接 |
+
+**同批必须补的第二处（否则回填=重试会写坏段文件）**：`SegmentWriter::rollback_batch` 旧实现只恢复 `next_seq`/`row`，**不动文件**——而 `write_all` 失败可能已写入部分字节，文件里留着半条记录、游标停在其后 ⇒ 同进程重试会把新记录写在残缺记录**之后**，段文件从此损坏（`recover_tail` 的半条截断只在**重开**时兜底，救不了同进程重试）。⇒ 回滚改为**同时截断文件长度并复位游标**（`set_len(start_len)` + `seek(Start(start_len))`，`start_len` 取批次起始时的 `stream_position`）。
+
+**其余三处按计划落实**：①后台刷写循环失败时，未持久化部分已在队列里 ⇒ 下一窗口原样重试（不再"静默失败"，告警文案改为说明已回填）；②`Drop` 时若 pending>0 ⇒ **尽力同步刷写**一次（`flush_sync` 本身是同步的，Drop 不能 await 但可以调它），失败才 warn；③失败计数 `flush_failures: AtomicU64` 可观测。
+
+**测试与变异证明**：
+- `prop_flush_failure_retains_batch`（proptest，n∈1..64）：注入整批失败 ⇒ pending 仍持 n 条 ⇒ 重试后段文件**恰好** n 条（同时覆盖不丢与不重）。
+- `partial_group_failure_requeues_only_non_durable`：两会话交错 append，在 B 组注入失败 ⇒ 断言 A 组段文件 2 条且**不得**重复、B 组段文件不存在、回填内容**只含 B 组**。
+- **变异牙齿证明**：把回填范围放宽成「已落盘的组也回填」（即计划原文的整批口径）⇒ `partial_group_failure_requeues_only_non_durable` 变红（实测：`assertion left == right failed: 只回填未持久化的 B 组(2 条)`）⇒ 该测试确实守住持久化边界。
+
 ### D7 — 治理门
 
 - L3 硬约束面 = **15 条 Tier-A 门**（脚本本体点名 L3 crate）：G-08 / G-30·31 / G-51·53 / G-66·67 / G-77·78 / G-84·92 / G-93·94 / G-148·149（宽口径 48 条）。

@@ -35,7 +35,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -85,6 +85,22 @@ struct CbmrInner {
     flush_loop: Mutex<Option<JoinHandle<()>>>,
     /// 打开时索引尾部探针的自愈报告(R11 W3a / ADR-295 D4;仅构造时写入一次)
     startup_repair: Mutex<Vec<IndexRepairEntry>>,
+    /// flush 失败累计次数（ADR-328 W4-1）
+    ///
+    /// WHY 需要计数：W4-1 之后 flush 失败**不再丢事件**（未持久化的部分回填
+    /// pending 队头，下一轮重试），但「反复失败」本身是需要被看见的运行期信号
+    /// ——没有计数就只剩日志里的一行 warn，聚合后不可查。
+    flush_failures: AtomicU64,
+    /// 测试注入：下一次 flush 整批落盘失败（仅 cfg(test) 编译，生产不可见）
+    #[cfg(test)]
+    fail_flush: AtomicBool,
+    /// 测试注入：让第 N 个会话分组落盘失败（0-based；`u64::MAX` = 不注入）
+    ///
+    /// WHY 需要分组级注入：整批失败只能验证「全批回填」；W4-1 的生产语义是
+    /// **只回填未持久化的那一部分**（失败组 + 其后各组），必须单独被测到，
+    /// 否则「已落盘的组被重复回填 ⇒ 段文件出现重复记录」这条回归无人看守。
+    #[cfg(test)]
+    fail_group: AtomicU64,
 }
 
 /// 单会话的段写状态
@@ -127,6 +143,304 @@ where
         // 无 runtime 降级同步（测试/非异步环境）
         Err(_) => f(),
     }
+}
+
+/// flush 的同步核心 — 段文件追加 + SQLite 单事务写入（CbmrInner 形态）
+///
+/// # WHY 是自由函数而非 CbmrWriter 方法
+/// `Drop for CbmrInner` 需要在**没有 Arc** 的语境下做最后一次尽力刷写
+/// （析构时只有 `&mut self`，拿不到 `Arc<CbmrInner>` 构造 `CbmrWriter`）。
+/// ⇒ 把核心逻辑放在自由函数里，`CbmrWriter::flush_sync` 与 `Drop` 共用同一份，
+/// 不复制第二套刷写逻辑。
+///
+/// # 调用约束
+/// 仅供：① `flush`（经 spawn_blocking）；② 无 runtime 同步环境
+/// （测试 / 单线程 CLI）。**绝不在 async runtime worker 内直接调用**
+/// （红线 3：SQLite 只经 spawn_blocking）。
+///
+/// # 失败语义（ADR-328 W4-1）
+/// - **段追加阶段失败** ⇒ **未持久化**的事件回填到 pending 队头，下一轮重试；
+/// - **SQLite 索引写入失败** ⇒ 事件**已在段文件持久化**（段文件是权威源）⇒ **不回填**
+///   （回填会在段文件写出重复记录，回放流将出现重复事件——比丢失更糟）；该索引缺口
+///   由既有的「段 fsync 与索引 insert 非原子」约束承接，崩溃后索引重建/续写幂等
+///   由 P2-T3 k-way 归并回放承接。
+fn flush_sync_inner(inner: &CbmrInner) -> Result<(), StoreError> {
+    // 1. 快照 pending（取空即释放锁）
+    let batch = {
+        let mut pending = inner
+            .pending
+            .lock()
+            .map_err(|p| StoreError::LockPoisoned {
+                reason: format!("pending 队列锁中毒: {p}"),
+            })?;
+        std::mem::take(&mut pending.events)
+    };
+    let batch_len = batch.len();
+    if batch_len == 0 {
+        return Ok(());
+    }
+
+    // 1.5 测试注入：本批整批落盘失败（仅 cfg(test) 编译，生产不可见）
+    #[cfg(test)]
+    if inner.fail_flush.swap(false, Ordering::SeqCst) {
+        requeue_front(inner, batch);
+        inner.flush_failures.fetch_add(1, Ordering::Relaxed);
+        return Err(StoreError::Io {
+            context: "注入微批刷写失败(测试):整批未落盘".into(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "测试注入的刷写失败",
+            ),
+        });
+    }
+
+    // 2. 按会话分组（组内保持批内相对顺序；组间按首次出现序）
+    //
+    // WHY 由 HashMap 改有序 Vec（ADR-328 W4-1）：失败回填需要判定「哪些组已
+    // 持久化」，组序即持久化边界（各会话的 seq 空间彼此独立，组间顺序不影响
+    // offset 语义）。
+    let mut groups: Vec<(SessionId, Vec<SessionEvent>)> = Vec::new();
+    let mut group_slot: HashMap<SessionId, usize> = HashMap::new();
+    for pe in batch {
+        match group_slot.get(&pe.session_id) {
+            Some(&idx) => groups[idx].1.push(pe.event),
+            None => {
+                group_slot.insert(pe.session_id.clone(), groups.len());
+                groups.push((pe.session_id.clone(), vec![pe.event]));
+            }
+        }
+    }
+
+    // 3. 段追加 + 元数据收集（锁 sessions 的同步段，不跨 await）
+    let mut rows: Vec<EventRow> = Vec::with_capacity(batch_len);
+    let mut segments: Vec<SegmentMeta> = Vec::new();
+    let data_dir = inner.config.data_dir.clone();
+    let max_rows = inner.config.max_rows_per_segment;
+    // 本批各会话最后写入的 Offset（flush 成功后更新 last_offset_by_session）
+    let mut last_offsets: HashMap<SessionId, Offset> = HashMap::new();
+    {
+        let mut sessions = inner
+            .sessions
+            .lock()
+            .map_err(|p| StoreError::LockPoisoned {
+                reason: format!("sessions 表锁中毒: {p}"),
+            })?;
+        let mut gid = 0usize;
+        while gid < groups.len() {
+            // 取出本组（借用生命周期到此为止 ⇒ 后续可再借 groups 做回填）
+            let (sid, events) = {
+                let (s, e) = &mut groups[gid];
+                (s.clone(), std::mem::take(e))
+            };
+            if let Err((err, remaining)) = append_group(
+                inner,
+                &mut sessions,
+                &sid,
+                gid,
+                events,
+                &data_dir,
+                max_rows,
+                &mut rows,
+                &mut segments,
+                &mut last_offsets,
+            ) {
+                // 未持久化 = 失败组剩余 + 后续所有组 ⇒ 回填队头
+                let mut lost: Vec<PendingEvent> = Vec::new();
+                lost.extend(remaining.into_iter().map(|event| PendingEvent {
+                    session_id: sid.clone(),
+                    event,
+                }));
+                for (s2, evs2) in groups.iter_mut().skip(gid + 1) {
+                    lost.extend(std::mem::take(evs2).into_iter().map(|event| PendingEvent {
+                        session_id: s2.clone(),
+                        event,
+                    }));
+                }
+                requeue_front(inner, lost);
+                inner.flush_failures.fetch_add(1, Ordering::Relaxed);
+                return Err(err);
+            }
+            gid += 1;
+        }
+    } // sessions 锁释放
+
+    // 4. SQLite 写（段元数据 + 事件，均为同步调用；调用方保证经 spawn_blocking）
+    // WP-04：单事务合并（原逐段 autocommit = N+1 次写事务/flush → 现 1 次，
+    // 配合 synchronous=NORMAL 写放大直接下降）
+    //
+    // WHY 失败不回填（ADR-328 W4-1）：此刻**全部事件已在段文件持久化**（段文件是
+    // 权威源）⇒ 回填会在段文件写出重复记录，回放流将出现重复事件（比丢失更糟）。
+    if let Err(e) = inner.tree.insert_flush_batch(&segments, &rows) {
+        inner.flush_failures.fetch_add(1, Ordering::Relaxed);
+        return Err(e);
+    }
+
+    // 4.5 flush 成功后更新 last_offset 追踪（失败不推进——未落盘不算已确认）
+    if !last_offsets.is_empty() {
+        let mut last_map =
+            inner
+                .last_offset_by_session
+                .lock()
+                .map_err(|p| StoreError::LockPoisoned {
+                    reason: format!("last_offset 追踪锁中毒: {p}"),
+                })?;
+        last_map.extend(last_offsets);
+    }
+
+    // 5. EMA 更新（自适应窗口输入：批大 → EMA 升 → 窗口缩）
+    {
+        let mut ema = inner
+            .ema_batch
+            .lock()
+            .map_err(|p| StoreError::LockPoisoned {
+                reason: format!("ema_batch 锁中毒: {p}"),
+            })?;
+        *ema = *ema * 0.7 + batch_len as f64 * 0.3;
+    }
+    debug!("微批刷写 {batch_len} 条事件 → 段追加 + SQLite 单事务");
+    Ok(())
+}
+
+/// 单会话的段追加 — 写段文件并收集索引行（flush_sync_inner 的分组执行体）
+///
+/// # 返回
+/// - `Ok(())`：该会话全部事件已落盘（段文件已 fsync）
+/// - `Err((err, remaining))`：`err` 失败原因；`remaining` 为**未落盘**的事件
+///   （失败点之后的剩余），调用方据此回填队列（ADR-328 W4-1）。
+#[allow(clippy::too_many_arguments)]
+fn append_group(
+    inner: &CbmrInner,
+    sessions: &mut HashMap<SessionId, SessionState>,
+    sid: &SessionId,
+    // 分组序号（仅测试注入点使用 ⇒ 非测试构建下未使用，特此豁免未使用告警）
+    #[cfg_attr(not(test), allow(unused_variables))]
+    gid: usize,
+    mut events_left: Vec<SessionEvent>,
+    data_dir: &Path,
+    max_rows: u64,
+    rows: &mut Vec<EventRow>,
+    segments: &mut Vec<SegmentMeta>,
+    last_offsets: &mut HashMap<SessionId, Offset>,
+) -> Result<(), (StoreError, Vec<SessionEvent>)> {
+    // 测试注入：本组落盘失败（仅 cfg(test) 编译，生产不可见）
+    // WHY 放在组执行体**内部**：与真实失败共用同一条回填路径（调用方按
+    // 「失败组 + 其后各组」回填），避免测试走另一条分支而漏验真实语义。
+    #[cfg(test)]
+    if inner.fail_group.load(Ordering::SeqCst) == gid as u64 {
+        return Err((
+            StoreError::Io {
+                context: format!("注入分组 {gid} 落盘失败(测试)"),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "测试注入的分组刷写失败",
+                ),
+            },
+            std::mem::take(&mut events_left),
+        ));
+    }
+    // 惰性创建：首次 flush 该会话时恢复续写点（重开场景打开最后
+    // 非空段 + 复用既有段 ID——见 recover_session_state 文档）
+    if !sessions.contains_key(sid) {
+        let (w, seg_id) = match recover_session_state(data_dir, &inner.tree, sid) {
+            Ok(v) => v,
+            Err(e) => return Err((e, std::mem::take(&mut events_left))),
+        };
+        sessions.insert(
+            sid.clone(),
+            SessionState {
+                current: w,
+                current_segment_id: seg_id,
+            },
+        );
+    }
+    let state = match sessions.get_mut(sid) {
+        Some(s) => s,
+        None => {
+            return Err((
+                StoreError::InvalidInput {
+                    reason: format!("会话 {sid} 状态丢失(插入后不可达)"),
+                },
+                std::mem::take(&mut events_left),
+            ));
+        }
+    };
+    // 批内可能跨段：写满当前段即滚动，剩余事件进新段
+    loop {
+        let capacity = max_rows.saturating_sub(state.current.row_count());
+        if capacity == 0 {
+            // 滚动：关闭旧段（元数据入列），新段承接剩余
+            let old_meta = state.current.meta(state.current_segment_id.clone(), None);
+            segments.push(old_meta);
+            let start = state.current.next_seq();
+            let idx = state.current.segment_index() + 1;
+            state.current = match SegmentWriter::open_or_create(data_dir, sid, idx, start) {
+                Ok(w) => w,
+                Err(e) => return Err((e, std::mem::take(&mut events_left))),
+            };
+            state.current_segment_id = SegmentId::generate();
+            continue;
+        }
+        let take = capacity.min(events_left.len() as u64) as usize;
+        if take == 0 {
+            break;
+        }
+        let offsets = match state.current.append_batch(&events_left[..take]) {
+            Ok(v) => v,
+            // 失败点在本组内 ⇒ 本组事件全部未落盘（段写入器已回滚并截断文件）
+            Err(e) => return Err((e, std::mem::take(&mut events_left))),
+        };
+        let seg_id = state.current_segment_id.clone();
+        for (off, event) in offsets.iter().zip(events_left.drain(..take)) {
+            rows.push(EventRow {
+                offset: off.seq,
+                session_id: sid.clone(),
+                segment_id: seg_id.clone(),
+                event,
+            });
+        }
+        // 追踪本批该会话最后写入的 Offset：跨段滚动时每轮覆盖，
+        // 末轮值 = 该会话本批全局最后一条（seq 单调最大）
+        if let Some(last) = offsets.last() {
+            last_offsets.insert(sid.clone(), *last);
+        }
+        if events_left.is_empty() {
+            break;
+        }
+        // 写满滚动（继续下一段承接剩余）
+        let old_meta = state.current.meta(state.current_segment_id.clone(), None);
+        segments.push(old_meta);
+        let start = state.current.next_seq();
+        let idx = state.current.segment_index() + 1;
+        state.current = match SegmentWriter::open_or_create(data_dir, sid, idx, start) {
+            Ok(w) => w,
+            Err(e) => return Err((e, std::mem::take(&mut events_left))),
+        };
+        state.current_segment_id = SegmentId::generate();
+    }
+    // 当前段 end_offset 推进（upsert 保 start 首值）
+    let meta = state.current.meta(state.current_segment_id.clone(), None);
+    segments.push(meta);
+    Ok(())
+}
+
+/// 失败批次回填队头 — 把未持久化的事件放回 pending 队列**最前**
+///
+/// WHY 队头：队列语义是「先进先出刷写」；未持久化的事件必须排在已有事件之前，
+/// 否则新事件先落盘、失败事件后落盘 ⇒ 回放流的序号顺序与写入顺序不一致。
+fn requeue_front(inner: &CbmrInner, events: Vec<PendingEvent>) {
+    if events.is_empty() {
+        return;
+    }
+    let mut pending = match inner.pending.lock() {
+        Ok(g) => g,
+        Err(p) => {
+            warn!("回填 pending 队列失败(锁中毒): {p}");
+            return;
+        }
+    };
+    let n = events.len();
+    pending.events.splice(0..0, events);
+    debug!("回填未落盘事件 {n} 条到 pending 队头");
 }
 
 impl CbmrWriter {
@@ -216,6 +530,11 @@ impl CbmrWriter {
             closing: AtomicBool::new(false),
             flush_loop: Mutex::new(None),
             startup_repair: Mutex::new(startup_repair),
+            flush_failures: AtomicU64::new(0),
+            #[cfg(test)]
+            fail_flush: AtomicBool::new(false),
+            #[cfg(test)]
+            fail_group: AtomicU64::new(u64::MAX),
         });
         if inner.config.spawn_flush_loop {
             if tokio::runtime::Handle::try_current().is_ok() {
@@ -325,141 +644,7 @@ impl CbmrWriter {
     /// 崩溃后索引重建/续写幂等由 **P2-T3 k-way 归并回放** 承接,T2 边界内
     /// 「已确认 = 段 fsync」语义成立（调用方可见的成功以段文件落盘为准）。
     pub fn flush_sync(&self) -> Result<(), StoreError> {
-        // 1. 快照 pending(取空即释放锁)
-        let batch = {
-            let mut pending = self
-                .inner
-                .pending
-                .lock()
-                .map_err(|p| StoreError::LockPoisoned {
-                    reason: format!("pending 队列锁中毒: {p}"),
-                })?;
-            std::mem::take(&mut pending.events)
-        };
-        let batch_len = batch.len();
-        if batch_len == 0 {
-            return Ok(());
-        }
-
-        // 2. 按会话分组(保持批内相对顺序:组内 Vec 原序)
-        let mut groups: HashMap<SessionId, Vec<SessionEvent>> = HashMap::new();
-        for pe in batch {
-            groups.entry(pe.session_id).or_default().push(pe.event);
-        }
-
-        // 3. 段追加 + 元数据收集(锁 sessions 的同步段,不跨 await)
-        let mut rows: Vec<EventRow> = Vec::with_capacity(batch_len);
-        let mut segments: Vec<SegmentMeta> = Vec::new();
-        let data_dir = self.inner.config.data_dir.clone();
-        let max_rows = self.inner.config.max_rows_per_segment;
-        // 本批各会话最后写入的 Offset（flush 成功后更新 last_offset_by_session）
-        let mut last_offsets: HashMap<SessionId, Offset> = HashMap::new();
-        {
-            let mut sessions =
-                self.inner
-                    .sessions
-                    .lock()
-                    .map_err(|p| StoreError::LockPoisoned {
-                        reason: format!("sessions 表锁中毒: {p}"),
-                    })?;
-            for (sid, events) in groups {
-                // 惰性创建:首次 flush 该会话时恢复续写点（重开场景打开最后
-                // 非空段 + 复用既有段 ID——见 [`recover_session_state`] 文档）
-                if !sessions.contains_key(&sid) {
-                    let (w, seg_id) = recover_session_state(&data_dir, &self.inner.tree, &sid)?;
-                    sessions.insert(
-                        sid.clone(),
-                        SessionState {
-                            current: w,
-                            current_segment_id: seg_id,
-                        },
-                    );
-                }
-                let state = sessions
-                    .get_mut(&sid)
-                    .ok_or_else(|| StoreError::InvalidInput {
-                        reason: format!("会话 {} 状态丢失(插入后不可达)", sid),
-                    })?;
-                // 批内可能跨段:写满当前段即滚动,剩余事件进新段
-                let mut events_left = events;
-                loop {
-                    let capacity = max_rows.saturating_sub(state.current.row_count());
-                    if capacity == 0 {
-                        // 滚动:关闭旧段(元数据入列),新段承接剩余
-                        let old_meta = state.current.meta(state.current_segment_id.clone(), None);
-                        segments.push(old_meta);
-                        let start = state.current.next_seq();
-                        let idx = state.current.segment_index() + 1;
-                        state.current = SegmentWriter::open_or_create(&data_dir, &sid, idx, start)?;
-                        state.current_segment_id = SegmentId::generate();
-                        continue;
-                    }
-                    let take = capacity.min(events_left.len() as u64) as usize;
-                    if take == 0 {
-                        break;
-                    }
-                    let offsets = state.current.append_batch(&events_left[..take])?;
-                    let seg_id = state.current_segment_id.clone();
-                    for (off, event) in offsets.iter().zip(events_left.drain(..take)) {
-                        rows.push(EventRow {
-                            offset: off.seq,
-                            session_id: sid.clone(),
-                            segment_id: seg_id.clone(),
-                            event,
-                        });
-                    }
-                    // 追踪本批该会话最后写入的 Offset:跨段滚动时每轮覆盖,
-                    // 末轮值 = 该会话本批全局最后一条（seq 单调最大）
-                    if let Some(last) = offsets.last() {
-                        last_offsets.insert(sid.clone(), *last);
-                    }
-                    if events_left.is_empty() {
-                        break;
-                    }
-                    // 写满滚动(继续下一段承接剩余)
-                    let old_meta = state.current.meta(state.current_segment_id.clone(), None);
-                    segments.push(old_meta);
-                    let start = state.current.next_seq();
-                    let idx = state.current.segment_index() + 1;
-                    state.current = SegmentWriter::open_or_create(&data_dir, &sid, idx, start)?;
-                    state.current_segment_id = SegmentId::generate();
-                }
-                // 当前段 end_offset 推进(upsert 保 start 首值)
-                let meta = state.current.meta(state.current_segment_id.clone(), None);
-                segments.push(meta);
-            }
-        } // sessions 锁释放
-
-        // 4. SQLite 写(段元数据 + 事件,均为同步调用;调用方保证经 spawn_blocking)
-        // WP-04:单事务合并(原逐段 autocommit = N+1 次写事务/flush → 现 1 次,
-        // 配合 synchronous=NORMAL 写放大直接下降)
-        self.inner.tree.insert_flush_batch(&segments, &rows)?;
-
-        // 4.5 flush 成功后更新 last_offset 追踪（失败不推进——未落盘不算已确认）
-        if !last_offsets.is_empty() {
-            let mut last_map =
-                self.inner
-                    .last_offset_by_session
-                    .lock()
-                    .map_err(|p| StoreError::LockPoisoned {
-                        reason: format!("last_offset 追踪锁中毒: {p}"),
-                    })?;
-            last_map.extend(last_offsets);
-        }
-
-        // 5. EMA 更新(自适应窗口输入:批大 → EMA 升 → 窗口缩)
-        {
-            let mut ema = self
-                .inner
-                .ema_batch
-                .lock()
-                .map_err(|p| StoreError::LockPoisoned {
-                    reason: format!("ema_batch 锁中毒: {p}"),
-                })?;
-            *ema = *ema * 0.7 + batch_len as f64 * 0.3;
-        }
-        debug!("微批刷写 {batch_len} 条事件 → 段追加 + SQLite 单事务");
-        Ok(())
+        flush_sync_inner(&self.inner)
     }
 
     /// fork 会话（树索引零拷贝元数据复制 + 注册新会话段状态）
@@ -657,16 +842,22 @@ fn spawn_flush_loop(inner: Arc<CbmrInner>) {
                 debug!("后台刷写循环收到关闭标志,退出");
                 return;
             }
-            let has_pending = loop_inner
-                .pending
-                .lock()
-                .map(|p| !p.events.is_empty())
-                .unwrap_or(false);
+            // WHY 块作用域（ADR-328 W4-1 同批修判据面）：守卫在块内即释放，
+            // `.await` 之前**不可能**持锁。旧写法把 `.lock()` 直接写在 `let`
+            // 绑定里，扫描器无法判定临时守卫的析构点 ⇒ 只能靠一条「行号豁免」
+            // 解释，而行号键每次代码位移都会失效（re-key 复发）。
+            // 改成块作用域后，豁免本身可从两张登记表**删除**（台账只减不增）。
+            let has_pending = {
+                let pending_guard = loop_inner.pending.lock();
+                pending_guard.map(|p| !p.events.is_empty()).unwrap_or(false)
+            };
             if has_pending {
                 if let Err(e) = writer.flush().await {
-                    // WHY 静默失败:后台循环不能因单次失败终止(下次窗口重试);
-                    // 上层显式 flush 仍可兜底,错误已留痕
-                    warn!("后台微批刷写失败: {e}");
+                    // WHY 不终止循环:后台循环不能因单次失败退出(下次窗口重试)。
+                    // WHY 不丢事件（ADR-328 W4-1）：flush 失败时**未持久化**的部分已
+                    // 被回填到 pending 队头 ⇒ 本窗口失败的这批会在下一窗口原样重试；
+                    // 「上层显式 flush 仍可兜底」+ 失败计数（flush_failures）可观测。
+                    warn!("后台微批刷写失败(未落盘部分已回填队列,下窗口重试): {e}");
                 }
                 // flush 后 EMA 已更新,窗口自适应(批大缩窗 / 批小扩窗)
                 window = writer.adaptive_window();
@@ -680,12 +871,17 @@ fn spawn_flush_loop(inner: Arc<CbmrInner>) {
     }
 }
 
-/// 析构即回收（M50）——最后一个 Arc 释放时置关闭标志、abort 循环、并对未落盘队列发 warn
+/// 析构即回收（M50）——最后一个 Arc 释放时置关闭标志、abort 循环、并尽力刷写残留队列
 ///
 /// # WHY 必须 warn 而不是静默
 /// `append` 返回 Ok 的语义是「入队成功」(非 fsync 确认),所以析构时还有 pending
 /// 意味着**调用方已被告知写入成功的事件不会落盘**。静默丢弃会把这种丢数据变成不
 /// 可观测;warn 至少让它在日志里可被追。想彻底避免必须显式 [`CbmrWriter::shutdown`]。
+///
+/// # WHY 尽力同步刷写（ADR-328 W4-1）
+/// Drop 不能 await,但 `flush_sync` 本身是同步的 ⇒ 析构时**最后机会**落盘残留队列。
+/// 刷写成功 ⇒ 「append 返回 Ok 却没落盘」这个窗口在析构路径上被闭合;
+/// 刷写失败 ⇒ 事件确实要丢,只能靠 warn 留痕（失败计数同时进 `flush_failures`）。
 impl Drop for CbmrInner {
     fn drop(&mut self) {
         self.closing.store(true, Ordering::SeqCst);
@@ -697,11 +893,22 @@ impl Drop for CbmrInner {
         }
         let pending = self.pending.lock().map(|p| p.events.len()).unwrap_or(0);
         if pending > 0 {
-            warn!(
-                pending,
-                "CbmrWriter 析构时仍有未落盘事件(append 曾返回 Ok 但未 fsync);\
-                 调用方应先 await shutdown() 再释放最后一个引用"
-            );
+            match flush_sync_inner(self) {
+                Ok(()) => {
+                    warn!(
+                        pending,
+                        "CbmrWriter 析构时仍有未落盘事件,已尽力同步刷写完成(建议改用 await shutdown())"
+                    );
+                }
+                Err(e) => {
+                    warn!(
+                        pending,
+                        error = %e,
+                        "CbmrWriter 析构时仍有未落盘事件且尽力刷写失败(这批事件将丢失);\
+                         调用方应先 await shutdown() 再释放最后一个引用"
+                    );
+                }
+            }
         }
     }
 }
@@ -742,6 +949,7 @@ fn log_content_probe(report: &ContentProbeReport) {
 #[allow(clippy::unwrap_used, clippy::expect_used)] // test-module unwrap is the Rust idiom; E-5 targets production code
 mod tests {
     use super::*;
+    use proptest::prelude::*;
 
     fn ev(i: u64) -> SessionEvent {
         SessionEvent::with_payload(format!("ev-{i}"), vec![i as u8])
@@ -1221,5 +1429,144 @@ mod tests {
     fn tree_index_schema_version_pinned() {
         let t = TreeIndex::open_in_memory().expect("open_in_memory");
         assert_eq!(t.schema_version().expect("version"), 1, "新库 = v1");
+    }
+
+    // ADR-328 W4-1：flush 失败**不得丢批**——未持久化的事件回填队列并重试落盘
+    //
+    // # 回归防线（"谁改回去必红"）
+    // 把「失败回填」改回「丢弃」（即 W4-1 之前的行为）⇒ 本用例必红：
+    // ① 失败后 pending 长度断言（丢弃 ⇒ 0 ≠ n）；
+    // ② 重试后段文件记录数断言（丢弃 ⇒ 落盘条数 < n）。
+    //
+    // # 断言口径
+    // 段文件按 `\n` 计行 = 完整记录数（每条记录以长度前缀 + JSON + `\n` 落盘）。
+    // 断言「恰好 n 条」同时覆盖**不丢**与**不重**（重复回填会让行数 > n）。
+    proptest::proptest! {
+        #[test]
+        fn prop_flush_failure_retains_batch(n in 1usize..64) {
+            let dir = tempfile::tempdir().expect("tempdir");
+            // batch_size 取大值：避免 append 途中自动 flush（否则失败前已有部分落盘，
+            // 断言口径不再是「整批未落盘」）
+            let config = StoreConfig {
+                data_dir: dir.path().to_path_buf(),
+                batch_size: 1024,
+                spawn_flush_loop: false,
+                ..StoreConfig::default()
+            };
+            let writer = CbmrWriter::new(config).expect("open writer");
+            let sid = SessionId::new("s-prop");
+            for i in 0..n {
+                futures::executor::block_on(writer.append(&sid, ev(i as u64))).expect("append");
+            }
+
+            // 注入一次整批落盘失败
+            writer.inner.fail_flush.store(true, Ordering::SeqCst);
+            let err = writer.flush_sync();
+            prop_assert!(err.is_err(), "注入失败必须返回 Err");
+
+            // 失败后：未持久化的 n 条必须仍在队列里（回填到队头）
+            let pending = writer.inner.pending.lock().expect("pending lock").events.len();
+            prop_assert_eq!(pending, n, "flush 失败后未持久化的事件必须回填队列(不得丢弃)");
+
+            // 重试（不再注入失败）必须成功，且队列清空
+            writer.flush_sync().expect("retry flush");
+            let pending_after = writer.inner.pending.lock().expect("pending lock").events.len();
+            prop_assert_eq!(pending_after, 0, "重试后队列应清空");
+
+            // 段文件恰好 n 条记录（不丢不重）
+            let seg = crate::segment::segment_path(dir.path(), &sid, 0);
+            let bytes = std::fs::read(&seg).expect("segment file");
+            let lines = bytes.iter().filter(|b| **b == b'\n').count();
+            prop_assert_eq!(lines, n, "段文件应恰好含 n 条记录(不丢不重)");
+        }
+    }
+
+    /// ADR-328 W4-1：部分分组失败时，**只回填未持久化的那一部分**
+    ///
+    /// # 场景
+    /// 批内两个会话 A、B（A 组先、B 组后），在 B 组落盘时注入失败：
+    /// - A 组已落盘（段文件有记录）⇒ **不得**回填（回填 ⇒ 段文件出现重复记录，
+    ///   回放流将出现重复事件——比丢失更糟）；
+    /// - B 组未落盘 ⇒ **必须**回填（不回填 ⇒ 事件永久丢失）。
+    ///
+    /// # 回归防线（"谁改回去必红"）
+    /// 把回填范围改成「整批回填」或「不回填」⇒ 本用例必红。
+    #[test]
+    fn partial_group_failure_requeues_only_non_durable() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = StoreConfig {
+            data_dir: dir.path().to_path_buf(),
+            batch_size: 1024,
+            spawn_flush_loop: false,
+            ..StoreConfig::default()
+        };
+        let writer = CbmrWriter::new(config).expect("open writer");
+        let sid_a = SessionId::new("s-a");
+        let sid_b = SessionId::new("s-b");
+        // 交错 append ⇒ 分组顺序为 A 组先、B 组后
+        futures::executor::block_on(writer.append(&sid_a, ev(1))).expect("append");
+        futures::executor::block_on(writer.append(&sid_b, ev(2))).expect("append");
+        futures::executor::block_on(writer.append(&sid_a, ev(3))).expect("append");
+        futures::executor::block_on(writer.append(&sid_b, ev(4))).expect("append");
+
+        // 注入：B 组（第 1 组）落盘失败
+        writer.inner.fail_group.store(1, Ordering::SeqCst);
+        assert!(writer.flush_sync().is_err(), "注入分组失败必须返回 Err");
+
+        // A 组已落盘 ⇒ 段文件 2 条
+        let seg_a = crate::segment::segment_path(dir.path(), &sid_a, 0);
+        let a_bytes = std::fs::read(&seg_a).expect("segment A");
+        let a_lines = a_bytes.iter().filter(|b| **b == b'\n').count();
+        assert_eq!(a_lines, 2, "A 组已落盘(2 条)");
+        // B 组未落盘 ⇒ 不应有段文件
+        let seg_b = crate::segment::segment_path(dir.path(), &sid_b, 0);
+        assert!(!seg_b.exists(), "B 组未落盘 ⇒ 不应有段文件");
+
+        // 回填范围：只含 B 组的 2 条（A 组不得回填）
+        {
+            let pending = writer.inner.pending.lock().expect("pending lock");
+            assert_eq!(pending.events.len(), 2, "只回填未持久化的 B 组(2 条)");
+            assert!(
+                pending.events.iter().all(|pe| pe.session_id == sid_b),
+                "回填的必须是 B 组事件(A 组已落盘,回填会造成重复)"
+            );
+        }
+
+        // 重试 ⇒ B 组落盘；A 组不得重复
+        writer.inner.fail_group.store(u64::MAX, Ordering::SeqCst);
+        writer.flush_sync().expect("retry flush");
+        let a_bytes2 = std::fs::read(&seg_a).expect("segment A");
+        assert_eq!(
+            a_bytes2.iter().filter(|b| **b == b'\n').count(),
+            2,
+            "A 组不得重复落盘"
+        );
+        let b_bytes = std::fs::read(&seg_b).expect("segment B");
+        assert_eq!(
+            b_bytes.iter().filter(|b| **b == b'\n').count(),
+            2,
+            "B 组重试后落盘 2 条"
+        );
+    }
+
+    /// ADR-328 W4-1：flush 失败计数可观测（诊断面，不只是日志一行）
+    #[test]
+    fn flush_failure_counter_increments() {        let dir = tempfile::tempdir().expect("tempdir");
+        let config = StoreConfig {
+            data_dir: dir.path().to_path_buf(),
+            batch_size: 1024,
+            spawn_flush_loop: false,
+            ..StoreConfig::default()
+        };
+        let writer = CbmrWriter::new(config).expect("open writer");
+        let sid = SessionId::new("s-fail");
+        futures::executor::block_on(writer.append(&sid, ev(1))).expect("append");
+        writer.inner.fail_flush.store(true, Ordering::SeqCst);
+        assert!(writer.flush_sync().is_err(), "注入失败");
+        assert_eq!(
+            writer.inner.flush_failures.load(Ordering::Relaxed),
+            1,
+            "失败计数应 +1"
+        );
     }
 }
