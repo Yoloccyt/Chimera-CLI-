@@ -7,7 +7,7 @@
 //! - 基于 DashMap 的并发安全上下文缓存
 //! - Draft/Verify 共享:PVL Producer 与 Verifier 通过 `Arc<ContextEntry>` 共享同一份内容
 //! - LRU 驱逐:容量满时驱逐最久未访问条目(Arc 引用保护)
-//! - 命中率统计:每 100 次访问发布 CacheStatsReported 事件
+//! - 命中率统计:每 100 次访问发布 CacheStatsReported 事件(命中与未命中均计入)
 //! - EventBus 集成:发布 CacheHit/CacheMiss/CacheStatsReported 事件
 //!
 //! # 设计决策(WHY)
@@ -97,6 +97,7 @@ impl SccCache {
     ///   发布 `CacheHit` 事件
     /// - **未命中**:返回 `None`,发布 `CacheMiss` 事件
     /// - **统计**:每 100 次访问更新统计快照并发布 `CacheStatsReported` 事件
+    ///   (命中与未命中**均**计入访问总数,两条路径都会触发快照更新)
     ///
     /// # Draft/Verify 共享
     /// Producer 与 Verifier 调用此方法获取同一 `Arc<ContextEntry>`,
@@ -107,7 +108,7 @@ impl SccCache {
         // 尝试从缓存获取(Arc::clone 在 Ref 守卫存活期间完成,守卫随后释放)
         let entry_arc = self.entries.get(context_id).map(|r| Arc::clone(r.value()));
 
-        match entry_arc {
+        let outcome = match entry_arc {
             Some(entry_arc) => {
                 // 缓存命中
                 self.hit_count.fetch_add(1, Ordering::Relaxed);
@@ -125,11 +126,6 @@ impl SccCache {
                     cache_key: context_id.to_string(),
                 });
 
-                // 每 100 次访问发布统计
-                if total.is_multiple_of(100) {
-                    self.update_and_publish_stats();
-                }
-
                 Some(entry_arc)
             }
             None => {
@@ -140,7 +136,19 @@ impl SccCache {
                 });
                 None
             }
+        };
+
+        // 每 100 次访问更新统计快照并发布 CacheStatsReported 事件
+        //
+        // WHY 判定放在命中/未命中分支之外(ADR-328 W4-3):访问总数与命中与否无关,
+        // 判定绑在命中分支内时,第 100 次访问恰好落在未命中路径就不会刷新快照 ——
+        // 统计面将持续停留在旧值(命中率被高估、条目数被低估),且随未命中占比上升
+        // 偏移越大。移到分支外后,命中与未命中两条路径共用同一套更新节奏。
+        if total.is_multiple_of(100) {
+            self.update_and_publish_stats();
         }
+
+        outcome
     }
 
     /// 插入缓存条目
@@ -440,6 +448,30 @@ mod tests {
         assert!(
             (stats.hit_rate - 1.0).abs() < 0.01,
             "hit rate should be ~1.0"
+        );
+        assert_eq!(stats.entry_count, 1);
+    }
+
+    /// ADR-328 W4-3:统计快照的更新判定必须覆盖命中与未命中两条路径
+    ///
+    /// 场景:前 99 次命中 + 第 100 次未命中。更新判定若绑在命中分支内,
+    /// 第 100 次不会触发快照更新 ⇒ 快照停留在初始零值(命中率被低估为 0)。
+    #[test]
+    fn test_stats_snapshot_updated_on_miss_path() {
+        let cache = make_cache(256);
+        cache.insert(ContextEntry::new("ctx-1", "content"));
+
+        for _ in 0..99 {
+            assert!(cache.get_or_prefetch(&ContextId::new("ctx-1")).is_some());
+        }
+        // 第 100 次访问走未命中路径
+        assert!(cache.get_or_prefetch(&ContextId::new("ctx-miss")).is_none());
+
+        let stats = cache.stats();
+        assert!(
+            (stats.hit_rate - 0.99).abs() < 1e-6,
+            "未命中路径也必须刷新统计快照,实际 hit_rate = {}",
+            stats.hit_rate
         );
         assert_eq!(stats.entry_count, 1);
     }
