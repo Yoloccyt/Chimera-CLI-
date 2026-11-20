@@ -63,9 +63,18 @@
 //!
 //! `S3Learner` 输出 `PrefetchPolicy::Learned { version, strategy }` 给上层调用方
 //! （chimera-cli / quest-engine），由上层通过
-//! `AccessPatternLearner::update_prefetch_policy()` 注入。`scc-cache` 本地
+//! `scc_cache::prefetch::PrefetchLearnerHolder::update_policy()` 注入。`scc-cache` 本地
 //! fallback 到 `PrefetchPolicy::Static(PrefetchStrategy::Standard)`，
 //! **无跨 crate 旗标传播**（spec.md:334）。
+//!
+//! WHY 改名（ADR-328 W0-3，2026-11-20）：本注释此前写 `AccessPatternLearner::update_prefetch_policy()`，
+//! 该方法**在盘上不存在**（全仓该方法名零命中）——真实 API 是
+//! `PrefetchLearnerHolder::update_policy(&self, policy: PrefetchPolicy)`，它才是持有
+//! `PrefetchPolicy` 并提供 `fallback_to_static()` 的那个类型。`AccessPatternLearner`
+//! 只负责访问模式学习（`record_access` / `predict_next`），不持有策略。
+//! 同时登记：`AccessPatternLearner` 的**生产消费者为 0**（本 crate 只在文档里提及它，
+//! 真实调用全在 `crates/scc-cache/tests/*` 与 `crates/gea-activator/tests/*`）⇒ 预取
+//! 学习面属 DORMANT，见 ADR-328 §2.1-D12 与 G-172 门的 dormant 登记。
 //!
 //! # 示例
 //!
@@ -430,7 +439,9 @@ pub const fn strategy_to_arm_index(strategy: PrefetchStrategy) -> usize {
 ///
 /// `S3Learner` 只产出 `PrefetchPolicy::Learned { version, strategy }`，
 /// 不直接修改 `scc-cache` 状态。上层调用方负责通过
-/// `AccessPatternLearner::update_prefetch_policy()` 注入。
+/// `scc_cache::prefetch::PrefetchLearnerHolder::update_policy()` 注入
+/// （ADR-328 W0-3：此前写的 `AccessPatternLearner::update_prefetch_policy()`
+/// 在盘上不存在）。
 ///
 /// # 线程安全
 ///
@@ -542,7 +553,10 @@ impl S3Learner {
     /// strategy 为最近一次 `select` 的结果。
     ///
     /// WHY 提供: 上层调用方（chimera-cli / quest-engine）调用此方法
-    /// 获取学习到的策略，然后通过 `AccessPatternLearner::update_prefetch_policy()` 注入。
+    /// 获取学习到的策略，然后通过
+    /// `scc_cache::prefetch::PrefetchLearnerHolder::update_policy()` 注入
+    /// （ADR-328 W0-3：此前写的 `AccessPatternLearner::update_prefetch_policy()`
+    /// 在盘上不存在）。
     pub fn current_policy(&self, version: u64) -> PrefetchPolicy {
         PrefetchPolicy::learned(version, arm_index_to_strategy(self.last_arm_idx))
     }

@@ -44,6 +44,13 @@
 //!   ⚠ 条目**生产者**面仍开放：当前无 crate 向 CMT 四层插入 CapabilityEntry
 //!   （LSCT 腿是 reconcile 既有条目，不自产），空层下 decay 循环为 no-op——
 //!   生产者接线（如经验回写）登记为后续工作项，属行为变更需独立裁决。
+//!   **机器可判指针（ADR-328 W0-3 / W0-5，2026-11-20）**：上方 2026-10-09 的
+//!   「`CmtCoordinator::new*` 零构造点」与 2026-11-14 的「decay 闭环已接线」
+//!   是**两个时点的读数**，前者已被后者取代；且「四层零生产者」这一形状此后
+//!   由 G-172 门（`scripts/check_l3_producer_presence.py`）持续机检——该门把
+//!   L3 公开写侧入口逐条记账，四层条目现读数为**无仓外生产消费者**。本文件的
+//!   文字订正链到此为止，后续口径以**该门读数 + ADR-328** 为准（行号锚点一律
+//!   以符号名重定位：`CmtCoordinator::insert` / `CmtCoordinator::new`）。
 //! - Phase 3 §8.1:金字塔存储映射(pyramid_storage,MemoryPyramidLevel→热温冷冰
 //!   + 分层采样 25/25/50/0 + INV-8 迁移单调性)
 //! - Phase 3 §8.2:经验卡片持久化(experience_card_storage,SQLite 五复合索引

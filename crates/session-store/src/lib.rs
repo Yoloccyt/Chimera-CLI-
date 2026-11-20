@@ -15,16 +15,23 @@
 //!
 //! > **装配态再订正（2026-10-10 / v3.5 自查追加，只加注不改写上方历史）**：上句「replay 已接入」
 //! > 与本文末尾的「装配态订正」段同文件共存而未被订正，容易被单独读成生产事实。现明写口径：
-//! > 「已接入」仅指**代码层 + 测试层**（`replay_since` 是 `server.rs:334` 的 pub API，集成测试在
-//! > `server.rs:806` 走它）。**生产装配未启用双写**：`server.rs:634` 是 `#[cfg(test)]` 区起点，
-//! > 而 `AppServer::with_session_store` 的两个调用点均在 `:920` / `:977`（测试区内）；组合根
+//! > 「已接入」仅指**代码层 + 测试层**（`replay_since` 是 `server.rs` 的 pub API，集成测试走它）。
+//! > **生产装配未启用双写**：当时 `server.rs` 的 `#[cfg(test)]` 区起点在其调用点之前，
+//! > 而 `AppServer::with_session_store` 的两个调用点均在测试区内；组合根
 //! > `chimera-cli/src/composition.rs` 的 `build_app_server(ctx)` 走
 //! > `AppServer::with_backend(ctx.server_config, backend)`
-//! > （2026-10-26 R2 现取：函数定义在 `:296`、该调用在 `:298`；原注 `:251` 已漂，改以
-//! > 函数名锁定以免再腐；该文件内无 `with_session_store` 调用），⇒ `store` 字段为 `None`（`server.rs:283`），
-//! > `replay_since` 在仓内**无生产调用方**。
+//! > （2026-10-26 R2 现取：改以函数名锁定以免再腐；该文件内无 `with_session_store` 调用），
+//! > ⇒ `store` 字段为 `None`，`replay_since` 在仓内**无生产调用方**。
 //! > 因此本 crate 在现行生产链上仍处于 **DORMANT**（声明装配但生产关闭），段文件与树索引
 //! > 在生产路径上不产生数据；收口径选项与需 ADR 的部分见文末「装配态订正」段（不在此重复）。
+//! >
+//! > **行号锚点说明（ADR-328 W0-3，2026-11-20）**：本段（及下文各段）中的 `server.rs:NNN`
+//! > 均为**当时的读数**，随 `crates/nexus-app-server/src/server.rs` 演进已漂移
+//! > （例如 `#[cfg(test)]` 区起点当时记作 `:634`，2026-11-20 现取为 `:785`）。
+//! > **改动手线后一律按符号名重定位**（`AppServer::with_session_store` /
+//! > `AppServer::replay_since` / `AppServer::persist_turn`），不要沿用任何历史行号。
+//! > 本段的**结论**也已是历史快照——后续「装配态三订正 / 四订正」两段才是现况：
+//! > 写面与读面均已 PRODUCTION-WIRED。
 //!
 //! > **装配态三订正（2026-11-08，X2-U08/P4 深审 Z-3，工程工单 G）**：上段「DORMANT/生产
 //! > 装配未启用双写」已漂移——**写面已生产装配**：chimera-cli 组合根 composition.rs 的
