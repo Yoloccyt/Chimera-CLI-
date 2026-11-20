@@ -21,10 +21,6 @@
 # ratchet max_unignore_pending = 0
 #   上一行是不满足条件的 unignore-target 计数上限(只减不增);R1-T10 完成解除后应归零,
 #   归零时把该值改成 0,即可机械阻止「先登记后遗忘」。
-cmt-tiering|crates/cmt-tiering/tests/cold.rs#test_cold_list_idle_entries_index_benchmark|slo-daily|比值类或宽松绝对阈值;先入每日 schedule 观测积累基线,不阻塞 PR|wired: slo-daily
-cmt-tiering|crates/cmt-tiering/tests/cold.rs#test_cold_query_latency_under_100ms|slo-daily|比值类或宽松绝对阈值;先入每日 schedule 观测积累基线,不阻塞 PR|wired: slo-daily
-cmt-tiering|crates/cmt-tiering/tests/coordinator.rs#test_run_decay_cycle_batch_benchmark|slo-daily|比值类或宽松绝对阈值;先入每日 schedule 观测积累基线,不阻塞 PR|wired: slo-daily
-cmt-tiering|crates/cmt-tiering/tests/warm.rs#test_warm_query_latency_under_10ms|slo-daily|比值类或宽松绝对阈值;先入每日 schedule 观测积累基线,不阻塞 PR|wired: slo-daily
 csn-substitutor|crates/csn-substitutor/tests/integration.rs#test_perf_substitution_latency_p95_under_30ms|slo-daily|比值类或宽松绝对阈值;先入每日 schedule 观测积累基线,不阻塞 PR|wired: slo-daily
 csn-substitutor|crates/csn-substitutor/tests/integration.rs#test_perf_trigger_substitution_latency_under_30ms|slo-daily|比值类或宽松绝对阈值;先入每日 schedule 观测积累基线,不阻塞 PR|wired: slo-daily
 decb-governor|crates/decb-governor/tests/concurrent.rs#test_perf_compute_budget_latency|slo-daily|比值类或宽松绝对阈值;先入每日 schedule 观测积累基线,不阻塞 PR|wired: slo-daily

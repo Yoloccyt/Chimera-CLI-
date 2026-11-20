@@ -7,10 +7,14 @@
 //!
 //! INV-8(归档单调性:Hot→Warm→Cold→Ice 单向降级,禁止回升)的属性测试
 //! 此前仅在 L9 `chimera-mas`(`InvariantChecker::check_inv8_archive_monotonicity`)
-//! 实现。但 `mlc-engine`(L2,四级神经形态)与 `cmt-tiering`(L3,热温冰冷)
-//! 自身未导出归档单调性公共 API——任何第三方直接使用 `mlc-engine::demote` /
+//! 实现。但 `mlc-engine`(L2,四级神经形态) 与 `cmt-tiering`(L3) 自身未导出
+//! 归档单调性公共 API——任何第三方直接使用 `mlc-engine::demote` /
 //! `cmt-tiering::TierMigrator` 时,可绕过 `chimera_mas::InvariantChecker`,
 //! 导致 INV-8 失效。
+//!
+//! 注（ADR-328 W2-1，2026-11-20）：`cmt-tiering::TierMigrator` 已随 CMT 四层
+//! 退场，本段对它的引用改为历史说明；INV-8 契约本身不变（L0 公共 API 仍在，
+//! `mlc-engine::demote` 仍需它）。
 //!
 //! 本模块将 INV-8 判定下沉至 L0,作为**独立公共 API**:
 //! - L0 是 mlc-engine(L2) 与 cmt-tiering(L3) 唯一可共同依赖的契约层

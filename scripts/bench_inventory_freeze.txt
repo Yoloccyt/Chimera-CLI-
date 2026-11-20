@@ -61,8 +61,6 @@ chimera-tui|snapshot_rebuild_cost_bench|dev-only|H-b 前提量化与反证据基
 chimera-tui|tui_update_cost_bench|dev-only|消费侧 update() 成本基线:revision 短路 5ns vs 全量对齐 33.9µs(真实规模快照,headless TestBackend 无终端依赖),支撑感知延迟路径裁定,无 SLO 阈值
 chtc-bridge|bridge_benchmark|dev-only|CHTC 桥接开发验证基准
 cmt-tiering|pragma_capable_bench|dev-only|PixelRAG 能力探测开发基准
-cmt-tiering|rl_migration_bench|dev-only|RL 迁移路径实验(RL 闸门:仅规划外观)基准
-cmt-tiering|rl_replay_sample|dev-only|RL 采样实验基准,规格未冻结
 csn-substitutor|substitutor_benchmark|dev-only|替换器语义测量基准(主链已有 degradation_chain)
 decay-engine|decay_parallel|dev-only|衰减并行路径补充基准,无独立 SLO
 decb-governor|budget_compute|dev-only|预算计算开发基准

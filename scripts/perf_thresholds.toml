@@ -577,15 +577,6 @@ crate = "scc-cache"
 bench = "cache_hit"
 
 [[run_bench]]
-alias = "tiering"
-crate = "cmt-tiering"
-# WI-G14④ 裁决(2026-10-07): bench 名 lsct_tiering_benchmark = 现役 cmt_tiering::lsct
-# 模块基准(ADR-193 批次二: crate lsct-tiering 退役、lsct 模块保留于 cmt-tiering)
-# ——名指模块非退役 crate,维持原名;与 retired_crates.txt 的 lsct-tiering 行互不冲突
-# (G-55 四类谓词不匹配 --bench 目标名)。
-bench = "lsct_tiering_benchmark"
-
-[[run_bench]]
 alias = "gather"
 crate = "gqep-executor"
 bench = "gather"
@@ -674,12 +665,8 @@ alias = "bus_bench"
 crate = "event-bus"
 bench = "bus_bench"
 
-# P-6 升格（深审 2026-09-25）：cmt 热层 LRU——实测驱动首次入 CI 强制门
-# （数据：perf-slo-2026-09-25.md §1.2，median 45µs vs 阈值 200µs）
-[[run_bench]]
-alias = "hot_lru"
-crate = "cmt-tiering"
-bench = "hot_lru"
+# ADR-328 W2-1：cmt 热层 LRU 性能门（alias=hot_lru，实测 median 45µs vs 阈值 200µs）
+# 随被测面（HotTier）整体下线一并移除——对着不存在的面设阈值 = 永远不会被触发的门。
 
 # P-6 终批 6 项升格（深审 2026-09-26，实测见 docs/reports/perf-slo-2026-09-25.md）
 [[run_bench]]

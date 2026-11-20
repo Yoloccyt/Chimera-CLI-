@@ -21,7 +21,6 @@
 
 use std::time::{Duration, Instant};
 
-use cmt_tiering::{CmtConfig, CmtCoordinator, Tier as CmtTier};
 use event_bus::{EventBus, NexusEvent};
 use hcw_window::{ContextEntry, HcwWindow, WindowTier};
 use kvbsr_router::{CoOccurrenceMatrix, KVBlockSemanticRouter, ToolVector};
@@ -204,15 +203,6 @@ async fn test_e2e_full_flow_no_panic() {
     assert!(recalled.is_some(), "记忆条目应可召回");
     assert_eq!(recalled.unwrap().id.as_str(), "e2e-mem-1");
 
-    // 5. CMT 能力迁移存储(Hot 层)
-    let cmt =
-        CmtCoordinator::new_in_memory(CmtConfig::default(), bus.clone()).expect("CMT 创建不应失败");
-    let cap_entry =
-        cmt_tiering::CapabilityEntry::new("e2e-cap-1", "端到端测试能力内容", CmtTier::Hot);
-    cmt.insert(cap_entry).await.expect("CMT 插入不应失败");
-    let fetched = cmt.get("e2e-cap-1").await.expect("CMT 查询不应失败");
-    assert!(fetched.is_some(), "能力条目应可查询");
-    assert_eq!(fetched.unwrap().id.as_str(), "e2e-cap-1");
 }
 
 // ============================================================
@@ -363,61 +353,6 @@ async fn test_e2e_performance_benchmarks() {
     let (mlc_p50, mlc_p99) = p50_p99(&mut latencies);
     assert_p50_p99("MLC", mlc_p50, mlc_p99, 5_000_000.0_f64); // 5ms / 10ms
 
-    // === CMT Hot 层查询 P50 < 50ms, P99 < 100ms ===
-    let cmt = CmtCoordinator::new_in_memory(CmtConfig::default(), bus.clone()).expect("CMT 创建");
-    cmt.insert(cmt_tiering::CapabilityEntry::new(
-        "perf-cap-hot",
-        "内容",
-        CmtTier::Hot,
-    ))
-    .await
-    .expect("CMT 插入");
-    // Warmup(10 次)
-    for _ in 0..10 {
-        let _ = cmt.get("perf-cap-hot").await.expect("CMT Hot 查询");
-    }
-    // 正式测量(100 次)
-    let mut latencies = Vec::with_capacity(100);
-    for _ in 0..100 {
-        let start = Instant::now();
-        let _ = cmt.get("perf-cap-hot").await.expect("CMT Hot 查询");
-        latencies.push(start.elapsed().as_nanos() as f64);
-    }
-    let (cmt_hot_p50, cmt_hot_p99) = p50_p99(&mut latencies);
-    assert_p50_p99("CMT Hot", cmt_hot_p50, cmt_hot_p99, 50_000_000.0_f64); // 50ms / 100ms
-
-    // === CMT Ice 层查询 P50 < 500ms, P99 < 1000ms ===
-    // 直接归档到 Ice 层,绕过 Hot(模拟冷数据查询)
-    cmt.ice()
-        .archive(cmt_tiering::CapabilityEntry::new(
-            "perf-cap-ice",
-            "内容",
-            CmtTier::Ice,
-        ))
-        .await
-        .expect("CMT Ice 归档");
-    // WHY 10 次测量:Ice 层涉及文件 I/O(500ms 阈值),
-    // 100 次测量耗时 50s 不可接受,改为 10 次取中位数(P50)
-    // Warmup(3 次,减少 I/O 开销)
-    for _ in 0..3 {
-        let _ = cmt.get("perf-cap-ice").await.expect("CMT Ice 查询");
-    }
-    // 正式测量(10 次,取中位数)
-    let mut latencies = Vec::with_capacity(10);
-    for _ in 0..10 {
-        let start = Instant::now();
-        let _ = cmt.get("perf-cap-ice").await.expect("CMT Ice 查询");
-        latencies.push(start.elapsed().as_nanos() as f64);
-    }
-    latencies.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    let cmt_ice_p50 = latencies[5]; // 10 次测量的中位数
-    let cmt_ice_threshold_ns = 500_000_000.0_f64; // 500ms
-    assert!(
-        cmt_ice_p50 < cmt_ice_threshold_ns,
-        "CMT Ice P50 延迟 {}ns 超过 {}ns",
-        cmt_ice_p50,
-        cmt_ice_threshold_ns
-    );
 }
 
 // ============================================================
@@ -643,27 +578,6 @@ async fn test_e2e_event_flow_integrity() {
     // 手动上报指标,确保 MemoryMetricsReported 事件发布
     engine.report_metrics().await.expect("MLC 指标上报");
 
-    // 5. CMT 发布 CapabilityTiered(通过 LRU 驱逐或跨层提升触发)
-    let cmt_config = CmtConfig::default().with_hot_capacity(1);
-    let cmt = CmtCoordinator::new_in_memory(cmt_config, bus.clone()).expect("CMT 创建");
-    // 插入 2 个条目,容量 1 应触发 LRU 驱逐 → CapabilityTiered 事件
-    cmt.insert(cmt_tiering::CapabilityEntry::new(
-        "e2e-event-cap-1",
-        "内容",
-        CmtTier::Hot,
-    ))
-    .await
-    .expect("CMT 插入 1");
-    cmt.insert(cmt_tiering::CapabilityEntry::new(
-        "e2e-event-cap-2",
-        "内容",
-        CmtTier::Hot,
-    ))
-    .await
-    .expect("CMT 插入 2");
-    // 查询 Warm 层条目触发跨层提升 → CapabilityTiered 事件
-    let _ = cmt.get("e2e-event-cap-1").await.expect("CMT 跨层查询");
-
     // 收集所有事件(带 1 秒超时,避免死锁)
     let mut received_events: Vec<NexusEvent> = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(1);
@@ -717,15 +631,12 @@ async fn test_e2e_event_flow_integrity() {
         "应收到 MemoryTiered 或 MemoryMetricsReported 事件"
     );
 
-    let has_cmt_event = received_events
-        .iter()
-        .any(|e| matches!(e, NexusEvent::CapabilityTiered { .. }));
-    assert!(has_cmt_event, "应收到 CapabilityTiered 事件");
-
-    // 断言事件总数 >= 5(五类事件各至少一次)
+    // ADR-328 W2-1：CMT 四层退场 ⇒ `CapabilityTiered` 事件不再有生产构造点，
+    // 本断言随之退场（事件变体本身不删，仍在 nexus-events 契约面内）。
+    // 断言事件总数 >= 4(剩余四类事件各至少一次)
     assert!(
-        received_events.len() >= 5,
-        "事件总数 {} 应 >= 5(五类事件各至少一次)",
+        received_events.len() >= 4,
+        "事件总数 {} 应 >= 4(剩余四类事件各至少一次)",
         received_events.len()
     );
 }

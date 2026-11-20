@@ -296,12 +296,9 @@ fn test_week6_multimodal_evolution() {
             .await
             .expect("CHTC execute 失败");
         assert!(exec.success, "CHTC execute 应成功");
-
-        // L3 Storage:LSCT 任务感知能力分层(注册能力验证)
-        pipeline
-            .coordinator
-            .register_capability("cap-text-fusion", cmt_tiering::lsct::Tier::Warm);
-        // LSCT 注册成功即证明 L3 Storage 可用
+        // L3 Storage:LSCT 任务感知能力分层 —— 已随 ADR-328 W2-1 退场（四层机器零生产者），
+        // 故本验收项改为「L3 经验卡片持久化面可用性」由 chimera-cli 侧的
+        // `experience_loop_closure_e2e` 覆盖；此处不再重复断言已退场的子系统。
     });
 }
 

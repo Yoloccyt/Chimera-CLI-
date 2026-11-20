@@ -345,14 +345,6 @@ loom = "0.7.2"
 # ============================================================
 
 [[test]]
-name = "week6_setup"
-path = "tests/e2e/week6_setup.rs"
-
-[[test]]
-name = "week6_main_flow"
-path = "tests/e2e/week6_main_flow.rs"
-
-[[test]]
 name = "week6_security"
 path = "tests/e2e/week6_security.rs"
 
@@ -371,14 +363,6 @@ path = "tests/e2e/week5_event_flow.rs"
 # 承载 8 条 E2E 关键路径,week7_security 覆盖 30 个攻击载荷,
 # week7_stress 执行 1000 次压测验证无内存泄漏。
 # ============================================================
-
-[[test]]
-name = "week7_setup"
-path = "tests/e2e/week7_setup.rs"
-
-[[test]]
-name = "week7_main_flow"
-path = "tests/e2e/week7_main_flow.rs"
 
 [[test]]
 name = "week7_security"

@@ -16,7 +16,6 @@
 use std::time::Duration;
 
 use chtc_bridge::{ChtcBridge, ChtcConfig};
-use cmt_tiering::lsct::{LsctConfig, LsctCoordinator, TaskLoadProfile, TaskType};
 use csn_substitutor::{CapabilityDescriptor, CsnConfig, CsnSubstitutor};
 use efficiency_monitor::{AlertRule, AlertSeverity, Comparison, EfficiencyMonitor, MonitorConfig};
 use event_bus::{EventBus, EventReceiver, NexusEvent};
@@ -48,8 +47,6 @@ pub struct Week7Pipeline {
     pub bridge: ChtcBridge,
     /// L5 Knowledge:GSOE 在线进化引擎(需要 &mut self 调用 evolve_once)
     pub evolution: GsoeEvolutionEngine,
-    /// L3 Storage:LSCT 任务感知能力分层协调器
-    pub coordinator: LsctCoordinator,
     // --- Week 7 新增 4 个 crate ---
     /// L10 Interface:MCP 量子网格
     pub mesh: McpMesh,
@@ -80,7 +77,6 @@ pub fn setup_week7_pipeline() -> anyhow::Result<Week7Pipeline> {
     let fusion = SlimeFusionEngine::with_event_bus(SsraConfig::default(), bus.clone());
     let bridge = ChtcBridge::with_event_bus(ChtcConfig::default(), bus.clone());
     let evolution = GsoeEvolutionEngine::with_event_bus(GsoeConfig::default(), bus.clone());
-    let coordinator = LsctCoordinator::with_event_bus(LsctConfig::default(), bus.clone());
 
     // Week 7 四个新 crate
     // WHY 显式 30s 事务超时:默认 200ms 在 16 线程全并行 E2E 下会
@@ -110,7 +106,6 @@ pub fn setup_week7_pipeline() -> anyhow::Result<Week7Pipeline> {
         fusion,
         bridge,
         evolution,
-        coordinator,
         mesh,
         substitutor,
         sesa,
@@ -263,12 +258,6 @@ pub fn make_fusion_request(
 #[allow(dead_code)]
 pub fn make_vscode_raw(command: &str, args: serde_json::Value) -> serde_json::Value {
     serde_json::json!({ "command": command, "args": args })
-}
-
-/// 构造 LSCT 任务负载画像
-#[allow(dead_code)]
-pub fn make_profile(task_type: TaskType, intensity: f32) -> TaskLoadProfile {
-    TaskLoadProfile::new(task_type, intensity, 1)
 }
 
 /// 构造 SESA 激活请求(query_vector=64 维,top_k=2,deadline=5ms)

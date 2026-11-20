@@ -121,8 +121,44 @@ impl ExperienceCardStorage {
                 hot_capacity
             },
         };
+        storage.apply_pragmas().await?;
         storage.init().await?;
         Ok(storage)
+    }
+
+    /// ── PRAGMA 统一（ADR-328 W3-1）─────────────────────────────────
+    ///
+    /// 本 crate 此前**完全未设 PRAGMA**（无 `journal_mode` / `synchronous` /
+    /// `busy_timeout`），与 session-store、cmt-tiering warm 层、scc-cache wal 面
+    /// 的并行口径并存（四套 PRAGMA 路径，见 ADR-328 §2.4-D1）。现统一走 L1
+    /// 权威底座 `nexus_core::apply_performance_pragmas`（5 条），且必须**先**
+    /// `journal_mode=WAL`（该函数的前置条件，见其文档）。
+    ///
+    /// WHY 独立一步（而非并入 `init()` 的闭包）：`init()` 的闭包错误类型是
+    /// `rusqlite::Error`，而 `PragmaCapable` 的方法返回 `NexusError` ⇒ 混在一起
+    /// 需要两套错误转换；独立一步让每步的错误类型自洽。
+    ///
+    /// WHY 短路即致命：PRAGMA 设置失败时连接状态不可预测，不继续建表。
+    ///
+    /// WHY 在 `spawn_blocking` 内：G-78 红线——`async fn` 体内禁同步 rusqlite。
+    async fn apply_pragmas(&self) -> Result<(), CmtError> {
+        let conn = Arc::clone(&self.conn);
+        tokio::task::spawn_blocking(move || {
+            use nexus_core::PragmaCapable;
+
+            let conn = conn.lock().unwrap_or_else(|e| e.into_inner());
+            let pragma = crate::storage_impl::PragmaConn(&conn);
+            pragma
+                .pragma_update_string("journal_mode", "WAL")
+                .map_err(|e| {
+                    CmtError::StorageError(format!("设置 journal_mode=WAL 失败: {e}"))
+                })?;
+            nexus_core::apply_performance_pragmas(&pragma)
+                .map_err(|e| CmtError::StorageError(format!("应用性能 PRAGMA 失败: {e}")))?;
+            Ok::<(), CmtError>(())
+        })
+        .await
+        .map_err(|e| CmtError::StorageError(format!("PRAGMA 设置任务失败: {e}")))?
     }
 
     /// 初始化表与五复合索引（spawn_blocking，rusqlite 红线）

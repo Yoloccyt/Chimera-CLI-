@@ -113,6 +113,41 @@ L1 公开面台账同批增长（`nexus-core pub_items 9→14, pub_fns 3→5`，
 
 8 波（W0 基线 / W1 契约收敛 / W2 死面删除 / W3 存储面统一 / W4 数据正确性 / W5 并行调度 / W6 可观测性 / W7 收口），每波 ≤8 工作项，**每项 = 单个可独立 revert 的原子 commit**。关键路径：W0 → W1 → W2 → W3 → W4 → W5 → W6 → W7（W5 与 W6 可并行）。
 
+### D6c — W2-1/W2-2 施工事实（2026-11-20）
+
+**波次合并**：计划 W2-1（四层退场）与 W2-2（金字塔/回放池/连接池退场）**合并为一个原子 commit**——`pyramid_storage.rs` 依赖 `CmtCoordinator`，二者不可分（分开发布会留下编译不过的中间态）。计划 §5 的波次划分假定二者独立，实际依赖图否定了该假定。
+
+**退场清单**（src 13 文件 + `lsct/` 目录 + 4 个 bench + 14 个 test 文件）：
+
+| 类别 | 内容 |
+|---|---|
+| 四层机器 | `coordinator.rs`(1243) / `hot.rs`(419) / `warm.rs`(669) / `cold.rs`(703) / `ice.rs`(302) / `migrator.rs`(551) |
+| 派生面 | `lsct/`（整目录）/ `lsct_policy.rs` / `pyramid_storage.rs` / `rl_replay_pool.rs` / `rl_migration.rs` / `pool.rs` / `config.rs` |
+| 存储实现 | `storage_impl.rs` **保留**（见下） |
+| bench | `hot_lru` / `lsct_tiering_benchmark` / `rl_replay_sample` / `rl_migration_bench` |
+| test | cmt-tiering 14 个 + 根 E2E `week6_main_flow` / `week7_main_flow`（**LSCT 专测，被测面消失 ⇒ 随面退场**） |
+
+**规模**：cmt-tiering src **8,598 行 / 28 文件 → 1,849 行 / 6 文件（−6,749 行，−78%）**。
+
+**`storage_impl.rs` 保留并升格为活面**：`PragmaConn` 是 `PragmaCapable` 的本 crate 实现（orphan rule 迫使各 crate 各自 newtype），退场前它是**孤儿**（仅 warm/cold 用）；现由 `experience_card_storage` 实际使用 —— 并且顺带补上了该 crate **完全缺失的 PRAGMA**（此前开连接不设 `journal_mode`/`synchronous`/`busy_timeout`，是四套并行 PRAGMA 口径中最薄的一套）。⇒ W3-1「PRAGMA 统一」在 cmt 侧一并落地。
+
+**删除即释放的重复**：`warm.rs` 与 `cold.rs` 各 15 个公共方法逐一平行（≈1,372 行整套双实现）、`coordinator.rs` 与 `migrator.rs` 的 `promote_to_hot` 双实现（源码自陈）—— 随面退场消解，**未新增 trait 抽象**（减法优先序：抽象排最后）。
+
+**测试随被测面退场（不留假绿）**：`week6_setup.rs` / `week7_setup.rs` 是**共享夹具模块**（被 5 个 E2E 目标复用），故**保留文件、剥离 LSCT 部分**；而 `week6_main_flow.rs` / `week7_main_flow.rs` 的被测主体就是 LSCT ⇒ 整体退场并同批删除 Cargo.toml 的 `[[test]]` 登记。
+
+**能力不丢的核对**：`CmtCoordinator::with_card_persistence`（broadcast 单流）被删，但生产接线是 L10 的 `spawn_card_persistence_subscriber`（broadcast + Critical **双流超集**），且守卫测试 `crates/chimera-cli/tests/experience_loop_closure_e2e.rs::experience_loop_closure_end_to_end`（断言「高分卡应经 Critical 通道持久化到 L3」）已存在 ⇒ 删除不丢能力、不丢守卫。
+
+**事件面后果（诚实登记）**：CMT 的 3 个事件变体（`CapabilityTiered` / `CapabilityTierStatsReported` / `LsctTierSwitched`）随退场**失去全部生产构造点**。按硬红线**变体不删**（变体数仍 155），改按仓库既有「零生产者事件归属台账」纪律**登记为无生产构造者**（`scripts/event_ownership_baseline.txt` 同批 +3 行）。副作用：TUI `MemoryPanel` 的四层存储分布一行将恒显 `N/A`（该面板本就以「无事件 ⇒ 诚实显示 N/A，消除虚假数据固化」为设计原则）；面板其余数据源（`state.memory.tier` 等）不受影响。
+
+### D6e — G-172 门在波次推进中的读数（门的自证）
+
+| 时点 | 派生写侧入口 | 已登记 | 未登记 | 门判定 |
+|---|---|---|---|---|
+| W0-2 后（退场前） | 27 | 7 | 20 | 红（按设计为红，expect=1） |
+| W2-1/W2-2 后（CMT 退场） | 14 | 7 | 7 | 红（剩 7 条恰为后续波次面） |
+
+⇒ **门的未登记项集合与波次计划精确对应**，逐波次收敛；每条未登记项由其所属波次消解（退场 / 下沉 / 登记 dormant），最后与 G-172 的 `expect` 翻转同批完成。
+
 ### D7 — 治理门
 
 - L3 硬约束面 = **15 条 Tier-A 门**（脚本本体点名 L3 crate）：G-08 / G-30·31 / G-51·53 / G-66·67 / G-77·78 / G-84·92 / G-93·94 / G-148·149（宽口径 48 条）。

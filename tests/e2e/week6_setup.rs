@@ -16,9 +16,6 @@ use std::time::Duration;
 use chtc_bridge::{ChtcBridge, ChtcConfig, IdeSource};
 use event_bus::{EventBus, EventReceiver, NexusEvent};
 use gsoe_evolution::{GsoeConfig, GsoeEvolutionEngine};
-// WHY cmt_tiering::lsct::Tier(ADR-193 整并后与 CMT 共用单一 Tier 实现)
-// (解除 cmt 复用、防 cmt↔lsct 生产依赖环),LSCT API 一律使用本类型
-use cmt_tiering::lsct::{LsctConfig, LsctCoordinator, TaskLoadProfile, TaskType, Tier};
 use nmc_encoder::{NmcConfig, NmcEncoder, PerceptionInput};
 use ssra_fusion::{
     precompile, FusionRequest, FusionStrategy, SlimeFusionEngine, SsraConfig, TemplateSpec,
@@ -44,8 +41,6 @@ pub struct Week6Pipeline {
     pub bridge: ChtcBridge,
     /// L5 Knowledge:GSOE 在线进化引擎(需要 &mut self 调用 evolve_once)
     pub evolution: GsoeEvolutionEngine,
-    /// L3 Storage:LSCT 任务感知能力分层协调器
-    pub coordinator: LsctCoordinator,
 }
 
 /// 装配 Week 6 E2E 测试管线 — 创建共享 EventBus 并注入 5 个 crate
@@ -65,7 +60,6 @@ pub fn setup_week6_pipeline() -> anyhow::Result<Week6Pipeline> {
     let fusion = SlimeFusionEngine::with_event_bus(SsraConfig::default(), bus.clone());
     let bridge = ChtcBridge::with_event_bus(ChtcConfig::default(), bus.clone());
     let evolution = GsoeEvolutionEngine::with_event_bus(GsoeConfig::default(), bus.clone());
-    let coordinator = LsctCoordinator::with_event_bus(LsctConfig::default(), bus.clone());
 
     let pipeline = Week6Pipeline {
         bus,
@@ -73,7 +67,6 @@ pub fn setup_week6_pipeline() -> anyhow::Result<Week6Pipeline> {
         fusion,
         bridge,
         evolution,
-        coordinator,
     };
 
     register_default_templates(&pipeline.fusion);
@@ -146,11 +139,6 @@ pub fn make_fusion_request(
 /// 构造 VSCode 原生格式工具调用 JSON(`{ "command": ..., "args": ... }`)
 pub fn make_vscode_raw(command: &str, args: serde_json::Value) -> serde_json::Value {
     serde_json::json!({ "command": command, "args": args })
-}
-
-/// 构造 LSCT 任务负载画像
-pub fn make_profile(task_type: TaskType, intensity: f32) -> TaskLoadProfile {
-    TaskLoadProfile::new(task_type, intensity, 1)
 }
 
 // ============================================================
@@ -307,7 +295,7 @@ async fn test_setup_ssra_fusion_completes() {
 }
 
 #[tokio::test]
-async fn test_setup_gsoe_and_lsct_work() {
+async fn test_setup_gsoe_work() {
     let mut pipeline = setup_week6_pipeline().expect("管线装配失败");
 
     // GSOE:evolve_once 需要 &mut self,通过 &mut pipeline.evolution 访问
@@ -317,16 +305,4 @@ async fn test_setup_gsoe_and_lsct_work() {
         .await
         .expect("GSOE 进化失败");
     assert_eq!(result.generation, 1, "首次进化世代应为 1");
-
-    // LSCT:注册能力 + tick 决策(同步)
-    pipeline
-        .coordinator
-        .register_capability("cap-gsoe", Tier::Warm);
-    let profile = make_profile(TaskType::Compile, 0.9); // 高强度编译 → 目标 Hot
-    let decisions = pipeline.coordinator.tick(&profile);
-    // Warm → Hot 是相邻层级,应产生 Promote 决策
-    assert!(
-        decisions.iter().any(|d| d.is_promote()),
-        "高强度编译任务应触发升温决策"
-    );
 }

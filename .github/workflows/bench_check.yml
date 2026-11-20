@@ -172,7 +172,6 @@ jobs:
           run_bench compute_masks     cargo bench -p osa-coordinator --bench compute_masks
           run_bench delegation        cargo bench -p chimera-mas --bench delegation_bench
           run_bench cache_hit         cargo bench -p scc-cache --bench cache_hit
-          run_bench tiering           cargo bench -p cmt-tiering --bench lsct_tiering_benchmark
           run_bench gather            cargo bench -p gqep-executor --bench gather
           # ===== 工具链并行化重构（ADR-239）新增 =====
           # 四环链分层归因 + 批量派发吞吐对照 + CLI 启动分段 + TUI tick + MCP registry 查找。
@@ -202,9 +201,7 @@ jobs:
           run_bench bus_bench         cargo bench -p event-bus --bench bus_bench
           # R6a（2026-11-16）：telemetry 饱和判定纯函数 bench（perf_thresholds.toml 同步登记）
           run_bench saturation_bench  cargo bench -p nexus-telemetry --bench saturation_bench
-          # P-6 升格（深审 2026-09-25）：cmt 热层 LRU，本地实测 median 45µs
-          # （docs/reports/perf-slo-2026-09-25.md §1.2），与 perf_thresholds.toml 三表同步
-          run_bench hot_lru           cargo bench -p cmt-tiering --bench hot_lru
+          # ADR-328 W2-1：cmt 热层 LRU 性能门（本地实测 median 45µs）随 HotTier 退场移除。
           # P-6 二批（深审 2026-09-25）：nmc 双 bench + gsoe 两热路（实测见 perf-slo-2026-09-25.md）
           run_bench nmc_parallel_encoding cargo bench -p nmc-encoder --bench parallel_encoding
           run_bench nmc_encoding        cargo bench -p nmc-encoder --bench encoding_benchmark

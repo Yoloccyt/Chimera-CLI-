@@ -22,9 +22,6 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::ops::Deref;
 
-use crate::error::CmtError;
-use nexus_contracts::MemoryPyramidLevel;
-
 /// 能力条目唯一标识 newtype — 四级存储的统一标识
 ///
 /// WHY:newtype 模式使编译器能拦截 `CapabilityId` 误传为其他 ID 类型,
@@ -110,94 +107,6 @@ impl fmt::Display for CapabilityId {
 /// 零改动**；本 crate 内不再需要 `to_archive_tier()`（`Tier` 即 `ArchiveTier`）。
 pub use nexus_contracts::ArchiveTier as Tier;
 
-/// INV-8 — 归档单调性校验(委托 L0 nexus-contracts 契约,P0-2 修复)
-///
-/// 验证 `from → to` 不构成回升:Hot→Warm→Cold→Ice 单向降级(同层保持合法)。
-/// 供归档/迁移入口与第三方调用方使用,**不依赖 L9 chimera-mas**——
-/// 第三方直接使用本 crate 的迁移 API 时,INV-8 仍可独立执行。
-///
-/// ## 返回
-///
-/// - `Ok(())`: 合法降级或同层保持
-/// - `Err(CmtError::InvariantViolated)`: 回升方向(如 Ice→Hot),拒绝
-///
-/// ## 示例
-///
-/// ```
-/// use cmt_tiering::{assert_archive_monotonicity, Tier};
-///
-/// assert!(assert_archive_monotonicity(Tier::Hot, Tier::Ice).is_ok());
-/// assert!(assert_archive_monotonicity(Tier::Ice, Tier::Hot).is_err());
-/// ```
-pub fn assert_archive_monotonicity(from: Tier, to: Tier) -> Result<(), CmtError> {
-    nexus_contracts::assert_archive_monotonicity(from, to)
-        .map_err(|v| CmtError::InvariantViolated(v.msg))
-}
-
-/// 迁移原因 — 能力条目在层级间迁移的触发原因
-///
-/// 用于 `CapabilityTiered` 事件的 `reason` 字段,消费者据此做不同处理。
-///
-/// # 变体分类
-/// - **自动驱逐类**:`LruEviction`(LRU 算法)、`CapacityEviction`(容量满,非 LRU)
-/// - **自动降级类**:`IdleTimeout`(空闲超时)、`DecayExpired`(衰减到期)、`DecayDemotion`(衰减降级,通用)
-/// - **自动提升类**:`AccessPromotion`(访问触发)、`AccessPatternChange`(访问模式变化)
-/// - **手动操作类**:`ManualPromote`(手动提升)、`ManualDemote`(手动降级)
-/// - **系统类**:`SystemStartup`(系统启动初始分级)
-///
-/// # WHY 保留 `DecayDemotion` 与 `DecayExpired` 两个变体
-/// - `DecayDemotion`:通用衰减降级术语,保留向后兼容(历史事件 payload 可能含 "decay_demotion")
-/// - `DecayExpired`:更具体的"衰减到期"语义,priority < 0.1 触发的自动降级用此变体,
-///   日志可读性更好(明确区分"到期自动降级"与"手动衰减降级")
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
-pub enum MigrationReason {
-    /// LRU 驱逐:Hot 层容量满,按 LRU 算法驱逐最久未访问的条目到 Warm
-    LruEviction,
-    /// 空闲超时:条目长时间未被访问,降级到下层
-    IdleTimeout,
-    /// 衰减降级(通用):基于衰减优先级的降级迁移,保留向后兼容
-    DecayDemotion,
-    /// 访问提升:条目被访问,提升到更上层
-    AccessPromotion,
-    /// 衰减到期:能力衰减优先级低于阈值(0.1)导致的自动降级
-    ///
-    /// WHY:与 `DecayDemotion` 区分 — 此变体专指 `run_decay_cycle` 自动触发的到期降级,
-    /// 日志与事件消费者可据此区分"自动到期"与"手动衰减降级"
-    DecayExpired,
-    /// 容量驱逐:层级容量满导致的驱逐(非 LRU 算法,如 Warm/Cold 层容量满)
-    ///
-    /// WHY:与 `LruEviction` 区分 — `LruEviction` 专指 Hot 层 LRU 算法驱逐,
-    /// `CapacityEviction` 用于其他层级的容量满驱逐(如 Warm 层容量满驱逐到 Cold)
-    CapacityEviction,
-    /// 手动提升:用户或外部系统显式请求提升到更高层级
-    ManualPromote,
-    /// 手动降级:用户或外部系统显式请求降级到更低层级
-    ManualDemote,
-    /// 访问模式变化:访问频率/模式变化导致的迁移(如热点转移)
-    AccessPatternChange,
-    /// 系统启动:系统启动时的初始分级(从持久化加载到 Hot/Warm)
-    SystemStartup,
-}
-
-impl MigrationReason {
-    /// 返回原因的字符串表示(用于事件 payload 与日志)
-    ///
-    /// 字符串采用 snake_case 格式,作为 `CapabilityTiered` 事件的 `reason` 字段。
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::LruEviction => "lru_eviction",
-            Self::IdleTimeout => "idle_timeout",
-            Self::DecayDemotion => "decay_demotion",
-            Self::AccessPromotion => "access_promotion",
-            Self::DecayExpired => "decay_expired",
-            Self::CapacityEviction => "capacity_eviction",
-            Self::ManualPromote => "manual_promote",
-            Self::ManualDemote => "manual_demote",
-            Self::AccessPatternChange => "access_pattern_change",
-            Self::SystemStartup => "system_startup",
-        }
-    }
-}
 
 /// 能力条目 — 四级存储的统一载体
 ///
@@ -284,52 +193,6 @@ mod tests {
         assert_eq!(Tier::parse_tier("Invalid"), None);
     }
 
-    #[test]
-    fn test_migration_reason_as_str() {
-        // 原有变体
-        assert_eq!(MigrationReason::LruEviction.as_str(), "lru_eviction");
-        assert_eq!(MigrationReason::IdleTimeout.as_str(), "idle_timeout");
-        assert_eq!(MigrationReason::DecayDemotion.as_str(), "decay_demotion");
-        assert_eq!(
-            MigrationReason::AccessPromotion.as_str(),
-            "access_promotion"
-        );
-        // SubTask 14.5 新增变体
-        assert_eq!(MigrationReason::DecayExpired.as_str(), "decay_expired");
-        assert_eq!(
-            MigrationReason::CapacityEviction.as_str(),
-            "capacity_eviction"
-        );
-        assert_eq!(MigrationReason::ManualPromote.as_str(), "manual_promote");
-        assert_eq!(MigrationReason::ManualDemote.as_str(), "manual_demote");
-        assert_eq!(
-            MigrationReason::AccessPatternChange.as_str(),
-            "access_pattern_change"
-        );
-        assert_eq!(MigrationReason::SystemStartup.as_str(), "system_startup");
-    }
-
-    #[test]
-    fn test_migration_reason_serialization_roundtrip() {
-        // 验证所有变体的序列化/反序列化往返一致
-        let reasons = [
-            MigrationReason::LruEviction,
-            MigrationReason::IdleTimeout,
-            MigrationReason::DecayDemotion,
-            MigrationReason::AccessPromotion,
-            MigrationReason::DecayExpired,
-            MigrationReason::CapacityEviction,
-            MigrationReason::ManualPromote,
-            MigrationReason::ManualDemote,
-            MigrationReason::AccessPatternChange,
-            MigrationReason::SystemStartup,
-        ];
-        for reason in reasons {
-            let json = serde_json::to_string(&reason).unwrap();
-            let decoded: MigrationReason = serde_json::from_str(&json).unwrap();
-            assert_eq!(reason, decoded, "序列化往返失败: {reason:?}");
-        }
-    }
 
     #[test]
     fn test_capability_entry_new_defaults() {
@@ -389,7 +252,7 @@ mod tests {
             (Tier::Ice, Tier::Ice),
         ];
         for (from, to) in legal_pairs {
-            let result = assert_archive_monotonicity(from, to);
+            let result = nexus_contracts::assert_archive_monotonicity(from, to);
             assert!(
                 result.is_ok(),
                 "{from:?} -> {to:?} 为降级或同层,应 Ok,实际: {result:?}"
@@ -397,7 +260,11 @@ mod tests {
         }
     }
 
-    /// 回升方向:全部 Err(CmtError::InvariantViolated),且消息含两级名称
+    /// 回升方向:全部 Err(InvariantViolation),且消息含两级名称
+    ///
+    /// ADR-328 W2-1：cmt 的 `assert_archive_monotonicity` 包装器随四层退场一并
+    /// 退役（它只服务四层迁移入口）⇒ 本断言直接用 **L0 公共 API**
+    /// `nexus_contracts::assert_archive_monotonicity`（INV-8 判定的唯一权威源）。
     #[test]
     fn test_assert_archive_monotonicity_reverse_rejected() {
         let reverse_pairs = [
@@ -409,9 +276,10 @@ mod tests {
             (Tier::Ice, Tier::Cold),
         ];
         for (from, to) in reverse_pairs {
-            let result = assert_archive_monotonicity(from, to);
+            let result = nexus_contracts::assert_archive_monotonicity(from, to);
             match result {
-                Err(CmtError::InvariantViolated(msg)) => {
+                Err(violation) => {
+                    let msg = violation.msg;
                     let expected_from = format!("{from:?}");
                     let expected_to = format!("{to:?}");
                     assert!(

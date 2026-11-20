@@ -47,27 +47,12 @@ criterion = { workspace = true }
 proptest = { workspace = true }
 
 [[bench]]
-name = "hot_lru"
-harness = false
-
-[[bench]]
 name = "pragma_capable_bench"
 harness = false
 
-# closure Stage C-12:分层回放池采样基准(ADR-049,分层 vs 均匀采样开销对照)
-[[bench]]
-name = "rl_replay_sample"
-harness = false
-
-# Milestone D-2e:DQN 记忆迁移决策基准(性能可证伪)
-[[bench]]
-name = "rl_migration_bench"
-harness = false
-
-# LSCT 分层策略基准(ADR-193 自 lsct-tiering 迁入,原名 tiering_benchmark)
-[[bench]]
-name = "lsct_tiering_benchmark"
-harness = false
+# ADR-328 W2-1/W2-2：以下 4 个 bench 随被测面退场一并移除（hot_lru / rl_replay_sample /
+# rl_migration_bench / lsct_tiering_benchmark）——它们的被测对象（四层热层、RL 迁移、
+# 分层回放池、LSCT 策略）已整体下线，留着即「对着不存在的面量性能」。
 
 # E-5 lint ratchet opt-in (docs/reports/arch-quality-deep-review-2026-09-25.md)
 [lints]
