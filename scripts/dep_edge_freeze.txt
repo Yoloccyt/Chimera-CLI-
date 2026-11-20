@@ -81,7 +81,6 @@ chtc-bridge|nexus-events         # ADR-322 (L1-E-2): direct import of the event 
 cmt-tiering|event-bus
 cmt-tiering|nexus-contracts
 cmt-tiering|nexus-core
-cmt-tiering|nexus-events         # ADR-322 (L1-E-2): direct import of the event catalogue (NexusEvent/payloads/EventTopic); v2.31 removes the compat-2x re-export. L(N)->L1 downward, allowed by s2.2.
 csn-substitutor|event-bus
 csn-substitutor|nexus-contracts
 csn-substitutor|nexus-core

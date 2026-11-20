@@ -42,11 +42,7 @@ REQUIRED_INSTRUMENTED = [
     "crates/session-store/src/segment.rs",         # 会话段 JSONL 追加
     "crates/repo-wiki/src/store.rs",               # 知识条目 insert
     "crates/quest-engine/src/checkpoint.rs",       # 核心 Checkpoint 落盘(R3-1 补入)
-    "crates/scc-cache/src/wal.rs",                 # 推测缓存 WAL
     "crates/event-bus/src/critical_sink.rs",       # Critical WAL 审计落盘
-    "crates/cmt-tiering/src/warm.rs",              # 能力 Warm 层 SQLite 落库
-    "crates/cmt-tiering/src/cold.rs",              # 能力 Cold 层 SQLite 落库
-    "crates/cmt-tiering/src/ice.rs",               # 能力 Ice 层归档落盘
     "crates/mcp-mesh/src/quantum/wal.rs",           # 2PC 事务 WAL JSONL
     # v2.3 §(b.5) tier-2(R3-1 全量持久面逐点接入):会话平面 LLM 轮次落库
     # (携带用户粘贴的 prompt/response 自由文本 = 真实敏感面)。
@@ -57,6 +53,13 @@ REQUIRED_INSTRUMENTED = [
     "crates/cmt-tiering/src/experience_card_storage.rs",  # token_evidence.payload(工具入参/结果原文)
     "crates/chimera-tui/src/types.rs",                    # 退出时整只 TuiState 落 YAML(用户输入/会话事件)
     "crates/chimera-tui/src/data/snapshot.rs",            # /export CSV+JSON 落 Quest.title/Task.description
+    # === ADR-328 W2-1/W2-2/W2-3 退场后从本清单移除的 4 条承诺写点(只减不增)===
+    #   crates/scc-cache/src/wal.rs            —— WAL 面整删(1,105 行,零生产消费者)
+    #   crates/cmt-tiering/src/warm.rs        —— CMT 四层退场
+    #   crates/cmt-tiering/src/cold.rs        —— CMT 四层退场
+    #   crates/cmt-tiering/src/ice.rs         —— CMT 四层退场
+    # 承诺写点随被测面退场 ⇒ 该写点已不存在,留着即「对着不存在的面插桩」。
+    # cmt-tiering 侧存活的写面 experience_card_storage.rs 仍在本清单内。
 ]
 
 # 文件级豁免登记(理由与证据链在此显式留痕,防"静默省略"被后续读作"未甄别")。
@@ -79,6 +82,13 @@ REQUIRED_INSTRUMENTED = [
 # 6) omega-learner / hcw-window / decb-governor / parliament / nexus-hook /
 #    mas-sched / chimera-mas / nexus-app-server —— 零持久面:大小写敏感全信号
 #    集实测零磁盘/零 DB 写(rusqlite 仅存在于 7 crate,SQL 面有界可穷举)。
+# 7) ADR-328 W2-1/W2-2/W2-3 退场后从本清单与 ENTRY_EXEMPT 表移除的 5 条入口级
+#    豁免(只减不增,逐条对应被测面消失,不是"静默省略"):
+#    - crates/scc-cache/src/wal.rs::{new,commit_log,rollback_log} —— WAL 面整删;
+#    - crates/cmt-tiering/src/warm.rs::get —— CMT 四层退场;
+#    - crates/cmt-tiering/src/cold.rs::get —— CMT 四层退场。
+#    存活侧的同 crate 写面(cmt-tiering/experience_card_storage.rs)仍在 REQUIRED
+#    与 ENTRY_EXEMPT 中,覆盖面未被削弱。
 MARKER = "nexus_contracts::sensitive::scan"
 
 # ---------------------------------------------------------------------------
@@ -126,41 +136,6 @@ ENTRY_EXEMPT = [
         "category": "STRUCTURAL-WRITE",
         "reason": "以 anchor_id(Uuid) 取回**已落盘**条目;懒清理分支只把该锚点行的 "
                   "is_dangling 置真,不新增任何自由文本行。",
-    },
-    {
-        "rel": "crates/scc-cache/src/wal.rs",
-        "fn": "new",
-        "category": "STRUCTURAL-WRITE",
-        "reason": "建连接 + DDL/PRAGMA:wal.rs:314 的 execute 是无参数绑定的建表语句;"
-                  "真正的原文载荷由 append() 写入,而 append 自带 scan。",
-    },
-    {
-        "rel": "crates/scc-cache/src/wal.rs",
-        "fn": "commit_log",
-        "category": "STRUCTURAL-WRITE",
-        "reason": "UPDATE wal_entries SET committed = 1 WHERE entry_id = ?1"
-                  "(wal.rs:493-496) —— 只翻标志位,不写原文。",
-    },
-    {
-        "rel": "crates/scc-cache/src/wal.rs",
-        "fn": "rollback_log",
-        "category": "STRUCTURAL-WRITE",
-        "reason": "DELETE FROM wal_entries WHERE entry_id = ?1(wal.rs:535-537) —— "
-                  "撤销预写记录,无落盘面。",
-    },
-    {
-        "rel": "crates/cmt-tiering/src/warm.rs",
-        "fn": "get",
-        "category": "STRUCTURAL-WRITE",
-        "reason": "UPDATE warm_capabilities SET last_accessed_at=?1, access_count=?2 "
-                  "WHERE cap_id=?3(warm.rs:270-275) —— 只写时间戳与计数;content 只读不写。",
-    },
-    {
-        "rel": "crates/cmt-tiering/src/cold.rs",
-        "fn": "get",
-        "category": "STRUCTURAL-WRITE",
-        "reason": "UPDATE cold_capabilities 仅 SET last_accessed_at/access_count"
-                  "(cold.rs:324 起的 UPDATE 语句,与 Warm 层同式);content 只读不写。",
     },
     {
         "rel": "crates/mca-gateway/src/session.rs",

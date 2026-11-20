@@ -9,13 +9,13 @@ L0  nexus-contracts-sparse BACKEND=memory   PROD=0   CONS=1   MATURITY=TRUE  :: 
 L1  event-bus              BACKEND=fs       PROD=2   CONS=35  MATURITY=TRUE  :: 事件总线 — 基于 tokio::broadcast + MessagePack 的跨层通信通道
 L1  nexus-compute          BACKEND=fs       PROD=1   CONS=8   MATURITY=TRUE  :: NEXUS-OMEGA L0-B 核心基础面 — CPU 卸载计算面（ADR-309 自 nexus-core 迁出）
 L1  nexus-core             BACKEND=memory   PROD=1   CONS=19  MATURITY=TRUE  :: 核心状态与领域类型 — 维护 NexusState、UserIntent、CLV 等全局领域模型
-L1  nexus-events           BACKEND=memory   PROD=0   CONS=35  MATURITY=TRUE  :: 事件目录 — NEXUS-OMEGA 跨层通信的纯类型契约面(ADR-322)
+L1  nexus-events           BACKEND=memory   PROD=0   CONS=34  MATURITY=TRUE  :: 事件目录 — NEXUS-OMEGA 跨层通信的纯类型契约面(ADR-322)
 L1  nexus-telemetry        BACKEND=memory   PROD=2   CONS=1   MATURITY=TRUE  :: NEXUS-OMEGA L0-B 核心基础面 — 计算面遥测契约与上报编排（ADR-222 D3）
 L2  hcw-window             BACKEND=memory   PROD=6   CONS=3   MATURITY=TRUE  :: 分层上下文窗口 - 4K/32K/128K/1M 四级上下文窗口管理
 L2  mlc-engine             BACKEND=sqlite   PROD=4   CONS=1   MATURITY=PLACEHOLDER-CN :: 四级潜在记忆引擎  L0-L3 神经形态记忆分级存储与检索
 L2  nmc-encoder            BACKEND=fs       PROD=1   CONS=3   MATURITY=DEFERRED|PLACEHOLDER-CN :: 神经多模态上下文编码器 — 将多模态输入编码为统一的潜在表示
-L3  cmt-tiering            BACKEND=sqlite   PROD=3   CONS=1   MATURITY=TRUE  :: 能力内存四级分层 — 热/温/冷/冰四级能力存储与自动迁移
-L3  scc-cache              BACKEND=sqlite   PROD=5   CONS=2   MATURITY=TRUE  :: 推测上下文缓存 — 基于访问模式推测性预取的上下文缓存
+L3  cmt-tiering            BACKEND=sqlite   PROD=0   CONS=1   MATURITY=TRUE  :: 经验卡片持久化 — Ω₁₀-Card 经验卡片的 SQLite 持久化与检索
+L3  scc-cache              BACKEND=memory   PROD=5   CONS=2   MATURITY=TRUE  :: 推测上下文缓存 — 基于访问模式推测性预取的上下文缓存
 L3  session-store          BACKEND=sqlite   PROD=0   CONS=2   MATURITY=TRUE  :: session-store — 会话事件流存储（append-only 段 + CBMR 微批写）
 L4  decay-engine           BACKEND=memory   PROD=2   CONS=2   MATURITY=TRUE  :: 能力衰减引擎 — 连续 [0.0, 1.0] 权限流体衰减模型
 L4  qeep-protocol          BACKEND=memory   PROD=0   CONS=1   MATURITY=TRUE  :: 量子纠缠执行协议 — 跨执行单元的零孤儿结果汇聚协议

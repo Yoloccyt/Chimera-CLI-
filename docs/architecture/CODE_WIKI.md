@@ -323,32 +323,38 @@ L1   Core ─────── nexus-core · event-bus · nexus-events · nexus
 | **关键方法** | `SccCache::get_or_prefetch()` · `AccessPatternLearner::prefetch()` · `SccCache::contains()` |
 | **主要依赖** | tokio · serde · rmp-serde · dashmap · rand · chrono · nexus-core |
 
-#### lsct-tiering(已并入 cmt-tiering,ADR-193 批次二)
+#### lsct-tiering(能力面已随 ADR-328 整体退场)
 
-> **退役注记(2026-09-28)**:`lsct-tiering` crate 已按 ADR-193 批次二整并入 `cmt-tiering`,
-> 源码迁至 `crates/cmt-tiering/src/lsct/`(下表路径与行号已同步重指)。本表保留其能力描述
-> 以维持 L3 层图完整性,但**不再有独立 crate 载体**;下方指针不得再写回 `crates/lsct-tiering/**`
-> ——那会让 `scripts/check_doc_pointer_integrity.py` 报 dead-file 并阻塞 CI。
+> **退役注记(2026-11-20,ADR-328 W2-1/W2-2)**:`lsct-tiering` 原为独立 crate
+> (ADR-193 批次二整并入 `cmt-tiering`),其 LSCT 策略面(能力分层/晋升/降级/画像/配置)
+> 经现取复核**跨 crate 生产消费者为 0**——`LsctCoordinator`/`LsctPromoter`/
+> `LsctDemoter`/`LsctConfig`/`LsctError` 在生产代码中零命中,真实调用只存在于测试面
+> ⇒ 按减法优先序(删除 > 合并 > 下沉 > 抽象 > 新增)整体退场
+> (`crates/cmt-tiering/src/lsct/` 整目录 + `lsct_policy.rs` 随之删除)。
+>
+> **无现存载体**(该能力本就未接线,退场不丢功能)。已退场清单与裁决见
+> `docs/architecture/ADR-328-l3-storage-refactor-and-io-scheduling.md`
+> (D2/DP-1 与 D6c)及本节 §3.12 的 `lsct-tiering` 行;`cmt-tiering` 的存活面见其下条目。
 
 | 项 | 说明 |
-| -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **架构层** | L3 Storage |
-| **核心职责** | 延迟敏感存储分层(LSCT)，根据任务负载画像计算层级切换策略 |
-| **关键文件** | [lsct/mod.rs](file:///d:/Chimera%20CLI/crates/cmt-tiering/src/lsct/mod.rs) · [lsct/tiering/coordinator.rs](file:///d:/Chimera%20CLI/crates/cmt-tiering/src/lsct/tiering/coordinator.rs) · [lsct/tiering/promoter.rs](file:///d:/Chimera%20CLI/crates/cmt-tiering/src/lsct/tiering/promoter.rs) · [lsct/tiering/demoter.rs](file:///d:/Chimera%20CLI/crates/cmt-tiering/src/lsct/tiering/demoter.rs) · [lsct/tiering/profile.rs](file:///d:/Chimera%20CLI/crates/cmt-tiering/src/lsct/tiering/profile.rs) · [lsct_policy.rs](file:///d:/Chimera%20CLI/crates/cmt-tiering/src/lsct_policy.rs) |
-| **关键类型** | `LsctCoordinator` |
-| **关键方法** | `LsctPromoter::promote()`(`crates/cmt-tiering/src/lsct/tiering/promoter.rs:54`) · `LsctDemoter::demote()`(`crates/cmt-tiering/src/lsct/tiering/demoter.rs:53`) · `LsctConfig::validate()` · `CmtCoordinator::spawn_lsct_policy()`(`crates/cmt-tiering/src/lsct_policy.rs:87`) |
-| **主要依赖** | tokio · serde · dashmap · chrono · tracing · event-bus |
+| -------- | ------------------------------------------------------------------- |
+| **架构层** | L3 Storage(已退场) |
+| **核心职责** | 延迟敏感存储分层(LSCT)——**能力面已退场,无现存载体** |
+| **关键文件** | 无(`crates/cmt-tiering/src/lsct/` 与 `lsct_policy.rs` 已随 ADR-328 W2-1/W2-2 删除) |
+| **关键类型** | 无(LSCT 的协调器 / 配置 / 错误三类类型随面退场;此处不复述已删符号名,避免在表格行内形成对已不存在符号的主张) |
+| **主要依赖** | 无(原 tokio · serde · dashmap · chrono · tracing · event-bus 依赖集随面退场) |
 
 #### [cmt-tiering](file:///d:/Chimera%20CLI/crates/cmt-tiering)
 
 | 项 | 说明 |
 | -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **架构层** | L3 Storage |
-| **核心职责** | 能力内存分层(CMT)，热/温/冷/冰四级存储 + 指数衰减自动迁移 |
-| **关键文件** | [lib.rs](file:///d:/Chimera%20CLI/crates/cmt-tiering/src/lib.rs) · [coordinator.rs](file:///d:/Chimera%20CLI/crates/cmt-tiering/src/coordinator.rs) · [hot.rs](file:///d:/Chimera%20CLI/crates/cmt-tiering/src/hot.rs) · [warm.rs](file:///d:/Chimera%20CLI/crates/cmt-tiering/src/warm.rs) · [cold.rs](file:///d:/Chimera%20CLI/crates/cmt-tiering/src/cold.rs) · [ice.rs](file:///d:/Chimera%20CLI/crates/cmt-tiering/src/ice.rs) · [decay.rs](file:///d:/Chimera%20CLI/crates/cmt-tiering/src/decay.rs) · [migrator.rs](file:///d:/Chimera%20CLI/crates/cmt-tiering/src/migrator.rs) |
-| **关键类型** | `CmtCoordinator` · `HotTier` · `WarmTier` · `ColdTier` · `IceTier` |
-| **关键方法** | `CmtCoordinator::decay()` · `CmtCoordinator::report_tier_stats()` · `CmtCoordinator::run_decay_cycle()` |
-| **主要依赖** | tokio · serde · rmp-serde · rusqlite · dashmap · rand · chrono · sha2 · hex · nexus-core |
+| **核心职责** | 经验卡片持久化(Ω₁₀-Card):SQLite 五复合索引 + 热缓存 + 三因子检索 + 错误签名检索 + 训练证据落盘 + 完整性审计;另含条目优先级衰减计算(`DecayCalculator`,外部消费者为 chimera-mas L9 的 PDCA 归档面) |
+| **关键文件** | [lib.rs](file:///d:/Chimera%20CLI/crates/cmt-tiering/src/lib.rs) · [experience_card_storage.rs](file:///d:/Chimera%20CLI/crates/cmt-tiering/src/experience_card_storage.rs) · [types.rs](file:///d:/Chimera%20CLI/crates/cmt-tiering/src/types.rs) · [decay.rs](file:///d:/Chimera%20CLI/crates/cmt-tiering/src/decay.rs) · [error.rs](file:///d:/Chimera%20CLI/crates/cmt-tiering/src/error.rs) · [storage_impl.rs](file:///d:/Chimera%20CLI/crates/cmt-tiering/src/storage_impl.rs) |
+| **关键类型** | `ExperienceCardStorage` · `CapabilityEntry` · `CapabilityId` · `Tier`(= L0 `nexus_contracts::ArchiveTier` 别名,ADR-328 D7) · `DecayCalculator` |
+| **关键方法** | `ExperienceCardStorage::store()` · `ExperienceCardStorage::query_by_three_factor()` · `ExperienceCardStorage::query_by_error_signature()` · `ExperienceCardStorage::integrity_check()` · `DecayCalculator::compute_priority()` |
+| **主要依赖** | tokio · serde · serde_json · rmp-serde · rusqlite · dashmap · chrono · thiserror · tracing · event-bus · nexus-core · nexus-contracts |
+| **架构减法** | ADR-328 W2-1/W2-2:四级能力内存(Hot/Warm/Cold/Ice)+ 自动迁移 + LSCT 策略 + 分层回放池 + 金字塔映射 + SQLite 连接池整体退场(实测生产零消费者)⇒ src 8,598 行 / 28 文件 → 1,849 行 / 6 文件;裁决与退场清单见 ADR-328 D2/DP-1 与 D6c |
 
 #### [session-store](file:///d:/Chimera%20CLI/crates/session-store)
 
@@ -871,7 +877,7 @@ L1   Core ─────── nexus-core · event-bus · nexus-events · nexus
 | `model-router`（L1 CACR 成本感知模型路由） | `38c72e6`（2026-09-20，架构减法批次 A+B） | 同上批次 | 渠道亲和/成本面落在 `mca-gateway`（`src/adapters.rs`、`src/capability.rs`、`src/cost_guard.rs`）；类型契约落在 `nexus-contracts-mca/src/mca/affinity.rs`（`ProviderId:68` / `CacheSupport:162` 等） |
 | `auto-dpo`（L5 DPO 偏好数据生成与优化） | `38c72e6`（同上） | 同上批次 | **无 1:1 继承者**。仅事件契约留存：`DpoPairGenerated`（`crates/nexus-events/src/types/`、定级 `crates/nexus-events/src/registry.rs`），其构造点在 `crates/*/src` **零命中**（仅 `event-bus/tests/filtered_subscriber_test.rs:577` 与 TUI 覆盖测试构造）⇒ 该事件属"已定义未接线"，勿当作可用链路 |
 | `router-traits`（L6 路由纯 trait 抽象层） | `1ead632`（2026-09-28，ADR-193 批次一，41→40） | 过早抽象（YAGNI）：长期只有唯一实现、无第二 provider 落地，独立 crate 无收益却增依赖面与可达性维护成本 | **无载体——trait 面随 crate 整体删除**。其 `RouterConfig`/`RouterId`/`SparseMaskProvider`/`SparseMaskError` 在 `crates/**/*.rs` 实测 **0 命中**（唯一 `RouterConfig` 子串命中是无关的 `nexus-core::ModelRouterConfig`）；唯一实现块 `impl SparseMaskProvider for OmniSparseCoordinator` 随提交自 `crates/osa-coordinator/src/lib.rs` 一并移除（−38 行）。掩码能力面仍由 L0 `nexus-contracts` 的 `SparseMask<T>`（`src/sparse/masks.rs:53`）与 `OmniSparseMasks` 承载，**未受影响** |
-| `lsct-tiering`（L3 分层调度） | `bd3b10a`（2026-09-28，ADR-193 批次二，40→39） | **整 crate 并入 `cmt-tiering`**（能力未删，属载体搬迁） | `crates/cmt-tiering/src/lsct/`——`mod.rs:42-49` 声明 `config`/`error`/`tiering`/`types` 四子模块并重导出 `LsctConfig`/`LsctError`（实测在盘） |
+| `lsct-tiering`（L3 分层调度） | `bd3b10a`（2026-09-28，ADR-193 批次二，40→39）；**载体再退场 `0ebd2bd0`（2026-11-20，ADR-328 W2-1/W2-2）** | **整 crate 并入 `cmt-tiering`**（2026-09-28，能力未删，属载体搬迁）→ **LSCT 能力面随 ADR-328 整体退场**（生产消费者实测为 0，删除不丢功能） | **无现存载体**（2026-11-20 更新，原「整并后能力未删」的表述已失效）：`crates/cmt-tiering/src/lsct/` 整目录与 `lsct_policy.rs` 已随 W2-1/W2-2 删除，LSCT 的协调器 / 配置 / 错误 / 晋升器 / 降级器五类实体随面退场（不复述已删符号名，避免在表格行内形成对已不存在符号的主张）。裁决与退场清单见 `docs/architecture/ADR-328-l3-storage-refactor-and-io-scheduling.md` D2/DP-1 与 D6c；`cmt-tiering` 的存活面见 §3 的 cmt-tiering 条目 |
 
 > 连带后果与治理缺口（集中登记以免遗漏）：
 > ① **层图夹具曾借用生产名**（已修）：`model-router`/`auto-dpo` 的层号条目曾为 mock 夹具保留，使已删 crate 钉在层图里；

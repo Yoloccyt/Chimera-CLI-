@@ -113,7 +113,7 @@
 | `conflict-degradation` | L2 | §4.2 | ③ VOID | VOID | ConflictDegradation/conflict_degradation 零命中；parliament 只有 conflict-arbitration（另一提案） |
 | `critical-path-identifier` | L8 | §4.1 | ③ VOID | LANDED | crates/parliament/src/critical_path.rs:74 CriticalPathReport |
 | `dag-viz-panel` | L10 | §4.1 | ②b SYMBOL | IN-PLACE | 机械判定即终判（同名声明符号（大小写不敏感）于：chimera-tui） |
-| `dqn-trainer` | L2 | §4.2 | ②c PARTIAL | LANDED | crates/cmt-tiering/src/rl_migration.rs:68 DQNMigrationPolicy（异层：提案 L2 实落 L3） |
+| `dqn-trainer` | L2 | §4.2 | ②c PARTIAL | VOID | 载体已随 ADR-328 W2-1/W2-2 退场（`crates/cmt-tiering/src/rl_migration.rs` 已删除）：该 RL 迁移面本就是 RL 闸门下的规划外观、生产消费者为 0 ⇒ 本提案未落地（提案 L2 实落 L3 的落点亦已不存在） |
 | `dual-experience-bank` | L5 | §4.1+§4.2 | ② MODULE | IN-PLACE | 机械判定即终判（模块文件：mlc-engine） |
 | `dual-experience-pool` | L3 | §4.1 | ③ VOID | VOID | 无 Pool 载体；同名近体 crates/mlc-engine/src/dual_experience_bank.rs:49 是另一提案（dual-experience-bank） |
 | `dynamic-verification-depth` | L7 | §4.1+§4.2 | ②c PARTIAL | LANDED | crates/pvl-layer/src/dynamic_depth.rs:28 enum VerificationDepth（异名：dynamic_depth） |

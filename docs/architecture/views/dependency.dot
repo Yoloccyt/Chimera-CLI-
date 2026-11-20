@@ -100,7 +100,6 @@ digraph chimera {
   "cmt-tiering" -> "event-bus";
   "cmt-tiering" -> "nexus-contracts";
   "cmt-tiering" -> "nexus-core";
-  "cmt-tiering" -> "nexus-events";
   "csn-substitutor" -> "event-bus";
   "csn-substitutor" -> "nexus-contracts";
   "csn-substitutor" -> "nexus-core";

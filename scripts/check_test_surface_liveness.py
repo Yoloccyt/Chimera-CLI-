@@ -26,7 +26,15 @@ FREEZE = "scripts/test_surface_freeze.txt"
 # 整 target 屏蔽的惯用写法：恒假 cfg。`cfg(all())` 是恒真，不算屏蔽。
 MUTED_RE = re.compile(r"^\s*#!\[cfg\(\s*any\(\)\s*\)\s*\]", re.M)
 MOD_RE = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;", re.M)
-PATH_ATTR_RE = re.compile(r'#\[\s*path\s*=\s*"([^"]+)"\s*\]\s*\n\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*;')
+# WHY 允许中间夹属性:Rust 允许 `#[path = "..."]` 与 `mod x;` 之间夹任意其它属性
+# （本仓实写法为 `#[path = "week7_setup.rs"]` + `#[allow(dead_code)]` + `mod setup;`）。
+# 首版正则要求二者紧邻 ⇒ 把**确实被编译**的共享夹具误判成 NEVER_COMPILED
+# （假阳性方向：门被噪声训练到被忽略）。与 check_test_surface_liveness 的
+# 「假红 ⇒ 人被叫去看」取向相反 —— 判据放宽到真实编译语义，不是加豁免。
+PATH_ATTR_RE = re.compile(
+    r'#\[\s*path\s*=\s*"([^"]+)"\s*\](?:\s*#\[[^\]]*\]\s*)*\s*'
+    r'(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*;'
+)
 TESTFN_RE = re.compile(r"^\s*#\[(?:tokio::)?test\]", re.M)
 
 

@@ -344,6 +344,16 @@ loom = "0.7.2"
 # 子目录下的文件必须通过 [[test]] target 显式注册才能被识别。
 # ============================================================
 
+# ADR-328 W2-1/W2-2 同步订正：week6_setup / week7_setup 是**共享夹具模块**
+# （被 week6_security / week7_security / full_integration / stress_test /
+# week8_final_acceptance 以 `#[path = "..."] mod setup;` 复用），
+# 两个文件本体均未被删除 ⇒ 其 [[test]] 登记**保留**；
+# 本轮随文件一并退场的只有 week6_main_flow / week7_main_flow（被测主体即 LSCT），
+# 那两个 target 的登记已同批删除。
+[[test]]
+name = "week6_setup"
+path = "tests/e2e/week6_setup.rs"
+
 [[test]]
 name = "week6_security"
 path = "tests/e2e/week6_security.rs"
@@ -359,10 +369,17 @@ path = "tests/e2e/week5_event_flow.rs"
 #
 # WHY 新增 4 个 test target:Week 7 引入 4 个新 crate(mcp-mesh/
 # csn-substitutor/sesa-router/efficiency-monitor),需与既有 27 crate
-# 进行 37 模块全量集成。week7_setup 共享管线装配,week7_main_flow
-# 承载 8 条 E2E 关键路径,week7_security 覆盖 30 个攻击载荷,
+# 进行 37 模块全量集成。week7_setup 共享管线装配(同时被其他 target 以
+# `#[path] mod setup;` 复用),week7_security 覆盖 30 个攻击载荷,
 # week7_stress 执行 1000 次压测验证无内存泄漏。
+#
+# ADR-328 W2-1/W2-2:week7_main_flow 的被测主体是已退场的 LSCT 面 ⇒ 该
+# target 连同其源文件一并退场,登记同步删除;week7_setup 本体存活 ⇒ 登记保留。
 # ============================================================
+
+[[test]]
+name = "week7_setup"
+path = "tests/e2e/week7_setup.rs"
 
 [[test]]
 name = "week7_security"

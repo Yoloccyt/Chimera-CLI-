@@ -179,6 +179,35 @@ L1 公开面台账同批增长（`nexus-core pub_items 9→14, pub_fns 3→5`，
    - 原文以**行号**（`s3_prefetch.rs:66,433,545`）作证据定位，且这些行号已漂移（现取为 70/73/75/443/558）。按门自身纪律「Evidence keys are FILES, never line numbers」改为**文件 + 符号名**定位。
 4. **门的范围边界（诚实登记，不扩门）**：`WRITE_NAMES` 是「数据输出」白名单而非「一切 mutator」，故 `PrefetchLearnerHolder::update_policy`（配置 setter，非数据产出）**不被派生**——这是门的设计边界（脚本自陈「deliberately about DATA OUT, not about mutation in general」），非漏检；本轮不扩门，该面与 `AccessPatternLearner` 同属一个 dormant 预取面，一并在本节登记。
 
+### D6g — W2 退场引发的 8 条下游门同步（2026-11-20）
+
+**背景**：W2-1/W2-2/W2-3 的删除面让 **8 条下游派生物/台账/文档指针门**由基线绿转红。全量门台账读数由基线 `ok=149 / mismatch=11 / env-fail=2 / skip=7` 变为 `ok=141 / mismatch=18 / env-fail=3 / skip=7`。经与基线台账原件（W0-4/W0-6 现取）**逐键对拍**，新增红门恰为 8 条；G-172 基线即 `ok rc=1`（`expect=1` 按设计为红），**非退化**。
+
+| 门 | 根因（现取） | 处置 |
+|---|---|---|
+| **G-31** | `cmt-tiering` 声明 `nexus-events`，四层/LSCT 退场后生产零引用 | 删依赖；同批删 `scripts/dep_edge_freeze.txt` 的 `cmt-tiering\|nexus-events` 边行（内部边 198→197） |
+| **G-41** | `CODE_WIKI.md` 仍主张 6 个已删符号（`ColdTier`/`IceTier`/`WarmTier`/`LsctConfig`/`LsctError`/`LsctCoordinator`） | 改写 §3 的 lsct-tiering / cmt-tiering 条目与 §3.12 登记行 |
+| **G-70** | 派生视图 `layer_contracts.txt` 脱离派生源（`cmt-tiering PROD=3→0`、`scc-cache BACKEND sqlite→memory`） | `emit_architecture_views.py --write` 重生成 6 份（派生物不得手改） |
+| **G-72** | `CODE_WIKI.md` 3 处死锚点指向已删文件（`lsct/tiering/demoter.rs:53` / `promoter.rs:54` / `lsct_policy.rs:87`） | 同 G-41 改写 |
+| **G-73 / G-74** | `tests/e2e/week7_setup.rs` 被判 NEVER_COMPILED | **修判据** + 恢复两个存活文件的 `[[test]]` 登记（详见下） |
+| **G-84** | 写敏感插桩门引用 4 个已删写点 + 5 条失效豁免 | 删对应条目（只减不增），存活写面 `experience_card_storage.rs` 仍在册 |
+| **G-97** | v3.5 总账 `dqn-trainer` 行的 INV-C 证据指向已删的 `rl_migration.rs:68` | 终判 `LANDED` → **`VOID`**（附理由：载体已退场且本就零生产消费者） |
+
+**两处判据修正（按「修判据 > 加登记豁免」）**：
+
+1. **G-73/G-74 的 `PATH_ATTR_RE` 缺陷**：本仓 4 个文件用 `#[path = "week7_setup.rs"]` + `#[allow(dead_code)]` + `mod setup;` 三行式引入共享夹具，而门要求 `#[path]` **紧邻** `mod` ⇒ 把**确实被编译**的文件误判为 NEVER_COMPILED。假阳性方向尤其有害：门被噪声训练到被忽略。处置是**放宽正则到真实编译语义**（允许中间夹任意属性），而不是登记一条 NEVER_COMPILED 豁免。
+2. **G-41 的「表格行内反引号即符号主张」判据**：改写 `CODE_WIKI.md` 时，若在**表格行**内以反引号复述已删符号名，会被该门判为未登记符号主张 ⇒ 本次改写一律**不复述已删符号名**（叙述性提及放正文块，不放表格行）。
+
+**连带清理（门未捕获，一并摘除）**：`cmt-tiering` 的 `rand` 依赖在 W2-2 删除 `rl_replay_pool` 后已零引用；G-31 只覆盖**内部** workspace 依赖（脚本自陈外部依赖不在其判据内），故这条外部依赖由本次删除连带发现并一并摘除。
+
+**`[[test]]` 登记的取舍**：W2 只应删除**随文件退场**的 target 登记（`week6_main_flow` / `week7_main_flow`）；`week6_setup` / `week7_setup` 两个**共享夹具本体存活** ⇒ 其登记恢复（本轮一度误删，导致 4 个 `#[tokio::test]` 失去独立 target）。恢复后门解析到 33 个 target。
+
+**派生链顺序（施工期踩到的顺序依赖）**：`crate_contract.py --install`（G-59）会刷新各 crate 的契约头，而契约头**是派生视图的输入** ⇒ 必须「先 `--install`、后 `emit_architecture_views.py --write`」，否则 G-70 会因视图落后于契约头而复红。本轮两轮返工即源于此。
+
+**验证**：全量门台账读数回到基线逐键一致（`ok=149 / mismatch=11 / env-fail=2 / skip=7`，169/169）；`cargo check --workspace --all-targets` EXIT=0（零错零警）。
+
+
+
 ### D7 — 治理门
 
 - L3 硬约束面 = **15 条 Tier-A 门**（脚本本体点名 L3 crate）：G-08 / G-30·31 / G-51·53 / G-66·67 / G-77·78 / G-84·92 / G-93·94 / G-148·149（宽口径 48 条）。
