@@ -27,7 +27,6 @@ mod setup;
 use std::path::Path;
 
 use event_bus::EventBus;
-use scc_cache::WalTrait;
 use tempfile::TempDir;
 
 // ============================================================
@@ -347,20 +346,13 @@ fn test_week7_mesh_monitoring() {
 
 #[test]
 fn test_week8_production() {
-    // 1. L3 Storage:scc-cache WAL 接口可用
-    let wal = scc_cache::InMemoryWal::new();
-    // WHY WalEntry::new:WalEntry 不允许 struct literal 构造(timestamp 自动生成),
-    // 必须用 ::new(entry_id, operation, context_id, payload) 构造
-    let entry = scc_cache::WalEntry::new(
-        "wal-w8-1",
-        scc_cache::WalOperation::Insert,
-        scc_cache::ContextId::new("ctx-wal"),
-        vec![],
-    );
-    // WHY &entry:WalTrait::write_ahead_log 接受 &WalEntry(借用,不转移所有权)
-    wal.write_ahead_log(&entry).expect("WAL 写入失败");
-    // WAL 写入成功即证明 L3 Storage 持久化接口可用
-    let _ = wal;
+    // 1. L3 Storage:scc-cache 缓存接口可用
+    // WHY（ADR-328 W2-3）：本项原验的是 scc-cache 的 WAL 接口（SqliteWal/WalTrait），
+    // 该面（1,105 行）已实测零生产消费者并整体退场 ⇒ 断言随之改为「精确缓存面可用」，
+    // 保证「L3 Storage 持久化接口可用」这层验收语义不被悄悄丢掉。
+    let scc = scc_cache::SccCache::new(scc_cache::SccConfig::default(), EventBus::new());
+    scc.insert(scc_cache::ContextEntry::new("ctx-w8-1", "content-w8"));
+    assert_eq!(scc.len(), 1, "精确缓存面应可写入");
 
     // 2. L4 Security:OWASP Top 10 渗透测试文件存在
     let owasp_path = Path::new("tests/security/owasp_top10.rs");

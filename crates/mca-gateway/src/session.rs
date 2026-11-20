@@ -111,7 +111,8 @@ pub fn migrate_history(
 
 /// 会话消息持久化存储 — 多轮历史落库,支持跨进程会话恢复
 ///
-/// Clone 廉价(`Arc<Mutex>` 引用计数),可跨任务共享(对齐 SqliteWal 惯例)。
+/// Clone 廉价(`Arc<Mutex>` 引用计数),可跨任务共享(与 session-store 的
+/// `CbmrWriter` 同样的 Arc<Mutex> 惯例)。
 #[derive(Clone)]
 pub struct SessionStore {
     conn: Arc<Mutex<rusqlite::Connection>>,

@@ -27,11 +27,12 @@ dashmap = { workspace = true }
 # UUID(EventMetadata 生成)
 # 时间戳(EventMetadata 生成)
 chrono = { workspace = true }
-# SQLite WAL 持久化(Task 6.2:SqliteWal 真实持久化实现)
+# ADR-328 W2-3：rusqlite 随 WAL 面（1,105 行）整体退场——WAL 面是本 crate 唯一的
+# rusqlite 使用点（实测：退场后 src/ 内 rusqlite 引用 = 0）⇒ 依赖一并摘除，
+# `G-30/G-31 check_declared_dep_usage` 的「声明未用」红因此被消除。
 # WHY rusqlite:workspace 已收录 0.32 + bundled + chrono;
 #   bundled 自动编译 SQLite,Windows 上无需系统预装;
 #   内部 FFI unsafe 不传播到当前 crate(#![forbid(unsafe_code)] 仅约束本 crate 源码)
-rusqlite = { workspace = true }
 
 [dev-dependencies]
 # 基准测试框架
@@ -49,12 +50,8 @@ sha2 = { workspace = true }
 name = "cache_hit"
 harness = false
 
-# Week 8 Task 1.1:WAL 崩溃恢复压测基准
-# 1000 次崩溃恢复无数据丢失验证 + 单次恢复延迟测量
-[[bench]]
-name = "wal_recovery"
-harness = false
-
+# ADR-328 W2-3：wal_recovery 基准随 WAL 面整体退场——它的被测对象（SqliteWal 的
+# 崩溃恢复）已不存在，留着即对着不存在的面量性能。
 # ADR-069:语义缓存基准(查询 <50μs / 插入 <20μs / SHA-256 x2 <5μs)
 [[bench]]
 name = "semantic_cache_bench"

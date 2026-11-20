@@ -1,7 +1,7 @@
 //! CRATE-CONTRACT BEGIN
 //! LAYER:    L3
 //! ROLE:     推测上下文缓存 — 基于访问模式推测性预取的上下文缓存
-//! BACKEND:  sqlite
+//! BACKEND:  memory
 //! PRODUCERS: 5 CacheAffinityApplied,CacheHit,CacheMiss,CachePrefetched,CacheStatsReported
 //! CONSUMERS: 2 chimera-cli,mca-gateway
 //! MATURITY: TRUE
@@ -56,13 +56,11 @@
 pub mod affinity;
 pub mod cache;
 pub mod config;
-pub mod error;
 pub mod lru;
 pub mod prefetch;
 pub mod semantic_cache;
 pub mod types;
 pub mod vendor_profiles;
-pub mod wal;
 
 // === 关键类型重导出,简化外部导入 ===
 pub use affinity::{
@@ -71,7 +69,6 @@ pub use affinity::{
 };
 pub use cache::SccCache;
 pub use config::SccConfig;
-pub use error::SccError;
 pub use prefetch::AccessPatternLearner;
 pub use semantic_cache::{
     verify_context_ledger, CachedResponse, SemanticEntry, SemanticResponseCache,
@@ -80,16 +77,16 @@ pub use types::{AccessPattern, CacheStats, ContextEntry, ContextId};
 pub use vendor_profiles::{
     should_enable_explicit_cache, vendor_profile, BreakpointStrategy, VendorCacheProfile,
 };
-// WHY 顶层导出 SqliteWal:C-02 修复后 SqliteWal 改为 async API(不再实现 WalTrait),
-// 外部调用方需直接引用 SqliteWal 类型以调用 async 方法
-pub use wal::{InMemoryWal, SqliteWal, WalEntry, WalOperation, WalTrait};
+// ADR-328 W2-3：WAL 面（SqliteWal / WalTrait / InMemoryWal / WalEntry / WalOperation，
+// 1,105 行）整体退场——实测零生产消费者（`WalTrait` 跨 crate 引用 = 0；`SqliteWal` 的唯一
+// 「引用」是 mca-gateway 的一处文档注释）。随其退场，`SccError` 的 4 个变体
+// （CacheMiss / PrefetchFailed / PatternNotFound / WalError）**全部**零生产构造点
+// ⇒ 错误类型整型退场（见 `error.rs` 的退场说明）。
 
 /// 预导入模块 — 提供最常用类型
 pub mod prelude {
     pub use crate::cache::SccCache;
     pub use crate::config::SccConfig;
-    pub use crate::error::SccError;
     pub use crate::prefetch::AccessPatternLearner;
     pub use crate::types::{AccessPattern, CacheStats, ContextEntry, ContextId};
-    pub use crate::wal::{InMemoryWal, SqliteWal, WalEntry, WalOperation, WalTrait};
 }

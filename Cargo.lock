@@ -5263,7 +5263,6 @@ dependencies = [
  "nexus-core",
  "nexus-events",
  "proptest",
- "rusqlite",
  "serde",
  "serde_json",
  "sha2",

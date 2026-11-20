@@ -139,14 +139,28 @@ L1 公开面台账同批增长（`nexus-core pub_items 9→14, pub_fns 3→5`，
 
 **事件面后果（诚实登记）**：CMT 的 3 个事件变体（`CapabilityTiered` / `CapabilityTierStatsReported` / `LsctTierSwitched`）随退场**失去全部生产构造点**。按硬红线**变体不删**（变体数仍 155），改按仓库既有「零生产者事件归属台账」纪律**登记为无生产构造者**（`scripts/event_ownership_baseline.txt` 同批 +3 行）。副作用：TUI `MemoryPanel` 的四层存储分布一行将恒显 `N/A`（该面板本就以「无事件 ⇒ 诚实显示 N/A，消除虚假数据固化」为设计原则）；面板其余数据源（`state.memory.tier` 等）不受影响。
 
+### D6d — W2-3 施工事实（scc-cache WAL 面整删，2026-11-20）
+
+**退场**：`crates/scc-cache/src/wal.rs`（**1,105 行**：`WalTrait` / `SqliteWal` / `InMemoryWal` / `WalEntry` / `WalOperation`）+ `benches/wal_recovery.rs` + `crates/scc-cache/src/error.rs`（`SccError` 整型）。
+
+**连锁效应（减法优先序的正反馈）**：
+1. WAL 面是 scc-cache **唯一**的 rusqlite 使用点（实测退场后 src/ 内 rusqlite 引用 = 0）⇒ `rusqlite` 依赖一并摘除，`BACKEND` 由 `sqlite` 改为 `memory`（`crate_contract.py --check` 机器派生）。
+2. `SccError` 的 4 个变体（`CacheMiss` / `PrefetchFailed` / `PatternNotFound` / `WalError`）**全部**零生产构造点 ⇒ 错误类型整型退场（计划 §2.1-D4 预期「收敛为 WalError」，实测 WAL 面先退场 ⇒ 变体集合清空 ⇒ 整型退场，是比计划更彻底的减法）。
+3. `scc-cache` src：**4,779 行 / 11 文件 → 3,173 行 / 9 文件（−1,606 行）**。
+
+**根 E2E 同步**：`tests/e2e/week8_final_acceptance.rs` 的「L3 Storage 持久化接口可用」验收项原验 WAL 接口 ⇒ 改为验**精确缓存面**（`SccCache::insert` + `len()`），保住「L3 Storage 可用」这层验收语义不被悄悄丢掉。
+
+**台账同步**：`scripts/bench_inventory_freeze.txt` 的 `scc-cache|wal_recovery` 行随被测面退场删除（否则 bench inventory 门报 STALE：dev-only 条目无对应 bench 文件）。
+
 ### D6e — G-172 门在波次推进中的读数（门的自证）
 
 | 时点 | 派生写侧入口 | 已登记 | 未登记 | 门判定 |
 |---|---|---|---|---|
 | W0-2 后（退场前） | 27 | 7 | 20 | 红（按设计为红，expect=1） |
 | W2-1/W2-2 后（CMT 退场） | 14 | 7 | 7 | 红（剩 7 条恰为后续波次面） |
+| W2-3 后（WAL 退场） | 10 | 7 | 3 | 红（剩 `AccessPatternLearner::record_access` + `SegmentWriter::{append,append_batch}`） |
 
-⇒ **门的未登记项集合与波次计划精确对应**，逐波次收敛；每条未登记项由其所属波次消解（退场 / 下沉 / 登记 dormant），最后与 G-172 的 `expect` 翻转同批完成。
+⇒ **门的未登记项集合与波次计划精确对应**，逐波次收敛；剩余 3 条分别由 W2-5（预取面登记 dormant 或退场）与 W3（`SegmentWriter` 出 crate 根即不再派生）消解，最后与 G-172 的 `expect` 翻转同批完成。
 
 ### D7 — 治理门
 

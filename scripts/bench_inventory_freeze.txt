@@ -108,7 +108,6 @@ repo-wiki|fts_bench|dev-only|全文检索 FTS 开发基准
 repo-wiki|knn_parallel|dev-only|KNN 并行基准(主链已由 wiki_knn_slo 守护)
 repo-wiki|store_bench|dev-only|存储层开发基准
 scc-cache|semantic_cache_bench|dev-only|语义缓存整体基准
-scc-cache|wal_recovery|dev-only|缓存 WAL 恢复开发基准(mcp-mesh 已有同名下界)
 seccore|asa_audit|dev-only|ASA 审计链路开发基准
 seccore|gvisor_bench|dev-only|gVisor 沙箱探针基准
 sesa-router|router_benchmark|dev-only|SESA 路由整体基准
