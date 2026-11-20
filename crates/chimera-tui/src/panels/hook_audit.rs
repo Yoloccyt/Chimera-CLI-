@@ -12,8 +12,6 @@
 //!   ⇒ 状态栏与未引入本段前逐位一致。
 //! - 全部用户可见文案走 `t!()`（i18n 双语言键表同步，B4-I 惯例）。
 
-use std::sync::Arc;
-
 /// hook 审计统计快照 — 状态栏展示的自足类型(D-1 依赖倒置,`BenchStats` 先例)
 ///
 /// WHY 自足类型:chimera-tui 不知道 hooks feature 与 nexus-hook；提供者
@@ -50,21 +48,11 @@ pub fn status_segment(stats: HookAuditStats) -> String {
     )
 }
 
-/// 状态栏 hook 段渲染判定 — 注入即渲染段，未注入零段
-///
-/// WHY 提取:状态栏组装点（app/render.rs）只做「有则追加」的 3 行，判定逻辑
-/// （None = 零段）收在本函数可单测。
-pub(crate) fn status_segment_spans(
-    provider: Option<&Arc<dyn HookAuditStatsProvider>>,
-    stats_reader: impl FnOnce(&dyn HookAuditStatsProvider) -> HookAuditStats,
-) -> Option<String> {
-    let provider = provider?;
-    Some(status_segment(stats_reader(provider.as_ref())))
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)] // test-module idiom; E-5 targets production code
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
 
     /// 固定值 Mock 提供者（注入面测试）
@@ -109,15 +97,5 @@ mod tests {
         let stats = provider.hook_audit_stats();
         assert_eq!(stats.pre_denied, 7);
         assert_eq!(stats.post_total, 3);
-    }
-
-    #[test]
-    fn segment_spans_none_when_uninstalled() {
-        // 未注入 ⇒ None（状态栏零段——默认构建诚实缺省）
-        let none: Option<Arc<dyn HookAuditStatsProvider>> = None;
-        assert!(status_segment_spans(none.as_ref(), |p| p.hook_audit_stats()).is_none());
-        let some: Option<Arc<dyn HookAuditStatsProvider>> =
-            Some(Arc::new(MockProvider { pre_denied: 1, post_total: 1 }));
-        assert!(status_segment_spans(some.as_ref(), |p| p.hook_audit_stats()).is_some());
     }
 }
