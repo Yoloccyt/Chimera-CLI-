@@ -74,7 +74,8 @@ pub use cache::SccCache;
 pub use config::SccConfig;
 pub use prefetch::AccessPatternLearner;
 pub use semantic_cache::{
-    verify_context_ledger, CachedResponse, SemanticEntry, SemanticResponseCache,
+    verify_context_ledger, CachedResponse, SemanticCacheError, SemanticEntry, SemanticResponseCache,
+    CLV_DIMENSION,
 };
 pub use types::{AccessPattern, CacheStats, ContextEntry, ContextId};
 pub use vendor_profiles::{
@@ -84,7 +85,12 @@ pub use vendor_profiles::{
 // 1,105 行）整体退场——实测零生产消费者（`WalTrait` 跨 crate 引用 = 0；`SqliteWal` 的唯一
 // 「引用」是 mca-gateway 的一处文档注释）。随其退场，`SccError` 的 4 个变体
 // （CacheMiss / PrefetchFailed / PatternNotFound / WalError）**全部**零生产构造点
-// ⇒ 错误类型整型退场（见 `error.rs` 的退场说明）。
+// ⇒ 旧错误类型整型退场（`src/error.rs` 一并退场）。
+//
+// ADR-328 W4-5：新增**活的**错误类型 `SemanticCacheError`（CLV 维度校验，
+// 构造点在 `semantic_cache` 模块内，与唯一构造点同处）——它与 W2-3 退场的
+// `SccError`（零构造点的死变体）性质不同，故不复用旧类型、也不复活
+// `src/error.rs` 路径（其退场记录归 ADR 文档所有）。
 
 /// 预导入模块 — 提供最常用类型
 pub mod prelude {
