@@ -55,6 +55,9 @@ pub mod decay;
 pub mod error;
 // ADR-328 D6: 淘汰策略单一真值源（L3 三处各自演化的淘汰判定收敛到此）。
 pub mod eviction;
+// ADR-328 D3/W5-1: IO 调度原语（额度背压 / 按提交序号归位 / 批量守恒判据 /
+// 统一 spawn_blocking 入口）。L0 禁 tokio ⇒ 原语落 L1（L3→L1 向下合法）。
+pub mod io_dispatch;
 #[macro_use]
 pub mod newtype;
 pub mod ids;

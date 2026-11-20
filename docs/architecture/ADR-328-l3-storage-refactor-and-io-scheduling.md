@@ -228,6 +228,27 @@ L1 公开面台账同批增长（`nexus-core pub_items 9→14, pub_fns 3→5`，
 - `partial_group_failure_requeues_only_non_durable`：两会话交错 append，在 B 组注入失败 ⇒ 断言 A 组段文件 2 条且**不得**重复、B 组段文件不存在、回填内容**只含 B 组**。
 - **变异牙齿证明**：把回填范围放宽成「已落盘的组也回填」（即计划原文的整批口径）⇒ `partial_group_failure_requeues_only_non_durable` 变红（实测：`assertion left == right failed: 只回填未持久化的 B 组(2 条)`）⇒ 该测试确实守住持久化边界。
 
+### D6i — W5-1 施工事实：L1 IO 调度原语落 `nexus-core::io_dispatch`（2026-11-20）
+
+**为什么落 L1 而不是 L0**：L0 是纯类型契约面、**禁 tokio 依赖**（ADR-033），而 IO 调度原语必须能 `spawn_blocking` ⇒ 只能落 L1（L1 → L0 恒允许，L3 → L1 向下合法，依赖铁律 §2.2 无新增向上边）。**不新增 crate**。
+
+**原语清单（6 项公开面 + 3 个 NexusError 变体）**：
+
+| 原语 | 语义 | 为什么需要它 |
+|---|---|---|
+| `IoBudget` + `IoPermit` | 有界 IO 额度 + **背压**（额度耗尽时 `acquire` **等待**，不丢、不无界排队、不阻塞 async worker） | 并行写路径最常见的病灶是「并发度无上界 ⇒ 连接/IO 风暴」 |
+| `OrderedCollector<T>` | 按**提交序号**归位乱序完成的 IO 结果；序号有缺口 ⇒ `IoSequenceGap` 显式报错 | 并行 IO 的完成序不确定，但业务语义要求按提交序落盘/回放（session-store 权威序 = `Offset.seq`） |
+| `BatchOutcome` | 守恒判据（成功 + 失败 == 总数），构造即校验 | 派发数/成功数/失败数不守恒 ⇒ 有子任务**去向不明**，在并发写路径里等价于数据丢失 |
+| `run_blocking` | 统一的「阻塞 IO 离开 async worker」入口：有 runtime 走 `spawn_blocking`，**无 runtime 降级同步** | L3 三处**各自手写**同一套降级逻辑（session-store 自带 `run_blocking`、cmt-tiering 直接 `spawn_blocking`）⇒ 收敛为 L1 单一真值源 |
+| `IoDispatchError<E>` | **泛型**错误：业务错误按调用方类型原样透传，只有 join 失败是原语自身的失败 | 若把错误类型钉死成 L1 的 `NexusError`，调用方只能做**有损**映射（结构化错误降级成字符串）⇒ 原语反而不会被采用 |
+
+**同批的依赖与台账变更**：
+- `nexus-core` 的 `tokio` 依赖**重新入列**（L1-R1 曾作为孤儿依赖摘除；现由 `io_dispatch` 的 `spawn_blocking` + 信号量背压需要），依赖文件注释同步更正。
+- `scripts/l1_surface_freeze.txt`：nexus-core 行 `pub_items 14→20 / pub_fns 5→6 / error_variants 6→11`，并按既有先例追加**表面增长授权说明**（换来的对价：L3 三处手写降级逻辑收敛 + 首次给出三个并发正确性原语）。
+- `scripts/l1_dead_surface_freeze.txt`：`IoBudget` / `IoPermit` / `OrderedCollector` 三项登记为**零装配面**（本批只建原语），并写明**解除条件**（W5-5 接线落地后同批删行）。
+
+**零装配登记是过渡态，不是终点**：W5-5（session-store 写路径挂额度 + 按 `Offset.seq` 归位 + 批量守恒判据）落地时，三行登记**同批删除**（接线即 live ⇒ 门会报 STALE）。
+
 ### D7 — 治理门
 
 - L3 硬约束面 = **15 条 Tier-A 门**（脚本本体点名 L3 crate）：G-08 / G-30·31 / G-51·53 / G-66·67 / G-77·78 / G-84·92 / G-93·94 / G-148·149（宽口径 48 条）。

@@ -49,6 +49,40 @@ pub enum NexusError {
         /// 调用方声明的总任务数
         total: u32,
     },
+
+    /// IO 额度预算已关闭 — 取额度失败（ADR-328 W5-1）
+    ///
+    /// WHY 保留一个「当前不可达」的变体：`IoBudget::acquire` 内部用信号量，
+    /// 信号量被关闭时 acquire 返回错误。本类型**不暴露** `close()` 路径 ⇒
+    /// 该分支当前不可达；但生产代码禁用 `expect`/panic ⇒ 必须有一条**显式**
+    /// 错误出口，而不是靠 panic 掩盖。
+    #[error("IO budget closed")]
+    IoBudgetClosed,
+
+    /// IO 结果序号有缺口 — 按提交序号重组时发现缺失（ADR-328 W5-1）
+    ///
+    /// WHY 显式报错而非静默少一条：缺口意味着结果集不完整（某个子任务的
+    /// 结果去向不明），在并发写路径里等价于数据丢失。
+    #[error("IO sequence gap: expected {expected}, got {actual}")]
+    IoSequenceGap {
+        /// 期望的下一个序号
+        expected: u64,
+        /// 实际收到的序号
+        actual: u64,
+    },
+
+    /// 批量计数不守恒 — 成功 + 失败 != 总数（ADR-328 W5-1）
+    ///
+    /// WHY 守恒是硬判据：派发数、成功数、失败数三者不守恒 ⇒ 有子任务去向不明。
+    #[error("batch outcome not conserved: total {total}, succeeded {succeeded}, failed {failed}")]
+    BatchNotConserved {
+        /// 声明的任务总数
+        total: usize,
+        /// 成功数
+        succeeded: usize,
+        /// 失败数
+        failed: usize,
+    },
 }
 
 /// 从 serde_json 错误转换 — 快照哈希等场景的序列化失败
