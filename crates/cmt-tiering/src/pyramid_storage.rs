@@ -166,9 +166,8 @@ impl PyramidStorageMapper {
     ) -> Result<(), CmtError> {
         let from_tier = Self::pyramid_to_tier(from);
         let to_tier = Self::pyramid_to_tier(to);
-        let from_archive = from_tier.to_archive_tier();
-        let to_archive = to_tier.to_archive_tier();
-        assert_archive_monotonicity(from_archive, to_archive).map_err(|v| {
+        // ADR-328 D7：`Tier` 即 L0 `ArchiveTier`（`pub use` 别名），适配器已消除。
+        assert_archive_monotonicity(from_tier, to_tier).map_err(|v| {
             CmtError::InvariantViolated(format!(
                 "金字塔层级迁移违反 INV-8: {:?} -> {:?} ({})",
                 from, to, v.msg

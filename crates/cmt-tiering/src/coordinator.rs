@@ -803,7 +803,7 @@ impl CmtCoordinator {
         };
 
         // 2. 方向校验(仅降级方向执行 INV-8)
-        let is_demotion = to.to_archive_tier().level() >= from.to_archive_tier().level();
+        let is_demotion = to.level() >= from.level();
         if is_demotion {
             assert_archive_monotonicity(from, to)?;
         }

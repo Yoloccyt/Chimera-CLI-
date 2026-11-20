@@ -61,6 +61,8 @@ mca/price_vector::from_parts
 mca/price_vector::input_price
 mca/price_vector::is_empty
 mca/price_vector::new
+memory/archive_monotonicity::as_str
+memory/archive_monotonicity::parse_tier
 memory/archive_monotonicity::assert_archive_monotonicity
 memory/archive_monotonicity::new
 memory/experience_card::default_root

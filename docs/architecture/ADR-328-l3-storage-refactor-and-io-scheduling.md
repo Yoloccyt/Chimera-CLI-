@@ -42,6 +42,34 @@ L3 = `scc-cache` / `cmt-tiering` / `session-store` 三 crate，以 `scripts/chec
 | **DP-7** | `Tier` / `ArchiveTier` 双枚举 | **A = 下沉统一到 L0**，cmt-tiering 改 `pub use` 别名 | 双枚举是纯负担；L0 已有 `assert_archive_monotonicity` 契约 |
 | **DP-8** | loom 准入 | **暂缓**（本轮不引入 dev-dependency） | 准入依赖面需独立 ADR；`check_dev_dep_direction` + `l0b_dep_freeze` 双侧门需先对齐 |
 
+### D2b — 施工期新发现的两项约束（W1-1 实测，2026-11-20）
+
+**约束一：`Tier` 的 serde 形态是磁盘格式，不是自由选择。**
+
+计划 D7（DP-7=A）原表述为「`Tier` 下沉 L0 `ArchiveTier`，`cmt-tiering` 改 `pub use` 别名」，
+**未考虑 serde 线格式**。实测结论：
+
+| 事实 | 证据 | 判定 |
+|---|---|---|
+| `cmt-tiering::Tier` 的 serde 形态是 **PascalCase**（`"Hot"`），且 L0 `ArchiveTier` 原为 **snake_case**（`"hot"`） | `crates/cmt-tiering/src/types.rs`（无 `rename_all`）vs `crates/nexus-contracts-memory/src/memory/archive_monotonicity.rs`（有 `rename_all = "snake_case"`） | 两者不同 |
+| **`Tier` 落盘** | `crates/cmt-tiering/src/ice.rs:102` `serde_json::to_vec(&entry)?` —— 含 `tier` 字段的 `CapabilityEntry` 写入 Ice 归档文件 | PascalCase 是**既有磁盘格式** |
+| **`ArchiveTier` 不落盘、不进事件** | 全仓生产引用仅在 `chimera-mas` 的 INV-8 判定与 `mlc-engine` 的适配器；**零序列化落盘面**、**零 NexusEvent 载荷面** | snake_case **不是**任何持久格式 |
+
+⇒ 若沿用 L0 原 snake_case 形态，既有 Ice 归档文件将**无法反序列化**（unknown variant `"Hot"`）⇒ **静默数据损坏**。
+⇒ **裁决**：L0 `ArchiveTier` 的 serde 规范形态改为 **PascalCase**（与 L3 磁盘格式逐字节一致），并以
+`#[serde(alias = "hot")]` 等**兼容旧的 snake_case 输入**；事件载荷 `CapabilityTiered.from_tier`/`to_tier`
+仍是 `"Hot"` 这类 PascalCase ⇒ **事件线格式零变化**（不触发 NexusEvent 载荷的六锁同批）。
+**方向不可反**：`ArchiveTier` 不落盘 ⇒ 改它零风险；`Tier` 落盘 ⇒ 改它即损坏数据。
+
+**约束二：波次重排 —— W1-2 并入 W2-2。**
+
+计划 W1-2（金字塔映射拆名：`ArchiveTier::from_pyramid_baseline` + cmt 侧 `storage_route_tier` +
+交叉不变式测试）所针对的 cmt 侧映射位于 `crates/cmt-tiering/src/pyramid_storage.rs`，而该文件
+**零跨 crate 生产消费者**、将在 W2-2 被整体删除。⇒ 按减法优先序（删除 > 合并 > 下沉 > 抽象 > 新增），
+**冲突由减法消解而非改名**：W2-2 删除 cmt 侧后，L0 的 `From<MemoryPyramidLevel> for ArchiveTier`
+成为**唯一**映射（其使用方实测只有测试，无生产调用），并在同批补「温度基线」语义锚点。
+**先改名再删除 = 两提交内做无用功**，故重排。
+
 ### D3 — 并行调度边界（承 ADR-319 D2-1 / ADR-325 D3，不重造调度器）
 
 - L3 **不接入** L7 `PlanRunner`（L3→L7 是向上依赖，Check B 机检 `[GAP-B]`）。

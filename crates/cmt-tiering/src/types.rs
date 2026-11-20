@@ -23,7 +23,7 @@ use std::fmt;
 use std::ops::Deref;
 
 use crate::error::CmtError;
-use nexus_contracts::ArchiveTier;
+use nexus_contracts::MemoryPyramidLevel;
 
 /// 能力条目唯一标识 newtype — 四级存储的统一标识
 ///
@@ -90,60 +90,25 @@ impl fmt::Display for CapabilityId {
 /// - `Warm`:温层,SQLite WAL 模式,容量 4096,访问延迟 < 5ms
 /// - `Cold`:冷层,SQLite 附加数据库,容量 65536,访问延迟 < 50ms
 /// - `Ice`:冰层,归档只读文件,无容量上限,访问延迟 < 500ms
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
-pub enum Tier {
-    /// 热层:内存 DashMap + LRU,容量 256,延迟 < 1μs
-    Hot,
-    /// 温层:SQLite WAL 模式,容量 4096,延迟 < 5ms
-    Warm,
-    /// 冷层:SQLite 附加数据库,容量 65536,延迟 < 50ms
-    Cold,
-    /// 冰层:归档只读文件,无容量上限,延迟 < 500ms
-    Ice,
-}
-
-impl Tier {
-    /// 返回层级名称(用于事件 payload 与日志)
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Hot => "Hot",
-            Self::Warm => "Warm",
-            Self::Cold => "Cold",
-            Self::Ice => "Ice",
-        }
-    }
-
-    /// 从字符串解析层级(用于事件消费时反序列化)
-    ///
-    /// 返回 None 表示输入不是合法的层级名称
-    ///
-    /// WHY 命名为 parse_tier 而非 from_str:避免与标准库 `std::str::FromStr::from_str`
-    /// 方法名冲突(clippy::should_implement_trait)。返回 Option 而非 Result,
-    /// 因为解析失败是正常的(用户输入可能非法),不需要携带详细错误信息。
-    pub fn parse_tier(s: &str) -> Option<Self> {
-        match s {
-            "Hot" => Some(Self::Hot),
-            "Warm" => Some(Self::Warm),
-            "Cold" => Some(Self::Cold),
-            "Ice" => Some(Self::Ice),
-            _ => None,
-        }
-    }
-
-    /// 映射到 L0 契约的归档层级(P0-2 修复,INV-8 判定依据)
-    ///
-    /// WHY:INV-8 判定逻辑统一在 L0 `nexus-contracts`(独立公共 API),
-    /// 本映射使 cmt 的 `Tier` 可直接参与 L0 判定,避免在 L3 重复实现单调性逻辑。
-    /// 映射关系:Hot↔Hot / Warm↔Warm / Cold↔Cold / Ice↔Ice(语义一一对应)。
-    pub(crate) fn to_archive_tier(self) -> ArchiveTier {
-        match self {
-            Self::Hot => ArchiveTier::Hot,
-            Self::Warm => ArchiveTier::Warm,
-            Self::Cold => ArchiveTier::Cold,
-            Self::Ice => ArchiveTier::Ice,
-        }
-    }
-}
+///
+/// # 单一类型源（ADR-328 D7 / DP-7，2026-11-20）
+///
+/// 本类型此前是 cmt-tiering 自有的 `pub enum Tier`，与 L0
+/// `nexus_contracts::ArchiveTier` **同名同义**（Hot/Warm/Cold/Ice 四变体一一对应），
+/// 靠 `Tier::to_archive_tier()` 适配器互转——两份枚举是纯重复，且两份 serde 形态
+/// 不同（本 crate 为 PascalCase、L0 原为 snake_case）。
+///
+/// 现改为 **L0 单一类型源**：`pub use` 别名。收益：
+/// - 消除双枚举与适配器（L3 少一份 `to_archive_tier` 与其 3 处调用点）；
+/// - `Tier` 的 serde 线格式**保持 PascalCase 逐字节不变** ⇒ `crates/cmt-tiering/src/ice.rs`
+///   用 `serde_json::to_vec(&CapabilityEntry)` 落盘的 Ice 归档文件**不受影响**
+///   （详见 `nexus_contracts::ArchiveTier` 的 serde 说明段）；
+/// - `Tier::as_str()` / `Tier::parse_tier()` 由 L0 提供，**事件载荷口径零变化**
+///   （`CapabilityTiered.from_tier` / `to_tier` 仍是 `"Hot"` 这类 PascalCase）。
+///
+/// **别名 ⇒ 全部既有调用点（`Tier::Hot` / `Tier::as_str()` / `Tier::parse_tier()`）
+/// 零改动**；本 crate 内不再需要 `to_archive_tier()`（`Tier` 即 `ArchiveTier`）。
+pub use nexus_contracts::ArchiveTier as Tier;
 
 /// INV-8 — 归档单调性校验(委托 L0 nexus-contracts 契约,P0-2 修复)
 ///
@@ -165,7 +130,7 @@ impl Tier {
 /// assert!(assert_archive_monotonicity(Tier::Ice, Tier::Hot).is_err());
 /// ```
 pub fn assert_archive_monotonicity(from: Tier, to: Tier) -> Result<(), CmtError> {
-    nexus_contracts::assert_archive_monotonicity(from.to_archive_tier(), to.to_archive_tier())
+    nexus_contracts::assert_archive_monotonicity(from, to)
         .map_err(|v| CmtError::InvariantViolated(v.msg))
 }
 

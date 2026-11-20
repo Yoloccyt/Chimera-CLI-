@@ -57,16 +57,33 @@ use serde::{Deserialize, Serialize};
 /// 归档层级可随归档事件/检查点序列化传输（如 EventBus 归档事件载荷、
 /// LHQP 检查点持久化），故派生 `Serialize`/`Deserialize`，与 crate 内
 /// 其他 30+ 公开枚举的 serde 惯例保持一致。
+///
+/// # serde 线格式 = PascalCase（ADR-328 D7，2026-11-20 订正）
+///
+/// **规范形态为 `"Hot"` / `"Warm"` / `"Cold"` / `"Ice"`**（不套 `rename_all`）。
+/// WHY 不是 snake_case：本枚举的历史 serde 形态是 snake_case（`"hot"`），
+/// 但**仓内无任何落盘或事件载荷使用它**（实测：`ArchiveTier` 全仓生产引用只在
+/// `chimera-mas` 的 INV-8 判定与 `mlc-engine` 的适配器里，**零序列化落盘面**、
+/// **零 NexusEvent 载荷面**）；相反，**L3 `cmt-tiering::Tier` 的同名枚举是落盘格式**
+/// ——`crates/cmt-tiering/src/ice.rs` 用 `serde_json::to_vec(&CapabilityEntry)`
+/// 把含 `tier` 字段的条目写进 Ice 归档文件，其历史形态是 **PascalCase**。
+/// ADR-328 D7 把 `Tier` 下沉为本类型（`pub use` 别名），若沿用 snake_case 规范形态，
+/// 既有 Ice 归档文件将**无法反序列化**（unknown variant `"Hot"`）⇒ 数据损坏。
+/// 故本类型采用 PascalCase 规范形态，**并以 `alias` 兼容旧的 snake_case 输入**
+/// （`#[serde(alias = "hot")]`），双向都不丢数据。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
 pub enum ArchiveTier {
     /// 热层 — 工作/高频访问(等价 cmt Hot、mlc L0Working)
+    #[serde(alias = "hot")]
     Hot,
     /// 温层 — 情节/中频访问(等价 cmt Warm、mlc L1Episodic)
+    #[serde(alias = "warm")]
     Warm,
     /// 冷层 — 语义/低频访问(等价 cmt Cold、mlc L2Semantic)
+    #[serde(alias = "cold")]
     Cold,
     /// 冰层 — 归档/持久化只读(等价 cmt Ice、mlc L3Procedural)
+    #[serde(alias = "ice")]
     Ice,
 }
 
@@ -90,6 +107,63 @@ impl ArchiveTier {
             Self::Warm => 1,
             Self::Cold => 2,
             Self::Ice => 3,
+        }
+    }
+
+    /// 返回层级名称(PascalCase)——事件载荷与日志口径
+    ///
+    /// WHY PascalCase（ADR-328 D7）：CMT 的 `CapabilityTiered` 事件载荷
+    /// `from_tier` / `to_tier` 是 `String`，其文档与历史取值均为
+    /// `"Hot"/"Warm"/"Cold"/"Ice"`；本方法让下沉后的 `Tier` 仍产出**逐字节相同**
+    /// 的载荷 ⇒ 事件线格式零变化（不触发 NexusEvent 变体/载荷的六锁同批）。
+    ///
+    /// WHY 不是 `const fn`：L0 公开面棘轮（G-105）的提取器只认 `pub fn`
+    /// （`PUB_FN_RE = r"^\s*pub\s+fn\s+([A-Za-z_]\w*)"`），`pub const fn` 对该门
+    /// **不可见**（既有盲点：`ArchiveTier::level` 即是 `pub const fn` 且从未进入
+    /// `scripts/l0_pubfn_freeze.txt`）。本方法用普通 `pub fn`，才能被棘轮覆盖、
+    /// 才能在公开面变化时真正触发 [NEW]/[STALE]。
+    ///
+    /// ## 示例
+    ///
+    /// ```
+    /// use nexus_contracts::ArchiveTier;
+    /// assert_eq!(ArchiveTier::Hot.as_str(), "Hot");
+    /// ```
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Hot => "Hot",
+            Self::Warm => "Warm",
+            Self::Cold => "Cold",
+            Self::Ice => "Ice",
+        }
+    }
+
+    /// 从层级名称解析（PascalCase）——与 [`as_str`](Self::as_str) 互逆
+    ///
+    /// 返回 `None` 表示输入不是合法的层级名称。
+    ///
+    /// WHY 命名 `parse_tier` 而非 `from_str`：避免与标准库
+    /// `std::str::FromStr::from_str` 方法名冲突（clippy::should_implement_trait）。
+    /// 返回 `Option` 而非 `Result`：解析失败是正常情形（用户输入可能非法），
+    /// 不需要携带详细错误信息。
+    ///
+    /// WHY 不是 `const fn`：`match` 一个 `&str` 需要 `PartialEq` 作为 const trait
+    /// （Rust 1.97 尚未稳定）⇒ 字符串匹配在 const 上下文不可用。
+    ///
+    /// ## 示例
+    ///
+    /// ```
+    /// use nexus_contracts::ArchiveTier;
+    /// assert_eq!(ArchiveTier::parse_tier("Hot"), Some(ArchiveTier::Hot));
+    /// assert_eq!(ArchiveTier::parse_tier("nope"), None);
+    /// ```
+    pub fn parse_tier(s: &str) -> Option<Self> {
+        match s {
+            "Hot" => Some(Self::Hot),
+            "Warm" => Some(Self::Warm),
+            "Cold" => Some(Self::Cold),
+            "Ice" => Some(Self::Ice),
+            _ => None,
         }
     }
 }
@@ -318,6 +392,54 @@ mod tests {
                 ),
             }
         }
+    }
+
+    // ============================================================
+    // serde 线格式守卫（ADR-328 D7，2026-11-20）
+    // ============================================================
+    //
+    // WHY 这些断言必须存在：`ArchiveTier` 是 L3 `cmt-tiering::Tier` 的**下沉目标**，
+    // 而 `Tier` 的 serde 形态是**磁盘格式**——`crates/cmt-tiering/src/ice.rs` 用
+    // `serde_json::to_vec(&CapabilityEntry)` 把含 `tier` 字段的条目写进 Ice 归档文件。
+    // 若有人把本枚举的规范形态改回 snake_case，既有 Ice 归档文件将无法反序列化
+    // （unknown variant "Hot"）⇒ 静默数据损坏。下面三条断言把「规范形态 = PascalCase」
+    // 与「旧 snake_case 输入仍可读」同时钉死。
+
+    /// 规范 serde 形态是 PascalCase（与 L3 Ice 归档的历史形态逐字节一致）
+    #[test]
+    fn archive_tier_serde_canonical_is_pascal_case() {
+        for (tier, expected) in [
+            (ArchiveTier::Hot, "\"Hot\""),
+            (ArchiveTier::Warm, "\"Warm\""),
+            (ArchiveTier::Cold, "\"Cold\""),
+            (ArchiveTier::Ice, "\"Ice\""),
+        ] {
+            let json = serde_json::to_string(&tier).expect("序列化");
+            assert_eq!(json, expected, "{} 的规范 serde 形态必须是 PascalCase", tier.as_str());
+        }
+    }
+
+    /// 旧 snake_case 输入仍可反序列化（向后兼容，不得因改形态丢数据）
+    #[test]
+    fn archive_tier_serde_accepts_legacy_snake_case() {
+        for (raw, expected) in [
+            ("\"hot\"", ArchiveTier::Hot),
+            ("\"warm\"", ArchiveTier::Warm),
+            ("\"cold\"", ArchiveTier::Cold),
+            ("\"ice\"", ArchiveTier::Ice),
+        ] {
+            let parsed: ArchiveTier = serde_json::from_str(raw).expect("旧 snake_case 必须可读");
+            assert_eq!(parsed, expected);
+        }
+    }
+
+    /// `as_str` 与 `parse_tier` 互逆（事件载荷口径的唯一真值源）
+    #[test]
+    fn archive_tier_as_str_and_parse_tier_are_inverse() {
+        for tier in [ArchiveTier::Hot, ArchiveTier::Warm, ArchiveTier::Cold, ArchiveTier::Ice] {
+            assert_eq!(ArchiveTier::parse_tier(tier.as_str()), Some(tier));
+        }
+        assert_eq!(ArchiveTier::parse_tier("nope"), None);
     }
 
     /// 索引到 ArchiveTier 的辅助函数(0=Hot, 1=Warm, 2=Cold, 3=Ice)
