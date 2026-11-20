@@ -149,6 +149,7 @@ jobs:
           python3 scripts/check_nexus_core_dep_freeze.py --selftest
           python3 scripts/check_contract_consumers.py --selftest
           bash scripts/check_crate_reachability.sh --selftest
+          python3 scripts/check_l3_producer_presence.py --selftest
           # --ci = 只跑 CI 面（跳过清单声明 ci_exempt 的门）；缺少该旗标会把
           # Windows 权威执行体（.ps1）与收口审计项一起拖进阻塞面并被读成红。
           python3 scripts/run_gate_manifest.py --ci --jobs 4
