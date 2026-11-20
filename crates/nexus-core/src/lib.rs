@@ -3,7 +3,7 @@
 //! ROLE:     核心状态与领域类型 — 维护 NexusState、UserIntent、CLV 等全局领域模型
 //! BACKEND:  memory
 //! PRODUCERS: 1 ClvSnapshotReported
-//! CONSUMERS: 19 chimera-cli,chimera-mas,chtc-bridge,cmt-tiering,csn-substitutor…
+//! CONSUMERS: 20 chimera-cli,chimera-mas,chtc-bridge,cmt-tiering,csn-substitutor…
 //! MATURITY: TRUE
 //! CRATE-CONTRACT END
 //! 核心状态与领域类型 — 维护 NexusState、UserIntent、CLV 等全局领域模型

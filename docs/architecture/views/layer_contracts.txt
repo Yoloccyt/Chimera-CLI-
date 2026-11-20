@@ -8,7 +8,7 @@ L0  nexus-contracts-seams  BACKEND=memory   PROD=0   CONS=2   MATURITY=TRUE  :: 
 L0  nexus-contracts-sparse BACKEND=memory   PROD=0   CONS=1   MATURITY=TRUE  :: NEXUS-OMEGA L0-A 契约域 — `sparse`（ADR-222 D2）
 L1  event-bus              BACKEND=fs       PROD=2   CONS=35  MATURITY=TRUE  :: 事件总线 — 基于 tokio::broadcast + MessagePack 的跨层通信通道
 L1  nexus-compute          BACKEND=fs       PROD=1   CONS=8   MATURITY=TRUE  :: NEXUS-OMEGA L0-B 核心基础面 — CPU 卸载计算面（ADR-309 自 nexus-core 迁出）
-L1  nexus-core             BACKEND=memory   PROD=1   CONS=19  MATURITY=TRUE  :: 核心状态与领域类型 — 维护 NexusState、UserIntent、CLV 等全局领域模型
+L1  nexus-core             BACKEND=memory   PROD=1   CONS=20  MATURITY=TRUE  :: 核心状态与领域类型 — 维护 NexusState、UserIntent、CLV 等全局领域模型
 L1  nexus-events           BACKEND=memory   PROD=0   CONS=34  MATURITY=TRUE  :: 事件目录 — NEXUS-OMEGA 跨层通信的纯类型契约面(ADR-322)
 L1  nexus-telemetry        BACKEND=memory   PROD=2   CONS=1   MATURITY=TRUE  :: NEXUS-OMEGA L0-B 核心基础面 — 计算面遥测契约与上报编排（ADR-222 D3）
 L2  hcw-window             BACKEND=memory   PROD=6   CONS=3   MATURITY=TRUE  :: 分层上下文窗口 - 4K/32K/128K/1M 四级上下文窗口管理

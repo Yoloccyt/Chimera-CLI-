@@ -235,6 +235,7 @@ digraph chimera {
   "sesa-router" -> "nexus-core";
   "sesa-router" -> "nexus-events";
   "session-store" -> "nexus-contracts";
+  "session-store" -> "nexus-core";
   "ssra-fusion" -> "event-bus";
   "ssra-fusion" -> "nexus-contracts";
   "ssra-fusion" -> "nexus-events";
