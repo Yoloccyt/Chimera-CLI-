@@ -33,9 +33,8 @@
 //!
 //! # 存活面职责
 //!
-//! - `ExperienceCardStorage`：经验卡片的 SQLite 持久化（表 `experience_cards`
-//!   + 五复合索引 + 热缓存 + 三因子检索 + 错误签名检索 + 训练证据落盘 +
-//!   完整性审计）；
+//! - `ExperienceCardStorage`：经验卡片的 SQLite 持久化（表 `experience_cards`、
+//!   五复合索引、热缓存、三因子检索、错误签名检索、训练证据落盘、完整性审计）；
 //! - `DecayCalculator`：条目优先级衰减计算（`priority = access_count ×
 //!   exp(-Δt / τ)`）——**注意**：它的外部消费者是 `chimera-mas`（L9）的
 //!   PDCA 归档面，与被删的四层**无关**，故保留；
