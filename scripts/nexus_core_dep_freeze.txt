@@ -26,6 +26,11 @@
 # L1-R1 (2026-11): chrono DELETED from this list in the same batch it moved to
 # [dev-dependencies] (sole use tests/types.rs:354, dev face is not frozen);
 # tokio DELETED (zero use across src/tests/benches — orphan of B2 retirements).
+# ADR-328 D3/W5-1（2026-11-20）：tokio **重新登记**——IO 调度原语
+# （crates/nexus-core/src/io_dispatch.rs）需要 spawn_blocking 与信号量背压；
+# L0 契约层禁 tokio 依赖（ADR-033）⇒ 原语只能落 L1（L3→L1 向下合法）。
+# 最小性复核：tokio 仅用于 io_dispatch 一个模块（Signal/Notify/Handle/spawn_blocking），
+# 不引入第二运行时（tokio 已是本仓唯一 IO 运行时），不触碰计算面（rayon）。
 event-bus
 hex
 ndarray
@@ -47,4 +52,5 @@ serde
 serde_json
 sha2
 thiserror
+tokio
 tracing
