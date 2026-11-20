@@ -7,7 +7,8 @@
 //! - `AccessPatternLearner`:学习上下文访问转移模式(一阶马尔可夫链)
 //! - `record_access`:记录上下文转移(current → next),更新转移计数
 //! - `predict_next`:预测下一步可能访问的上下文及概率(按概率降序)
-//! - `prefetch`:对高概率上下文异步预取(预热)到缓存,发布 CachePrefetched 事件
+//! - `prefetch`:对高概率上下文预取(预热)到缓存,发布 CachePrefetched 事件
+//!   返回 `(predicted, warmed)`:概率达阈值的**候选集** vs **实际预热成功集**
 //!
 //! # 设计决策(WHY)
 //! - **一阶马尔可夫链**:当前状态 → 下一步状态概率,简单有效(spec.md 决策 1)。
@@ -22,6 +23,8 @@
 //! - **预取阈值 0.6**:平衡预取命中率与预取消耗(spec.md 决策 2)
 //! - **预取失败静默处理**:预取的上下文不在缓存中时仅 tracing::warn! 日志,
 //!   不返回错误,不阻塞主流程(spec.md 要求)
+//! - **预取返回二元组**:调用方需要区分「预测出来的候选」与「真正预取成功的」,
+//!   故返回 `(predicted, warmed)`;预热失败者只出现在 predicted 中
 
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
@@ -415,68 +418,91 @@ impl AccessPatternLearner {
         })
     }
 
-    /// 推测性预取 — 对高概率上下文异步预热到缓存
+    /// 推测性预取 — 对高概率上下文预热到缓存
     ///
     /// # 行为
     /// 1. 调用 `predict_next` 获取预测列表
-    /// 2. 过滤概率 >= `prefetch_threshold` 的上下文
-    /// 3. `tokio::spawn` 后台任务:对每个预测上下文调用 `cache.warm_entry`
-    /// 4. 后台任务完成后发布 `CachePrefetched` 事件(携带成功预热的 ID 列表)
-    /// 5. 立即返回预测 ID 列表(不等待后台任务完成)
+    /// 2. 过滤概率 >= `prefetch_threshold` 的上下文 ⇒ **predicted**(候选集)
+    /// 3. 对每个候选调用 `cache.warm_entry` 预热 ⇒ **warmed**(实际成功子集)
+    /// 4. 发布 `CachePrefetched` 事件(携带成功预热的 ID 列表)
+    /// 5. 返回 `(predicted, warmed)`
     ///
-    /// # 跨层依赖修正(spec.md 决策 5)
-    /// SCC(L3)→ GQEP(L6) 向上依赖禁止。预取逻辑在 SCC 内部用 `tokio::spawn`
-    /// 后台任务完成,不调用上层 crate。
+    /// # 返回
+    /// `(predicted, warmed)` 二元组:
+    /// - `predicted`:概率达阈值的**候选**上下文 ID(预测出来的)
+    /// - `warmed`:**实际预取成功**的上下文 ID(候选中确实存在于缓存并被预热者)
+    ///
+    /// WHY 二元组:候选上下文可能不在缓存中(无后端存储可加载),此时预热必然失败;
+    /// 只返回候选集会让调用方无法区分「预测出来的」与「真正预取成功的」。
     ///
     /// # 预取失败处理
     /// 预测的上下文不在缓存中时(无后端存储可加载),仅 `tracing::warn!` 日志,
-    /// 不返回错误,不阻塞主流程。
+    /// 不返回错误,不阻塞主流程;该候选只出现在 `predicted` 中,不进入 `warmed`。
     ///
-    /// # 注意
-    /// 此方法调用 `tokio::spawn`,必须在 Tokio 运行时上下文中调用。
-    pub fn prefetch(&self, current: &ContextId, cache: &SccCache) -> Vec<ContextId> {
+    /// # 同步预热(WHY 不再走 tokio::spawn 后台任务)
+    /// `warm_entry` 是纯内存操作(DashMap 查找 + Arc 克隆 + 逻辑时钟更新,微秒级、
+    /// 无 IO),spawn 后台任务并不能降低单次预取的代价,却让「实际预取成功」的集合
+    /// 在返回时不可知 ⇒ 返回值语义含混。改为同步预热后 `warmed` 精确,
+    /// 且本方法不再要求调用方处于 Tokio 运行时上下文。
+    ///
+    /// # 跨层依赖修正(spec.md 决策 5)
+    /// SCC(L3)→ GQEP(L6) 向上依赖禁止。预取逻辑在 SCC 内部完成,不调用上层 crate。
+    pub fn prefetch(
+        &self,
+        current: &ContextId,
+        cache: &SccCache,
+    ) -> (Vec<ContextId>, Vec<ContextId>) {
         let predictions = self.predict_next(current);
         let threshold = self.prefetch_threshold;
 
-        // 过滤概率 >= 阈值的上下文
-        let to_prefetch: Vec<ContextId> = predictions
+        // 过滤概率 >= 阈值的上下文(候选集)
+        let predicted: Vec<ContextId> = predictions
             .into_iter()
             .filter(|(_, prob)| *prob >= threshold)
             .map(|(id, _)| id)
             .collect();
 
-        if to_prefetch.is_empty() {
-            return Vec::new();
+        if predicted.is_empty() {
+            return (Vec::new(), Vec::new());
         }
 
-        // 克隆数据用于后台任务(SccCache 是 Clone,共享内部 Arc 状态)
-        let cache_clone = cache.clone();
-        let event_bus = self.event_bus.clone();
-        let task_ids = to_prefetch.clone();
+        let warmed = self.warm_candidates(&predicted, cache);
+        (predicted, warmed)
+    }
 
-        tokio::spawn(async move {
-            let mut warmed_ids = Vec::new();
-            for id in &task_ids {
-                if cache_clone.warm_entry(id) {
-                    warmed_ids.push(id.to_string());
-                } else {
-                    // 预取失败:上下文不在缓存中,静默处理(仅 warn 日志)
-                    tracing::warn!(context_id = %id, "预取失败:上下文不在缓存中");
-                }
+    /// 预热候选集合 — 返回实际预热成功的 ID 子集
+    ///
+    /// WHY 同步执行:见 `prefetch` 的「同步预热」说明(微秒级纯内存操作,
+    /// 且返回值需要精确的「实际成功」集合)。
+    ///
+    /// # 参数
+    /// - `candidates`:待预热的候选上下文 ID
+    /// - `cache`:共享 SCC 缓存(`SccCache` 是 Clone,内部 Arc 共享状态)
+    ///
+    /// # 返回
+    /// 实际预热成功的上下文 ID(候选中存在于缓存并被预热者)
+    fn warm_candidates(&self, candidates: &[ContextId], cache: &SccCache) -> Vec<ContextId> {
+        let mut warmed = Vec::with_capacity(candidates.len());
+        for id in candidates {
+            if cache.warm_entry(id) {
+                warmed.push(id.clone());
+            } else {
+                // 预取失败:上下文不在缓存中,静默处理(仅 warn 日志)
+                tracing::warn!(context_id = %id, "预取失败:上下文不在缓存中");
             }
+        }
 
-            // 预取完成后发布 CachePrefetched 事件(仅携带成功预热的 ID)
-            if !warmed_ids.is_empty() {
-                let _ = event_bus
-                    .publish(NexusEvent::CachePrefetched {
-                        metadata: EventMetadata::new("scc-cache"),
-                        prefetched_ids: warmed_ids,
-                    })
-                    .await;
-            }
-        });
+        // 预取完成后发布 CachePrefetched 事件(仅携带成功预热的 ID)
+        // WHY publish_blocking:本方法为同步方法,crate 内同步事件发布统一走
+        // publish_blocking(见 SccCache::get_or_prefetch),避免 async 污染调用方。
+        if !warmed.is_empty() {
+            let _ = self.event_bus.publish_blocking(NexusEvent::CachePrefetched {
+                metadata: EventMetadata::new("scc-cache"),
+                prefetched_ids: warmed.iter().map(|id| id.to_string()).collect(),
+            });
+        }
 
-        to_prefetch
+        warmed
     }
 
     /// 策略感知的推测性预取 — 根据 `PrefetchPolicy` 调整阈值与 Top-K
@@ -489,15 +515,14 @@ impl AccessPatternLearner {
     ///
     /// # 行为
     /// 1. 从 `policy.strategy()` 派生预取阈值与 Top-K 限制
-    /// 2. 调用 `predict_next` 获取预测列表
-    /// 3. 过滤概率 >= 策略阈值的上下文，并按 Top-K 截断
-    /// 4. `tokio::spawn` 后台任务：对每个预测上下文调用 `cache.warm_entry`
-    /// 5. 后台任务完成后发布 `CachePrefetched` 事件
-    /// 6. 立即返回预测 ID 列表（不等待后台任务完成）
+    /// 2. 读取转移概率表,过滤概率 >= 策略阈值的上下文,并按 Top-K 截断 ⇒ **predicted**
+    /// 3. 对每个候选调用 `cache.warm_entry` 预热 ⇒ **warmed**(实际成功子集)
+    /// 4. 发布 `CachePrefetched` 事件(携带成功预热的 ID 列表)
+    /// 5. 返回 `(predicted, warmed)`
     ///
     /// # 与 `prefetch` 方法的差异
     ///
-    /// - `prefetch`（既有）：使用 `self.prefetch_threshold` 硬编码字段，向后兼容
+    /// - `prefetch`（既有）：使用 `self.prefetch_threshold` 硬编码字段,向后兼容
     /// - `prefetch_with_policy`（新增）：使用 `policy.strategy()` 派生阈值与 Top-K
     ///
     /// # C4 合规
@@ -512,23 +537,21 @@ impl AccessPatternLearner {
     /// - `policy`: 预取策略（`Static` 或 `Learned`）
     ///
     /// # 返回
-    /// 经过策略阈值过滤与 Top-K 截断后的预测上下文 ID 列表。
-    ///
-    /// # 注意
-    /// 此方法调用 `tokio::spawn`，必须在 Tokio 运行时上下文中调用。
+    /// `(predicted, warmed)` 二元组：概率达策略阈值且进入 Top-K 的**候选**上下文 ID
+    /// 列表，与其中**实际预取成功**的子集（语义同 `prefetch`）。
     pub fn prefetch_with_policy(
         &self,
         current: &ContextId,
         cache: &SccCache,
         policy: &PrefetchPolicy,
-    ) -> Vec<ContextId> {
+    ) -> (Vec<ContextId>, Vec<ContextId>) {
         let strategy = policy.strategy();
         let threshold = strategy.prefetch_threshold();
         let top_k = strategy.top_k();
 
         // NoPrefetch 快速路径：直接返回空列表，避免无谓的预测计算
         if strategy.disabled() || top_k == 0 {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
 
         // WI-G15① 规范化：原「全序 predict_next + take(top_k)」→ 单源过滤 +
@@ -542,7 +565,7 @@ impl AccessPatternLearner {
                 candidates.push((id, prob));
             }
         }
-        let to_prefetch: Vec<ContextId> =
+        let predicted: Vec<ContextId> =
             nexus_contracts::util::xts_top_k_by(&mut candidates, top_k, |a, b| {
                 b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
             })
@@ -550,38 +573,12 @@ impl AccessPatternLearner {
             .map(|(id, _)| id.clone())
             .collect();
 
-        if to_prefetch.is_empty() {
-            return Vec::new();
+        if predicted.is_empty() {
+            return (Vec::new(), Vec::new());
         }
 
-        // 克隆数据用于后台任务（SccCache 是 Clone，共享内部 Arc 状态）
-        let cache_clone = cache.clone();
-        let event_bus = self.event_bus.clone();
-        let task_ids = to_prefetch.clone();
-
-        tokio::spawn(async move {
-            let mut warmed_ids = Vec::new();
-            for id in &task_ids {
-                if cache_clone.warm_entry(id) {
-                    warmed_ids.push(id.to_string());
-                } else {
-                    // 预取失败：上下文不在缓存中，静默处理（仅 warn 日志）
-                    tracing::warn!(context_id = %id, "策略感知预取失败：上下文不在缓存中");
-                }
-            }
-
-            // 预取完成后发布 CachePrefetched 事件（仅携带成功预热的 ID）
-            if !warmed_ids.is_empty() {
-                let _ = event_bus
-                    .publish(NexusEvent::CachePrefetched {
-                        metadata: EventMetadata::new("scc-cache"),
-                        prefetched_ids: warmed_ids,
-                    })
-                    .await;
-            }
-        });
-
-        to_prefetch
+        let warmed = self.warm_candidates(&predicted, cache);
+        (predicted, warmed)
     }
 }
 

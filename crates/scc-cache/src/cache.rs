@@ -11,7 +11,7 @@
 //! - EventBus 集成:发布 CacheHit/CacheMiss/CacheStatsReported 事件
 //!
 //! # 设计决策(WHY)
-//! - **`Arc<DashMap>` 包装**:SccCache 需要 Clone(预取后台任务需要克隆缓存实例),
+//! - **`Arc<DashMap>` 包装**:SccCache 需要 Clone(组合根与编排器按 Arc 共享同一实例),
 //!   DashMap 本身不是 Clone(克隆会复制数据),用 Arc 包装实现共享
 //! - **逻辑时钟(AtomicU64)**:LRU 驱逐依据,替代墙钟时间避免 Windows 15ms 精度问题
 //! - **insert_lock 临界区**:保护"检查容量 → 驱逐 → 插入"原子性,避免并发超容
@@ -189,7 +189,7 @@ impl SccCache {
 
     /// 预热条目 — 更新访问元数据与 LRU 时钟,但不计入访问统计
     ///
-    /// WHY pub(crate):仅供 `AccessPatternLearner::prefetch` 后台任务调用,
+    /// WHY pub(crate):仅供 `AccessPatternLearner::prefetch` 的预热路径调用,
     /// 不对外暴露。与 `get_or_prefetch` 的区别:不递增 access_count/hit_count,
     /// 不发布 CacheHit 事件(预取有独立的 CachePrefetched 事件)
     pub(crate) fn warm_entry(&self, id: &ContextId) -> bool {

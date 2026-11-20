@@ -129,9 +129,11 @@ async fn test_prefetch_returns_high_probability_ids() {
     learner.record_access(&ctx_a, &ctx_c);
 
     // 预取应只返回 ctx-b(概率 0.75 >= 0.6)
-    let prefetched = learner.prefetch(&ctx_a, &cache);
-    assert_eq!(prefetched.len(), 1);
-    assert_eq!(prefetched[0].as_str(), "ctx-b");
+    let (predicted, warmed) = learner.prefetch(&ctx_a, &cache);
+    assert_eq!(predicted.len(), 1);
+    assert_eq!(predicted[0].as_str(), "ctx-b");
+    // ctx-b 不在缓存中 ⇒ 预热失败 ⇒ 不计入预热成功集
+    assert!(warmed.is_empty(), "候选不在缓存中时不得计入预热成功集");
 }
 
 #[tokio::test]
@@ -142,8 +144,9 @@ async fn test_prefetch_no_predictions() {
 
     // 未知上下文,无预测
     let unknown = ContextId::new("ctx-unknown");
-    let prefetched = learner.prefetch(&unknown, &cache);
-    assert!(prefetched.is_empty());
+    let (predicted, warmed) = learner.prefetch(&unknown, &cache);
+    assert!(predicted.is_empty());
+    assert!(warmed.is_empty());
 }
 
 #[tokio::test]
@@ -162,13 +165,12 @@ async fn test_prefetch_warms_existing_entries() {
     learner.record_access(&ctx_a, &ctx_b);
 
     // 预取:ctx-b 在缓存中,应被预热
-    let prefetched = learner.prefetch(&ctx_a, &cache);
-    assert_eq!(prefetched.len(), 1);
+    let (predicted, warmed) = learner.prefetch(&ctx_a, &cache);
+    assert_eq!(predicted.len(), 1);
+    assert_eq!(warmed.len(), 1, "ctx-b 在缓存中 ⇒ 预热成功");
+    assert_eq!(warmed[0].as_str(), "ctx-b");
 
-    // 等待后台任务完成
-    tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
-
-    // 验证 ctx-b 被预热(access_count 增加)
+    // 预热为同步操作,返回时已完成 ⇒ 无需等待后台任务
     let entry = cache.get_or_prefetch(&ctx_b).unwrap();
     // warm_entry 调用 record_access 一次,get_or_prefetch 又一次
     assert!(entry.access_count() >= 2);
@@ -187,13 +189,11 @@ async fn test_prefetch_missing_entry_silent() {
     learner.record_access(&ctx_a, &ctx_b);
 
     // 预取:ctx-b 不在缓存中,应静默失败(仅 warn 日志)
-    let prefetched = learner.prefetch(&ctx_a, &cache);
-    assert_eq!(prefetched.len(), 1); // 返回预测 ID(不管是否在缓存中)
+    let (predicted, warmed) = learner.prefetch(&ctx_a, &cache);
+    assert_eq!(predicted.len(), 1); // 候选集仍含 ctx-b(不管是否在缓存中)
+    assert!(warmed.is_empty(), "预热失败不得计入预热成功集");
 
-    // 等待后台任务完成(不应 panic)
-    tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
-
-    // ctx-b 不在缓存中
+    // 预热为同步操作:返回时已判定完成(不 panic、不写入缓存)
     assert!(!cache.contains(&ctx_b));
 }
 
@@ -354,9 +354,10 @@ async fn test_prefetch_with_policy_standard_default_equivalent() {
 
     // Standard 策略：threshold=0.6, top_k=10
     let policy = PrefetchPolicy::static_policy(PrefetchStrategy::Standard);
-    let prefetched = learner.prefetch_with_policy(&ctx_a, &cache, &policy);
-    assert_eq!(prefetched.len(), 1);
-    assert_eq!(prefetched[0].as_str(), "ctx-b");
+    let (predicted, warmed) = learner.prefetch_with_policy(&ctx_a, &cache, &policy);
+    assert_eq!(predicted.len(), 1);
+    assert_eq!(predicted[0].as_str(), "ctx-b");
+    assert!(warmed.is_empty(), "ctx-b 不在缓存中 ⇒ 未预热成功");
 }
 
 #[tokio::test]
@@ -373,8 +374,9 @@ async fn test_prefetch_with_policy_no_prefetch_returns_empty() {
     learner.record_access(&ctx_a, &ctx_b);
 
     let policy = PrefetchPolicy::static_policy(PrefetchStrategy::NoPrefetch);
-    let prefetched = learner.prefetch_with_policy(&ctx_a, &cache, &policy);
-    assert!(prefetched.is_empty(), "NoPrefetch 策略应阻止所有预取");
+    let (predicted, warmed) = learner.prefetch_with_policy(&ctx_a, &cache, &policy);
+    assert!(predicted.is_empty(), "NoPrefetch 策略应阻止所有预取");
+    assert!(warmed.is_empty(), "NoPrefetch 策略不得产生预热成功");
 }
 
 #[tokio::test]
@@ -396,16 +398,20 @@ async fn test_prefetch_with_policy_aggressive_lower_threshold() {
 
     // Standard 策略：threshold=0.6,只预取 ctx-b (0.75 >= 0.6)
     let standard_policy = PrefetchPolicy::static_policy(PrefetchStrategy::Standard);
-    let standard_prefetched = learner.prefetch_with_policy(&ctx_a, &cache, &standard_policy);
-    assert_eq!(standard_prefetched.len(), 1);
-    assert_eq!(standard_prefetched[0].as_str(), "ctx-b");
+    let (standard_predicted, standard_warmed) =
+        learner.prefetch_with_policy(&ctx_a, &cache, &standard_policy);
+    assert_eq!(standard_predicted.len(), 1);
+    assert_eq!(standard_predicted[0].as_str(), "ctx-b");
+    assert!(standard_warmed.is_empty(), "ctx-b 不在缓存中 ⇒ 未预热成功");
 
     // Aggressive 策略：threshold=0.3,预取 ctx-b (0.75) + ctx-c (0.25 < 0.3,被过滤)
     // 注意:0.25 < 0.3,所以 Aggressive 仍然只预取 ctx-b
     let aggressive_policy = PrefetchPolicy::static_policy(PrefetchStrategy::Aggressive);
-    let aggressive_prefetched = learner.prefetch_with_policy(&ctx_a, &cache, &aggressive_policy);
-    assert_eq!(aggressive_prefetched.len(), 1);
-    assert_eq!(aggressive_prefetched[0].as_str(), "ctx-b");
+    let (aggressive_predicted, aggressive_warmed) =
+        learner.prefetch_with_policy(&ctx_a, &cache, &aggressive_policy);
+    assert_eq!(aggressive_predicted.len(), 1);
+    assert_eq!(aggressive_predicted[0].as_str(), "ctx-b");
+    assert!(aggressive_warmed.is_empty(), "ctx-b 不在缓存中 ⇒ 未预热成功");
 }
 
 #[tokio::test]
@@ -424,8 +430,9 @@ async fn test_prefetch_with_policy_topk3_limits_results() {
     // TopK3 策略：threshold=0.0（无阈值），top_k=3
     // 概率 0.2 >= 0.0,所有 5 个都通过阈值,但 top_k=3 截断到 3 个
     let policy = PrefetchPolicy::static_policy(PrefetchStrategy::TopK3);
-    let prefetched = learner.prefetch_with_policy(&ctx_a, &cache, &policy);
-    assert_eq!(prefetched.len(), 3, "TopK3 应截断到 3 个");
+    let (predicted, warmed) = learner.prefetch_with_policy(&ctx_a, &cache, &policy);
+    assert_eq!(predicted.len(), 3, "TopK3 应截断到 3 个");
+    assert!(warmed.is_empty(), "候选均不在缓存中 ⇒ 未预热成功");
 }
 
 #[tokio::test]
@@ -448,11 +455,12 @@ async fn test_prefetch_with_policy_conservative_higher_threshold() {
     // Conservative 策略：threshold=0.8
     // ctx-b 概率 0.75 < 0.8,被过滤;ctx-c 概率 0.25 < 0.8,被过滤
     let policy = PrefetchPolicy::static_policy(PrefetchStrategy::Conservative);
-    let prefetched = learner.prefetch_with_policy(&ctx_a, &cache, &policy);
+    let (predicted, warmed) = learner.prefetch_with_policy(&ctx_a, &cache, &policy);
     assert!(
-        prefetched.is_empty(),
+        predicted.is_empty(),
         "Conservative threshold=0.8 应过滤掉 0.75 概率的 ctx-b"
     );
+    assert!(warmed.is_empty(), "候选被过滤 ⇒ 无预热成功");
 }
 
 #[tokio::test]
@@ -469,9 +477,10 @@ async fn test_prefetch_with_policy_learned_strategy() {
 
     // Learned 策略：Aggressive, version=42
     let policy = PrefetchPolicy::learned(42, PrefetchStrategy::Aggressive);
-    let prefetched = learner.prefetch_with_policy(&ctx_a, &cache, &policy);
-    assert_eq!(prefetched.len(), 1);
-    assert_eq!(prefetched[0].as_str(), "ctx-b");
+    let (predicted, warmed) = learner.prefetch_with_policy(&ctx_a, &cache, &policy);
+    assert_eq!(predicted.len(), 1);
+    assert_eq!(predicted[0].as_str(), "ctx-b");
+    assert!(warmed.is_empty(), "ctx-b 不在缓存中 ⇒ 未预热成功");
 }
 
 #[tokio::test]
@@ -491,9 +500,10 @@ async fn test_prefetch_with_policy_holder_integration() {
 
     // 初始：Static(Standard)，threshold=0.6
     let policy = holder.current_policy();
-    let prefetched = learner.prefetch_with_policy(&ctx_a, &cache, &policy);
-    assert_eq!(prefetched.len(), 1);
-    assert_eq!(prefetched[0].as_str(), "ctx-b");
+    let (predicted, warmed) = learner.prefetch_with_policy(&ctx_a, &cache, &policy);
+    assert_eq!(predicted.len(), 1);
+    assert_eq!(predicted[0].as_str(), "ctx-b");
+    assert!(warmed.is_empty(), "ctx-b 不在缓存中 ⇒ 未预热成功");
 
     // omega-learner 下发 Learned(Aggressive, version=1)
     holder.update_policy(PrefetchPolicy::learned(1, PrefetchStrategy::Aggressive));
@@ -502,9 +512,10 @@ async fn test_prefetch_with_policy_holder_integration() {
 
     // 再次预取，使用 Learned 策略
     let policy = holder.current_policy();
-    let prefetched = learner.prefetch_with_policy(&ctx_a, &cache, &policy);
-    assert_eq!(prefetched.len(), 1);
-    assert_eq!(prefetched[0].as_str(), "ctx-b");
+    let (predicted, warmed) = learner.prefetch_with_policy(&ctx_a, &cache, &policy);
+    assert_eq!(predicted.len(), 1);
+    assert_eq!(predicted[0].as_str(), "ctx-b");
+    assert!(warmed.is_empty(), "ctx-b 不在缓存中 ⇒ 未预热成功");
 
     // 触发熔断：fallback_to_static
     holder.fallback_to_static();
@@ -522,6 +533,7 @@ async fn test_prefetch_with_policy_no_predictions() {
     let unknown = ContextId::new("ctx-unknown");
 
     let policy = PrefetchPolicy::static_policy(PrefetchStrategy::Aggressive);
-    let prefetched = learner.prefetch_with_policy(&unknown, &cache, &policy);
-    assert!(prefetched.is_empty());
+    let (predicted, warmed) = learner.prefetch_with_policy(&unknown, &cache, &policy);
+    assert!(predicted.is_empty());
+    assert!(warmed.is_empty());
 }

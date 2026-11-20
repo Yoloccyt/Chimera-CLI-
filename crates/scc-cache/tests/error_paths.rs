@@ -50,13 +50,12 @@ async fn test_prefetch_missing_entry_silent_no_panic() {
     learner.record_access(&ctx_a, &ctx_b);
 
     // 预取:ctx-b 不在缓存中,应静默失败
-    let prefetched = learner.prefetch(&ctx_a, &cache);
-    assert_eq!(prefetched.len(), 1, "应返回预测 ID(不管是否在缓存中)");
-    assert_eq!(prefetched[0].as_str(), "ctx-b");
+    let (predicted, warmed) = learner.prefetch(&ctx_a, &cache);
+    assert_eq!(predicted.len(), 1, "应返回预测 ID(不管是否在缓存中)");
+    assert_eq!(predicted[0].as_str(), "ctx-b");
+    assert!(warmed.is_empty(), "预热失败不得计入预热成功集");
 
-    // 等待后台任务完成(不应 panic)
-    tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-
+    // 预热为同步操作:返回时已判定完成(不 panic)
     // ctx-b 仍不在缓存中
     assert!(!cache.contains(&ctx_b), "ctx-b 不应被插入缓存");
 }

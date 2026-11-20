@@ -14,12 +14,13 @@
 //! # 核心职责
 //! - 基于 DashMap 的并发安全上下文缓存(Draft/Verify 共享 `Arc<ContextEntry>`)
 //! - 一阶马尔可夫链访问模式学习与推测性预取
+//!   (预取返回 `(predicted, warmed)`:候选集 vs 实际预热成功集)
 //! - LRU 驱逐策略(Arc 引用保护:strong_count > 1 时不驱逐)
 //! - EventBus 集成:发布 CacheHit/CacheMiss/CachePrefetched/CacheStatsReported 事件
 //!
 //! # 架构红线
 //! - 所有跨层通信走 EventBus(§2.2 依赖铁律)
-//! - SCC(L3)→ GQEP(L6) 向上依赖禁止,预取逻辑在 SCC 内部 tokio::spawn 完成
+//! - SCC(L3)→ GQEP(L6) 向上依赖禁止,预取逻辑在 SCC 内部完成
 //! - 单函数 ≤ 200 行,禁止 unwrap()/expect() 在非测试代码
 //! - 所有 async fn 满足 Send + 'static 约束
 //!
@@ -44,7 +45,9 @@
 //!
 //! // 学习访问模式并预取
 //! learner.record_access(&ContextId::new("ctx-1"), &ContextId::new("ctx-2"));
-//! let prefetched = learner.prefetch(&ContextId::new("ctx-1"), &cache);
+//! // (predicted, warmed) = (概率达阈值的候选集, 实际预取成功集)
+//! let (predicted, warmed) = learner.prefetch(&ContextId::new("ctx-1"), &cache);
+//! assert!(predicted.len() >= warmed.len(), "预热成功集必是候选集的子集");
 //! # }
 //! ```
 
