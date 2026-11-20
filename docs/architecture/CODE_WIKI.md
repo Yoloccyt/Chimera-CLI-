@@ -1017,7 +1017,7 @@ pub enum EventSeverity {
 > ⚠ 本节数字是**快照**，且**已在同一天连改两次**：C-135 先把误写的 20/16 校正为 21/17（补上漏记的 `ShadowBreakerTripped`），C-64b 又把 `SandboxViolation`（沙箱拦截）由 Normal 升为 Critical ⇒ **22 = 18 + 4**。两处常量（`CRITICAL_TOTAL` / `CRITICAL_MPSC_VARIANTS`）与 `LANE_FORBIDDEN_SHARD` 已同批对齐。
 > 权威源为 `crates/event-bus/src/registry.rs` 的 `define_event_registry!` 注册表 severity 列(单点展开生成,types.rs 保留 enum 本体,勿引行号)。
 > **mpsc 旁路清单为 severity-Critical 的子集(18 个,`bus.rs::is_critical_mpsc_event()` matches 臂唯一事实源,规模常量 `CRITICAL_MPSC_VARIANTS`=18)**:含 `SkepticVeto/RedTeamAudit/BudgetExceeded/AgentTaskFailed/AsaIntervention/AffinityQuotaExhausted/R2FreezeViolation/R2FreezeRollbackFailed/FormalViolation/VetoOverridden/R1ShadowRollbackFailed/StopRulingIssued/ErrorSignatureMatched/FormalVerificationFailed/CertifyIssued/FailureRegistered/ShadowBreakerTripped/SandboxViolation`（`ShadowBreakerTripped` 由 C-13/M09 于 2026-10-25 升入、`SandboxViolation` 由 C-64b 于 2026-10-28 升入）。
-> **broadcast-only 注记**:`CheckpointSaved/ConsensusReached/SlowConsumerDropped/OrphanCallDetected` 4 个为 severity-Critical 但**不进 mpsc 旁路**(记忆/协商/慢消费者/孤儿检测语义,依赖 broadcast 重订阅恢复;总规模常量 `CRITICAL_TOTAL`=20)。历史:`VetoOverridden`/`R1ShadowRollbackFailed` 于 Phase 10 W5 补入旁路;`FormalVerificationFailed` 曾按 ADR-159 被当作 `GsoeError` 变体剔除,复证 types.rs 有其枚举变体且已定级 Critical 后纳入旁路;v2.3 Certify 体系补入 `CertifyIssued`/`FailureRegistered`(旧文档值 14 由此到 16)。
+> **broadcast-only 注记**:`CheckpointSaved/ConsensusReached/SlowConsumerDropped/OrphanCallDetected` 4 个为 severity-Critical 但**不进 mpsc 旁路**(记忆/协商/慢消费者/孤儿检测语义,依赖 broadcast 重订阅恢复;总规模常量 `CRITICAL_TOTAL`=22)。历史:`VetoOverridden`/`R1ShadowRollbackFailed` 于 Phase 10 W5 补入旁路;`FormalVerificationFailed` 曾按 ADR-159 被当作 `GsoeError` 变体剔除,复证 types.rs 有其枚举变体且已定级 Critical 后纳入旁路;v2.3 Certify 体系补入 `CertifyIssued`/`FailureRegistered`(旧文档值 14 由此到 16)。
 >   **v2.10.0-omega 时点(历史)**:Critical 事件清单彼时保持 13 不变;新增 3 个
 >   **Normal 级**观测事件(`DebateCompleted` / `DelegationCompleted` /
 >   `ParliamentStrategyCapChanged`),专门为 L8 协调度量接线闭环服务,不污染
@@ -1358,7 +1358,7 @@ cargo build --workspace --release
 ### 10.3 测试命令
 
 ```powershell
-# 全量测试(全部 crate 单元+集成+E2E(crate 数以 Cargo.toml members 为准),累计 passed 数以 docs/reports/ 最新回归报告为准(2026-09-02 时点全量重测,485 test target,出处 redundancy-R9-disposition_2026-09-02.md;此后架构减法批次需重测);演进 v2.27.0=10836 → v2.28.0=11522 → 11564 → 11587 → 11794(2026-09-17 M13 提交态实测终值,回写提交 d3840ba);静态两尺 11232 strict / 11276 loose 与否证见 `docs/reports/DOC-AUDIT-FACTS_2026-09-20.md` §24;更早 PROBE P-1.3 基线 8455 见 PROBE 进度报告)
+# 全量测试(全部 crate 单元+集成+E2E(crate 数以 Cargo.toml members 为准),累计 passed 数以 docs/reports/ 最新回归报告为准(2026-09-02 时点全量重测,485 test target,出处 redundancy-R9-disposition_2026-09-02.md;此后架构减法批次需重测);演进 v2.27.0=10836 → v2.28.0=11522 → 11564 → 11587 → 11794(2026-09-17 M13 提交态实测终值,回写提交 d3840ba)→ 12389(2026-11-14 全量回归实测,出处 docs/reports/toolchain-r11-three-domain-execution-2026-11-14.md,570 targets / 2 failed 归属非本批);静态两尺 11232 strict / 11276 loose 与否证见 `docs/reports/DOC-AUDIT-FACTS_2026-09-20.md` §24;更早 PROBE P-1.3 基线 8455 见 PROBE 进度报告)
 cargo test --workspace
 
 # 单crate测试

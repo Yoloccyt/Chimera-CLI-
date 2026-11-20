@@ -128,7 +128,7 @@ test_kind = "cross_crate"
 group = "dep-layer"
 concurrency = 8
 resource = "io"
-note = "依赖铁律与 forbid(unsafe_code)（39/39 层图；.sh 侧曾因 CRLF 空跑，见 RK-P35）"
+note = "依赖铁律与 forbid(unsafe_code)（48/48 层图；.sh 侧曾因 CRLF 空跑，见 RK-P35）"
 timeout_s = 600
 
 [[gate]]
@@ -444,7 +444,7 @@ test_kind = "cross_crate"
 group = "dep-layer"
 concurrency = 8
 resource = "io"
-note = "内部装配边 138 条冻结只减不增（新边未登记必红 / 失效行必红；优先 EventBus 而非新增直连边）"
+note = "内部装配边 198 条冻结只减不增（新边未登记必红 / 失效行必红；优先 EventBus 而非新增直连边）"
 
 [[gate]]
 id = "G-75"
@@ -993,7 +993,7 @@ test_kind = "cross_crate"
 group = "lint-static"
 concurrency = 8
 resource = "io"
-note = "扫 7 个声明 rusqlite 的 crate（动态发现非硬编码）：async fn 体内、spawn_blocking 及其仓内同义 wrapper 闭包之外的 Connection::open*/execute*/query*/prepare* = 红；存量 3 笔真阳性（cmt-tiering 异步构造 2 + mlc 同步委托 1）登记 scripts/sqlite_blocking_allowlist.txt，只减不增，新 DB-in-async 必须走 spawn_blocking 而非加登记"
+note = "扫 7 个声明 rusqlite 的 crate（动态发现非硬编码）：async fn 体内、spawn_blocking 及其仓内同义 wrapper 闭包之外的 Connection::open*/execute*/query*/prepare* = 红；存量 1 笔真阳性（mlc 同步委托 1）登记 scripts/sqlite_blocking_allowlist.txt，只减不增，新 DB-in-async 必须走 spawn_blocking 而非加登记"
 
 [[gate]]
 id = "G-79"

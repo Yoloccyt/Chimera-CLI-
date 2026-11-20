@@ -32,4 +32,4 @@ R2FreezeViolation  #  prod_ctor=0 test_ctor=13 consumers=crates/event-bus/src/bu
 R2FreezeRollbackFailed  #  prod_ctor=0 test_ctor=11 consumers=crates/event-bus/src/bus.rs,crates/event-bus/src/membrane.rs R2FreezeViolation（回滚失败告警无生产发出点）
 R1ShadowRollbackFailed  #  prod_ctor=0 test_ctor=9 consumers=crates/event-bus/src/bus.rs,crates/event-bus/src/membrane.rs 本身也零生产构造，见 N-6）
 FailureRegistered  #  prod_ctor=0 test_ctor=4 consumers=crates/event-bus/src/bus.rs 旁路清单在册但无生产者；TUI 侧已如实判 NotForTui（event_coverage_drift_test.rs:157）
-# total 154 variant(s): 136 owned / 18 without a production ctor
+# total 155 variant(s): 138 owned / 17 without a production ctor

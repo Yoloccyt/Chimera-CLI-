@@ -70,7 +70,7 @@ use serde::{Deserialize, Serialize};
 /// | 类别 | 变体数 | 来源 |
 /// |------|--------|------|
 /// | 14 条红线（nuxus规则.md §5）| 8（本枚编码合并其中 8）| nuxus规则.md §5 / AGENTS.md §6.2 |
-/// | Critical 事件清单 | 18 | bus.rs CRITICAL_MPSC_VARIANTS(17) + CheckpointSaved |
+/// | Critical 事件清单 | 18 | bus.rs CRITICAL_MPSC_VARIANTS(18)；CheckpointSaved 属 broadcast-only，不在本旁路内 |
 /// | 不变量 | 3 | INV-7/8/9 |
 /// | 沙箱/QEEP | 2 | seccore/qeep-protocol |
 /// | 验证器 | 1 | 验证器层级金字塔 |

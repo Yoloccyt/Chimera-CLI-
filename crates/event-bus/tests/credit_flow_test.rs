@@ -12,9 +12,9 @@
 //! - release_credit 手动归还(含封顶防膨胀)
 //! - 高优等待经 EventBus::credit_flow 接入(Notify 唤醒)
 //! - 混沌:慢消费者(订阅者阻塞不消费)下 publish_critical_blocking 的
-//!   17 变体全部送达(mpsc 有界 4096 内),broadcast 普通事件 Lagged 丢弃
+//!   18 变体全部送达(mpsc 有界 4096 内),broadcast 普通事件 Lagged 丢弃
 //!   但出 SlowConsumerDropped 告警
-//! - 公共常量断言:CRITICAL_MPSC_VARIANTS(17)/ CRITICAL_TOTAL(21)/
+//! - 公共常量断言:CRITICAL_MPSC_VARIANTS(18)/ CRITICAL_TOTAL(22)/
 //!   LANE_FORBIDDEN_SHARD(21 名字,分片禁区声明)
 
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test/bench code idiom; E-5 targets production code
