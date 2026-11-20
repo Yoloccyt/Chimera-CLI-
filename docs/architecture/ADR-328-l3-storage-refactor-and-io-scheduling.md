@@ -126,4 +126,39 @@ L3 = `scc-cache` / `cmt-tiering` / `session-store` 三 crate，以 `scripts/chec
 
 ---
 
+## 附录 A · 重构前基线读数（W0-4 / W0-6，2026-11-20 现取）
+
+> 本附录是**对照基线**：后续每一波次都必须与它逐项比对，**不得把既有红记成本轮回归**。
+
+### A.1 L3 三 crate 测试基线
+
+`cargo test -p scc-cache -p cmt-tiering -p session-store` ⇒ **604 passed / 0 failed / 5 ignored**（31 个 test target）。
+
+### A.2 全仓门基线（新增 G-172 后共 169 门）
+
+`python scripts/run_gate_manifest.py --no-fail-fast --jobs 4` ⇒
+**`[SUM] ok=149 mismatch=11 env-fail=2 unknown=0 skip=7 -- total 169/169`**（**记账闭合**，`run_gate_manifest.py:660-668` 不闭合即退 2）。
+
+**11 条 mismatch（全部为既有红）**：G-44 `check_entry_contract`、G-48 `test_fnlen_smoke`、G-53 `check_impl_maturity_claims`、G-57 `check_gated_wiring_substance`、G-91 `check_contract_consumers`、G-123/G-124 `check_contract_zero_consumers`、G-143 `check_executor_side_effect_forwarding`、G-147 `govd/tests/test_govd`、G-148/G-149 `check_tool_plane_contract`。
+
+> **归属判定方法（可复核）**：在重构前基线 worktree（`git worktree add --detach tmp/l3-baseline 6608fbed`）逐条直跑，**9 条 suspect 门全部 rc=1**（G-44/G-53/G-57/G-91/G-123/G-143/G-148/G-147）；G-48 在基线与主树**输出逐字相同**（`[NEW] tui.rs::execute_with_ctx|214` + 两处 `[GROWTH]`，全部来自本分支 L2 线既有提交，非 L3 改动）。⇒ **11 条 mismatch 与 L3 重构无因果关系**，系 `refactor/l2-tool-plane-round2` 分支的既有红。
+
+**2 条 env-fail（既有红，与 L3 无关）**：
+- **G-117** `check_immutable_surface_parity` ⇒ rc=2 `[TOOL-ERROR] input not found: crates/event-bus/src/bus.rs` —— **输入路径漂移**：该路径已随 ADR-322 由文件迁为目录（`crates/event-bus/src/bus/`），脚本未同步。
+- **G-160** `check_exclusive_mutex_negative` ⇒ rc=0（**负控门按设计即以「1 failure」自证有牙**），但 govd 分类器因输出含 `FAILED (failures=1)` 字样将其归入 env-fail。
+
+### A.3 G-57 既有红（W0-6 登记，本轮**不修**）
+
+`scripts/gated_wiring_baseline.txt` 的 `nexus-hook|PARTIAL` 行**已过期**：nexus-hook 现判 **WIRED（cfg=9, ci=5, via r2_island_repayment,hooks）**，门输出
+`[FAIL] 1 ledger row(s) with no matching debt -- delete them: [STALE] nexus-hook|PARTIAL`。
+
+**不修的理由**：nexus-hook 治理线**不属 L3**；擅自修会把另一条治理线拖进 L3 重构，扩大范围。**处置：登记为「重构前既有红」，验收时以「读数不变」证明非本轮引入**；修复留待 nexus-hook 自身的批次。
+
+### A.4 基线对照件
+
+- 重构前基线 worktree：`tmp/l3-baseline`（`git worktree add --detach tmp/l3-baseline 6608fbed`）——**临时对照件，收口时移除**。
+- 全量门台账存档：`tmp/l3_baseline_ledger.txt`（`--no-fail-fast --jobs 4` 原始输出，本地件不入库）。
+
+---
+
 *本 ADR 的全部计数、行号、符号名均来自 2026-11-20 现取。改动手线后请按符号名重定位。*
