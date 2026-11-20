@@ -20,9 +20,11 @@ use std::sync::{Mutex, MutexGuard};
 use session_store::{
     compose_content_fingerprint, content_probe_enabled, content_probe_verdict, list_segment_files,
     segment_path, ContentProbeEntry, ContentProbeOutcome, ContentProbeVerdict, EventRow,
-    IndexContentFingerprint, SegmentId, SegmentWriter, SessionEvent, SessionId, TreeIndex,
+    IndexContentFingerprint, SegmentId, SessionEvent, SessionId, TreeIndex,
     INDEX_PROBE_ENV,
 };
+// ADR-328 W3-1：SegmentWriter 已从 crate 根摘除 ⇒ 测试改走模块路径
+use session_store::segment::SegmentWriter;
 
 /// 串行化 env 相关用例（cargo test 默认多线程，环境变量是进程级共享）
 static ENV_LOCK: Mutex<()> = Mutex::new(());

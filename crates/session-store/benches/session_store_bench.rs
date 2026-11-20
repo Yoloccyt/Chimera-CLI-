@@ -19,8 +19,10 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test/bench code idiom; E-5 targets production code
 use criterion::{criterion_group, criterion_main, Criterion};
 use session_store::{
-    CbmrWriter, EventRow, SegmentId, SegmentWriter, SessionEvent, SessionId, StoreConfig, TreeIndex,
+    CbmrWriter, EventRow, SegmentId, SessionEvent, SessionId, StoreConfig, TreeIndex,
 };
+// ADR-328 W3-1：SegmentWriter 已从 crate 根摘除 ⇒ bench 改走模块路径
+use session_store::segment::SegmentWriter;
 use std::time::Instant;
 
 /// 固定采样规模（T8/T9 固定 n 单次采样）

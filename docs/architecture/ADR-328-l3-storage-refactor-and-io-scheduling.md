@@ -249,6 +249,35 @@ L1 公开面台账同批增长（`nexus-core pub_items 9→14, pub_fns 3→5`，
 
 **零装配登记是过渡态，不是终点**：W5-5（session-store 写路径挂额度 + 按 `Offset.seq` 归位 + 批量守恒判据）落地时，三行登记**同批删除**（接线即 live ⇒ 门会报 STALE）。
 
+### D6j — W3-1 施工事实：PRAGMA 统一 + SegmentWriter 出 crate 根 + G-172 翻绿（2026-11-20）
+
+**一、PRAGMA 路径统一（L3 内部）**
+
+| 项 | 事实 |
+|---|---|
+| 现取 | `crates/session-store/src/tree.rs :: TreeIndex::init` 此前逐条手写 3 条 PRAGMA（`journal_mode=WAL` / `synchronous=NORMAL` / `busy_timeout=5000`） |
+| 处置 | 性能 PRAGMA 改调 L1 单一真值源 `nexus_core::apply_performance_pragmas`（synchronous / cache_size / mmap_size / temp_store / wal_autocheckpoint 五条）；**`journal_mode=WAL` 与 `busy_timeout=5000` 仍在本处直设** |
+| WHY 保留这两条 | 二者**不在** L1 的五条之内：`journal_mode=WAL` 是本 crate 红线（且必须经 `pragma_update` 而非 `execute` 拼 SQL），`busy_timeout` 是并发读者的写锁等待语义（属本 crate 的并发策略，不是通用性能 pragma） |
+| 依赖边 | `session-store|nexus-core` 新增（L3→L1 向下依赖，依赖铁律 §2.2；DP-5 已授权），同批登记 `scripts/dep_edge_freeze.txt`（内部边 197→198） |
+| newtype | 本 crate 自定义**私有** `PragmaConn<'a>`：`PragmaCapable` 属 L1、`rusqlite::Connection` 属外部 crate ⇒ Rust coherence（孤儿规则）禁止直接 impl，故每个用 rusqlite 的 crate 各自定义薄 newtype（ADR-006 方案 E；cmt-tiering 侧同款）。**wrapper 重复是 orphan rule 的结构性后果，不可消除**；可消除的是 PRAGMA **内容**的重复 ⇒ 已消除 |
+
+**二、SegmentWriter 出 crate 根**
+
+- 现取：`SegmentWriter` 从 crate 根重导出，但**仓外零消费者**（唯一调用方是 crate 内的 `CbmrWriter`）⇒ 其 `append` / `append_batch` 两个公开写入口成为 G-172 记的死债。
+- 处置：**从 crate 根的重导出清单里摘除**（`pub use segment::{…}` 不再含 `SegmentWriter`），仓内 4 处引用（`src/replay.rs` / `src/lib.rs` 测试模块 / `benches/session_store_bench.rs` / `tests/index_probe.rs`）改走模块路径 `crate::segment::SegmentWriter`。
+- **WHY 模块保持 `pub mod segment`（未降为私有）**：段文件格式与 `SegmentMeta` 是跨 crate 的公开契约面，模块路径 `session_store::segment::*` 仍需可达；施工期实测「模块整体私有」会让 `SegmentWriter` 的 5 个 `pub` 方法变成 dead code（零告警要求下会红）⇒ 只摘根重导出，判据口径与 G-172 的「crate-root only」一致。
+
+**三、G-172 翻绿（与最后一债消解同批）**
+
+| 时点 | derived | registered | unregistered | 判定 |
+|---|---|---|---|---|
+| W0-2 后 | 27 | 7 | 20 | 红（按设计为红，expect=1） |
+| W2-3 后 | 10 | 8 | 2 | 红 |
+| W2-5 后 | 10 | 8 | 2 | 红 |
+| **W3-1 后** | **8** | **8**（wired=5 / internal=2 / dormant=1） | **0** | **绿（expect=0）** |
+
+⇒ `scripts/gate_manifest.toml` 的 G-172 `expect` 由 1 翻 0，**与 `SegmentWriter` 出 crate 根（最后一债消解）同一批次**，不留孤儿登记。此后任何新增公开写入口都必须登记，否则该门立即变红。
+
 ### D7 — 治理门
 
 - L3 硬约束面 = **15 条 Tier-A 门**（脚本本体点名 L3 crate）：G-08 / G-30·31 / G-51·53 / G-66·67 / G-77·78 / G-84·92 / G-93·94 / G-148·149（宽口径 48 条）。

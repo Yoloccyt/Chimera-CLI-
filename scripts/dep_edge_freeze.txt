@@ -208,6 +208,7 @@ sesa-router|nexus-contracts
 sesa-router|nexus-core
 sesa-router|nexus-events         # ADR-322 (L1-E-2): direct import of the event catalogue (NexusEvent/payloads/EventTopic); v2.31 removes the compat-2x re-export. L(N)->L1 downward, allowed by s2.2.
 session-store|nexus-contracts
+session-store|nexus-core                 # ADR-328 DP-5(W3-1):统一性能 PRAGMA 路径——L1 nexus_core::apply_performance_pragmas 是单一真值源;L3→L1 向下依赖(依赖铁律 §2.2)。
 ssra-fusion|event-bus
 ssra-fusion|nexus-contracts
 

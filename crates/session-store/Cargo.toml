@@ -10,6 +10,13 @@ description = "L3 Storage: append-only segment + CBMR microbatch session persist
 # WHY(P2-T2): session-store 定义 SessionEvent 并引用 L0 EventMetadata(依赖铁律 §2.2:
 # L(N) → L(0) 恒允许);nexus-contracts 无现成会话事件类型(已读 checkpoint.rs 确认)
 nexus-contracts = { workspace = true }
+# L1 Core:统一性能 PRAGMA 路径(ADR-328 W3-1 / DP-5 授权)
+# WHY 需要这条边:L3 内曾有 4 处各自手写 PRAGMA(各 crate 的口径会漂移);
+#   L1 nexus-core 的 apply_performance_pragmas 是单一真值源(synchronous /
+#   cache_size / mmap_size / temp_store / wal_autocheckpoint 五条),本 crate 的
+#   SQLite 树索引改走该路径 ⇒ 与 cmt-tiering 卡片库同源。
+# WHY 合法:L3 → L1 向下依赖(依赖铁律 §2.2),非新增跨层直连、非新增 crate。
+nexus-core = { workspace = true }
 # 异步运行时(spawn_blocking 阻塞池执行 SQLite/段文件 IO,红线 3)
 tokio = { workspace = true }
 # 序列化:SessionEvent serde derive + 段文件 JSONL

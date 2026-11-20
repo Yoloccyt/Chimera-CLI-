@@ -139,6 +139,14 @@ pub mod error;
 pub mod types;
 
 /// append-only 段 — SegmentWriter（WAL 意向 + 崩溃恢复截断）
+///
+/// ADR-328 W3-1：`SegmentWriter` **不再从 crate 根重导出**——它是本 crate 的段写
+/// 实现细节（唯一调用方是 crate 内的 `CbmrWriter`），仓外零消费者 ⇒ 下沉后
+/// 「它有公开写入口却无生产消费者」这条死债（G-172 记为
+/// `SegmentWriter::{append, append_batch}`）自然消解，G-172 可翻绿。
+/// WHY 模块保持 `pub`（而非私有）：段文件格式与 `SegmentMeta` 是跨 crate 的公开契约面，
+/// 模块路径 `session_store::segment::*` 仍可达；本项只把 `SegmentWriter` 从
+/// **crate 根**的 advertised 面上摘掉（G-172 的判据口径正是 crate 根重导出）。
 pub mod segment;
 
 /// SQLite 树索引 — TreeIndex（segments/events + fork 零拷贝）
@@ -160,7 +168,7 @@ pub use error::StoreError;
 pub use model_view::{to_model_view, ModelVisibleEvent};
 pub use replay::{replay, ReplayItem, ReplayStream};
 pub use segment::{
-    list_segment_files, segment_path, SegmentFileReader, SegmentMeta, SegmentRecord, SegmentWriter,
+    list_segment_files, segment_path, SegmentFileReader, SegmentMeta, SegmentRecord,
 };
 pub use thread_replay::{
     item_append_event, rebuild_items, thread_started_event, CursorEntry, RebuildResult,
@@ -181,6 +189,8 @@ pub use writer::CbmrWriter;
 #[allow(clippy::unwrap_used, clippy::expect_used)] // test-module unwrap is the Rust idiom; E-5 targets production code
 mod tests {
     use super::*;
+    // ADR-328 W3-1：SegmentWriter 已从 crate 根摘除 ⇒ 测试面改走模块路径
+    use crate::segment::SegmentWriter;
     use proptest::prelude::*;
 
     /// proptest 的事件生成策略:event_type 序号化 + 可选随机负载

@@ -56,6 +56,41 @@ use tracing::{debug, warn};
 use crate::error::StoreError;
 use crate::segment::{list_segment_files, segment_path, SegmentFileReader, SegmentMeta};
 use crate::types::{SegmentId, SessionEvent, SessionId};
+use nexus_core::PragmaCapable;
+
+/// PRAGMA 能力 wrapper — 本 crate 为 `rusqlite::Connection` 提供 `PragmaCapable` 实现
+///
+/// # WHY 必须用 newtype（不可省）
+///
+/// `PragmaCapable` 属 L1 `nexus-core`，`rusqlite::Connection` 属**外部** crate
+/// ⇒ Rust coherence（孤儿规则）禁止本 crate 直接
+/// `impl PragmaCapable for rusqlite::Connection`。故每个用 rusqlite 的 crate
+/// 各自定义一个薄 newtype（ADR-006《rusqlite 依赖从 nexus-core 下沉到 L3》方案 E；
+/// cmt-tiering 侧同款，见其 `storage_impl.rs`）。
+///
+/// # WHY 只包一层引用
+///
+/// 零拷贝；本类型是**私有**实现细节（不进本 crate 的根 re-export），
+/// 对外只暴露「树索引的 PRAGMA 口径已统一到 L1 单一真值源」这一事实。
+struct PragmaConn<'a>(pub &'a rusqlite::Connection);
+
+impl PragmaCapable for PragmaConn<'_> {
+    fn pragma_update_string(&self, key: &str, value: &str) -> Result<(), nexus_core::NexusError> {
+        self.0
+            .pragma_update(None, key, value)
+            .map_err(|e| nexus_core::NexusError::SerializationError(format!(
+                "SQLite PRAGMA {key}={value} 失败: {e}"
+            )))
+    }
+
+    fn pragma_update_int(&self, key: &str, value: i64) -> Result<(), nexus_core::NexusError> {
+        self.0
+            .pragma_update(None, key, value)
+            .map_err(|e| nexus_core::NexusError::SerializationError(format!(
+                "SQLite PRAGMA {key}={value} 失败: {e}"
+            )))
+    }
+}
 
 /// SQLite 树索引 — segments / events 两表的封装
 #[derive(Clone)]
@@ -480,15 +515,21 @@ impl TreeIndex {
             .map_err(|e| StoreError::Sqlite {
                 reason: format!("设置 journal_mode=WAL 失败: {e}"),
             })?;
-        // WHY synchronous=NORMAL:WAL 模式标准安全档——事务提交只写 WAL 文件,不等
-        // 主库 fsync;断电最多丢最后未 checkpoint 的事务,库文件不会损坏(SQLite 官方
-        // 文档 WAL 模式 NORMAL 语义)。本 crate 崩溃恢复语义以段文件为权威源(lib.rs),
-        // SQLite 仅索引面且可 rebuild,索引丢最后一笔可接受。FULL 档每次 COMMIT 的
-        // fsync 在 Windows FlushFileBuffers 上成本显著(R7 实测固有成本 ~2.9ms/次)。
-        conn.pragma_update(None, "synchronous", "NORMAL")
-            .map_err(|e| StoreError::Sqlite {
-                reason: format!("设置 synchronous=NORMAL 失败: {e}"),
-            })?;
+        // 性能 pragma 统一走 L1 单一真值源（ADR-328 W3-1 / DP-5）。
+        //
+        // WHY 统一：L3 内曾有 4 处各自手写 PRAGMA（synchronous / busy_timeout 等），
+        // 口径会随时间漂移；L1 nexus_core::apply_performance_pragmas 是唯一真值源
+        // （synchronous=NORMAL / cache_size=-65536 / mmap_size=256MB /
+        //  temp_store=MEMORY / wal_autocheckpoint=1000 五条），本 crate 的树索引
+        // 与 cmt-tiering 的卡片库从此同源。
+        //
+        // WHY journal_mode 与 busy_timeout 仍在本处直设：二者**不在** L1 的五条之内
+        // ——journal_mode=WAL 是本 crate 的红线（且必须经 pragma_update），
+        // busy_timeout=5000 是并发读者写锁的等待语义（属本 crate 的并发策略，
+        // 不是通用性能 pragma）。
+        nexus_core::apply_performance_pragmas(&PragmaConn(&conn)).map_err(|e| StoreError::Sqlite {
+            reason: format!("设置性能 PRAGMA 失败: {e}"),
+        })?;
         // WHY busy_timeout:写锁被并发读者短暂持有时等待而非立即返回 SQLITE_BUSY
         conn.pragma_update(None, "busy_timeout", 5000)
             .map_err(|e| StoreError::Sqlite {

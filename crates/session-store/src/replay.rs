@@ -277,7 +277,8 @@ mod tests {
     use super::*;
     use crate::tree::EventRow;
     use crate::types::SegmentId;
-    use crate::{SegmentWriter, TreeIndex};
+    use crate::segment::SegmentWriter;
+    use crate::TreeIndex;
     use proptest::prelude::*;
 
     /// 构造测试事件（event_type 带序号便于断言顺序）

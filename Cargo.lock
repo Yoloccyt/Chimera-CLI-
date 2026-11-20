@@ -5476,6 +5476,7 @@ dependencies = [
  "criterion",
  "futures",
  "nexus-contracts",
+ "nexus-core",
  "proptest",
  "rmp-serde",
  "rusqlite",
