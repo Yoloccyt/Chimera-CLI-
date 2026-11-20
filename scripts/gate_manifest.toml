@@ -2109,4 +2109,4 @@ group = "dep-layer"
 concurrency = 4
 resource = "io"
 exclusive = ""
-note = "L3 三 crate（scc-cache/cmt-tiering/session-store）公开写侧入口逐条记账：wired=有仓外生产消费者 / internal=仅仓内调用但类型在生产链上 / dormant=已登记的休眠债（须带理由，否则不可判定）；未登记即 [NEW] 必红，登记项消失即 [STALE] 必红。expect=1 为「按设计为红」：CMT 四层 + LSCT + 金字塔 + 回放池 + scc-cache WAL 面共 20 条死债，在 ADR-328 W2-1/W2-2/W2-3 退场后翻 expect=0（同一批次翻，不留孤儿登记）"
+note = "L3 三 crate（scc-cache/cmt-tiering/session-store）公开写侧入口逐条记账：wired=有仓外生产消费者 / internal=仅仓内调用但类型在生产链上 / dormant=已登记的休眠债（须带理由，否则不可判定）；未登记即 [NEW] 必红，登记项消失即 [STALE] 必红。expect=1 为「按设计为红」：ADR-328 W2-1/W2-2/W2-3 退场（CMT 四层+LSCT+金字塔+回放池+scc-cache WAL 面，20 条死债）后读数 derived=10/registered=8/unregistered=2，余下 2 条即 session-store SegmentWriter::{append,append_batch}；expect 翻 0 的时点是 ADR-328 W3（SegmentWriter 出 crate 根即不再派生）完成的同一批次——最后一债消解与 expect 翻转必须同批，不留孤儿登记"

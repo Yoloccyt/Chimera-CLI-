@@ -159,8 +159,25 @@ L1 公开面台账同批增长（`nexus-core pub_items 9→14, pub_fns 3→5`，
 | W0-2 后（退场前） | 27 | 7 | 20 | 红（按设计为红，expect=1） |
 | W2-1/W2-2 后（CMT 退场） | 14 | 7 | 7 | 红（剩 7 条恰为后续波次面） |
 | W2-3 后（WAL 退场） | 10 | 7 | 3 | 红（剩 `AccessPatternLearner::record_access` + `SegmentWriter::{append,append_batch}`） |
+| W2-5 后（预取面登记 dormant） | 10 | 8 | 2 | 红（剩 2 条即 `SegmentWriter::{append,append_batch}`，由 W3 消解） |
 
-⇒ **门的未登记项集合与波次计划精确对应**，逐波次收敛；剩余 3 条分别由 W2-5（预取面登记 dormant 或退场）与 W3（`SegmentWriter` 出 crate 根即不再派生）消解，最后与 G-172 的 `expect` 翻转同批完成。
+⇒ **门的未登记项集合与波次计划精确对应**，逐波次收敛；剩余 2 条由 W3 消解（`SegmentWriter` 出 crate 根即不再派生），最后与 G-172 的 `expect` 翻转同批完成。
+
+### D6f — W2-4 / W2-5 施工事实（2026-11-20）
+
+**W2-4（`inject_failure` 移出生产面）——计划前提失效，零施工**：计划据 `session-store` 尸检结论列出「`inject_failure` 需移出生产面」，但现取实况是它**已在 `#[cfg(test)]` 之后**——`crates/session-store/src/segment.rs:313` 的 `#[cfg(test)]` + `:314` 的 `pub fn inject_failure`（文档自陈「仅测试编译，生产不可见」），其两个调用点（`:883` / `:930`）同在该 crate 的 `#[cfg(test)]` 模块内。**代码让位于计划 ⇒ 本工作项判定为「已满足」，不产生任何 diff**（避免为满足一条已失效的工序而制造空提交）。
+
+**W2-5（预取面处置）——登记 `dormant`，不退场**：
+
+1. **现取证据**：`AccessPatternLearner`（`crates/scc-cache/src/prefetch.rs:255`）全仓唯一外部引用是 `crates/gea-activator/tests/e2e.rs`（**测试面**）；`crates/omega-learner/src/s3_prefetch.rs` 只在文档散文里提及它（模块 doc + `S3Learner::current_policy`），**不构成消费者**。⇒ 该类型及其 `record_access` 写侧入口**零生产消费者**，属真死债。
+2. **处置选择**（减法优先序：删除 > 合并 > 下沉 > 抽象 > 新增）：
+   - **删除整面**：牵连 L0 契约 `nexus-contracts-seams::seams::prefetch::PrefetchPolicy`、`PrefetchLearnerHolder`（`PrefetchPolicy` 的持有者）、`omega-learner` 的 S3 臂产出链——代价远超 L3 局部，且会把 L0 契约面推成更彻底的孤儿；**否决**。
+   - **制造消费者接线**：违反「不为凑消费者制造虚假触发路径」红线；**否决**。
+   - **登记 `dormant`**（门原生支持的第三态）：**采纳**。它不是静默豁免——`dormant` 行必须带理由（缺理由 ⇒ 门判 UNDECIDABLE 退 2），且门每次运行**反向验证**「确实仍无生产消费者」，一旦消费者出现即报 `[DORMANT-CLAIM-STALE]` 变红。
+3. **同批修掉 W0-2 留下的两处缺陷**（均在 `scripts/check_l3_producer_presence.py`）：
+   - `DORMANT_REASONS` 原文引用的 **「ADR-328 D12」是悬空引用**——ADR-328 的章节序列为 D1/D2/D2b/D3/D4/D5/D5b/D6/D6c/D6d/D6e/D7，**不存在 D12**。改为本节 D6f。
+   - 原文以**行号**（`s3_prefetch.rs:66,433,545`）作证据定位，且这些行号已漂移（现取为 70/73/75/443/558）。按门自身纪律「Evidence keys are FILES, never line numbers」改为**文件 + 符号名**定位。
+4. **门的范围边界（诚实登记，不扩门）**：`WRITE_NAMES` 是「数据输出」白名单而非「一切 mutator」，故 `PrefetchLearnerHolder::update_policy`（配置 setter，非数据产出）**不被派生**——这是门的设计边界（脚本自陈「deliberately about DATA OUT, not about mutation in general」），非漏检；本轮不扩门，该面与 `AccessPatternLearner` 同属一个 dormant 预取面，一并在本节登记。
 
 ### D7 — 治理门
 

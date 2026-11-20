@@ -168,18 +168,27 @@ TABLE = (
      "crates/mca-gateway/src/adapters.rs"),
     ("scc-cache", "ContextEntry", "record_access", "internal",
      "crates/scc-cache/src/cache.rs"),
+    # The whole prefetch learning surface is dormant: see DORMANT_REASONS below.
+    ("scc-cache", "AccessPatternLearner", "record_access", "dormant", ""),
     # --- cmt-tiering --------------------------------------------------------
     ("cmt-tiering", "ExperienceCardStorage", "store", "wired",
      "crates/chimera-cli/src/experience_loop.rs"),
 )
 
 # Reasons are required for `dormant` rows. Keyed by (crate, type, method).
+#
+# WHY the citation is by SYMBOL/FILE and not by line number: the gate's own
+# contract says "Evidence keys are FILES, never line numbers: a line-number key
+# is a defect that re-arms itself the moment the file moves". A reason string
+# lives in the same registry and must obey the same discipline.
 DORMANT_REASONS = {
     ("scc-cache", "AccessPatternLearner", "record_access"):
-        "DORMANT by design (ADR-328 D12): the whole prefetch learning surface has "
+        "DORMANT by design (ADR-328 D6f): the whole prefetch learning surface has "
         "no production consumer -- omega-learner only names it in prose "
-        "(crates/omega-learner/src/s3_prefetch.rs:66,433,545) and the real calls "
-        "live in tests only.",
+        "(crates/omega-learner/src/s3_prefetch.rs: module doc + S3Learner::current_policy) "
+        "and the only real call site is a test "
+        "(crates/gea-activator/tests/e2e.rs). Re-wire or delete the surface to clear "
+        "this row; the gate turns the row RED if a production consumer ever appears.",
 }
 
 
