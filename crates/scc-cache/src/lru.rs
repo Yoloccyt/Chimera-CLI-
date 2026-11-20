@@ -2,6 +2,13 @@
 //!
 //! 对应架构层:L3 Storage
 //!
+//! # 单一真值源（ADR-328 D6）
+//!
+//! **「谁该走」的判定已下沉到 L1 `nexus_core::eviction`**（本模块只负责把
+//! DashMap 形态的缓存状态翻译成候选表 + 钉住判定）。WHY：scc-cache 的精确缓存
+//! 与语义缓存历史上各有���套淘汰判定（后者实为 LFU 却自称「LRU 近似」），
+//! 与 cmt-tiering 热层的逻辑时钟 LRU 亦重复 ⇒ 同一语义多份实现必然漂移。
+//!
 //! # 设计决策(WHY)
 //! - **逻辑时钟而非墙钟时间**:Windows 系统时钟精度约 15ms,短时间内多次操作
 //!   可能产生相同 `last_accessed_at`,导致 LRU 顺序不确定。逻辑时钟(AtomicU64)
@@ -15,6 +22,7 @@
 use std::sync::Arc;
 
 use dashmap::DashMap;
+use nexus_core::eviction::{select_lru_oldest, EvictionCandidate};
 
 use crate::types::{ContextEntry, ContextId};
 
@@ -30,6 +38,10 @@ use crate::types::{ContextEntry, ContextId};
 /// # 返回
 /// 被选中的受害者 ContextId;若所有条目都在使用中或缓存为空,返回 None
 ///
+/// # 判定源
+/// 实际判定委托 L1 `nexus_core::eviction::select_lru_oldest`（ADR-328 D6）——
+/// 本函数只负责「DashMap → 候选表」与「强引用 → 钉住」的翻译。
+///
 /// # 并发安全
 /// 此函数只读扫描两个 DashMap,不持有写锁。调用方(`SccCache::insert`)
 /// 在 `insert_lock` 临界区内调用此函数,保证"选择 → 驱逐"的原子性。
@@ -40,38 +52,23 @@ pub fn select_victim(
     access_order: &DashMap<ContextId, u64>,
     entries: &DashMap<ContextId, Arc<ContextEntry>>,
 ) -> Option<ContextId> {
-    let mut victim: Option<(u64, ContextId)> = None;
+    // 候选表：(ContextId, 龄=逻辑时钟, 热度=0)
+    // WHY 热度恒 0：精确缓存的淘汰判据是「最久未访问」，热度不参与；
+    // 语义缓存（LFU 口径）走另一条策略 select_lowest_heat。
+    let candidates: Vec<EvictionCandidate<ContextId>> = access_order
+        .iter()
+        .map(|entry| (entry.key().clone(), *entry.value(), 0u64))
+        .collect();
 
-    for ref_multi in access_order.iter() {
-        let id = ref_multi.key();
-
-        // 检查 Arc 引用计数:strong_count > 1 表示被外部引用,跳过
-        // WHY:entries 表持有一份 Arc,get_or_prefetch 返回的 Arc 被
-        // Producer/Verifier 持有。strong_count == 1 表示仅缓存持有,可安全驱逐
-        let strong_count = entries
-            .get(id)
-            .map(|entry_arc| Arc::strong_count(&entry_arc))
-            .unwrap_or(0);
-
-        if strong_count > 1 {
-            continue;
+    // 钉住判定：外部仍持强引用（strong_count > 1）⇒ 不可驱逐；
+    // 条目已不在 entries 中（strong_count == 0 的不一致态）⇒ 同样不可驱逐。
+    let decision = select_lru_oldest(&candidates, &|id: &ContextId| {
+        match entries.get(id) {
+            Some(entry_arc) => Arc::strong_count(&entry_arc) > 1,
+            None => true,
         }
-        // strong_count == 0 表示 access_order 与 entries 不一致(条目已被移除),跳过
-        if strong_count == 0 {
-            continue;
-        }
-
-        let clock_val = *ref_multi.value();
-        match &victim {
-            None => victim = Some((clock_val, id.clone())),
-            Some((min, _)) if clock_val < *min => {
-                victim = Some((clock_val, id.clone()));
-            }
-            _ => {}
-        }
-    }
-
-    victim.map(|(_, id)| id)
+    });
+    decision.victim
 }
 
 #[cfg(test)]

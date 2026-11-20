@@ -64,6 +64,14 @@ struct LruNode {
 /// 长期运行中会导致内存无限膨胀。LruPatternMap 在保持 O(1) 查找/
 /// 更新的前提下,通过 LRU 策略将活跃上下文数量限制在固定容量内,
 /// 符合 Ω-Sparse 定律。
+///
+/// # 与「淘汰判定单一真值源」的关系（ADR-328 D6）
+///
+/// **缓存条目**的淘汰判定已下沉 L1 `nexus_core::eviction`
+/// （`select_lru_oldest` / `select_lowest_heat`）。本结构是**访问模式索引自身**
+/// 的有界 LRU——被驱逐的是「模式」而非「缓存条目」，关注点不同，
+/// 故**不并入**同一模块（避免把两个抽象混成一个）；二者共享的是「LRU」这个词，
+/// 不是同一份实现。
 struct LruPatternMap {
     /// current → (节点索引, 转移计数表)
     data: HashMap<ContextId, (usize, HashMap<ContextId, u32>)>,

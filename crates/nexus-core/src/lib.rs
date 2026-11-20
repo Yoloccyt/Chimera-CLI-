@@ -53,6 +53,8 @@ pub mod clv;
 // 其 config.rs re-export 保持零 diff）。
 pub mod decay;
 pub mod error;
+// ADR-328 D6: 淘汰策略单一真值源（L3 三处各自演化的淘汰判定收敛到此）。
+pub mod eviction;
 #[macro_use]
 pub mod newtype;
 pub mod ids;

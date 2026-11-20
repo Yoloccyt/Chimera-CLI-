@@ -174,7 +174,13 @@ impl SemanticResponseCache {
 
     /// 插入缓存条目 — 写入指定 namespace
     ///
-    /// 超过容量上限时驱逐 hit_count 最低的条目（LRU 近似）。
+    /// 超过容量上限时驱逐 **hit_count 最低**（热度最低）的条目。
+    ///
+    /// # 判定源（ADR-328 D6）
+    /// 实际判定委托 L1 `nexus_core::eviction::select_lowest_heat`（LFU 口径）。
+    /// WHY 是 LFU 而不是 LRU：语义缓存的命中由**相似度阈值**决定，复用价值由热度
+    /// 体现，比新鲜度更能代表其价值。旧注释称此处为「LRU 近似」**名实不符**
+    /// （实现按 `hit_count` 取最小 = LFU）——现由 L1 模块的命名把它讲准了。
     pub fn insert(
         &self,
         namespace: &str,
@@ -191,15 +197,24 @@ impl SemanticResponseCache {
             Err(poisoned) => poisoned.into_inner(),
         };
 
-        // 容量检查：超限驱逐 hit_count 最低的条目
+        // 容量检查：超限驱逐热度最低的条目
         if entries.len() >= self.max_entries_per_ns {
-            // 找 hit_count 最低的索引（O(N)，N ≤ 256 可接受）
-            if let Some(evict_idx) = entries
+            // 候选表：(下标, 龄=0 无新鲜度语义, 热度=hit_count)
+            // WHY 龄恒 0：LFU 口径下新鲜度只作并列时的次级定序键，而本缓存的
+            // `created_at` 是 Unix 秒；置 0 让并列退化为「按位置定序」，仍完全确定。
+            let candidates: Vec<nexus_core::eviction::EvictionCandidate<usize>> = entries
                 .iter()
                 .enumerate()
-                .min_by_key(|(_, e)| e.hit_count.load(Ordering::Relaxed))
-                .map(|(i, _)| i)
-            {
+                .map(|(index, entry)| {
+                    (
+                        index,
+                        0u64,
+                        entry.hit_count.load(Ordering::Relaxed),
+                    )
+                })
+                .collect();
+            let decision = nexus_core::eviction::select_lowest_heat(&candidates, &|_: &usize| false);
+            if let Some(evict_idx) = decision.victim {
                 entries.swap_remove(evict_idx);
             }
         }

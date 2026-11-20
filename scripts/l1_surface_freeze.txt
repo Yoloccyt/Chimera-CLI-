@@ -20,10 +20,16 @@
 #
 # MEASURED
 #   command: py -3 scripts/check_l1_surface.py --emit
-#   date:    2026-11-18
-#   scanned: 164 public item(s) across 5 crate(s)
+#   date:    2026-11-20
+#   scanned: 169 public item(s) across 5 crate(s)
+#
+# ADR-328 D6 授权的**表面增长**（唯一一处）：nexus-core 新增 `eviction` 模块
+# （5 项：EvictionReason / EvictionDecision / EvictionCandidate / select_lru_oldest /
+# select_lowest_heat）——换来的是 scc-cache(L3) 内**三套**各自演化的淘汰判定
+# （精确缓存 LRU / 语义缓存伪「LRU 近似」实为 LFU / 访问模式索引 LRU）收敛为
+# 单一真值源。本次增长以「减少下游重复实现」为对价，绝对规模仍小（14 项）。
 event-bus pub_items=71 pub_fns=11 features=0 error_variants=9
-nexus-core pub_items=9 pub_fns=3 features=0 error_variants=6
+nexus-core pub_items=14 pub_fns=5 features=0 error_variants=6
 nexus-compute pub_items=55 pub_fns=16 features=0 error_variants=9
 nexus-telemetry pub_items=15 pub_fns=9 features=0 error_variants=0
 nexus-events pub_items=14 pub_fns=0 features=0 error_variants=0
