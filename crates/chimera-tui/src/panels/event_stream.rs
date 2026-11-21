@@ -552,7 +552,7 @@ fn event_matches_topic(event: &NexusEvent, topic: &str) -> bool {
                 | NexusEvent::CacheHit { .. }
                 | NexusEvent::CacheMiss { .. }
                 | NexusEvent::CacheStatsReported { .. }
-                | NexusEvent::CachePrefetched { .. }
+                // ADR-329 W-B: CachePrefetched 随 scc-cache 预取面退役。
         ),
         "security" => matches!(
             event,

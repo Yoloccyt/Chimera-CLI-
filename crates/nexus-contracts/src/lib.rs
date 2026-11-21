@@ -78,7 +78,7 @@
 //! | `DensityPolicy` / `DensityTier` | 新建（P4-W13.2 S1 接缝） | L2 hcw-window / L6 omega-learner |
 //! | `MemoryStrategy` / `MemoryStrategyPolicy` | 新建（P4-W14.1 S2 接缝） | L2 mlc-engine / L6 omega-learner |
 //! | `MemoryTaskPhase` / `MemoryStrategyProvider` | 新建（Task 2 OSA S2 桥接） | L6 osa-coordinator / L6 omega-learner |
-//! | `PrefetchStrategy` / `PrefetchPolicy` | 新建（P4-W14.2 S3 接缝） | L3 scc-cache / L6 omega-learner |
+//! | `PrefetchStrategy` | 迁入 rl_types（P4-W14.2 S3 接缝;ADR-329 W-B,PrefetchPolicy 随 scc 预取面退役） | L6 omega-learner（RLAction::Prefetch 载荷） |
 //! | `ActivationStrategy` / `ParliamentPolicy` | 新建（P4-W14.3 S5 接缝） | L8 parliament / L6 omega-learner |
 //! | `DecayProfile` / `DecayPolicy` | 新建（P4-W14.4 S6 接缝） | L4 decay-engine / L6 omega-learner |
 //! | `RecallQuota` / `RecallQuotaPolicy` | 新建（P4-W16.2.2 S7 接缝） | L6 omega-learner / L9 编排器 |
@@ -250,9 +250,6 @@ pub use seams::strategy;
 
 /// OSA memory 维度自适应记忆策略契约 — S2 桥接层（Task 2）
 pub use seams::memory_strategy;
-
-/// 预取策略契约 — S3 接缝（scc-cache 预取策略选择，P4-W14.2）
-pub use seams::prefetch;
 
 /// Parliament 激活策略契约 — S5 接缝（Parliament 激活策略选择，P4-W14.3）
 pub use seams::parliament_policy;
@@ -522,8 +519,6 @@ crate::facade_surface::l0_surface! {
     parliament_policy prelude { ActivationStrategy, ParliamentPolicy }
     // P4-W14.4: 衰减参数策略（DecayProfile + DecayPolicy，S6 接缝）
     decay_profile prelude { DecayPolicy, DecayProfile }
-    // P4-W14.2: 预取策略（PrefetchStrategy + PrefetchPolicy，S3 接缝）
-    prefetch prelude { PrefetchPolicy, PrefetchStrategy }
     strategy prelude { MemoryStrategy, MemoryStrategyPolicy }
     // Task 2: OSA memory 维度 S2 桥接契约（MemoryTaskPhase + MemoryStrategyProvider trait）
     memory_strategy prelude { MemoryStrategyProvider, MemoryTaskPhase }
@@ -561,7 +556,7 @@ crate::facade_surface::l0_surface! {
     // ADR-054 决策 6:事件载荷契约(EventSeverity/TaskPriority/AgentStatus 下沉,P9-T7 Task 2)
     event_payload prelude { AgentStatus, EventSeverity, TaskPriority }
     // ADR-049 修订: RL 共享类型补齐（RLState/RLAction/RLExperience）
-    rl_types prelude { MemPiAction, RLAction, RLExperience, RLState }
+    rl_types prelude { MemPiAction, PrefetchStrategy, RLAction, RLExperience, RLState }
     // P0-2 修复: INV-8 归档单调性独立公共 API（ArchiveTier + 判定函数 + 错误类型）
     archive_monotonicity prelude { assert_archive_monotonicity, ArchiveTier, InvariantViolation }
     // 设计文档 §5.3.1: 六维控制面契约（MemoHarness D1-D6 融合）+ §5.6 扩展

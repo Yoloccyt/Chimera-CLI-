@@ -49,14 +49,17 @@ use nexus_contracts::reward::RewardSignal;
 /// ADR-290 R9:HCW v3 蓝图 +ContextCapabilityUpdated / WindowPlanApplied
 /// (均 Normal/System 观测面)= 156,分布 22/11/123;
 /// B5/ADR-312:-TokenLedgerRecorded(Normal/Storage,随 token_ledger 子系统退役,
-/// 序数 143 空洞合法——ADR-197"序数只增不改"惯例,互异即可)= 155,分布 22/11/122
-const VARIANT_COUNT_LOCK: usize = 155;
+/// 序数 143 空洞合法——ADR-197"序数只增不改"惯例,互异即可)= 155,分布 22/11/122;
+/// ADR-329 W-B:-CachePrefetched(Normal/Storage,随 scc-cache 预取面退役,
+/// 序数 49 空洞,143 先例)= 154,分布 22/11/121
+/// （W-C 再 -3 cmt 零生产变体 ⇒ 151/118）
+const VARIANT_COUNT_LOCK: usize = 154;
 /// severity 分布锁定值(Critical,与 bus.rs CRITICAL_TOTAL = 21 一致)
 const CRITICAL_LOCK: usize = 22;
 /// severity 分布锁定值(Info)
 const INFO_LOCK: usize = 11;
 /// severity 分布锁定值(Normal)
-const NORMAL_LOCK: usize = 122;
+const NORMAL_LOCK: usize = 121;
 
 /// 变体清单第 1 段（`NexusEvent::UserIntentEncoded` … `NexusEvent::ContextWindowSwitched`，声明序连续切片）
 ///
@@ -342,10 +345,7 @@ fn variant_samples_chunk_2() -> Vec<NexusEvent> {
             failed_step: 1,
             rollback_to: 1,
         },
-        NexusEvent::CachePrefetched {
-            metadata: EventMetadata::new("test"),
-            prefetched_ids: vec![],
-        },
+        // ADR-329 W-B: CachePrefetched 随 scc-cache 预取面退役（序数 49 空洞）。
         NexusEvent::CacheStatsReported {
             metadata: EventMetadata::new("test"),
             hit_rate: 0.5,
@@ -1198,7 +1198,7 @@ fn variant_ordinals(event: &NexusEvent) -> u32 {
         NexusEvent::PredictionMade { .. } => 46,
         NexusEvent::PredictionStatsReported { .. } => 47,
         NexusEvent::PredictionRolledBack { .. } => 48,
-        NexusEvent::CachePrefetched { .. } => 49,
+        // ADR-329 W-B: 序数 49（CachePrefetched）空洞保留（退役,143 先例）。
         NexusEvent::CacheStatsReported { .. } => 50,
         NexusEvent::ExpertRouted { .. } => 51,
         NexusEvent::EntropyBalanced { .. } => 52,

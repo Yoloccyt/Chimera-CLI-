@@ -124,8 +124,7 @@ ENUM | type=seams/memory_strategy::MemoryTaskPhase | class=closed
 ENUM | type=seams/parliament_policy::ActivationStrategy | class=closed
 ENUM | type=seams/parliament_policy::ParliamentPolicy | class=closed
 ENUM | type=seams/policy::SelectorPolicy | class=closed
-ENUM | type=seams/prefetch::PrefetchPolicy | class=closed
-ENUM | type=seams/prefetch::PrefetchStrategy | class=closed
+ENUM | type=seams/rl_types::PrefetchStrategy | class=closed
 ENUM | type=seams/recall_quota::RecallQuota | class=closed
 ENUM | type=seams/recall_quota::RecallQuotaPolicy | class=closed
 ENUM | type=seams/reward::RewardLayer | class=closed

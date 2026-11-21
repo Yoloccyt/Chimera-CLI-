@@ -600,10 +600,7 @@ fn test_topic_mapping_covers_all_variants() {
             metadata: EventMetadata::new("test-source"),
             cache_key: "k-1".into(),
         },
-        NexusEvent::CachePrefetched {
-            metadata: EventMetadata::new("test-source"),
-            prefetched_ids: vec![],
-        },
+        // ADR-329 W-B: CachePrefetched 随 scc-cache 预取面退役，从本样本清单移除。
         NexusEvent::CacheStatsReported {
             metadata: EventMetadata::new("test-source"),
             hit_rate: 0.8,
@@ -672,10 +669,11 @@ fn test_topic_mapping_covers_all_variants() {
         },
     ];
 
-    // 守护：变体总数必须等于 74（67 原有 + 7 个 Agent 变体,与 NexusEvent 当前定义一致）
+    // 守护：变体总数必须等于 73（67 原有 + 7 个 Agent 变体,ADR-329 W-B
+    // -CachePrefetched,与 NexusEvent 当前定义一致）
     assert_eq!(
         variants.len(),
-        74,
+        73,
         "测试构造的变体数应为 74（67 原有 + 7 个 Agent 变体,与 NexusEvent 当前定义一致）"
     );
 

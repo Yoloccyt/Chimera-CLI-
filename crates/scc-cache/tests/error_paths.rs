@@ -4,10 +4,11 @@
 //!
 //! # 测试覆盖
 //! 1. 缓存未命中:get_or_prefetch 返回 None
-//! 2. 预取失败:预取的上下文不在缓存中(静默处理,不 panic)
-//! 3. 模式不存在:predict_next 对未知上下文返回空 Vec
-//! 4. 容量为 1 的 LRU 边界:插入 2 个条目,第一个被驱逐
-//! 5. 并发驱逐:多线程并发 insert,验证不 panic
+//! 2. 容量为 1 的 LRU 边界:插入 2 个条目,第一个被驱逐
+//! 3. 并发驱逐:多线程并发 insert,验证不 panic
+//!
+//! ADR-329 W-B（2026-11-21）:预取学习面（AccessPatternLearner）整面退场,
+//! 原「预取缺失静默处理」「predict_next 未知上下文」两用例随被测面退役。
 
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test/bench code idiom; E-5 targets production code
 #![forbid(unsafe_code)]
@@ -15,7 +16,7 @@
 use std::sync::Arc;
 
 use event_bus::EventBus;
-use scc_cache::{AccessPatternLearner, ContextEntry, ContextId, SccCache, SccConfig};
+use scc_cache::{ContextEntry, ContextId, SccCache, SccConfig};
 
 /// 缓存未命中:get_or_prefetch 返回 None
 ///
@@ -30,51 +31,6 @@ async fn test_cache_miss_returns_none() {
     assert!(result.is_none(), "空缓存应返回 None");
     assert_eq!(cache.access_count(), 1, "未命中也应递增 access_count");
     assert_eq!(cache.hit_count(), 0, "未命中不应递增 hit_count");
-}
-
-/// 预取失败:预取的上下文不在缓存中(静默处理,不 panic)
-///
-/// WHY:预取的上下文可能尚未加载到缓存(无后端存储可加载),
-/// 此场景应静默处理(仅 warn 日志),不 panic、不返回错误。
-/// 此测试验证预取缺失条目时不 panic。
-#[tokio::test]
-async fn test_prefetch_missing_entry_silent_no_panic() {
-    let bus = EventBus::new();
-    let cache = SccCache::new(SccConfig::default(), bus.clone());
-    let learner = AccessPatternLearner::new(bus, 0.5);
-
-    let ctx_a = ContextId::new("ctx-a");
-    let ctx_b = ContextId::new("ctx-b");
-
-    // 训练模式但不插入 ctx-b 到缓存
-    learner.record_access(&ctx_a, &ctx_b);
-
-    // 预取:ctx-b 不在缓存中,应静默失败
-    let (predicted, warmed) = learner.prefetch(&ctx_a, &cache);
-    assert_eq!(predicted.len(), 1, "应返回预测 ID(不管是否在缓存中)");
-    assert_eq!(predicted[0].as_str(), "ctx-b");
-    assert!(warmed.is_empty(), "预热失败不得计入预热成功集");
-
-    // 预热为同步操作:返回时已判定完成(不 panic)
-    // ctx-b 仍不在缓存中
-    assert!(!cache.contains(&ctx_b), "ctx-b 不应被插入缓存");
-}
-
-/// 模式不存在:predict_next 对未知上下文返回空 Vec
-///
-/// WHY:未知上下文无转移记录,应返回空 Vec 而非 panic 或返回错误。
-/// 此测试验证边界条件的健壮性。
-#[tokio::test]
-async fn test_predict_next_unknown_returns_empty() {
-    let learner = AccessPatternLearner::new(EventBus::new(), 0.6);
-    let unknown = ContextId::new("ctx-unknown");
-
-    let predictions = learner.predict_next(&unknown);
-    assert!(predictions.is_empty(), "未知上下文应返回空预测列表");
-
-    // get_pattern 也应返回 None
-    let pattern = learner.get_pattern(&unknown);
-    assert!(pattern.is_none(), "未知上下文应返回 None 模式");
 }
 
 /// 容量为 1 的 LRU 边界:插入 2 个条目,第一个被驱逐

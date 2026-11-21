@@ -486,13 +486,9 @@ macro_rules! variants_execution {
                 rollback_to: usize,
             },
 
-            /// SCC 推测性预取完成 — L3 Storage 状态变更
-            CachePrefetched {
-                /// 事件元数据
-                metadata: EventMetadata,
-                /// 预取的上下文 ID 列表
-                prefetched_ids: Vec<String>,
-            },
+            // ADR-329 W-B（2026-11-21）: CachePrefetched 变体随 scc-cache 预取
+            // 学习面整面退场（唯一构造点 prefetch.rs::prefetch 随面消失）——
+            // 序数 49 空洞保留（ADR-197「序数只增不改」惯例,143 空洞先例）。
 
             /// SCC 缓存统计 — L3 Storage 内部指标
             CacheStatsReported {

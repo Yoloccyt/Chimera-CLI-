@@ -127,7 +127,10 @@ WRITE_NAMES = (
 # session-store (zero production callers, contract covered by flush()
 # degradation), shrinking the derived surface by exactly one entry. The
 # fail-closed floor correctly fired on the deletion; re-anchored after.
-DERIVED_FLOOR = 7
+# ADR-329 W-B (2026-11-21): 7 -> 6 -- the scc-cache prefetch learning face
+# (AccessPatternLearner) deleted wholesale; the floor fired again on the
+# deletion and was re-anchored after.
+DERIVED_FLOOR = 6
 
 WRITE_NAME_RE = re.compile(
     r"^\s*pub\s+(?:async\s+)?fn\s+(" + "|".join(WRITE_NAMES) + r")\s*\("
@@ -174,8 +177,10 @@ TABLE = (
      "crates/mca-gateway/src/adapters.rs"),
     ("scc-cache", "ContextEntry", "record_access", "internal",
      "crates/scc-cache/src/cache.rs"),
-    # The whole prefetch learning surface is dormant: see DORMANT_REASONS below.
-    ("scc-cache", "AccessPatternLearner", "record_access", "dormant", ""),
+    # ADR-329 W-B (2026-11-21): the whole prefetch learning surface
+    # (AccessPatternLearner / PrefetchLearnerHolder / CachePrefetched variant)
+    # was deleted (zero production consumers since inception, G-172 dormant
+    # since W2-5) -> registered row deleted in the same batch (shrink-only).
     # --- cmt-tiering --------------------------------------------------------
     ("cmt-tiering", "ExperienceCardStorage", "store", "wired",
      "crates/chimera-cli/src/experience_loop.rs"),
@@ -199,13 +204,6 @@ DORMANT_REASONS = {
         "only_non_durable) exercise it as their subject. Re-wire or delete the "
         "surface to clear this row; the gate turns the row RED if a production "
         "consumer ever appears.",
-    ("scc-cache", "AccessPatternLearner", "record_access"):
-        "DORMANT by design (ADR-328 D6f): the whole prefetch learning surface has "
-        "no production consumer -- omega-learner only names it in prose "
-        "(crates/omega-learner/src/s3_prefetch.rs: module doc + S3Learner::current_policy) "
-        "and the only real call site is a test "
-        "(crates/gea-activator/tests/e2e.rs). Re-wire or delete the surface to clear "
-        "this row; the gate turns the row RED if a production consumer ever appears.",
 }
 
 

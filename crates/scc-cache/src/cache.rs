@@ -187,24 +187,6 @@ impl SccCache {
         self.entries.insert(id, Arc::new(entry));
     }
 
-    /// 预热条目 — 更新访问元数据与 LRU 时钟,但不计入访问统计
-    ///
-    /// WHY pub(crate):仅供 `AccessPatternLearner::prefetch` 的预热路径调用,
-    /// 不对外暴露。与 `get_or_prefetch` 的区别:不递增 access_count/hit_count,
-    /// 不发布 CacheHit 事件(预取有独立的 CachePrefetched 事件)
-    pub(crate) fn warm_entry(&self, id: &ContextId) -> bool {
-        let entry_arc = self.entries.get(id).map(|r| Arc::clone(r.value()));
-        match entry_arc {
-            Some(entry) => {
-                entry.record_access();
-                let tick = self.clock.fetch_add(1, Ordering::Relaxed);
-                self.access_order.insert(id.clone(), tick);
-                true
-            }
-            None => false,
-        }
-    }
-
     /// 返回当前缓存统计快照
     pub fn stats(&self) -> CacheStats {
         self.stats.read().map(|s| s.clone()).unwrap_or_default()

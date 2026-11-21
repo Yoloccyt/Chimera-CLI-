@@ -198,7 +198,7 @@ define_event_registry! {
     PredictionMade => Normal, Execution;
     PredictionStatsReported => Normal, Execution;
     PredictionRolledBack => Normal, Execution;
-    CachePrefetched => Normal, Storage;
+    // ADR-329 W-B: CachePrefetched 随 scc-cache 预取面退役（序数 49 空洞保留）。
     CacheStatsReported => Normal, Storage;
     ExpertRouted => Normal, Routing;
     EntropyBalanced => Normal, Routing;

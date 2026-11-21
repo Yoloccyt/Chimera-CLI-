@@ -45,7 +45,6 @@ pub const CONSUMED_NAMES: &[&str] = &[
     "BudgetStatsReported",
     "CacheHit",
     "CacheMiss",
-    "CachePrefetched",
     "CacheStatsReported",
     "CapabilityFrozen",
     "CapabilityTierStatsReported",
@@ -172,7 +171,7 @@ pub fn classify(event: &NexusEvent) -> TuiEventClass {
         CacheAffinityApplied { .. } => TuiEventClass::NotForTui,
         CacheHit { .. } => TuiEventClass::Consumed,
         CacheMiss { .. } => TuiEventClass::Consumed,
-        CachePrefetched { .. } => TuiEventClass::Consumed,
+        // ADR-329 W-B: CachePrefetched 随面退役,分类臂删除。
         CacheStatsReported { .. } => TuiEventClass::Consumed,
         CapabilityFrozen { .. } => TuiEventClass::Consumed,
         CapabilityTierStatsReported { .. } => TuiEventClass::Consumed,

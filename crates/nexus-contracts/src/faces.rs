@@ -105,7 +105,7 @@ pub mod learning {
     pub use crate::memory_strategy::{MemoryStrategyProvider, MemoryTaskPhase};
     pub use crate::parliament_policy::{ActivationStrategy, ParliamentPolicy};
     pub use crate::policy::{SelectorPolicy, SelectorWeights};
-    pub use crate::prefetch::{PrefetchPolicy, PrefetchStrategy};
+    pub use crate::rl_types::PrefetchStrategy;
     pub use crate::recall_quota::{RecallQuota, RecallQuotaPolicy};
     pub use crate::reward::{RewardLayer, RewardSignal, RewardSpec, SecuritySeverity};
     pub use crate::rl_hooks::{

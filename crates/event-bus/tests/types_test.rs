@@ -158,16 +158,8 @@ fn test_week4_event_gather_completed() {
     assert_eq!(e.severity(), EventSeverity::Normal);
 }
 
-#[test]
-fn test_week4_event_serialization() {
-    let e = NexusEvent::CachePrefetched {
-        metadata: EventMetadata::new("scc-cache"),
-        prefetched_ids: vec!["ctx-1".into(), "ctx-2".into()],
-    };
-    let json = serde_json::to_string(&e).unwrap();
-    let restored: NexusEvent = serde_json::from_str(&json).unwrap();
-    assert_eq!(e, restored);
-}
+// ADR-329 W-B: test_week4_event_serialization 随 CachePrefetched 变体退役
+// （其序列化往返语义由其余变体的同类测试承载）。
 
 // ============================================================
 // Week 5 扩展测试(SubTask 37.1):验证新增 8 个事件变体 +
