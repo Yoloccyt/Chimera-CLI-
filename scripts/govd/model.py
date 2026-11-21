@@ -46,7 +46,6 @@ class Task:
     timeout_s: int = 0
     retry: int = -1
     mutating: bool = False
-    needs: tuple[str, ...] = ()
     profiles: tuple[str, ...] = ()
     owner: str = ""
     disk_gb: float = 0.0
@@ -55,16 +54,16 @@ class Task:
     # scope, `resource` the host-resource class, `exclusive` the mutual-exclusion
     # key.
     #
-    # WHY `exclusive` exists and `needs` cannot do this job: the manifest
-    # header (gate_manifest.toml:14-22) records the measured fact that `needs`
-    # buys only *inclusion order*, NOT a mutex -- with jobs>1 the executor
+    # WHY `exclusive` exists (the `needs` field it replaces was removed in the
+    # ADR-328 W-G T-1 batch, 2026-11-21: measured in ADR-315 W-T1, `needs`
+    # bought only *inclusion order*, NOT a mutex -- with jobs>1 the executor
     # submits every pending task into the thread pool at once and never reads
-    # `needs` again (govd/tests/test_govd.py::NeedsSemanticsTests asserts the
-    # overlap). Real mutual exclusion must therefore be implemented by the
-    # scheduler on an explicit resource key. Concurrent cargo sessions leave
-    # same-crate rlibs with different hashes in target/ and break linking
-    # (E0460/E0462/E0463/E0786) -- ADR-300 D4 forbids concurrent cargo during
-    # regression, so every cargo gate carries `exclusive = "cargo"`.
+    # the dependency list again; see gate_manifest.toml header for the history).
+    # Real mutual exclusion must be implemented by the scheduler on an explicit
+    # resource key. Concurrent cargo sessions leave same-crate rlibs with
+    # different hashes in target/ and break linking (E0460/E0462/E0463/E0786)
+    # -- ADR-300 D4 forbids concurrent cargo during regression, so every cargo
+    # gate carries `exclusive = "cargo"`.
     group: str = ""
     concurrency: int = 1
     resource: str = ""
@@ -100,7 +99,7 @@ class Task:
             "id": self.id, "cmd": self.cmd, "expect": self.expect,
             "kind": self.kind, "spec_ref": self.spec_ref, "note": self.note,
             "timeout_s": self.timeout_s, "retry": self.retry,
-            "mutating": self.mutating, "needs": list(self.needs),
+            "mutating": self.mutating,
             "profiles": list(self.profiles), "owner": self.owner,
             "disk_gb": self.disk_gb, "source": self.source,
             "group": self.group, "concurrency": self.concurrency,

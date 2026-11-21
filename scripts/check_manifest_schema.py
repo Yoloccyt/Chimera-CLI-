@@ -25,12 +25,13 @@ REGISTRY = ROOT / "scripts" / "tool_registry.toml"
 REQUIRED = ("id", "spec_ref", "cmd", "expect", "kind", "note")
 KNOWN_KEYS = {
     "id", "spec_ref", "cmd", "expect", "kind", "note", "test_kind",
-    "timeout_s", "retry", "mutating", "needs", "profiles", "owner",
+    "timeout_s", "retry", "mutating", "profiles", "owner",
     "disk_gb", "ci_exempt", "ci_advisory", "source",
-    # ADR-315 W-T0：域化五字段（group/concurrency/resource/exclusive/needs）。
-    # WHY `needs` 已在白名单但此前 156 门零使用 —— 清单头注 :14-22 实测
-    # `needs` 只买得到入列顺序、不是互斥锁，故本次**不复用 needs 表达互斥**，
-    # 而是新增 `exclusive` 资源键承载真正的互斥语义（ADR-315 D4）。
+    # ADR-315 W-T0：域化字段（group/concurrency/resource/exclusive）。
+    # WHY 原 `needs` 不再在白名单：ADR-315 W-T1 实测它只买得到入列顺序、
+    # 不是互斥锁，156/169 门零使用 ⇒ ADR-328 W-G T-1（2026-11-21）整键删除；
+    # 互斥唯一机制 = `exclusive` 资源键（ADR-315 D4）。清单里残留 needs 键
+    # ⇒ 落 UNKNOWN_KEY 红（防回潮反向夹具）。
     "group", "concurrency", "resource", "exclusive",
 }
 PROFILES = ("pr", "nightly", "release", "local")
@@ -192,7 +193,6 @@ def validate(gates, *, family="gate"):
         bad("EMPTY", "no entries")
         return problems
     seen = set()
-    ids = set()
     for i, g in enumerate(gates, 1):
         if not isinstance(g, dict):
             bad("TYPE", "entry %d is not a table" % i)
@@ -205,7 +205,6 @@ def validate(gates, *, family="gate"):
             if key in g and (not isinstance(g[key], str) or not g[key].strip()):
                 bad("REQUIRED", "%s: %s must be a non-empty string" % (gid, key))
         if isinstance(g.get("id"), str):
-            ids.add(g["id"])
             pattern = TASK_ID_RE if family == "task" else ID_RE
             if not pattern.match(g["id"]):
                 bad("ID", "%s: id must match %s" % (gid, pattern.pattern))
@@ -270,14 +269,8 @@ def validate(gates, *, family="gate"):
         if not isinstance(g, dict):
             continue
         gid = str(g.get("id", "?"))
-        if "needs" in g:
-            needs = g["needs"]
-            if not isinstance(needs, list) or not all(isinstance(x, str) for x in needs):
-                bad("NEEDS_TYPE", "%s: needs must be a list of strings" % gid)
-            else:
-                for n in needs:
-                    if n not in ids:
-                        bad("NEEDS", "%s: needs unknown task %r" % (gid, n))
+        # W3a（ADR-328 T-1）:needs 字段已整键删除（KNOWN_KEYS 不含）——清单里
+        # 残留 needs 键走通用 UNKNOWN_KEY 红线,防回潮,无需专项校验。
         if "profiles" in g:
             profiles = g["profiles"]
             if not isinstance(profiles, list) or not all(isinstance(x, str) for x in profiles):
@@ -290,26 +283,6 @@ def validate(gates, *, family="gate"):
                     bad("MUTATING_PROFILE",
                         "%s: mutating task must not be selected by pr/nightly" % gid)
 
-    graph = {}
-    for g in gates:
-        if isinstance(g, dict) and isinstance(g.get("id"), str):
-            graph[g["id"]] = [n for n in g.get("needs", [])
-                              if isinstance(n, str) and n in ids]
-    state = {}
-
-    def visit(node, stack):
-        if state.get(node) == 1:
-            bad("CYCLE", "needs cycle: %s" % " -> ".join(stack + [node]))
-            return
-        if state.get(node) == 2:
-            return
-        state[node] = 1
-        for nxt in graph.get(node, []):
-            visit(nxt, stack + [node])
-        state[node] = 2
-
-    for node in graph:
-        visit(node, [])
     return problems
 
 def _gate(**kw):
@@ -342,9 +315,9 @@ def selftest() -> int:
         ("bad-mutating", [_gate(mutating="yes")], "MUTATING"),
         ("bad-profile", [_gate(profiles=["weekly"])], "PROFILE"),
         ("mutating-in-pr", [_gate(mutating=True, profiles=["pr"])], "MUTATING_PROFILE"),
-        ("unknown-need", [_gate(needs=["G-999"])], "NEEDS"),
-        ("cycle", [_gate(id="G-100", needs=["G-101"]),
-                   _gate(id="G-101", needs=["G-100"])], "CYCLE"),
+        # W3a（ADR-328 T-1）反向夹具：needs 键已删除 ⇒ 清单残留它必须落
+        # UNKNOWN_KEY 红（防回潮——删掉的字段悄悄加回来时本夹具守住）。
+        ("needs-key-removed", [_gate(needs=["G-999"])], "UNKNOWN_KEY"),
         ("bad-disk", [_gate(disk_gb=-1)], "DISK"),
         ("bad-exec", [_gate(cmd="python3 scripts/a.py")], "EXEC"),
         ("unknown-key", [_gate(ownerx="me")], "UNKNOWN_KEY"),

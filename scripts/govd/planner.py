@@ -10,26 +10,13 @@ class PlanError(ValueError):
 
 
 def toposort(tasks):
-    """Stable DFS topo-sort; only declared `needs` edges constrain order."""
-    by_id = {t.id: t for t in tasks}
-    temp, done, order = set(), set(), []
+    """Stable identity-order pass (W3a: `needs` edges removed, 2026-11-21).
 
-    def visit(tid, stack):
-        if tid in done:
-            return
-        if tid in temp:
-            raise PlanError("needs cycle: %s" % " -> ".join(stack + [tid]))
-        temp.add(tid)
-        for need in by_id[tid].needs:
-            if need in by_id:
-                visit(need, stack + [tid])
-        temp.remove(tid)
-        done.add(tid)
-        order.append(by_id[tid])
-
-    for task in tasks:
-        visit(task.id, [])
-    return order
+    Ordering carries NO dependency semantics anymore (there are no declared
+    edges; mutual exclusion lives in `exclusive` chains). It exists only to
+    keep the journal/report ordering stable and readable.
+    """
+    return list(tasks)
 
 def plan(tasks, profile: Profile, allow_mutating: bool):
     """Return (ordered, skipped). `skipped` still gets a journal verdict."""
@@ -63,19 +50,16 @@ def parse_shard(spec):
 
 
 def apply_shard(ordered, spec):
-    """Return (selected, note). Refuses to split a plan that has `needs` edges.
+    """Return (selected, note).
 
-    WHY refuse instead of reorder: a declared dependency can land in another
-    shard, and then the shard either skips its precondition or the ordering
-    guarantee silently stops meaning anything. Today no gate declares `needs`,
-    so the refusal costs nothing -- but it costs everything the day someone
-    adds one and CI starts sharding by default.
+    W3a history (ADR-328 T-1, 2026-11-21): this used to refuse splitting a
+    plan that declared `needs` edges; the field is deleted (0 usages, order
+    only, never a mutex), so the refusal is dead semantics and is removed.
+    Round-robin sharding keeps deterministic output order when merged.
     """
     parsed = parse_shard(spec)
     if parsed is None:
         return ordered, ""
-    if any(task.needs for task in ordered):
-        raise PlanError("--shard cannot split a plan that declares needs edges")
     index, total = parsed
     parts = shards(ordered, total)
     if index > len(parts):          # fewer gates than shards: an empty shard is

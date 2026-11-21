@@ -74,7 +74,7 @@ def _task_from(g: dict) -> Task:
         id=gid, cmd=str(g["cmd"]), expect=g["expect"], kind=g["kind"],
         spec_ref=str(g["spec_ref"]), note=str(g["note"]),
         timeout_s=timeout_s, retry=retry, mutating=g.get("mutating", False),
-        needs=_str_tuple(g.get("needs"), "needs", gid), profiles=profiles,
+        profiles=profiles,
         owner=str(g.get("owner", "")), disk_gb=float(g.get("disk_gb", 0)),
         source=str(g.get("source", "gate")),
         group=group, concurrency=concurrency, resource=resource,
@@ -95,11 +95,8 @@ def _finalize(tasks) -> tuple[Task, ...]:
     dup = sorted({i for i in ids if ids.count(i) > 1})
     if dup:
         raise ManifestError("duplicate gate id(s): %s" % dup)
-    known = set(ids)
-    for t in tasks:
-        unknown = [n for n in t.needs if n not in known]
-        if unknown:
-            raise ManifestError("%s: needs unknown task(s) %s" % (t.id, unknown))
+    # W3a（ADR-328 T-1, 2026-11-21）：needs 字段删除——「needs unknown task」
+    # 目标存在性校验随字段退场（清单头注记历史;互斥唯一机制 = exclusive）。
     return tasks
 
 
