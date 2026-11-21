@@ -183,7 +183,7 @@ pub use types::{
     ItemAppendPayload, Offset, SegmentId, SessionEvent, SessionId, StoreConfig,
     ThreadStartedPayload, EVENT_TYPE_ITEM_APPEND, EVENT_TYPE_THREAD_STARTED,
 };
-pub use writer::CbmrWriter;
+pub use writer::{CbmrWriter, FlushObservability};
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)] // test-module unwrap is the Rust idiom; E-5 targets production code

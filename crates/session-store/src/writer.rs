@@ -35,9 +35,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-#[cfg(test)]
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -105,6 +103,8 @@ struct CbmrInner {
     /// pending 队头，下一轮重试），但「反复失败」本身是需要被看见的运行期信号
     /// ——没有计数就只剩日志里的一行 warn，聚合后不可查。
     flush_failures: AtomicU64,
+    /// 最近一次 flush 的批内事件数（W6 O-1:快照面;失败轮不推进——失败不算确认）
+    last_batch_events: AtomicUsize,
     /// 测试注入：下一次 flush 整批落盘失败（仅 cfg(test) 编译，生产不可见）
     #[cfg(test)]
     fail_flush: AtomicBool,
@@ -138,6 +138,20 @@ struct SessionState {
 #[derive(Default)]
 struct PendingBatch {
     events: Vec<PendingEvent>,
+}
+
+/// flush 可观测快照（ADR-328 W6 / DP-4=A:结构化日志与快照面,零新增事件变体）
+///
+/// 留 L3（内部观测面,非跨层契约）。消费方：W6 O-2 的 tracing 字段、
+/// 未来 doctor 段（需 AppServer 暴露句柄,见 ADR-328 D6l O-3 降级登记）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FlushObservability {
+    /// 本 writer 实例累计 flush 失败轮数（W4-1 计数,与 `flush_failures` 同源）
+    pub flush_failures_total: u64,
+    /// 当前 pending 队列深度（事件数）
+    pub pending_events: usize,
+    /// 构造至今的最大单批事件数（EMA 之外的直观峰值面）
+    pub last_batch_events: usize,
 }
 
 /// 队列中的待写事件
@@ -261,6 +275,10 @@ fn commit_flush_results(
         inner.flush_failures.fetch_add(1, Ordering::Relaxed);
         return Err(e);
     }
+    // W6 O-1:批事件数推进（成功轮;失败轮不推进——失败不算确认）
+    inner
+        .last_batch_events
+        .store(batch_len, Ordering::Relaxed);
     // flush 成功后更新 last_offset 追踪（失败不推进——未落盘不算已确认）
     if !last_offsets.is_empty() {
         let mut last_map =
@@ -282,7 +300,10 @@ fn commit_flush_results(
             })?;
         *ema = *ema * 0.7 + batch_len as f64 * 0.3;
     }
-    debug!("微批刷写 {batch_len} 条事件 → 段追加 + SQLite 单事务");
+    debug!(
+        batch_events = batch_len,
+        "微批刷写 → 段追加 + SQLite 单事务"
+    );
     Ok(())
 }
 
@@ -731,6 +752,7 @@ impl CbmrWriter {
             inflight: AtomicUsize::new(0),
             #[cfg(test)]
             inflight_peak: AtomicUsize::new(0),
+            last_batch_events: AtomicUsize::new(0),
         });
         if inner.config.spawn_flush_loop {
             if tokio::runtime::Handle::try_current().is_ok() {
@@ -962,6 +984,8 @@ impl CbmrWriter {
         if !failed.is_empty() {
             // 组自治回填：只回填失败组自身的未持久化剩余（并行正确性关键——
             // 串行旧规则「失败组 + 其后各组」在并行下会复活重复写缺陷）
+            // W6 O-2 计数先于 move 捕获（failed/lost 随后被消费）
+            let groups_failed = failed.len();
             let mut lost: Vec<PendingEvent> = Vec::new();
             let mut first_err: Option<StoreError> = None;
             for failure in failed {
@@ -973,8 +997,16 @@ impl CbmrWriter {
                     event,
                 }));
             }
+            let lost_count = lost.len();
             requeue_front(&self.inner, lost);
-            self.inner.flush_failures.fetch_add(1, Ordering::Relaxed);
+            let failures_total = self.inner.flush_failures.fetch_add(1, Ordering::Relaxed) + 1;
+            // W6 O-2:结构化字段（DP-4=A——零新增事件变体,字段化可聚合）
+            warn!(
+                groups_failed,
+                batch_events = lost_count,
+                flush_failures_total = failures_total,
+                "并行 flush 组失败:未持久化剩余已按组回填队头,下一轮重试"
+            );
             if let Some(err) = first_err {
                 return Err(err);
             }
@@ -1130,6 +1162,19 @@ impl CbmrWriter {
     #[must_use]
     pub fn transactions(&self) -> u64 {
         self.inner.tree.transaction_count()
+    }
+
+    /// flush 可观测快照（ADR-328 W6 O-1;读侧快照面,不写入任何状态）
+    ///
+    /// 消费面：tracing 聚合（O-2 已字段化）与未来宿主聚合面（O-3 降级登记:
+    /// 需 AppServer 暴露句柄,属 nexus-app-server 域,本轮不施工）。
+    #[must_use]
+    pub fn observability_snapshot(&self) -> FlushObservability {
+        FlushObservability {
+            flush_failures_total: self.inner.flush_failures.load(Ordering::Relaxed),
+            pending_events: self.pending_len(),
+            last_batch_events: self.inner.last_batch_events.load(Ordering::Relaxed),
+        }
     }
 }
 
@@ -1477,6 +1522,30 @@ mod tests {
             done += 1;
         }
         assert_eq!(done, 8, "8 个并发读者全部完成");
+    }
+
+    #[tokio::test]
+    async fn observability_snapshot_reflects_state() {
+        // ADR-328 W6 O-1:快照面与内部计数一致(字段同源断言)
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut cfg = StoreConfig::test_config(dir.path());
+        cfg.batch_size = 1024;
+        let w = CbmrWriter::new(cfg).expect("new");
+        let snap0 = w.observability_snapshot();
+        assert_eq!(snap0.flush_failures_total, 0);
+        assert_eq!(snap0.pending_events, 0);
+        assert_eq!(snap0.last_batch_events, 0, "未 flush 前 0");
+        let sid = SessionId::new("obs");
+        for i in 0..3u64 {
+            w.append(&sid, ev(i)).await.expect("append");
+        }
+        let snap1 = w.observability_snapshot();
+        assert_eq!(snap1.pending_events, 3, "快照反映队列深度");
+        w.flush().await.expect("flush");
+        let snap2 = w.observability_snapshot();
+        assert_eq!(snap2.pending_events, 0, "flush 后队列清空");
+        assert_eq!(snap2.last_batch_events, 3, "成功轮推进批事件数");
+        assert_eq!(snap2.flush_failures_total, 0);
     }
 
     #[tokio::test]
