@@ -30,6 +30,10 @@ rmp-serde = { workspace = true }
 thiserror = { workspace = true }
 # 结构化日志(微批刷写 / 崩溃截断时 tracing::info/warn)
 tracing = { workspace = true }
+# FuturesUnordered(ADR-328 W5-3/S5-4:跨会话并行 flush 的组级并行收集器;
+# 非 spawn——保住「无 runtime 降级同步」语义,run_blocking 的降级路径在
+# 无 runtime 时同步执行闭包,FuturesUnordered 轮询即可,不要求 tokio 上下文)
+futures = { workspace = true }
 # SQLite WAL 树索引(workspace 已收录 0.32 + bundled;内部 FFI unsafe 不传播,
 # #![forbid(unsafe_code)] 仅约束本 crate 源码,与 scc-cache 先例一致)
 rusqlite = { workspace = true }
