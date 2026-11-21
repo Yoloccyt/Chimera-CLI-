@@ -2,7 +2,7 @@
 
 - **编号**：ADR-328
 - **日期**：2026-11-20
-- **状态**：Accepted（分批实施中）
+- **状态**：Accepted（已收口，2026-11-21——W0~W7 全波次 + 治理债 + 工具链尾巴落地，见 D6l 与 `docs/reports/l3-storage-round2-execution-2026-11-21.md`）
 - **决策者**：L3 深度重构授权（计划评审通过）
 - **取号**：全域 grep `ADR-328` / `ADR-329` / `ADR-330` = **0 命中**（2026-11-20，承 ADR-320/325/326/327 的取号纪律）
 - **关联**：ADR-033（L0 契约层）/ ADR-049（L3 内嵌哲学）/ ADR-141（session-store 建 crate 预算批准）/ ADR-193（架构减法）/ ADR-222（L0 两亚层）/ ADR-309（计算面迁出）/ ADR-319（工具链并行调度伞）/ ADR-322（事件目录迁出）/ ADR-323（收口入口并行解锁）/ ADR-325（L2 工具层 Round-2 伞）/ ADR-326（PlanRunner 内核统一）
@@ -288,6 +288,28 @@ L1 公开面台账同批增长（`nexus-core pub_items 9→14, pub_fns 3→5`，
 
 **W4-5（`380cce18`）语义缓存 CLV 维度入口校验**：`crates/scc-cache/src/semantic_cache.rs :: SemanticResponseCache::insert` 此前不校验 CLV 维度，而余弦实现按 `min(len)` 静默截断 ⇒ 维度不一致时产生「看似正常」的错误检索。新增 thiserror 错误类型 `SemanticCacheError`（单变体 `InvalidClvDimension { expected, actual }`，与唯一构造点同处；不复活已退场的 `SccError`——那是死错误类型，本错误有活构造点，性质不同）；维度常量取 L1 真值源 `CLV::DIMENSION`（512，`crates/nexus-core/src/clv.rs`）；新增严格入口 `try_insert -> Result<(), _>`（非法维度拒绝且不写索引），兼容入口 `insert` 保持原签名（非法输入拒绝写入+error 日志——签名改 Result 会在仓外消费者 `mca-gateway/src/adapters.rs` 产生 unused_must_use，跨 crate 改动不在本项授权内）；查询侧对非法维度 query_clv 按 miss 处理。
 
+### D5c — W5-4 接口偏离登记（读连接池，2026-11-21 Approved 裁决）
+
+原 Consequences 措辞「SQLite 读并发度 1 提升到**分片数**」。实作取**读连接池**而非
+文件分片（用户裁决），偏离一处、理由如下：
+
+| 项 | 文件分片（原文措辞暗示的形态） | 读连接池（实作） |
+|---|---|---|
+| 读并发 | 分片数 | 池深（`StoreConfig.read_pool_size`,默认 4【待验证】） |
+| schema/迁移 | segments.db.0..N-1 多文件 + 跨片合并 | **零变更**（同库文件,WAL 多读单写） |
+| 启动修复 | 跨片化 | 不变（单库探针/重建原样） |
+| 写并发 | 跨片并行 | 不变（单写者——写侧本就有段文件主存兜底） |
+
+反事实：分片的全部增量收益在写侧（读侧与池等效），而写侧引入 SQLITE_BUSY 面、
+跨片一致性面与旧库迁移三重复杂度——读池以零 schema 代价交付同等读并发。
+`TreeIndex` 增 `readers: Box<[Arc<Mutex<Connection>>]>` + `rr` 轮询;内存库恒空池
+（独立内存库互不可见）;`read_pool_size=0` = 读写共用单连接（旧行为,双向夹具看守）。
+**诚实负向记录（W5-7 同轮配对）**：单任务轮询读下 pool4（1.23ms）比 pool1
+（0.50ms）慢 2.4×——读者连接各自冷页缓存 + 轮询切换开销;读池的收益面是
+**并发读者**（多会话同时回放）,该场景正确性由 `read_pool_concurrent_reads_all_consistent`
+锁定,吞吐收益【待验证】需真并发负载基准——这正是 :305「首轮只记录不设门」
+裁决的有效性证明。
+
 ### D6l — 剩余波次工作项枚举（2026-11-21，与计划文档对齐）
 
 > 原计划快照 `artifacts/plan.md` 不在仓库（D1 核验），本节是**剩余工作项的唯一在库枚举**；完整第 0–8 部分方案见 `docs/reports/l3-storage-round2-plan-2026-11-21.md`（Approved）。编号沿用已知锚（W5-1/W5-5/W5-7 已在本文出现），空号按下表填充。
@@ -296,18 +318,19 @@ L1 公开面台账同批增长（`nexus-core pub_items 9→14, pub_fns 3→5`，
 |---|---|---|---|
 | W3 | —— | W3-1 后 G-172 未登记项清零（D6j），**W3 波次关闭** | ✅ 已关闭 |
 | W4 | —— | W4-1（D6h）+ W4-3/4/5（D6k），**W4 波次关闭** | ✅ 已关闭 |
-| W5′ | S5-1 | `StoreConfig` 加性字段 `io_flush_concurrency`/`read_pool_size`（`#[serde(default)]`）+ `CbmrWriter` 挂 `IoBudget`（暂串行派发） | 待施工 |
-| W5′ | S5-2 | flush 组体改走 L1 `io_dispatch::run_blocking`（删 `writer.rs` 本地 helper），同批删 `l1_dead_surface_freeze` 三行零装配登记 | 待施工 |
-| W5′ | S5-3 | `OrderedCollector` 按组首 `Offset.seq` 归位 + `BatchOutcome` 守恒判据接入 flush 汇总 | 待施工 |
-| W5′ | S5-4（=W5-3） | 跨会话并行 flush：`flush_groups_parallel(groups, budget)` 接缝 + env 逃生门 `CHIMERA_STORE_FLUSH_CONCURRENCY` | 待施工 |
-| W5′ | S5-5（=W5-4，见 D5c） | `TreeIndex` 读连接池（writer + readers[N] + 轮询），读并发度 = 池深 | 待施工 |
-| W5′ | S5-6 | cmt-tiering 11 个 async 入口的 `spawn_blocking` 收敛为 L1 `run_blocking`（公开 API 零变化，不挂 IoBudget） | 待施工 |
-| W5′ | S5-7（=W5-7） | criterion 基准补录（`bench_microbatch_parallel` / `bench_read_pool_read`），同轮配对、只记录不设门（:305） | 待施工 |
-| W5′ | S5-8 | 派生链同步（先 `crate_contract.py --install` 后 `emit_architecture_views.py --write`，D6g 顺序纪律） | 待施工 |
-| W6 | O-1~O-4 | DP-4=A 可观测：`FlushObservability` 快照 + tracing 结构化字段 + doctor 聚合（带降级）+ 口径入报告；**零新增事件变体** | 待施工 |
-| W7 | F-1~F-6 | 全量回归（0 新增 failed）+ 门台账终态 + 本 ADR 转「已收口」+ 移除 `tmp/l3-baseline` worktree + 执行报告 + 记忆更新 | 待施工 |
-| 治理债 | G-1~G-8 | D6k/D6l 补登、D7b 勘误、CHANGELOG 补登、CODE_WIKI scc 条目漂移、SQLITE_SCHEMA 死表、govd census 钉点、G-117 路径漂移、osa stale dev-dep + G-84 note | 待施工 |
-| 工具链 | T-1~T-5 | W3a needs 字段删除（规格书 `tmp/w3a_needs_removal_spec.md`）、governance-shadow 退役评估（ci.yml 机检条件）、cron 04:00 错峰、CI 残留 6 串行步登记保留理由、外溢核对 | 待施工 |
+| W5′ | S5-1 | `StoreConfig` 加性字段 + `CbmrWriter` 挂 `IoBudget`（暂串行派发） | ✅ `58ebebae`（IoBudget/IoPermit 两行死装配登记同批删） |
+| W5′ | S5-2 | flush 走 L1 `io_dispatch::run_blocking`（本地 helper 删,错误映射薄适配） | ✅ `7b33721c` |
+| W5′ | S5-3+S5-4（合并原子提交,依赖图要求——归位/守恒仅在并行执行体上有意义） | 跨会话并行 flush + `OrderedCollector` 提交序归位 + `BatchOutcome` 守恒 + **组自治回填**（并行正确性关键裁决）;施工期抓获并修复「producer 循环先 acquire 后 push ⇒ 单线程 runtime 饥饿死锁」 | ✅ `d144ab47`（OrderedCollector 行同批删,三原语全部 live） |
+| W5′ | S5-5（=W5-4，见 D5c） | `TreeIndex` 读连接池（writer + readers[N] + 轮询），读并发度 = 池深 | ✅ `189823d1` |
+| W5′ | S5-6 | cmt-tiering 11 处阻塞桥收敛 L1 `run_blocking`（label 保留 per-site 诊断）;生产面 tokio 依赖摘除迁 dev-deps | ✅ `ac3c1946` |
+| W5′ | S5-7（=W5-7） | criterion 基准补录（`bench_microbatch_parallel` / `bench_read_pool_read` 同轮配对） | ✅ `1de192e7`（配对数字见 D5c 与执行报告;不设门） |
+| W5′ | S5-8 | 派生链同步 | ✅ 验证式空操作（contract-check/consumers-parity/views-check 三校验全绿 ⇒ 无漂移,install/write 产出零 diff;Mimosa 对写面派生脚本误报,改走只读校验路径,登记于执行报告） |
+| W6 | O-1/O-2 | `FlushObservability` 快照 + 失败路径 tracing 字段化 | ✅ `1654eaa9` |
+| W6 | O-3 | doctor 聚合 | ⚠ **按预案降级**：句柄需穿 AppServer 私有字段（跨 crate API 面）,超出 L3 轮授权;纯 tracing 聚合为终态,doctor 段留 AppServer 域批次 |
+| W6 | O-4 | 口径入报告 | ✅ 见执行报告 |
+| W7 | F-1~F-6 | 全量回归 + 门台账终态 + 收口态 + worktree 移除 + 执行报告 + 记忆 | ✅ 本节 + `docs/reports/l3-storage-round2-execution-2026-11-21.md` |
+| 治理债 | G-1~G-8 | D6k/D6l 补登（`0927177c`）、D7b 勘误（`d7064453`）、CHANGELOG 补登（本地件,按 .gitignore 政策不入库,不产生 commit）、CODE_WIKI scc 条目（`07c0f3a8`）、SQLITE_SCHEMA 重锚入库 + G-41 扩 DDL 指针校验（`d03e29bb`）、census 钉点（`bf994dd7`）、G-117 路径（`e57d5f3a`）、osa stale dev-dep + G-84 note（`438004f2`） | ✅ 全部落地 |
+| 工具链 | T-1~T-5 | W3a needs 整键删除（`bc01c612`,-134 行）、governance-shadow 退役（条件 (b) 满足:27 条 ci_exempt 使两侧面边界不同,`9107d375`）、cron 04:00→04:30（`9229ec9a`）、CI 残留串行步裁决登记（同 `9107d375`）、外溢核对（L3 台账零变化） | ✅ 全部落地 |
 
 **W5-5 的原始定义（D6i）**：「session-store 写路径挂额度 + 按 `Offset.seq` 归位 + 批量守恒判据」落地时，`l1_dead_surface_freeze` 的 `IoBudget`/`IoPermit`/`OrderedCollector` 三行登记**同批删除**（接线即 live ⇒ 门会报 STALE）。本枚举的 S5-1~S5-3 即该定义的逐步落地，S5-4/S5-5 为其并行化延伸（Consequences 正面承诺项）。
 
