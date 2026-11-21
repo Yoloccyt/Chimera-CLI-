@@ -133,6 +133,14 @@ jobs:
       # 刻意保留为独立 step 的：cargo fmt / fmt(fuzz) / clippy / nextest（sccache 命中
       # 与失败定位）、工具安装、actionlint（校验 workflow 自身，非清单判据）、
       # git 可追溯性断言。
+      # T-4 裁决（ADR-328,2026-11-21）——为什么不把残留的 6 个串行静态步
+      # （fmt×2/clippy/machete/typos/taplo）并进清单并行面：
+      # ① clippy 是长杆且 --jobs 2 自治（Windows GNU OOM 约束,AGENTS §7.1）,
+      #   并进清单会与 heavy 门在 cargo_semaphore=true 下互斥排队,总时长反而变长;
+      # ② fmt/typos/taplo/machete 均为秒级轻步且依赖本 job 专用缓存/工具安装步,
+      #   拆独立 job 徒增 runner 冷启动与 CI 分钟数;
+      # ③ 11 条 --selftest 前导保持步内串行:它们是"门有牙"的自证（fail-closed）,
+      #   并行化不改变总时长（均 <1s）,串行序保住失败定位的首因可读性。
       # ============================================================
       - name: Static gates (manifest-driven, parallel)
         run: |
@@ -550,45 +558,13 @@ jobs:
         run: bash scripts/check_repo_wiki_benchmark.sh
 
   # ============================================================
-  # governance-shadow — govd pr profile, deliberately non-blocking (ADR-228 §3.6 / I7)
-  # ① 现状: 本 job 是 govd 执行面的影子通道 —— 它与 check job 里已转为**阻塞**的
-  #    "Static gates (manifest-driven, parallel)" 步跑同一份 pr profile 清单，
-  #    存在的价值只剩"同 ref 两执行面的 [SUM] 逐键对拍"(证明并发调度与串行枚举
-  #    判定一致)。它自身非阻塞，故冲突不会因此被吞:阻塞面已是 check job。
-  # ② 转阻塞/退场的机检条件(满足任一即删本 job，而不是把它翻成阻塞 — 翻成阻塞
-  #    等于同一批判据跑两遍并各写一份台账):
-  #    (a) 同一 run 的 check job 与 shadow 的 `[SUM] ok/mismatch/env-fail/unknown/skip`
-  #        五个计数逐项相等，且满足此条件连续 3 次(GitHub 上按 run 号区间取,
-  #        数据源 `gh run view --json jobs` + 两个 job 的 artifact）；
-  #    (b) 或 `--ci` 面落地后 shadow 的 ci_exempt 差集非空(说明两侧清单边界已不同,
-  #        影子对拍不再有意义)。
-  # ③ 责任批次: ADR-228 §3.6 / I7 的迁移条款;执行面收敛见 TC-C 批次(本步)。
-  # 计数不在此登记(ADR-234 S9 顺带订正：旧文案钉死过 "133 light gates"，而现值是
-  # 清单自报数——门数每次增减都会让这句话变陈旧，故改为不写数)。
+  # governance-shadow —— 【已退役（ADR-328 T-2,2026-11-21）】
+  # 原 job：govd pr profile 影子通道（continue-on-error,ADR-228 §3.6 / I7），
+  # 阻塞面转正（ADR-316/ADR-323）后仅余「同 ref 两执行面 [SUM] 对拍」职能。
+  # 退役机检条件（本注释原载,满足任一即删）: **(b) 已满足**——check job 跑
+  # `run_gate_manifest.py --ci`（清单 ci_exempt 过滤,现取 27 条豁免）,shadow 跑
+  # `govd run --profile pr`（不过滤）⇒ 两侧 [SUM] 总数天然不同,对拍失去意义。
+  # 条件 (a)（五计数连续 3 次相等）不再可达。job 删除 = 每日 CI 节省一个
+  # 30 分钟上限的冗余对拍 runner;govd 运行证据仍由 check job 的
+  # "Upload govd artifacts" 步承载（tmp/govd/runs/）。
   # ============================================================
-  governance-shadow:
-    name: govd pr shadow (non-blocking)
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    continue-on-error: true
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-
-      # 裁决：两侧同一步，HEAD 的 "135 light gates" 属易漂计数（见上文「计数不在此登记」），
-      # 取 feat/toolplane-execution 的不锁计数命名；命令体两侧一致，无参数并集需求。
-      - name: govd pr profile (all light gates, non-blocking shadow)
-        run: python3 -m scripts.govd run --profile pr --jobs 4 --report junit
-
-      - name: Upload govd run artifacts
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: govd-shadow
-          path: tmp/govd/runs/**/*
-          if-no-files-found: warn
