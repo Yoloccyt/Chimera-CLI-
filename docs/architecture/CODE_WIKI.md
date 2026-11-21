@@ -314,14 +314,18 @@ L1   Core ─────── nexus-core · event-bus · nexus-events · nexus
 
 #### [scc-cache](file:///d:/Chimera%20CLI/crates/scc-cache)
 
+> **架构减法注记(2026-11-20,ADR-328 W2-3/W4-4/W4-5)**:原 WAL 持久化面(1,105 行)
+> 已整体退场,契约头 BACKEND=memory(rusqlite 依赖一并摘除);预取自 W4-4 起为
+> 同步预热并返回 (predicted, warmed) 二元组;语义缓存自 W4-5 起带 CLV 维度入口校验。
+
 | 项 | 说明 |
 | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | **架构层** | L3 Storage |
-| **核心职责** | 推测上下文缓存(SCC)，一阶马尔可夫链推测性预取 + Arc引用保护LRU + WAL持久化 |
-| **关键文件** | [lib.rs](file:///d:/Chimera%20CLI/crates/scc-cache/src/lib.rs) · [cache.rs](file:///d:/Chimera%20CLI/crates/scc-cache/src/cache.rs) · [lru.rs](file:///d:/Chimera%20CLI/crates/scc-cache/src/lru.rs) · [prefetch.rs](file:///d:/Chimera%20CLI/crates/scc-cache/src/prefetch.rs) · [wal.rs](file:///d:/Chimera%20CLI/crates/scc-cache/src/wal.rs) |
-| **关键类型** | `SccCache` · `CachedResponse` · `PrefetchLearnerHolder` · `WalTrait`(实现 `InMemoryWal` / `SqliteWal`) · `SemanticEntry` |
-| **关键方法** | `SccCache::get_or_prefetch()` · `AccessPatternLearner::prefetch()` · `SccCache::contains()` |
-| **主要依赖** | tokio · serde · rmp-serde · dashmap · rand · chrono · nexus-core |
+| **核心职责** | 推测上下文缓存(SCC)，一阶马尔可夫链推测性预取(同步预热) + Arc引用保护LRU + 语义响应缓存(512 维 CLV 余弦检索,维度校验入口) |
+| **关键文件** | [lib.rs](file:///d:/Chimera%20CLI/crates/scc-cache/src/lib.rs) · [cache.rs](file:///d:/Chimera%20CLI/crates/scc-cache/src/cache.rs) · [lru.rs](file:///d:/Chimera%20CLI/crates/scc-cache/src/lru.rs) · [prefetch.rs](file:///d:/Chimera%20CLI/crates/scc-cache/src/prefetch.rs) · [semantic_cache.rs](file:///d:/Chimera%20CLI/crates/scc-cache/src/semantic_cache.rs) |
+| **关键类型** | `SccCache` · `CachedResponse` · `PrefetchLearnerHolder` · `SemanticEntry` · `SemanticResponseCache` · `SemanticCacheError` |
+| **关键方法** | `SccCache::get_or_prefetch()` · `AccessPatternLearner::prefetch()` · `SemanticResponseCache::try_insert()` |
+| **主要依赖** | tokio · serde · dashmap · chrono · thiserror · tracing · nexus-core · nexus-contracts · event-bus · nexus-events |
 
 #### lsct-tiering(能力面已随 ADR-328 整体退场)
 
