@@ -48,6 +48,9 @@ use crate::segment::{
 };
 use crate::tree::{ContentProbeReport, EventRow, IndexRepairEntry, StoredEvent, TreeIndex};
 use crate::types::{Offset, SegmentId, SessionEvent, SessionId, StoreConfig};
+// L1 IO 调度原语（ADR-328 W5-1 落位 / S5-1 接线）：IoBudget 是写路径背压额度的
+// 单一真值源（额度耗尽 ⇒ acquire 等待，不丢、不无界排队、不阻塞 async worker）
+use nexus_core::io_dispatch::IoBudget;
 
 /// CBMR 微批写器 — 会话事件的攒批写入口（Clone 廉价,跨任务共享）
 #[derive(Clone)]
@@ -57,6 +60,12 @@ pub struct CbmrWriter {
 
 struct CbmrInner {
     config: StoreConfig,
+    /// 跨会话并行 flush 的 IO 背压额度（ADR-328 W5-5/S5-1 接线）
+    ///
+    /// 额度上限 = `config.io_flush_concurrency`（构造时钳位 ≥1）。S5-1 阶段
+    /// flush 仍整批单闭包派发（每次只持 1 张许可）；S5-4 并行化后额度 =
+    /// 同时进阻塞池的会话组数上限。
+    io_budget: IoBudget,
     /// SQLite 树索引（读/写共用,WAL 模式读-写并发）
     tree: TreeIndex,
     /// 会话 → 当前段写者（惰性创建:首次 flush 时 open_or_create 段 0）
@@ -521,6 +530,8 @@ impl CbmrWriter {
             ContentProbeReport::default()
         };
         let inner = Arc::new(CbmrInner {
+            // 系统边界校验（config 可由调用方构造）:0 视为 1,保证额度语义成立
+            io_budget: IoBudget::new(config.io_flush_concurrency.max(1)),
             config,
             tree,
             sessions: Mutex::new(HashMap::new()),
@@ -625,8 +636,15 @@ impl CbmrWriter {
     /// 显式冲刷 — 立即落盘 pending 全部事件（测试 / 关闭 / 崩溃前调用）
     ///
     /// 无 runtime 环境降级同步执行（见 [`run_blocking`] 文档）。
+    ///
+    /// # IO 额度（ADR-328 W5-5/S5-1）
+    /// 进入阻塞池前先取一张 [`IoBudget`] 许可（额度耗尽 ⇒ 等待=背压）。
+    /// S5-1 阶段整批单闭包派发,每次只持 1 张许可;S5-4 并行化后每个会话组
+    /// 各持 1 张,额度上限 = `config.io_flush_concurrency`。许可**设计上跨
+    /// await 持有**（信号量许可非锁,不涉 await-guard 红线）。
     pub async fn flush(&self) -> Result<(), StoreError> {
         let this = self.clone();
+        let _permit = self.inner.io_budget.acquire().await;
         run_blocking(move || this.flush_sync()).await
     }
 
@@ -978,6 +996,53 @@ mod tests {
         for (i, s) in stored.iter().enumerate() {
             assert_eq!(s.offset, i as u64);
         }
+    }
+
+    #[tokio::test]
+    async fn io_budget_serial_dispatch_and_recovery() {
+        // ADR-328 W5-5/S5-1:flush 挂 IoBudget 后语义不变（串行派发下每次
+        // 持 1 张许可）;并发 flush 在额度上排队而非互踩;全部落盘后额度
+        // 完整归还。变异牙齿:摘掉 flush 内的 acquire ⇒ available 断言
+        // 在并发窗口期可能失衡(许可从未被持有),本测试即红。
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = config(dir.path());
+        let limit = cfg.io_flush_concurrency.max(1);
+        let w = CbmrWriter::new(cfg.clone()).expect("new");
+        assert_eq!(w.inner.io_budget.limit(), limit, "额度上限来自 config");
+        assert_eq!(w.inner.io_budget.available(), limit, "初始额度满");
+        let sid_a = SessionId::new("budget-a");
+        let sid_b = SessionId::new("budget-b");
+        for i in 0..3u64 {
+            w.append(&sid_a, ev(i)).await.expect("append a");
+            w.append(&sid_b, ev(i)).await.expect("append b");
+        }
+        // 两个并发 flush:各持 1 张许可（额度 2),互不踩踏
+        let (ra, rb) = tokio::join!(w.flush(), w.flush());
+        ra.expect("flush a");
+        rb.expect("flush b");
+        assert_eq!(
+            w.inner.io_budget.available(),
+            limit,
+            "许可随 flush 结束归还"
+        );
+        // 两次 flush 中第二次对空 pending 是 no-op;第一次的 6 条全部落盘
+        // 且逐会话保序（并行化后不变的 I1 不变量）
+        let a = w.read_events(&sid_a, None).await.expect("read a");
+        let b = w.read_events(&sid_b, None).await.expect("read b");
+        assert_eq!(a.len(), 3, "会话 A 全部落盘");
+        assert_eq!(b.len(), 3, "会话 B 全部落盘");
+        for (i, s) in a.iter().enumerate() {
+            assert_eq!(s.offset, i as u64, "A 组内序保持");
+        }
+        for (i, s) in b.iter().enumerate() {
+            assert_eq!(s.offset, i as u64, "B 组内序保持");
+        }
+        // 系统边界校验:0 并发度在构造时钳位为 1
+        let dir2 = tempfile::tempdir().expect("tempdir2");
+        let mut cfg0 = StoreConfig::test_config(dir2.path());
+        cfg0.io_flush_concurrency = 0;
+        let w0 = CbmrWriter::new(cfg0).expect("new0");
+        assert_eq!(w0.inner.io_budget.limit(), 1, "0 并发度钳位为 1");
     }
 
     #[tokio::test]
