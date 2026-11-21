@@ -39,7 +39,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tokio::task::{spawn_blocking, JoinHandle};
+use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
 use crate::error::StoreError;
@@ -49,8 +49,9 @@ use crate::segment::{
 use crate::tree::{ContentProbeReport, EventRow, IndexRepairEntry, StoredEvent, TreeIndex};
 use crate::types::{Offset, SegmentId, SessionEvent, SessionId, StoreConfig};
 // L1 IO 调度原语（ADR-328 W5-1 落位 / S5-1 接线）：IoBudget 是写路径背压额度的
-// 单一真值源（额度耗尽 ⇒ acquire 等待，不丢、不无界排队、不阻塞 async worker）
-use nexus_core::io_dispatch::IoBudget;
+// 单一真值源（额度耗尽 ⇒ acquire 等待，不丢、不无界排队、不阻塞 async worker）;
+// run_blocking 是阻塞池降级逻辑的单一真值源（S5-2 收敛,本文件只剩错误映射）
+use nexus_core::io_dispatch::{IoBudget, IoDispatchError};
 
 /// CBMR 微批写器 — 会话事件的攒批写入口（Clone 廉价,跨任务共享）
 #[derive(Clone)]
@@ -132,25 +133,31 @@ struct PendingEvent {
     event: SessionEvent,
 }
 
-/// 在阻塞池执行同步闭包;无 tokio runtime 时降级同步执行
+/// 在阻塞池执行同步闭包 — L1 [`nexus_core::io_dispatch::run_blocking`] 的错误映射薄适配
 ///
-/// # WHY（红线 3 + 降级语义）
-/// - 有 runtime:SQLite 写入与段文件 IO 必须在 `spawn_blocking` 阻塞池
-///   （绝不占用 async worker 线程）
-/// - 无 runtime（同步测试 / block_on 驱动的异步上下文）:`try_current()`
-///   返回 Err,直接同步执行——文档注明此降级路径,调用方须保证自身不在
-///   async runtime 内（否则应走 spawn_blocking）
+/// # WHY 保留本地薄包装而非调用点直连（ADR-328 W5-5/S5-2 收敛）
+/// 降级逻辑本身（有 runtime → `spawn_blocking` 阻塞池;无 runtime → 同步执行）
+/// 已收敛到 **L1 单一真值源**（ADR-328 D6i:「L3 各处手写同一套降级逻辑 ⇒ 收敛」;
+/// 此前本 crate 与 cmt-tiering 各自手写一份）。本包装只剩**错误映射**这层
+/// 业务胶水：业务错误 `E = StoreError` 原样透传（[`IoDispatchError::Inner`]），
+/// join 失败映射为 [`StoreError::Join`]——17 个调用点签名零变化。
 async fn run_blocking<F, T>(f: F) -> Result<T, StoreError>
 where
     F: FnOnce() -> Result<T, StoreError> + Send + 'static,
     T: Send + 'static,
 {
-    match tokio::runtime::Handle::try_current() {
-        Ok(_) => Ok(spawn_blocking(f).await.map_err(|e| StoreError::Join {
-            reason: format!("spawn_blocking join 错误(阻塞池任务 panic): {e}"),
-        })??),
-        // 无 runtime 降级同步（测试/非异步环境）
-        Err(_) => f(),
+    match nexus_core::io_dispatch::run_blocking(f).await {
+        Ok(v) => Ok(v),
+        Err(IoDispatchError::Inner(e)) => Err(e),
+        Err(IoDispatchError::Join(reason)) => Err(StoreError::Join {
+            reason: format!("阻塞池任务 join 失败(阻塞池任务 panic/关闭): {reason}"),
+        }),
+        // L1 错误面 #[non_exhaustive]（G-167 硬判据:下游必须留通配分支）。
+        // 未知变体按 join 失败同型保守映射——业务错误不可得 ⇒ 保持可见性,
+        // 绝不静默吞掉（吞掉 = 数据去向不明,守恒判据会漏）
+        Err(other) => Err(StoreError::Join {
+            reason: format!("L1 io_dispatch 未知错误变体: {other}"),
+        }),
     }
 }
 
