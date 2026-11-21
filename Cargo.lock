@@ -4066,7 +4066,6 @@ dependencies = [
 name = "osa-coordinator"
 version = "2.29.0-omega"
 dependencies = [
- "cmt-tiering",
  "criterion",
  "event-bus",
  "hcw-window",
