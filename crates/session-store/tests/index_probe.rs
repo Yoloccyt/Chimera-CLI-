@@ -64,8 +64,11 @@ fn ev(i: u64) -> SessionEvent {
 }
 
 /// 打开落盘树索引（`data_dir = 树库父目录`，写路径据此补记内容指纹）
+///
+/// 读池 0 = 读写共用单连接（本文件验探针/修复语义,不测读池并发面——
+/// 读池行为由 tree.rs 的 read_pool_* 三测与 writer.rs 并发读测试承载）
 fn open_tree(dir: &Path) -> TreeIndex {
-    TreeIndex::open(&dir.join("sessions.sqlite3")).expect("打开树索引")
+    TreeIndex::open(&dir.join("sessions.sqlite3"), 0).expect("打开树索引")
 }
 
 /// 写入 n 条事件（每段 per_seg 条），走 flush 写入口 ⇒ 内容指纹随写事务自动补记

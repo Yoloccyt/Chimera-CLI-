@@ -63,7 +63,7 @@ fn seed(n: u64, segment_rows: u64) -> (tempfile::TempDir, TreeIndex, SessionId) 
     });
     drop(rt);
     drop(writer); // 模拟重开:replay 只依赖段文件 + 树索引
-    let tree = TreeIndex::open(&dir.path().join("sessions.sqlite3")).expect("重开树索引");
+    let tree = TreeIndex::open(&dir.path().join("sessions.sqlite3"), 0).expect("重开树索引");
     (dir, tree, sid)
 }
 

@@ -47,7 +47,7 @@
 //! SQLite 写入只经 spawn_blocking;同步方法仅供阻塞池/无 runtime 环境使用）。
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rusqlite::{params, OptionalExtension};
@@ -95,7 +95,21 @@ impl PragmaCapable for PragmaConn<'_> {
 /// SQLite 树索引 — segments / events 两表的封装
 #[derive(Clone)]
 pub struct TreeIndex {
+    /// 写连接（唯一写者——WAL 模式不变量 I4;写路径与修复路径全部走它）
     conn: Arc<Mutex<rusqlite::Connection>>,
+    /// 只读连接池（ADR-328 S5-5:WAL「一写者 + 多读者」并发能力的兑现）
+    ///
+    /// WHY 独立读者池而非读写共用单连接:旧形态 `Arc<Mutex<Connection>>` 把
+    /// WAL 的多读并发折叠成串行（读与读互斥、读与写互斥）。独立读者连接
+    /// 各自持锁 ⇒ 并发读互不阻塞（读并发度 = 池深）。空池（内存库 /
+    /// `read_pool_size = 0`）⇒ 读路径退化走 `conn`（既有单连接行为,见
+    /// [`Self::read_conn`]）。
+    /// WHY 内存库必为空池:`Connection::open_in_memory()` 每次调用都是**独立**
+    /// 的私有内存库,第二个连接看不到第一个连接的数据——读池只对文件库成立。
+    readers: Box<[Arc<Mutex<rusqlite::Connection>>]>,
+    /// 读池轮询游标（fetch_add 取号,无锁均匀分布;漂移无界属预期——usize 环回。
+    /// WHY Arc:TreeIndex 是 derive(Clone),裸 AtomicUsize 不满足 Clone）
+    rr: Arc<AtomicUsize>,
     /// SQLite 写事务次数（基准指标:单条直写 = N 次,微批 = ceil(N/64) 次）
     transaction_count: Arc<AtomicU64>,
     /// 段文件所在数据目录（`None` = 内存库/无父目录）
@@ -486,7 +500,14 @@ pub fn content_probe_enabled(raw: Option<&str>) -> bool {
 
 impl TreeIndex {
     /// 打开或创建 SQLite 树索引（WAL 模式 + 建表 + 建索引）
-    pub fn open(path: &Path) -> Result<Self, StoreError> {
+    ///
+    /// # 读连接池（ADR-328 S5-5）
+    /// `read_pool_size` 条**独立只读连接**打同一库文件（WAL 多读单写）:
+    /// 读路径经池轮询并发化,写路径仍走唯一写连接。每条读者连接各自设
+    /// `busy_timeout=5000`（写锁等待）+ L1 性能 PRAGMA（synchronous 等
+    /// per-connection 项;`journal_mode` 是库级持久属性,由写连接设定,读者免设）。
+    /// `0` = 不建池 ⇒ 读路径退化走写连接（既有单连接行为）。
+    pub fn open(path: &Path, read_pool_size: usize) -> Result<Self, StoreError> {
         let conn = rusqlite::Connection::open(path).map_err(|e| StoreError::Sqlite {
             reason: format!("打开树索引数据库 {} 失败: {e}", path.display()),
         })?;
@@ -496,16 +517,51 @@ impl TreeIndex {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .map(Path::to_path_buf);
-        Self::init(conn, data_dir)
+        let mut tree = Self::init(conn, data_dir)?;
+        // S5-5:建读者池（文件库专属;内存库 init 后 readers 恒空池 = 降级单连接）
+        let mut readers = Vec::new();
+        for i in 0..read_pool_size {
+            let reader = rusqlite::Connection::open(path).map_err(|e| StoreError::Sqlite {
+                reason: format!("打开树索引读连接 {} 失败: {e}", i),
+            })?;
+            reader
+                .pragma_update(None, "busy_timeout", 5000)
+                .map_err(|e| StoreError::Sqlite {
+                    reason: format!("读连接 {i} 设置 busy_timeout 失败: {e}"),
+                })?;
+            nexus_core::apply_performance_pragmas(&PragmaConn(&reader)).map_err(|e| {
+                StoreError::Sqlite {
+                    reason: format!("读连接 {i} 设置性能 PRAGMA 失败: {e}"),
+                }
+            })?;
+            readers.push(Arc::new(Mutex::new(reader)));
+        }
+        tree.readers = readers.into_boxed_slice();
+        Ok(tree)
     }
 
     /// 打开内存树索引（测试 / 基准用,不落盘）
+    ///
+    /// 内存库恒为空读池（独立内存库互不可见,见 struct 文档）⇒ 读路径退化
+    /// 走唯一连接,行为与读池化之前逐字一致。
     pub fn open_in_memory() -> Result<Self, StoreError> {
         let conn = rusqlite::Connection::open_in_memory().map_err(|e| StoreError::Sqlite {
             reason: format!("打开内存树索引失败: {e}"),
         })?;
         // 内存库无数据目录 ⇒ 内容指纹写入路径全程 no-op（行为与 R11 完全一致）
         Self::init(conn, None)
+    }
+
+    /// 取一条读连接：池轮询（无锁均匀分布）;空池 ⇒ 退化走写连接
+    ///
+    /// 只读方法专用。返回 `Arc` 克隆再 `.lock()`,持锁时长由调用方同步段控制
+    /// （不跨 await——调用方全部经 spawn_blocking 进阻塞池）。
+    fn read_conn(&self) -> Arc<Mutex<rusqlite::Connection>> {
+        if self.readers.is_empty() {
+            return Arc::clone(&self.conn);
+        }
+        let idx = self.rr.fetch_add(1, Ordering::Relaxed) % self.readers.len();
+        Arc::clone(&self.readers[idx])
     }
 
     /// 公共初始化:WAL pragma（红线）+ 性能 pragma + 建表 + 建索引
@@ -581,6 +637,8 @@ impl TreeIndex {
         // 读回 None ⇒ 探针按未知处理（见 `content_fingerprint` 文档）。
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            readers: Box::new([]),
+            rr: Arc::new(AtomicUsize::new(0)),
             transaction_count: Arc::new(AtomicU64::new(0)),
             data_dir,
             content_probe_rebuilds: Arc::new(AtomicU64::new(0)),
@@ -1022,9 +1080,12 @@ impl TreeIndex {
         session_id: &SessionId,
         from: Option<u64>,
     ) -> Result<Vec<StoredEvent>, StoreError> {
-        let conn = self.conn.lock().map_err(|p| StoreError::LockPoisoned {
-            reason: format!("读回锁中毒: {p}"),
-        })?;
+        let conn_arc = self.read_conn();
+        let conn = conn_arc
+            .lock()
+            .map_err(|p| StoreError::LockPoisoned {
+                reason: format!("读回锁中毒: {p}"),
+            })?;
         let from = from.unwrap_or(0);
 
         // 前缀引用段的 end 上限(= fork 点 - 1;无前缀段为 NULL)
@@ -1118,9 +1179,12 @@ impl TreeIndex {
 
     /// 会话树（WI-18）— 该会话全部段节点 + parent 指针
     pub fn tree(&self, session_id: &SessionId) -> Result<SessionTree, StoreError> {
-        let conn = self.conn.lock().map_err(|p| StoreError::LockPoisoned {
-            reason: format!("会话树锁中毒: {p}"),
-        })?;
+        let conn_arc = self.read_conn();
+        let conn = conn_arc
+            .lock()
+            .map_err(|p| StoreError::LockPoisoned {
+                reason: format!("会话树锁中毒: {p}"),
+            })?;
         let nodes = query_segment_nodes(&conn, session_id)?;
         Ok(SessionTree {
             session_id: session_id.clone(),
@@ -1130,9 +1194,12 @@ impl TreeIndex {
 
     /// 按段 ID 查段节点（fork_tree 跨会话收集祖先节点用）
     pub fn segment_node(&self, segment_id: &SegmentId) -> Result<SegmentNode, StoreError> {
-        let conn = self.conn.lock().map_err(|p| StoreError::LockPoisoned {
-            reason: format!("段节点查询锁中毒: {p}"),
-        })?;
+        let conn_arc = self.read_conn();
+        let conn = conn_arc
+            .lock()
+            .map_err(|p| StoreError::LockPoisoned {
+                reason: format!("段节点查询锁中毒: {p}"),
+            })?;
         let node: Option<SegmentNode> = conn
             .query_row(
                 "SELECT segment_id, session_id, segment_index, parent_segment_id, start_offset, end_offset
@@ -1156,9 +1223,12 @@ impl TreeIndex {
     /// `tree()` 只含本会话 segments 行,parent 指针指向外部节点（父段）;
     /// fork_tree 沿指针把祖先节点也拉入 nodes,使树从根到叶完整可遍历。
     pub fn fork_tree(&self, session_id: &SessionId) -> Result<SessionTree, StoreError> {
-        let conn = self.conn.lock().map_err(|p| StoreError::LockPoisoned {
-            reason: format!("fork 树锁中毒: {p}"),
-        })?;
+        let conn_arc = self.read_conn();
+        let conn = conn_arc
+            .lock()
+            .map_err(|p| StoreError::LockPoisoned {
+                reason: format!("fork 树锁中毒: {p}"),
+            })?;
         let mut nodes = query_segment_nodes(&conn, session_id)?;
         // 沿 parent 链收集祖先节点（跨会话）;seen 防环（fork 链理论无环,
         // 防御性去重避免异常数据死循环）
@@ -1192,9 +1262,12 @@ impl TreeIndex {
     /// # 示例
     /// 链式 fork A → B → C:ancestors(C) = [B 的段, A 的段]
     pub fn ancestors(&self, session_id: &SessionId) -> Result<Vec<SegmentId>, StoreError> {
-        let conn = self.conn.lock().map_err(|p| StoreError::LockPoisoned {
-            reason: format!("祖先链锁中毒: {p}"),
-        })?;
+        let conn_arc = self.read_conn();
+        let conn = conn_arc
+            .lock()
+            .map_err(|p| StoreError::LockPoisoned {
+                reason: format!("祖先链锁中毒: {p}"),
+            })?;
         let nodes = query_segment_nodes(&conn, session_id)?;
         let mut out: Vec<SegmentId> = Vec::new();
         let mut seen: std::collections::HashSet<SegmentId> = std::collections::HashSet::new();
@@ -1230,9 +1303,12 @@ impl TreeIndex {
         &self,
         session_id: &SessionId,
     ) -> Result<Vec<SegmentSource>, StoreError> {
-        let conn = self.conn.lock().map_err(|p| StoreError::LockPoisoned {
-            reason: format!("段来源解析锁中毒: {p}"),
-        })?;
+        let conn_arc = self.read_conn();
+        let conn = conn_arc
+            .lock()
+            .map_err(|p| StoreError::LockPoisoned {
+                reason: format!("段来源解析锁中毒: {p}"),
+            })?;
         let nodes = query_segment_nodes(&conn, session_id)?;
         let mut out = Vec::with_capacity(nodes.len());
         for node in nodes {
@@ -1428,9 +1504,12 @@ impl TreeIndex {
     /// 0 = index_meta 面缺失(理论上不可达——init 恒补建;保守口径防手工删表);
     /// 1 = 当前两表 + index_meta 形态。未来 schema 变更以此为迁移分支判据。
     pub fn schema_version(&self) -> Result<u16, StoreError> {
-        let conn = self.conn.lock().map_err(|p| StoreError::LockPoisoned {
-            reason: format!("index_meta 表锁中毒: {p}"),
-        })?;
+        let conn_arc = self.read_conn();
+        let conn = conn_arc
+            .lock()
+            .map_err(|p| StoreError::LockPoisoned {
+                reason: format!("index_meta 表锁中毒: {p}"),
+            })?;
         let raw: Option<String> = conn
             .query_row(
                 "SELECT value FROM index_meta WHERE key = 'schema_version'",
@@ -1446,9 +1525,12 @@ impl TreeIndex {
 
     /// 会话在索引中的最大 offset(尾部探针判据;None = 索引零行)
     pub fn max_offset(&self, session_id: &SessionId) -> Result<Option<u64>, StoreError> {
-        let conn = self.conn.lock().map_err(|p| StoreError::LockPoisoned {
-            reason: format!("events 表锁中毒: {p}"),
-        })?;
+        let conn_arc = self.read_conn();
+        let conn = conn_arc
+            .lock()
+            .map_err(|p| StoreError::LockPoisoned {
+                reason: format!("events 表锁中毒: {p}"),
+            })?;
         let raw: Option<i64> = conn
             .query_row(
                 "SELECT MAX(offset) FROM events WHERE session_id = ?1",
@@ -2516,5 +2598,39 @@ mod tests {
         assert_eq!(stats.rows_inserted, 4, "补齐缺失的 4 行");
         assert_eq!(stats.rows_skipped, 4, "已存在 4 行跳过");
         assert_eq!(tree.event_count(Some(&sid)).expect("count"), 8);
+    }
+
+    /// ADR-328 S5-5:读池轮询命中不同连接并回绕（确定性断言,不比墙钟——
+    /// 「两读者同时持有不同连接」由「不同连接存在 + WAL 多读」组合保证,
+    /// 墙钟断言在 CI 时序噪声下不可靠,故不采用）
+    #[test]
+    fn read_pool_rotates_between_readers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tree = TreeIndex::open(&dir.path().join("sessions.sqlite3"), 2).expect("open");
+        let c1 = tree.read_conn();
+        let c2 = tree.read_conn();
+        assert!(!Arc::ptr_eq(&c1, &c2), "轮询命中不同读连接");
+        let c3 = tree.read_conn();
+        assert!(Arc::ptr_eq(&c3, &c1), "轮询回绕到首个读者");
+    }
+
+    /// ADR-328 S5-5:read_pool_size = 0 ⇒ 空池,读路径退化走写连接
+    /// （旧行为双向夹具:谁把退化分支改掉必红）
+    #[test]
+    fn read_pool_zero_degrades_to_writer_conn() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tree = TreeIndex::open(&dir.path().join("sessions.sqlite3"), 0).expect("open");
+        assert!(tree.readers.is_empty(), "0 池 ⇒ 无读者连接");
+        let c = tree.read_conn();
+        assert!(Arc::ptr_eq(&c, &tree.conn), "退化走写连接(读写共用,旧行为)");
+    }
+
+    /// ADR-328 S5-5:内存库恒为空池（独立内存库互不可见,读者共享不了数据——
+    /// 防止未来有人把池化逻辑搬到 open_in_memory 造成「读者读不到数据」的假绿）
+    #[test]
+    fn in_memory_always_has_empty_reader_pool() {
+        let tree = TreeIndex::open_in_memory().expect("open");
+        assert!(tree.readers.is_empty(), "内存库不建读者池");
+        let _ = tree.read_conn(); // 退化路径可用
     }
 }

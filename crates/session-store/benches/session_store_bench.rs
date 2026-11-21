@@ -107,7 +107,7 @@ fn probe_wal_replay() -> f64 {
     });
     // 阶段 2:drop 模拟崩溃后重启,重开段(截断校验)+ 树索引
     drop(writer);
-    let tree = TreeIndex::open(&dir.path().join("sessions.sqlite3")).expect("重开树索引");
+    let tree = TreeIndex::open(&dir.path().join("sessions.sqlite3"), 0).expect("重开树索引");
     let _recovered = SegmentWriter::open_or_create(dir.path(), &sid, 0, 0).expect("重开段");
     // 阶段 3:全量回放(树索引读回)
     let stored = tree.read_events(&sid, None).expect("全量回放");
@@ -203,7 +203,7 @@ fn bench_wal_replay(c: &mut Criterion) {
                 }
             });
             drop(writer);
-            let tree = TreeIndex::open(&dir.path().join("sessions.sqlite3")).expect("重开");
+            let tree = TreeIndex::open(&dir.path().join("sessions.sqlite3"), 0).expect("重开");
             let stored = tree.read_events(&sid, None).expect("回放");
             assert_eq!(stored.len(), 64);
             stored.len()

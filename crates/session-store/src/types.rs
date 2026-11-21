@@ -309,7 +309,9 @@ pub struct StoreConfig {
     pub io_flush_concurrency: usize,
     /// TreeIndex 读连接池深（ADR-328 S5-5；WAL 多读单写）
     ///
-    /// 默认 4【待验证】。`1` = 单读连接（与读池化之前的行为一致）。
+    /// 语义：**独立只读连接数**（默认 4【待验证】）。读路径经池轮询并发化,
+    /// 写路径恒走唯一写连接。`0` = 不建池 ⇒ 读写共用单连接（与读池化之前
+    /// 的行为逐字一致）。内存库恒为空池（独立内存库互不可见,见 tree.rs）。
     pub read_pool_size: usize,
 }
 

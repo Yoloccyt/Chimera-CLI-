@@ -1100,7 +1100,8 @@ mod tests {
         // 经 replay 重建会话（纯段文件回放,不依赖内存 DashMap）
         // ADR-292 D1 schema 后流构成:thread.started + turn.submit + item.append×2
         // + 显式 turn.submit——D1 事件类型 append-only 追加,turn.submit 序不变
-        let tree = session_store::TreeIndex::open(&dir.path().join("sessions.sqlite3"))
+        // 读池 0 = 读写共用单连接（本测试只验回放正确性,不测读池并发面）
+        let tree = session_store::TreeIndex::open(&dir.path().join("sessions.sqlite3"), 0)
             .expect("重开树索引");
         let stream = session_store::replay(
             &tree,

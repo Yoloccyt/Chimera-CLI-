@@ -666,7 +666,12 @@ impl CbmrWriter {
             context: format!("创建数据目录 {} 失败", config.data_dir.display()),
             source: e,
         })?;
-        let tree = TreeIndex::open(&config.data_dir.join("sessions.sqlite3"))?;
+        // S5-5:读池深来自 config（0 = 读写共用单连接的旧行为;内存测试库不受影响
+        // ——open 的池只对文件库生效,open_in_memory 恒空池）
+        let tree = TreeIndex::open(
+            &config.data_dir.join("sessions.sqlite3"),
+            config.read_pool_size,
+        )?;
         // R11 W3a(ADR-295 D4):打开时索引尾部一致性探针 + 自愈(config 门控)。
         // 探针/重建失败**不阻断打开**——索引是加速面(ADR-290 D2),自愈是优化,
         // 打开可用性优先;失败降级 warn + 空报告(诚实可观测,不静默)。
@@ -1415,8 +1420,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn flush_groups_preserve_per_session_order_with_rolling() {
-        // ADR-328 W5-3/S5-4:并行 flush 下不变量 I1(同会话相对序不变)在
+    async fn flush_groups_preserve_per_session_order_with_rolling() {        // ADR-328 W5-3/S5-4:并行 flush 下不变量 I1(同会话相对序不变)在
         // **跨段滚动**场景仍成立——3 会话交错 append,10 条/会话超过
         // test_config 的 max_rows_per_segment=8 ⇒ 每会话必滚动,序仍单调
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1439,6 +1443,40 @@ mod tests {
                 assert_eq!(s.offset, i as u64, "{tag} 跨段滚动后组内序仍单调");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn read_pool_concurrent_reads_all_consistent() {
+        // ADR-328 S5-5:读池并发读一致性——8 个并发 read_events（经阻塞池真
+        // 并行,WAL 多读者）全部成功且结果与基线逐条一致;busy_timeout 兜写锁等待
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut cfg = StoreConfig::test_config(dir.path());
+        cfg.read_pool_size = 2;
+        cfg.batch_size = 1024;
+        let w = CbmrWriter::new(cfg).expect("new");
+        let sid = SessionId::new("pool-read");
+        for i in 0..8u64 {
+            w.append(&sid, ev(i)).await.expect("append");
+        }
+        w.flush().await.expect("flush");
+        let baseline = w.read_events(&sid, None).await.expect("baseline");
+        assert_eq!(baseline.len(), 8);
+        let mut futs = FuturesUnordered::new();
+        for _ in 0..8 {
+            let w2 = w.clone();
+            let sid2 = sid.clone();
+            futs.push(async move { w2.read_events(&sid2, None).await });
+        }
+        let mut done = 0;
+        while let Some(res) = futs.next().await {
+            let stored = res.expect("concurrent read");
+            assert_eq!(stored.len(), 8, "并发读结果与基线一致");
+            for (i, s) in stored.iter().enumerate() {
+                assert_eq!(s.offset, i as u64, "并发读逐条与基线一致");
+            }
+            done += 1;
+        }
+        assert_eq!(done, 8, "8 个并发读者全部完成");
     }
 
     #[tokio::test]
