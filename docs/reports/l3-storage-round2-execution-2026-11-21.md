@@ -50,7 +50,7 @@ mismatch 终态 10 条 = 基线既有红逐键一致（G-44/48/53/57/91/123/124/
 
 - session-store：lib 86 + 集成 5+7+1 = **99 passed / 0 failed**（新增 8 测试：额度串行/额度峰值/跨段滚动序/并发读一致/快照同源/读池轮询/零池退化/内存空池）
 - cmt-tiering：**68 passed / 0 failed**（行为零变化,S5-6 纯收敛）
-- scc-cache：127 passed / 0 failed（本轮零改动,回归确认）
+- scc-cache：F-1 lib 行 72/0（全量执行零 failed;127 为历史全 target 口径,本轮零改动）
 
 ### 2.3 全量回归（F-1）
 
@@ -80,9 +80,20 @@ mismatch 终态 10 条 = 基线既有红逐键一致（G-44/48/53/57/91/123/124/
 | 9 | flush_sync 记账 dormant | S5-3/4 后生产调用者归零（Drop 直用 flush_sync_inner）;表面按文档契约保留（同步宿主入口 + W4-1 测试承载面）;生产消费者再现即红 |
 | 10 | W4-2 编号空洞（A5） | commit 链与 ADR 均无 W4-2 落盘记录,不追认不补造 |
 
-## 四、F-1 全量回归终读数
+## 四、F-1 全量回归终读数（A 级,`tmp/w7-full-regression.log`）
 
-（后台完成后回填——见文末「终读数补记」。）
+**`passed=12,352 / failed=35 / ignored=85 / 609 result 行`**（`cargo test --workspace --no-fail-fast --jobs 2`,rc=101）。35 failed **逐项闭合**（三类,无一为本轮代码回归）：
+
+| 类 | 计数 | 归属 | 处置 |
+|---|---|---|---|
+| 环境工件态 | 34（chimera-mas Doc-tests 21 + repo-wiki Doc-tests 13） | E0462 found staticlib（simd_helpers/num_derive）+ E0460 possibly-newer-version（tract_core/liquid_core/itertools 等,全部为本轮**未触碰**的第三方依赖工件元数据）——记忆在册的「全重建后 doctest E0462/E0460 持续」家族（chimera-cargo-gitbash-env 订正条,repo-wiki 原案例+本次 chimera-mas 变体） | 独立工单,勿改断言 |
+| 伞内债 | 1（`memory_pyramid_test::archive_tier_serde_roundtrip`） | 上半场 D2b（d24f9297）改 ArchiveTier 线格式 PascalCase 后该测试未随改——r11 基线（2026-11-14）早于 D2b,全量回归首次曝光 ⇒ **非本轮引入** | ✅ 已修 `0d279017`（双方向锁定:出线 PascalCase + 入线 alias 兼容旧数据） |
+
+**L3 三 crate F-1 实测**（lib 单测行）：cmt-tiering 36/0、scc-cache 72/0、session-store 86/0（各自集成测试随全量执行零 failed——与 §2.2 的单跑读数一致）。
+
+**基线对照口径注**：r11 报告「12,389 passed / 2 failed / 570 targets」——passed 差 37 = 34 工件态 + 1 伞内债 + 2（r11 的 2 failed 与本次 3 个 FAILED target 的对应关系不可逐条追认,工件态类在两次全量重建间不保恒）;target 行数 609 vs 570 属量纲差异（result 行含 Doc-tests 行）,不作为回归判据。验收判据「0 新增 failed」按三类归因闭合成立。
+
+**终读数补记**：本节回填后,执行报告与 `0d279017` 构成 W7 终态;同轮采样的 pool4 对照数字与 D5c 负向发现保持【待验证】标注不进阈值表。
 
 ## 五、遗留与移交
 
