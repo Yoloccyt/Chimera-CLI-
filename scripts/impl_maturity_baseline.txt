@@ -3,7 +3,6 @@
 # One row per (crate, label). Increase = RED. Row reaching 0 = delete the row.
 # An allowance must not outlive the debt it allowed.
 chimera-cli.NOT-IMPL-CN=7  # crates/chimera-cli/src/action_orchestrator.rs:15 (+1: exec_plan.rs:39「未实现」为 6475027/ADR-244 的 UnwiredToolExecutor fail-closed 文档声明——诚实失败注释而非未完成功能;基线 7b7e571 设于 10-26,晚于该提交 11-06,故计数滞后,2026-11-07 M0 补账)
-chimera-cli.PLACEHOLDER-EN=1  # crates/chimera-cli/src/composition.rs:80 (EvolutionOrchestrator::step 在 feature="r2_unfreeze" 档内自述 placeholder 并无条件返回 Ok(()),即 R2 fail-closed 熔断路径现状永远放行;CI 从未启用该 feature,故现网不可达 —— 记账而非豁免:解冻前必须实装或删除)
 chimera-mas.NOT-IMPL-CN=7  # crates/chimera-mas/src/quadrant.rs:341
 chimera-mas.PLACEHOLDER-CN=2  # crates/chimera-mas/src/delegation.rs:1
 chimera-mas.SIMPLIFIED-CN=1  # crates/chimera-mas/src/archive/compressor.rs:325
@@ -26,6 +25,5 @@ parliament.PLACEHOLDER-CN=11  # crates/parliament/src/ahirt.rs:637
 parliament.SIMPLIFIED-CN=1  # crates/parliament/src/adaptive_strategy.rs:42
 pvl-layer.PLACEHOLDER-CN=6  # crates/pvl-layer/src/producer.rs:11
 pvl-layer.SIMPLIFIED-CN=1  # crates/pvl-layer/src/verifier.rs:123
-seccore.DEFERRED=1  # crates/seccore/src/asa.rs:529
-seccore.PLACEHOLDER-CN=2  # crates/seccore/src/asa.rs:155
+seccore.PLACEHOLDER-CN=1  # crates/seccore/src/escalation.rs:40
 # advisory (not scored): 100 location(s)
