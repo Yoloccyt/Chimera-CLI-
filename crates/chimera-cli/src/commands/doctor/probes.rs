@@ -491,6 +491,74 @@ pub(super) async fn check_storage_health(cache: &scc_cache::SccCache) -> HealthC
     }
 }
 
+/// 检查 11:session-store 持久化面（ADR-329 W-F / O-3 闭环）— 真值源路径
+/// （`composition::session_store_dir`,含 `CHIMERA_SESSION_DIR` 覆盖）下
+/// DB 文件 + WAL sidecar + 段文件计数的文件级健康。
+///
+/// # 进程边界（诚实声明）
+/// `FlushObservability`（flush_failures/pending/last_batch）是 writer 的
+/// 进程本地计数——doctor 独立进程读不到 serve 长驻进程的计数。宿主进程内
+/// 的实时快照经 `AppServer::store_observability()` 暴露（ADR-329 W-F 同批
+/// 落地）；本探针交付的是**文件级**健康（跨进程可测的唯一诚实面）。
+pub(super) async fn check_session_store() -> HealthCheck {
+    let dir = crate::composition::session_store_dir();
+    let db_path = dir.join("sessions.sqlite3");
+    let wal_path = dir.join("sessions.sqlite3-wal");
+    let db_ready = tokio::fs::try_exists(&db_path).await.unwrap_or(false);
+    let wal_ready = tokio::fs::try_exists(&wal_path).await.unwrap_or(false);
+
+    // 段文件计数：目录不存在 = 首次运行前（诚实 Warn,非 Fail）
+    // doctor 无会话清单 ⇒ 全目录 .jsonl 段文件计数（跨会话聚合;段文件命名
+    // = segment_path 的 `{stem}.{index}.jsonl`,session-store/segment.rs:89）
+    let (segment_count, segments_ready) = if tokio::fs::try_exists(&dir).await.unwrap_or(false)
+    {
+        let mut total = 0usize;
+        if let Ok(mut rd) = tokio::fs::read_dir(&dir).await {
+            while let Some(entry) = rd.next_entry().await.ok().flatten() {
+                if entry.path().extension().is_some_and(|e| e == "jsonl") {
+                    total += 1;
+                }
+            }
+        }
+        (total, true)
+    } else {
+        (0, false)
+    };
+
+    let (status, message) = if !db_ready && !segments_ready {
+        (
+            HealthStatus::Warn,
+            format!(
+                "会话存储尚未初始化（首跑前属正常态）:dir={} 不存在;serve/acp 首次落盘后自动创建",
+                dir.display()
+            ),
+        )
+    } else if db_ready {
+        (
+            HealthStatus::Ok,
+            format!(
+                "DB={} (WAL={}) 段文件={} @ {}",
+                db_ready, wal_ready, segment_count,
+                dir.display()
+            ),
+        )
+    } else {
+        (
+            HealthStatus::Warn,
+            format!(
+                "段目录存在但 DB 缺失(索引重建路径,run_session_store_probe 语义):dir={}",
+                dir.display()
+            ),
+        )
+    };
+    HealthCheck {
+        name: "session_store",
+        description: "session-store 持久化面（DB/WAL/段文件,文件级）",
+        status,
+        message,
+    }
+}
+
 /// NMC 多模态资产目录约定落点（与 `scripts/fetch_nmc_assets.{ps1,sh}` 的
 /// `$TargetDir`/`TARGET_DIR` 默认值逐字一致，由
 /// `model_asset_paths_match_fetch_scripts` 测每仓钉住，防两处漂移）。

@@ -327,6 +327,18 @@ impl AppServer {
         self.sessions.len()
     }
 
+    /// 会话存储可观测快照（ADR-329 W-F / O-3 闭环：ADR-328 W6 的遗留移交项）
+    ///
+    /// 返回 `None` = 纯内存模式（store 未装配,与 [`Self::persist_turn`] 的
+    /// `StoreNotConfigured` 同语义）；`Some` = 双写模式下的实时快照
+    /// （flush 失败计数 / 队列深度 / 最近批事件数）。**进程边界注意**：
+    /// CbmrWriter 计数器是进程本地的——`chimera doctor` 独立进程读不到
+    /// serve 长驻进程的计数,本 getter 供**持有 AppServer 的宿主进程**消费
+    /// （serve 健康端点 / 运行时监视器）。
+    pub fn store_observability(&self) -> Option<session_store::FlushObservability> {
+        self.store.as_ref().map(|w| w.observability_snapshot())
+    }
+
     /// 处理客户端操作（AppOp → AppEvent 流）
     ///
     /// # 返回
@@ -1234,6 +1246,35 @@ mod tests {
             .await
             .expect("启动成功");
         assert_eq!(server.session_count(), 1);
+    }
+
+    /// ADR-329 W-F（O-3 闭环）:store_observability getter 的灰度语义两向夹具
+    /// ——纯内存 None / 双写 Some(快照计数同源)。"谁改回去必红":删 getter 或
+    /// 翻转 Option 语义,本测试即红。
+    #[tokio::test]
+    async fn store_observability_none_in_memory_some_when_wired() {
+        // 纯内存模式 ⇒ None（store 未装配）
+        let server = AppServer::new(AppServerConfig::default());
+        assert!(
+            server.store_observability().is_none(),
+            "纯内存模式应返回 None"
+        );
+
+        // 双写模式 ⇒ Some,且 flush_failures_total 与 writer 计数同源（初始 0）
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut cfg = session_store::StoreConfig::with_dir(dir.path());
+        cfg.spawn_flush_loop = false;
+        let store = session_store::CbmrWriter::new(cfg).expect("store");
+        let server = AppServer::with_session_store(
+            AppServerConfig::default(),
+            Box::new(InMemoryBackend),
+            store,
+        );
+        let snap = server
+            .store_observability()
+            .expect("双写模式应返回 Some(快照)");
+        assert_eq!(snap.flush_failures_total, 0, "初始失败计数 0");
+        assert_eq!(snap.pending_events, 0, "初始队列深度 0");
     }
 
     #[tokio::test]
