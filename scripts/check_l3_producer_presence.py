@@ -159,8 +159,12 @@ TABLE = (
      "crates/nexus-app-server/src/server.rs"),
     ("session-store", "CbmrWriter", "flush", "wired",
      "crates/nexus-app-server/src/server.rs"),
-    ("session-store", "CbmrWriter", "flush_sync", "internal",
-     "crates/session-store/src/writer.rs"),
+    # ADR-328 S5-3/S5-4 (2026-11-21): async flush() went parallel (per-session
+    # groups via L1 io_dispatch) and no longer routes through flush_sync, so the
+    # pub sync wrapper lost its only production caller (Drop uses flush_sync_inner
+    # directly). The surface stays for its documented sync-host contract and the
+    # W4-1 failure-semantics tests -> re-registered dormant (see DORMANT_REASONS).
+    ("session-store", "CbmrWriter", "flush_sync", "dormant", ""),
     # --- scc-cache ----------------------------------------------------------
     ("scc-cache", "SccCache", "insert", "wired",
      "crates/chimera-cli/src/exec_plan.rs"),
@@ -182,6 +186,17 @@ TABLE = (
 # is a defect that re-arms itself the moment the file moves". A reason string
 # lives in the same registry and must obey the same discipline.
 DORMANT_REASONS = {
+    ("session-store", "CbmrWriter", "flush_sync"):
+        "DORMANT since ADR-328 S5-3/S5-4 (2026-11-21): async flush() went "
+        "parallel (per-session groups via L1 io_dispatch) and no longer routes "
+        "through flush_sync, so the pub sync wrapper lost its only production "
+        "caller (Drop uses flush_sync_inner directly). The surface is retained "
+        "for its documented contract -- the no-runtime / single-threaded-CLI "
+        "sync entry -- and because the W4-1 failure-semantics tests "
+        "(prop_flush_failure_retains_batch / partial_group_failure_requeues_"
+        "only_non_durable) exercise it as their subject. Re-wire or delete the "
+        "surface to clear this row; the gate turns the row RED if a production "
+        "consumer ever appears.",
     ("scc-cache", "AccessPatternLearner", "record_access"):
         "DORMANT by design (ADR-328 D6f): the whole prefetch learning surface has "
         "no production consumer -- omega-learner only names it in prose "

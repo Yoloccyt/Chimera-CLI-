@@ -65,6 +65,11 @@ ASYNC_FN = re.compile(r"\basync\s+fn\s+[A-Za-z_]")
 # sync (a bare async closure would defeat the wrapper and is out of scope).
 OFFLOAD_HELPERS = (
     "spawn_blocking",
+    # ADR-328 S5-6（2026-11-21）: L1 nexus_core::io_dispatch::run_blocking——
+    # 阻塞池降级逻辑的单一真值源（cmt-tiering/session-store 的阻塞桥已收敛到
+    # 它,调用形态 `run_blocking(closure, label)` / `run_blocking(closure)`）,
+    # spawn_blocking under its public name ⇒ 与 spawn_blocking 同级合法上下文。
+    "run_blocking",
     "with_read_async",
     "with_write_async",
     "with_any_read_async",
@@ -122,9 +127,18 @@ def scan_text(text, relpath):
     findings = []
     lines = text.split("\n")
     depth = 0
+    paren = 0
     async_body_depth = None   # depth inside current async fn body, None = outside
     async_regions_seen = 0
-    sync_depths = []          # depths at which spawn_blocking closures opened
+    # Legal offload contexts (S1): (paren_target, brace_target). The context is
+    # alive while the scanner is still inside the helper CALL's parentheses
+    # (paren >= target) and has not left the closure's brace scope (brace >=
+    # target). WHY paren-aware (ADR-328 W-G, 2026-11-21): the S5-6 converged
+    # form is the multi-line bare call -- `run_blocking(\n    move || { ... },\n
+    # "label",\n)` -- where the helper line itself carries NO brace; the old
+    # brace-only depth filter (depth > open_depth) killed such a context on its
+    # own opening line, so every DB call inside the closure was a false GAP.
+    sync_ctxs = []            # [(paren_target, brace_target)] for open offload calls
     in_test = False
 
     for lineno, raw in enumerate(lines, 1):
@@ -137,6 +151,7 @@ def scan_text(text, relpath):
         # (sticky to end of file, same convention as check_await_across_guard)
         if in_test and not INCLUDE_TESTS:
             depth += code.count("{") - code.count("}")
+            paren += code.count("(") - code.count(")")
             continue
 
         # --- enter async fn? (multi-line signatures: first '{' wins) ---
@@ -148,26 +163,29 @@ def scan_text(text, relpath):
             async_regions_seen += 1
             async_body_depth = depth_at_line + 1
 
-        # --- offload legal context opens at this line's scope (S1) ---
+        # --- offload legal context opens at this line's call parens (S1) ---
         if any(h in code for h in OFFLOAD_HELPERS):
-            sync_depths.append(depth_at_line)
+            sync_ctxs.append((paren + code.count("(") - code.count(")"),
+                              depth + code.count("{") - code.count("}")))
 
         # --- verdict: DB call while inside async body and NOT in any legal ctx
         # (S3 skipping is handled solely by the in_test `continue` above -- a
         # second `not in_test` here would make --include-tests a no-op, which
         # the fixture for exactly that flag now guards against.)
         if (async_body_depth is not None and DB_CALL.search(code)
-                and not sync_depths):
+                and not sync_ctxs):
             findings.append((relpath, lineno))
 
         # --- advance depth AFTER attribution (same as await gate) ---
         depth += code.count("{") - code.count("}")
+        paren += code.count("(") - code.count(")")
 
         # --- close async region when its body scope has been left ---
         if async_body_depth is not None and depth < async_body_depth:
             async_body_depth = None
-        # --- close spawn_blocking contexts whose scope has been left ---
-        sync_depths = [d for d in sync_depths if depth > d]
+        # --- close offload contexts whose call parens / closure scope left ---
+        sync_ctxs = [(pt, bt) for (pt, bt) in sync_ctxs
+                     if paren >= pt and depth >= bt]
 
     return findings, async_regions_seen
 
@@ -298,6 +316,22 @@ pub async fn wrapper_offload() {     // S1': repo's own pool async wrappers
         .await;
 }
 
+pub async fn multiline_l1_wrapper() {   // S1'': ADR-328 S5-6 converged form --
+    // multi-line bare call: the helper line carries NO brace, the closure and
+    // the trailing label argument live on later lines. The paren-aware legal
+    // context must see through this shape (W-G 2026-11-21 regression pin).
+    let store = run_blocking(
+        move || {
+            let c = Connection::open("ml.db").unwrap();  // MARK_ML_INNER (clean)
+            c.execute("CREATE TABLE m(a)", []).unwrap()  // MARK_ML_INNER2
+        },
+        "multiline-label",
+    )
+    .await;
+    let _ = store;
+    let _c = rusqlite::Connection::open_in_memory().unwrap(); // MARK_ML_TAIL_GAP
+}
+
 #[cfg(test)]
 mod tests {                         // L26
     #[tokio::test]
@@ -334,6 +368,8 @@ def selftest():
         L_TEST = ln("MARK_TEST_QUERY")
         L_TAIL = ln("MARK_TAIL_GAP")
         L_WRAP = ln("MARK_WRAP_INNER")
+        L_ML1, L_ML2 = ln("MARK_ML_INNER "), ln("MARK_ML_INNER2")
+        L_ML_TAIL = ln("MARK_ML_TAIL_GAP")
         ROOT = base
         CRATES = fixture_crates
         ALLOWLIST = os.path.join(base, "scripts", "sqlite_blocking_allowlist.txt")
@@ -355,10 +391,19 @@ def selftest():
                             (L_SB1, "S1 spawn_blocking"),
                             (L_SB2, "S1 spawn_blocking"),
                             (L_WRAP, "S1' with_write_async wrapper"),
+                            (L_ML1, "S1'' multi-line run_blocking closure"),
+                            (L_ML2, "S1'' multi-line run_blocking closure"),
                             (L_STR, "S4 string"), (L_TEST, "S3 cfg(test)")):
             cases.append(("no false positive at L%d (%s)" % (target, why),
                           ("crates/fixture-store/src/lib.rs", target)
                           not in keys))
+        # W-G teeth (2026-11-21): the legal context must CLOSE when the helper
+        # call's parens do -- a DB call after the call (same async fn) is still
+        # a GAP. Regression direction: loosen the close condition and this goes
+        # quiet (the multi-line form would leak the legal context to the whole
+        # async fn body).
+        cases.append(("post-call DB line after multi-line wrapper -> GAP",
+                      ("crates/fixture-store/src/lib.rs", L_ML_TAIL) in keys))
         # allowlist mechanics: live keys suppress; unknown key = GAP stands;
         # stale key (no matching finding) fails. Register ALL findings so the
         # fixture cannot drift from the scanner's output (L27 lesson: every DB

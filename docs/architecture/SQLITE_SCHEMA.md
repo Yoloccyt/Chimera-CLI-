@@ -9,13 +9,13 @@
 
 ## 1. 表清单（生产建表点）
 
-> **2026-11-21 全量重锚（ADR-328 W2-1/W2-2/W2-3 后）**：`warm_capabilities`/`cold_capabilities`（cmt 四层退场）与 `wal_entries`（scc WAL 面退场）三行删除；新增 `thread_handles`（ADR-294 面）与 `index_meta`（R11 W3b schema 版本面）两行；全部 DDL 指针按现取行号重锚。
+> **2026-11-21 全量重锚（ADR-328 W2-1/W2-2/W2-3 后）**：`warm_capabilities`/`cold_capabilities`（cmt 四层退场）与 `wal_entries`（scc WAL 面退场）三行删除；新增 `thread_handles`（ADR-294 面）与 `index_meta`（R11 W3b schema 版本面）两行；全部 DDL 指针按现取行号重锚。**同日二次重锚（W5-5/S5-6 行号位移）**：tree.rs 读池插入与 cmt 阻塞桥收敛使 DDL 行号整体位移（171→204 / 223→256 / 539→595 / 549→605 / 562→618），由 G-41 的 DDL 指针校验门捕获并按符号名重锚——门牙按设计生效。
 
 | 表 | crate（层） | DDL 证据 | 键 / 索引 | 用途 |
 |----|------------|---------|-----------|------|
 | `samples` | chimera-tui (L10) | `src/data/metrics_history.rs:132` | 复合 PK `(unix_ts, metric)` | TUI 指标历史时序 |
-| `experience_cards` | cmt-tiering (L3) | `src/experience_card_storage.rs:171` | PK `card_id`；`node_id NOT NULL UNIQUE` | Ω₁₀-Card 经验卡片落盘面 |
-| `token_evidence` | cmt-tiering (L3) | `src/experience_card_storage.rs:223` | PK `entry_id` | Token 证据（`payload BLOB`） |
+| `experience_cards` | cmt-tiering (L3) | `src/experience_card_storage.rs:204` | PK `card_id`；`node_id NOT NULL UNIQUE` | Ω₁₀-Card 经验卡片落盘面 |
+| `token_evidence` | cmt-tiering (L3) | `src/experience_card_storage.rs:256` | PK `entry_id` | Token 证据（`payload BLOB`） |
 | `session_turns` | mca-gateway (L10, **GATED**) | `src/session.rs:133` | 复合 PK `(session_id, turn_index)` | MCA 会话轮次；仅 `--features mca` 装配 |
 | `thread_handles` | mca-gateway (L10, **GATED**) | `src/session.rs:140` | PK `session_id`（`provider` / `provider_thread_id` / `updated_at`） | provider 线程句柄续写面（ADR-292/294） |
 | `procedural_memory` | mlc-engine (L2) | `src/l3_procedural.rs:94`（`:116` 同文第二处） | PK `pattern_key` | L3 程序性记忆；值列存 JSON 以免频繁 ALTER |
@@ -25,9 +25,9 @@
 | `distilled_insights` | repo-wiki (L5) | `src/store.rs:1192` | PK `insight_id` | 蒸馏洞察 |
 | `entries_fts` (虚拟表) | repo-wiki (L5) | trigram `src/fts.rs:163`；unicode61 降级 `src/fts.rs:201`；名常量 `src/fts.rs:72` | FTS5 外部内容表 | CJK 全文检索（§3） |
 | `entries`（**独立库同名表**） | repo-wiki (L5) | `src/agent_grep.rs:209`（`CREATE TABLE`，**无** `IF NOT EXISTS`） | PK `entry_id` | `chimera grep` 专用一次性索引库，与 WikiStore 不共库 |
-| `segments` | session-store (L3) | `src/tree.rs:539` | PK `segment_id` + `idx_segments_session`(`:545` 起) | 会话分段树（ADR-141） |
-| `events` | session-store (L3) | `src/tree.rs:549` | 复合 PK `(session_id, offset)` + `idx_events_session_offset`(`:557` 起) | append-only 会话事件流 |
-| `index_meta` | session-store (L3) | `src/tree.rs:562` | PK `key`（`value`） | schema 版本面（R11 W3b，ADR-213 Checkpoint F3 同款模式；首行 `schema_version='1'` 经 `INSERT OR IGNORE` 补记，legacy 库补建后即 v1，无需数据迁移） |
+| `segments` | session-store (L3) | `src/tree.rs:595` | PK `segment_id` + `idx_segments_session`(`:601` 起) | 会话分段树（ADR-141） |
+| `events` | session-store (L3) | `src/tree.rs:605` | 复合 PK `(session_id, offset)` + `idx_events_session_offset`(`:613` 起) | append-only 会话事件流 |
+| `index_meta` | session-store (L3) | `src/tree.rs:618` | PK `key`（`value`） | schema 版本面（R11 W3b，ADR-213 Checkpoint F3 同款模式；首行 `schema_version='1'` 经 `INSERT OR IGNORE` 补记，legacy 库补建后即 v1，无需数据迁移） |
 
 > **表级闭合自检（2026-11-21 重算，ADR-328 G-5 现测，复算即用）**：对 `crates/*/src` 抽 `CREATE [VIRTUAL] TABLE [IF NOT EXISTS] <name>`（`tests/` 与 bench 不属生产建库面）去重 = **15 名**，与本节行集合双向差集为空。DDL 指针共 **17 处**（`procedural_memory` 两处 `:94/:116`、`entries_fts` 两 tokenizer 分支 `:163/:201`，其余各 1）。⚠ **改表或搬行后必须复跑**，且**按 crate 限定解析路径**——本仓库曾有多个同名 `wal.rs`（`scc-cache` 已退场，现存 `quest-engine`/`mcp-mesh/quantum`），只按 basename 匹配会把锚点误判。本自检的机器化执行体 = G-41 的 DDL 指针校验（见文件头「机器守护」）。
 
