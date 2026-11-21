@@ -1396,3 +1396,84 @@ async fn test_take_orphan_reports_drains_queue() {
     );
     assert_eq!(protocol.orphan_count(), 0, "新报告取走后队列再次清空");
 }
+
+// ═══════════════════════════════════════════════════════════════════
+// ADR-330 W-E: 边界豁免行为锁——三豁免是设计决策而非遗漏，
+// 谁改回去必红（防边界豁免被"修复"为误报源）
+// ═══════════════════════════════════════════════════════════════════
+
+/// 豁免 1 锁:超时不属于孤儿（entangle 内部处理,非 detach）
+///
+/// WHY 锁定:如果某天把超时改为也报孤儿，会与 entangle 的 Timeout 返回值
+/// 双重报告同一事件 ⇒ 消费方重复告警。本测试钉住「超时 = entangle 负责,
+/// orphan 队列不管」的分工边界。
+#[tokio::test]
+async fn exemption_timeout_does_not_report_orphan() {
+    let protocol = QeepProtocol::new(Duration::from_millis(10));
+    let _ = protocol
+        .entangle(async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            Ok::<i32, QeepError>(0)
+        })
+        .await;
+    assert_eq!(protocol.orphan_count(), 0, "超时豁免:orphan 队列不得计数");
+}
+
+/// 豁免 2 锁:spawn-detach(JoinHandle 被 drop 未 await)不报孤儿
+///
+/// WHY 锁定:entangle_spawn 返回 JoinHandle 后调用方 drop = 调用方明确放弃
+/// 跟踪,协议不越权接管（ADR-330 W-E 登记边界:业务上等同孤儿但设计不报告）。
+/// 如果某天实现了 detach 检测,本测试须被有意识地改写。
+#[tokio::test]
+async fn exemption_spawn_detach_does_not_report_orphan() {
+    let protocol = QeepProtocol::new(scaled_timeout!(30));
+    let handle = protocol.entangle_spawn(async { Ok::<i32, QeepError>(42) });
+    drop(handle); // 显式 detach(未 await)
+    // yield 数轮让 spawn future 有机会完成(结果仍正确,只是无人跟踪)
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        protocol.orphan_count(),
+        0,
+        "spawn-detach 豁免:orphan 队列不得计数"
+    );
+}
+
+/// 豁免 3 锁:orphan_reports() 只读快照不 drain 队列
+///
+/// WHY 锁定:orphan_reports() 是诊断面(可反复调用),take_orphan_reports()
+/// 才是消费面。如果 orphan_reports() 意外 drain,诊断调用会吞掉消费面的
+/// 待处理孤儿 ⇒ 重复风暴防线(M11)失效。本测试钉住两接口的分离。
+#[tokio::test]
+async fn exemption_orphan_reports_readonly_does_not_drain() {
+    let protocol = QeepProtocol::new(scaled_timeout!(5));
+    // 用 spawn + abort 构造真实孤儿（与 test_orphan_detection 同法）
+    let p = protocol.clone();
+    let handle = tokio::spawn(async move {
+        p.entangle(async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            Ok::<i32, QeepError>(42)
+        })
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    handle.abort();
+    let _ = handle.await;
+
+    let first = protocol.orphan_reports();
+    assert!(!first.is_empty(), "注入后应有孤儿报告");
+    let count_after_first = protocol.orphan_count();
+    // 二次只读调用不改变队列
+    let second = protocol.orphan_reports();
+    assert_eq!(
+        first.len(),
+        second.len(),
+        "orphan_reports 只读:二次调用不得 drain 队列"
+    );
+    assert_eq!(protocol.orphan_count(), count_after_first, "队列深度不变");
+    // take 才 drain
+    let taken = protocol.take_orphan_reports();
+    assert_eq!(taken.len(), count_after_first, "take 才 drain 队列");
+    assert_eq!(protocol.orphan_count(), 0, "take 后队列清空");
+}
