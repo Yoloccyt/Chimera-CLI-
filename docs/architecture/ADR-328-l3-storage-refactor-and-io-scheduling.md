@@ -6,7 +6,7 @@
 - **决策者**：L3 深度重构授权（计划评审通过）
 - **取号**：全域 grep `ADR-328` / `ADR-329` / `ADR-330` = **0 命中**（2026-11-20，承 ADR-320/325/326/327 的取号纪律）
 - **关联**：ADR-033（L0 契约层）/ ADR-049（L3 内嵌哲学）/ ADR-141（session-store 建 crate 预算批准）/ ADR-193（架构减法）/ ADR-222（L0 两亚层）/ ADR-309（计算面迁出）/ ADR-319（工具链并行调度伞）/ ADR-322（事件目录迁出）/ ADR-323（收口入口并行解锁）/ ADR-325（L2 工具层 Round-2 伞）/ ADR-326（PlanRunner 内核统一）
-- **计划**：`artifacts/plan.md`（第 0–8 部分，1,148 行，本地评审快照）
+- **计划**：`docs/reports/l3-storage-round2-plan-2026-11-21.md`（第 0–8 部分完整执行方案，2026-11-21 落盘；原 `artifacts/plan.md`（第 0–8 部分，1,148 行）为本地评审快照，仓库内无 `artifacts/` 目录，该引用自 D6l 登记起作废）
 
 ---
 
@@ -277,6 +277,39 @@ L1 公开面台账同批增长（`nexus-core pub_items 9→14, pub_fns 3→5`，
 | **W3-1 后** | **8** | **8**（wired=5 / internal=2 / dormant=1） | **0** | **绿（expect=0）** |
 
 ⇒ `scripts/gate_manifest.toml` 的 G-172 `expect` 由 1 翻 0，**与 `SegmentWriter` 出 crate 根（最后一债消解）同一批次**，不留孤儿登记。此后任何新增公开写入口都必须登记，否则该门立即变红。
+
+### D6k — W4-3 / W4-4 / W4-5 施工事实补登（2026-11-21）
+
+> 本节补登三个已落地但此前未回写施工事实的波次（提交均在 2026-11-20 落，D6h/D6i 更新时漏记）。全部证据以符号名定位。
+
+**W4-3（`428601f2`）统计快照漏刷修复**：`crates/scc-cache/src/cache.rs :: SccCache::get_or_prefetch` 的快照更新判定（`is_multiple_of(100)`）原先写在 match 的命中分支内部，第 100 次访问落在未命中分支时快照不刷新（命中率被高估）。修复=判定提到 match 之外，命中/未命中共用同一访问窗口。同批新增 `test_stats_snapshot_updated_on_miss_path` + 观测面期望 `cache_stats_face_snapshot_updates_on_miss_path`（负控：判定改回命中分支 ⇒ 两测试均红，具备判别力）。实测 `cargo test -p scc-cache` 127 passed / 0 failed。
+
+**W4-4（`8330cb8f`）预取返回语义拆分**：`crates/scc-cache/src/prefetch.rs :: AccessPatternLearner::{prefetch, prefetch_with_policy}` 返回类型改为 `(predicted, warmed)` 二元组（predicted=概率达阈值的候选；warmed=实际预热成功的子集）。预热改同步执行（新增私有 helper `warm_candidates`，`warm_entry` 是微秒级纯内存操作，spawn 后台任务不降单次代价却让 warmed 不可知）；`CachePrefetched` 事件改由 `warm_candidates` 走 `publish_blocking`（本 crate 同步方法统一口径）。同步订正 4 处与实现不符的注释。测试 8 处调用点适配；127 passed / 0 failed。
+
+**W4-5（`380cce18`）语义缓存 CLV 维度入口校验**：`crates/scc-cache/src/semantic_cache.rs :: SemanticResponseCache::insert` 此前不校验 CLV 维度，而余弦实现按 `min(len)` 静默截断 ⇒ 维度不一致时产生「看似正常」的错误检索。新增 thiserror 错误类型 `SemanticCacheError`（单变体 `InvalidClvDimension { expected, actual }`，与唯一构造点同处；不复活已退场的 `SccError`——那是死错误类型，本错误有活构造点，性质不同）；维度常量取 L1 真值源 `CLV::DIMENSION`（512，`crates/nexus-core/src/clv.rs`）；新增严格入口 `try_insert -> Result<(), _>`（非法维度拒绝且不写索引），兼容入口 `insert` 保持原签名（非法输入拒绝写入+error 日志——签名改 Result 会在仓外消费者 `mca-gateway/src/adapters.rs` 产生 unused_must_use，跨 crate 改动不在本项授权内）；查询侧对非法维度 query_clv 按 miss 处理。
+
+### D6l — 剩余波次工作项枚举（2026-11-21，与计划文档对齐）
+
+> 原计划快照 `artifacts/plan.md` 不在仓库（D1 核验），本节是**剩余工作项的唯一在库枚举**；完整第 0–8 部分方案见 `docs/reports/l3-storage-round2-plan-2026-11-21.md`（Approved）。编号沿用已知锚（W5-1/W5-5/W5-7 已在本文出现），空号按下表填充。
+
+| 波次 | 工作项 | 目标 | 状态 |
+|---|---|---|---|
+| W3 | —— | W3-1 后 G-172 未登记项清零（D6j），**W3 波次关闭** | ✅ 已关闭 |
+| W4 | —— | W4-1（D6h）+ W4-3/4/5（D6k），**W4 波次关闭** | ✅ 已关闭 |
+| W5′ | S5-1 | `StoreConfig` 加性字段 `io_flush_concurrency`/`read_pool_size`（`#[serde(default)]`）+ `CbmrWriter` 挂 `IoBudget`（暂串行派发） | 待施工 |
+| W5′ | S5-2 | flush 组体改走 L1 `io_dispatch::run_blocking`（删 `writer.rs` 本地 helper），同批删 `l1_dead_surface_freeze` 三行零装配登记 | 待施工 |
+| W5′ | S5-3 | `OrderedCollector` 按组首 `Offset.seq` 归位 + `BatchOutcome` 守恒判据接入 flush 汇总 | 待施工 |
+| W5′ | S5-4（=W5-3） | 跨会话并行 flush：`flush_groups_parallel(groups, budget)` 接缝 + env 逃生门 `CHIMERA_STORE_FLUSH_CONCURRENCY` | 待施工 |
+| W5′ | S5-5（=W5-4，见 D5c） | `TreeIndex` 读连接池（writer + readers[N] + 轮询），读并发度 = 池深 | 待施工 |
+| W5′ | S5-6 | cmt-tiering 11 个 async 入口的 `spawn_blocking` 收敛为 L1 `run_blocking`（公开 API 零变化，不挂 IoBudget） | 待施工 |
+| W5′ | S5-7（=W5-7） | criterion 基准补录（`bench_microbatch_parallel` / `bench_read_pool_read`），同轮配对、只记录不设门（:305） | 待施工 |
+| W5′ | S5-8 | 派生链同步（先 `crate_contract.py --install` 后 `emit_architecture_views.py --write`，D6g 顺序纪律） | 待施工 |
+| W6 | O-1~O-4 | DP-4=A 可观测：`FlushObservability` 快照 + tracing 结构化字段 + doctor 聚合（带降级）+ 口径入报告；**零新增事件变体** | 待施工 |
+| W7 | F-1~F-6 | 全量回归（0 新增 failed）+ 门台账终态 + 本 ADR 转「已收口」+ 移除 `tmp/l3-baseline` worktree + 执行报告 + 记忆更新 | 待施工 |
+| 治理债 | G-1~G-8 | D6k/D6l 补登、D7b 勘误、CHANGELOG 补登、CODE_WIKI scc 条目漂移、SQLITE_SCHEMA 死表、govd census 钉点、G-117 路径漂移、osa stale dev-dep + G-84 note | 待施工 |
+| 工具链 | T-1~T-5 | W3a needs 字段删除（规格书 `tmp/w3a_needs_removal_spec.md`）、governance-shadow 退役评估（ci.yml 机检条件）、cron 04:00 错峰、CI 残留 6 串行步登记保留理由、外溢核对 | 待施工 |
+
+**W5-5 的原始定义（D6i）**：「session-store 写路径挂额度 + 按 `Offset.seq` 归位 + 批量守恒判据」落地时，`l1_dead_surface_freeze` 的 `IoBudget`/`IoPermit`/`OrderedCollector` 三行登记**同批删除**（接线即 live ⇒ 门会报 STALE）。本枚举的 S5-1~S5-3 即该定义的逐步落地，S5-4/S5-5 为其并行化延伸（Consequences 正面承诺项）。
 
 ### D7 — 治理门
 
