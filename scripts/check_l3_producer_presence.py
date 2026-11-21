@@ -123,7 +123,11 @@ WRITE_NAMES = (
 # change, a re-export rename) and the gate must refuse to judge rather than
 # report a clean sweep over nothing. Mirrors the floor discipline used by
 # check_contract_zero_consumers.py (DEFS_FLOOR).
-DERIVED_FLOOR = 8
+# ADR-329 W-A (2026-11-21): 8 -> 7 -- pub flush_sync deleted from
+# session-store (zero production callers, contract covered by flush()
+# degradation), shrinking the derived surface by exactly one entry. The
+# fail-closed floor correctly fired on the deletion; re-anchored after.
+DERIVED_FLOOR = 7
 
 WRITE_NAME_RE = re.compile(
     r"^\s*pub\s+(?:async\s+)?fn\s+(" + "|".join(WRITE_NAMES) + r")\s*\("
@@ -159,12 +163,10 @@ TABLE = (
      "crates/nexus-app-server/src/server.rs"),
     ("session-store", "CbmrWriter", "flush", "wired",
      "crates/nexus-app-server/src/server.rs"),
-    # ADR-328 S5-3/S5-4 (2026-11-21): async flush() went parallel (per-session
-    # groups via L1 io_dispatch) and no longer routes through flush_sync, so the
-    # pub sync wrapper lost its only production caller (Drop uses flush_sync_inner
-    # directly). The surface stays for its documented sync-host contract and the
-    # W4-1 failure-semantics tests -> re-registered dormant (see DORMANT_REASONS).
-    ("session-store", "CbmrWriter", "flush_sync", "dormant", ""),
+    # ADR-329 W-A (2026-11-21): pub flush_sync deleted (zero production callers;
+    # the no-runtime sync-entry contract is fully covered by flush()'s
+    # run_blocking degradation). Derived entries lose it automatically ->
+    # registered row deleted in the same batch (shrink-only ledger discipline).
     # --- scc-cache ----------------------------------------------------------
     ("scc-cache", "SccCache", "insert", "wired",
      "crates/chimera-cli/src/exec_plan.rs"),

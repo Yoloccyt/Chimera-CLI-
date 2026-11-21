@@ -14,12 +14,12 @@
 //!
 //! # 红线 3:SQLite 只经 spawn_blocking
 //!
-//! - `flush` 的全部同步工作（段文件追加 + SQLite 单事务写入）封装为
-//!   `flush_sync`,经 `run_blocking` 在 `tokio::task::spawn_blocking`
-//!   阻塞池执行——async runtime 内绝不直接调用 SQLite
+//! - `flush` 的全部同步工作（段文件追加 + SQLite 单事务写入）经
+//!   `run_blocking`（L1 单一真值源,ADR-329 W-A 起 flush_sync pub 入口退役）
+//!   在阻塞池执行——async runtime 内绝不直接调用 SQLite
 //! - **无 runtime 降级同步**:`run_blocking` 检测 `Handle::try_current()`,
 //!   无 tokio runtime 环境（同步测试 / `futures::executor::block_on` 驱动）
-//!   直接同步执行闭包,不 spawn（文档注明降级路径;同步测试走 `flush_sync`）
+//!   直接同步执行闭包,不 spawn（文档注明降级路径）
 //!
 //! # 禁持锁跨 await
 //!
@@ -246,8 +246,9 @@ fn take_pending_groups(
 
 /// flush 成功部分的共用尾部 — 单事务索引写 + last_offset/EMA 更新
 ///
-/// 同步路径（`flush_sync_inner`,全组成功）与异步路径（`flush`,全组成功）
-/// 共用,杜绝第二套落库逻辑。失败语义（ADR-328 W4-1 既有）：SQLite 索引写
+/// 异步路径（`flush`,全组成功）与 Drop 路径（`flush_sync_inner`,经
+/// `flush` 的串行退化语义）共用,杜绝第二套落库逻辑。失败语义（ADR-328
+/// W4-1 既有）：SQLite 索引写
 /// 失败 ⇒ 全部事件**已在段文件持久化**（段文件是权威源）⇒ **不回填**
 /// （回填会在段文件写出重复记录,回放流将出现重复事件——比丢失更糟）;
 /// 该索引缺口由既有「段 fsync 与索引 insert 非原子」约束 + P2-T3 k-way
@@ -316,26 +317,28 @@ fn nexus_io_err(context: &str, e: NexusError) -> StoreError {
     }
 }
 
-/// flush 的同步核心 — 段文件追加 + SQLite 单事务写入（CbmrInner 形态）
-///
-/// # WHY 是自由函数而非 CbmrWriter 方法
-/// `Drop for CbmrInner` 需要在**没有 Arc** 的语境下做最后一次尽力刷写
-/// （析构时只有 `&mut self`，拿不到 `Arc<CbmrInner>` 构造 `CbmrWriter`）。
-/// ⇒ 把核心逻辑放在自由函数里，`CbmrWriter::flush_sync` 与 `Drop` 共用同一份，
-/// 不复制第二套刷写逻辑。
-///
-/// # 调用约束
-/// 仅供：① `flush`（经 spawn_blocking）；② 无 runtime 同步环境
-/// （测试 / 单线程 CLI）。**绝不在 async runtime worker 内直接调用**
-/// （红线 3：SQLite 只经 spawn_blocking）。
-///
-/// # 失败语义（ADR-328 W4-1）
-/// - **段追加阶段失败** ⇒ **未持久化**的事件回填到 pending 队头，下一轮重试；
-/// - **SQLite 索引写入失败** ⇒ 事件**已在段文件持久化**（段文件是权威源）⇒ **不回填**
-///   （回填会在段文件写出重复记录，回放流将出现重复事件——比丢失更糟）；该索引缺口
-///   由既有的「段 fsync 与索引 insert 非原子」约束承接，崩溃后索引重建/续写幂等
-///   由 P2-T3 k-way 归并回放承接。
-fn flush_sync_inner(inner: &CbmrInner) -> Result<(), StoreError> {
+    /// flush 的同步核心 — 段文件追加 + SQLite 单事务写入（CbmrInner 形态）
+    ///
+    /// # WHY 是自由函数而非 CbmrWriter 方法
+    /// `Drop for CbmrInner` 需要在**没有 Arc** 的语境下做最后一次尽力刷写
+    /// （析构时只有 `&mut self`，拿不到 `Arc<CbmrInner>` 构造 `CbmrWriter`）。
+    /// ⇒ 把核心逻辑放在自由函数里，Drop 独占调用（ADR-329 W-A：pub 同步入口
+    /// `flush_sync` 已退役——零生产调用者，其「无 runtime 同步入口」契约由
+    /// `flush()` 的 run_blocking 降级路径完全覆盖，见本文件模块头）。
+    ///
+    /// # 调用约束
+    /// **仅供 Drop 路径**（析构尽力刷写,不能 await 的最后机会）。
+    /// **绝不在 async runtime worker 内直接调用**
+    /// （红线 3：SQLite 只经 spawn_blocking——async 路径走 `flush()` 的
+    /// 组级 `run_blocking`）。
+    ///
+    /// # 失败语义（ADR-328 W4-1）
+    /// - **段追加阶段失败** ⇒ **未持久化**的事件回填到 pending 队头，下一轮重试；
+    /// - **SQLite 索引写入失败** ⇒ 事件**已在段文件持久化**（段文件是权威源）⇒ **不回填**
+    ///   （回填会在段文件写出重复记录，回放流将出现重复事件——比丢失更糟）；该索引缺口
+    ///   由既有的「段 fsync 与索引 insert 非原子」约束承接，崩溃后索引重建/续写幂等
+    ///   由 P2-T3 k-way 归并回放承接。
+    fn flush_sync_inner(inner: &CbmrInner) -> Result<(), StoreError> {
     let (mut groups, batch_len) = take_pending_groups(inner)?;
     if groups.is_empty() {
         return Ok(());
@@ -1015,23 +1018,6 @@ impl CbmrWriter {
         commit_flush_results(&self.inner, succeeded, batch_len)
     }
 
-    /// flush 的同步核心 — 段文件追加 + SQLite 单事务写入
-    ///
-    /// # 调用约束
-    /// 仅供:① `flush`（经 spawn_blocking）;② 无 runtime 同步环境
-    /// （测试 / 单线程 CLI）。**绝不在 async runtime worker 内直接调用**
-    /// （红线 3:SQLite 只经 spawn_blocking）。
-    ///
-    /// # WHY 双写非原子（P2-T3 归并回放承接）
-    /// 段文件 fsync（步骤 3 内 append_batch）与 SQLite 索引 insert（步骤 4）
-    /// 之间**非原子**:崩溃窗口内可能出现「段文件已 fsync、索引缺行」的
-    /// 状态,且索引本身无自愈。约束登记:段 fsync 与索引 insert 非原子;
-    /// 崩溃后索引重建/续写幂等由 **P2-T3 k-way 归并回放** 承接,T2 边界内
-    /// 「已确认 = 段 fsync」语义成立（调用方可见的成功以段文件落盘为准）。
-    pub fn flush_sync(&self) -> Result<(), StoreError> {
-        flush_sync_inner(&self.inner)
-    }
-
     /// fork 会话（树索引零拷贝元数据复制 + 注册新会话段状态）
     ///
     /// # 参数
@@ -1091,7 +1077,7 @@ impl CbmrWriter {
     ///
     /// # WHY 不走 [`CbmrWriter::read_events`]（SQLite 索引读）
     /// 回放桥的消费场景是**线程丢失恢复**（threads 404 / 进程重启后重建）——
-    /// 恰是「段文件已 fsync、索引缺行」非原子窗口的受害者面（flush_sync 双写
+    /// 恰是「段文件已 fsync、索引缺行」非原子窗口的受害者面（flush 双写
     /// 非原子,lib.rs 崩溃恢复语义）。`replay`（ADR-109）纯段文件扫描、索引缺失
     /// 不影响正确性,段文件为权威源——恢复路径必须走权威源而非可能陈旧的索引。
     ///
@@ -1277,7 +1263,7 @@ fn spawn_flush_loop(inner: Arc<CbmrInner>) {
 /// 可观测;warn 至少让它在日志里可被追。想彻底避免必须显式 [`CbmrWriter::shutdown`]。
 ///
 /// # WHY 尽力同步刷写（ADR-328 W4-1）
-/// Drop 不能 await,但 `flush_sync` 本身是同步的 ⇒ 析构时**最后机会**落盘残留队列。
+/// Drop 不能 await,但 `flush_sync_inner` 本身是同步的 ⇒ 析构时**最后机会**落盘残留队列。
 /// 刷写成功 ⇒ 「append 返回 Ok 却没落盘」这个窗口在析构路径上被闭合;
 /// 刷写失败 ⇒ 事件确实要丢,只能靠 warn 留痕（失败计数同时进 `flush_failures`）。
 impl Drop for CbmrInner {
@@ -1651,31 +1637,9 @@ mod tests {
         assert_eq!(stored.len(), 3);
     }
 
-    #[test]
-    fn flush_sync_without_runtime_degrades_to_synchronous() {
-        // 无 tokio runtime:#[test] 直接调 flush_sync(降级同步路径)
-        let dir = tempfile::tempdir().expect("tempdir");
-        let w = CbmrWriter::new(config(dir.path())).expect("new");
-        let sid = SessionId::new("sync-path");
-        // 同步路径:不能 await append,直接塞 pending 再 flush_sync
-        {
-            let mut pending = w.inner.pending.lock().expect("lock");
-            pending.events.push(PendingEvent {
-                session_id: sid.clone(),
-                event: ev(0),
-            });
-            pending.events.push(PendingEvent {
-                session_id: sid.clone(),
-                event: ev(1),
-            });
-        }
-        w.flush_sync().expect("flush_sync");
-        assert_eq!(w.transactions(), 1);
-        // 同步读回(直接走 tree,不经 async)
-        let stored = w.inner.tree.read_events(&sid, None).expect("read");
-        assert_eq!(stored.len(), 2);
-    }
-
+    // ADR-329 W-A：原 flush_sync_without_runtime_degrades_to_synchronous
+    // 随 flush_sync 退役并入本测试——「无 runtime 同步刷写」语义由
+    // block_on 驱动 flush() 的 run_blocking 降级分支承接（同一契约）。
     #[test]
     fn block_on_drives_flush_without_runtime() {
         // futures::executor::block_on 驱动 async flush:内部 try_current Err
@@ -2027,9 +1991,10 @@ mod tests {
                 futures::executor::block_on(writer.append(&sid, ev(i as u64))).expect("append");
             }
 
-            // 注入一次整批落盘失败
+            // 注入一次整批落盘失败（ADR-329 W-A：flush_sync 退役 ⇒ 注入测试
+            // 迁移到 block_on 驱动的 flush()——覆盖异步路径的注入分支，语义等同）
             writer.inner.fail_flush.store(true, Ordering::SeqCst);
-            let err = writer.flush_sync();
+            let err = futures::executor::block_on(writer.flush());
             prop_assert!(err.is_err(), "注入失败必须返回 Err");
 
             // 失败后：未持久化的 n 条必须仍在队列里（回填到队头）
@@ -2037,7 +2002,7 @@ mod tests {
             prop_assert_eq!(pending, n, "flush 失败后未持久化的事件必须回填队列(不得丢弃)");
 
             // 重试（不再注入失败）必须成功，且队列清空
-            writer.flush_sync().expect("retry flush");
+            futures::executor::block_on(writer.flush()).expect("retry flush");
             let pending_after = writer.inner.pending.lock().expect("pending lock").events.len();
             prop_assert_eq!(pending_after, 0, "重试后队列应清空");
 
@@ -2077,9 +2042,14 @@ mod tests {
         futures::executor::block_on(writer.append(&sid_a, ev(3))).expect("append");
         futures::executor::block_on(writer.append(&sid_b, ev(4))).expect("append");
 
-        // 注入：B 组（第 1 组）落盘失败
+        // 注入：B 组（第 1 组）落盘失败（ADR-329 W-A：迁移到 block_on 驱动的
+        // flush()——并行路径组自治回填语义与本测试断言逐项一致：B 是末组,
+        // 「只回填 B」与串行规则在本场景下产出相同回填集合）
         writer.inner.fail_group.store(1, Ordering::SeqCst);
-        assert!(writer.flush_sync().is_err(), "注入分组失败必须返回 Err");
+        assert!(
+            futures::executor::block_on(writer.flush()).is_err(),
+            "注入分组失败必须返回 Err"
+        );
 
         // A 组已落盘 ⇒ 段文件 2 条
         let seg_a = crate::segment::segment_path(dir.path(), &sid_a, 0);
@@ -2102,7 +2072,7 @@ mod tests {
 
         // 重试 ⇒ B 组落盘；A 组不得重复
         writer.inner.fail_group.store(u64::MAX, Ordering::SeqCst);
-        writer.flush_sync().expect("retry flush");
+        futures::executor::block_on(writer.flush()).expect("retry flush");
         let a_bytes2 = std::fs::read(&seg_a).expect("segment A");
         assert_eq!(
             a_bytes2.iter().filter(|b| **b == b'\n').count(),
@@ -2130,7 +2100,10 @@ mod tests {
         let sid = SessionId::new("s-fail");
         futures::executor::block_on(writer.append(&sid, ev(1))).expect("append");
         writer.inner.fail_flush.store(true, Ordering::SeqCst);
-        assert!(writer.flush_sync().is_err(), "注入失败");
+        assert!(
+            futures::executor::block_on(writer.flush()).is_err(),
+            "注入失败"
+        );
         assert_eq!(
             writer.inner.flush_failures.load(Ordering::Relaxed),
             1,

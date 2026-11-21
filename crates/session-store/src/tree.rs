@@ -1329,8 +1329,8 @@ impl TreeIndex {
     /// 重建 segments/events 行
     ///
     /// # 场景（T2 审查 Important #2 承接）
-    /// `flush_sync` 中段文件 fsync 与索引 insert 非原子:崩溃窗口可能出现
-    /// 「段文件已 fsync、索引缺行」。本方法以段文件为权威源自愈。
+    /// flush 路径（`flush_sync_inner` 的段文件 fsync）与索引 insert 非原子:
+    /// 崩溃窗口可能出现「段文件已 fsync、索引缺行」。本方法以段文件为权威源自愈。
     ///
     /// # 幂等性
     /// events 行用 `INSERT OR IGNORE`（已存在 offset 跳过）;segments 行
