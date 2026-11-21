@@ -36,7 +36,6 @@ seams::density
 seams::memory_strategy
 seams::parliament_policy
 seams::policy
-seams::prefetch
 seams::recall_quota
 seams::reward
 seams::rl_hooks

@@ -32,7 +32,6 @@ nexus-contracts-seams|seams::density
 nexus-contracts-seams|seams::memory_strategy
 nexus-contracts-seams|seams::parliament_policy
 nexus-contracts-seams|seams::policy
-nexus-contracts-seams|seams::prefetch
 nexus-contracts-seams|seams::recall_quota
 nexus-contracts-seams|seams::reward
 nexus-contracts-seams|seams::rl_hooks

@@ -22,7 +22,7 @@
 #   (docs still say "9 categories" in crates/event-bus), workspace 43 members.
 # =============================================================================
 
-nexus_event_variants = 155
+nexus_event_variants = 151
 event_topic_variants = 10
 workspace_crates = 48
 # B5/ADR-312 (2026-11-15): -TokenLedgerRecorded (token_ledger subsystem retired,

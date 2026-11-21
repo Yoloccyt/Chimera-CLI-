@@ -170,7 +170,6 @@ seams/parliament_policy::version
 seams/policy::is_valid
 seams/policy::is_valid
 seams/policy::version
-seams/prefetch::version
 seams/recall_quota::fallback_to_static
 seams/recall_quota::is_learned
 seams/recall_quota::is_static
