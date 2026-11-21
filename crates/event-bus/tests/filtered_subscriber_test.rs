@@ -657,12 +657,13 @@ fn test_topic_mapping_covers_all_variants() {
         },
     ];
 
-    // 守护：变体总数必须等于 70（67 原有 + 7 个 Agent 变体 - CachePrefetched
-    // [ADR-329 W-B] - 3 cmt 变体 [ADR-329 W-C],与 NexusEvent 当前定义一致）
+    // 守护：变体总数必须等于 71（67 原有 + 7 个 Agent 变体 - CachePrefetched
+    // [ADR-329 W-B] - CapabilityTiered/LsctTierSwitched [ADR-329 W-C],
+    // 与 NexusEvent 当前定义一致）
     assert_eq!(
         variants.len(),
-        70,
-        "测试构造的变体数应为 70（67 原有 + 7 个 Agent 变体 - 4 个退役变体,与 NexusEvent 当前定义一致）"
+        71,
+        "测试构造的变体数应为 71（67 原有 + 7 个 Agent 变体 - 3 个退役变体,与 NexusEvent 当前定义一致）"
     );
 
     // 遍历每个变体，验证 topic() 返回值在 all_topics 集合内（无 panic）
