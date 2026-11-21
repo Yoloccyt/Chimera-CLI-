@@ -47,7 +47,6 @@ pub const CONSUMED_NAMES: &[&str] = &[
     "CacheMiss",
     "CacheStatsReported",
     "CapabilityFrozen",
-    "CapabilityTierStatsReported",
     "CertifyIssued",
     "CheckpointLoaded",
     "CheckpointSaved",
@@ -174,8 +173,7 @@ pub fn classify(event: &NexusEvent) -> TuiEventClass {
         // ADR-329 W-B: CachePrefetched 随面退役,分类臂删除。
         CacheStatsReported { .. } => TuiEventClass::Consumed,
         CapabilityFrozen { .. } => TuiEventClass::Consumed,
-        CapabilityTierStatsReported { .. } => TuiEventClass::Consumed,
-        CapabilityTiered { .. } => TuiEventClass::NotForTui,
+        // ADR-329 W-C: CapabilityTiered 随面退役,分类臂删除。
         CheckpointLoaded { .. } => TuiEventClass::Consumed,
         CheckpointSaved { .. } => TuiEventClass::Consumed,
         ChtcAdapterStatus { .. } => TuiEventClass::Consumed,
@@ -216,7 +214,7 @@ pub fn classify(event: &NexusEvent) -> TuiEventClass {
         HarnessReportGenerated { .. } => TuiEventClass::Consumed,
         HcwRecallDegraded { .. } => TuiEventClass::NotForTui,
         HcwRecallReported { .. } => TuiEventClass::Consumed,
-        LsctTierSwitched { .. } => TuiEventClass::NotForTui,
+        // ADR-329 W-C: LsctTierSwitched 随面退役,分类臂删除。
         McpMeshTransactionCompleted { .. } => TuiEventClass::Consumed,
         McpMessageReceived { .. } => TuiEventClass::Consumed,
         McpNodeHeartbeat { .. } => TuiEventClass::Consumed,
@@ -344,13 +342,14 @@ fn unconsumed_variant_classified_as_not_for_tui() {
 
 #[test]
 fn consumed_names_lock_is_sorted_unique_and_sized() {
-    // 审计锁自检:严格升序(= 排序 + 去重)、规模 72(与 2026-09-09 评估实测一致)。
+    // 审计锁自检:严格升序(= 排序 + 去重)、规模 78(80 - CachePrefetched -
+    // CapabilityTierStatsReported,ADR-329 W-B/W-C 退役)。
     // 名单变动必须是有意识的审计行为(伴随评估报告更新),而非顺手增删。
     assert!(
         CONSUMED_NAMES.windows(2).all(|w| w[0] < w[1]),
         "CONSUMED_NAMES 必须严格升序且无重复"
     );
-    assert_eq!(CONSUMED_NAMES.len(), 80, "Consumed 集合规模变更属审计行为");
+    assert_eq!(CONSUMED_NAMES.len(), 78, "Consumed 集合规模变更属审计行为");
 }
 
 // ============================================================

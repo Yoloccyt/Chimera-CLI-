@@ -180,10 +180,8 @@ define_event_registry! {
     // Week 3 扩展:HCW/CMT/KVBSR 跨层通信事件
     ContextWindowSwitched => Normal, Memory;
     ContextCompressed => Normal, Memory;
-    CapabilityTiered => Normal, Memory;
-    // L3 深度优化:四层统计快照(归属 Memory 臂,与 CapabilityTiered 同族;
-    // 原 topic.rs 行内注释"Storage 归类"为历史误笔,实际映射以臂为准)
-    CapabilityTierStatsReported => Normal, Memory;
+    // ADR-329 W-C（2026-11-21）: CapabilityTiered/CapabilityTierStatsReported
+    // 随 CMT 四层机器退役（零生产构造点在册,序数 35/36 空洞保留）。
     BlocksRebalanced => Normal, Routing;
     // Week 4 扩展:执行优化层(L6 + L7)跨层通信事件
     ExpertActivated => Normal, Routing;
@@ -227,8 +225,7 @@ define_event_registry! {
     // Week 6 扩展:SSRA 融合完成事件
     SsraFusionCompleted => Normal, Execution;
     GsoePolicyUpdated => Normal, Knowledge;
-    // Week 6 扩展:LSCT 层级切换事件
-    LsctTierSwitched => Normal, Storage;
+    // ADR-329 W-C: LsctTierSwitched 随 LSCT 层退役（序数 69 空洞保留）。
     McpMeshTransactionCompleted => Normal, System;
     CsnSubstitutionTriggered => Normal, System;
     SesaActivationCompleted => Normal, Routing;

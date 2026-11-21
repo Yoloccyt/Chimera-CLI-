@@ -32,7 +32,4 @@ R2FreezeViolation  #  prod_ctor=0 test_ctor=13 consumers=crates/event-bus/src/bu
 R2FreezeRollbackFailed  #  prod_ctor=0 test_ctor=11 consumers=crates/event-bus/src/bus.rs,crates/event-bus/src/membrane.rs R2FreezeViolation（回滚失败告警无生产发出点）
 R1ShadowRollbackFailed  #  prod_ctor=0 test_ctor=9 consumers=crates/event-bus/src/bus.rs,crates/event-bus/src/membrane.rs 本身也零生产构造，见 N-6）
 FailureRegistered  #  prod_ctor=0 test_ctor=4 consumers=crates/event-bus/src/bus.rs 旁路清单在册但无生产者；TUI 侧已如实判 NotForTui（event_coverage_drift_test.rs:157）
-CapabilityTierStatsReported  #  prod_ctor=0 test_ctor=2 consumers=crates/chimera-tui/src/panels/memory.rs ADR-328 W2-1:CMT 四层退场,本变体唯一生产构造点(coordinator.rs::tier_stats)随之消失;变体本身不删(硬红线),登记为无生产构造者
-CapabilityTiered  #  prod_ctor=0 test_ctor=3 consumers=- ADR-328 W2-1:CMT 四层退场,本变体唯一生产构造点(coordinator.rs / migrator.rs)随之消失;变体本身不删(硬红线),登记为无生产构造者
-LsctTierSwitched  #  prod_ctor=0 test_ctor=2 consumers=- ADR-328 W2-1:LSCT 子系统退场,本变体唯一生产构造点(coordinator.rs / lsct/tiering/coordinator.rs)随之消失;变体本身不删(硬红线),登记为无生产构造者
-# total 155 variant(s): 135 owned / 20 without a production ctor
+# total 151 variant(s): 135 owned / 16 without a production ctor

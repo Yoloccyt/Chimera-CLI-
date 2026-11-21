@@ -323,22 +323,10 @@ macro_rules! variants_governance {
             // 同层互引 + 跨层走 EventBus)。Normal 级别,丢失仅导致本次迁移未执行,
             // 可由下次 tick 补偿。
             // ============================================================
-            /// LSCT 层级切换 — L3 Storage(LSCT)→ L3 Storage(CMT)
-            ///
-            /// WHY:CMT 订阅此事件执行实际数据迁移;Parliament 可据此追踪能力层级变化。
-            /// 携带 capability_id 与 from/to 层级,供订阅者精确定位迁移目标。
-            LsctTierSwitched {
-                /// 事件元数据
-                metadata: EventMetadata,
-                /// 被切换层级的能力 ID
-                capability_id: String,
-                /// 源层级(Tier::as_str(),如 "Warm")
-                from_tier: String,
-                /// 目标层级(Tier::as_str(),如 "Hot")
-                to_tier: String,
-                /// 切换原因(如 "compile task high intensity → promote")
-                reason: String,
-            },
+            // ADR-329 W-C（2026-11-21）: LsctTierSwitched 变体随其语义载体
+            // （LSCT 策略层,ADR-328 W2-1 整删）退役——零生产构造点在册,
+            // 序数 69 空洞保留（ADR-197 惯例）。
+            // ============================================================
 
             /// MCP Mesh 事务完成 — L10 Interface(mcp-mesh)→ 任意订阅者
             ///

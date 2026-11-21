@@ -51,15 +51,16 @@ use nexus_contracts::reward::RewardSignal;
 /// B5/ADR-312:-TokenLedgerRecorded(Normal/Storage,随 token_ledger 子系统退役,
 /// 序数 143 空洞合法——ADR-197"序数只增不改"惯例,互异即可)= 155,分布 22/11/122;
 /// ADR-329 W-B:-CachePrefetched(Normal/Storage,随 scc-cache 预取面退役,
-/// 序数 49 空洞,143 先例)= 154,分布 22/11/121
-/// （W-C 再 -3 cmt 零生产变体 ⇒ 151/118）
-const VARIANT_COUNT_LOCK: usize = 154;
+/// 序数 49 空洞,143 先例);
+/// ADR-329 W-C:-CapabilityTiered/-CapabilityTierStatsReported/-LsctTierSwitched
+/// (Normal,随 CMT 四层机器/LSCT 层退役,序数 35/36/69 空洞)= 151,分布 22/11/118
+const VARIANT_COUNT_LOCK: usize = 151;
 /// severity 分布锁定值(Critical,与 bus.rs CRITICAL_TOTAL = 21 一致)
 const CRITICAL_LOCK: usize = 22;
 /// severity 分布锁定值(Info)
 const INFO_LOCK: usize = 11;
 /// severity 分布锁定值(Normal)
-const NORMAL_LOCK: usize = 121;
+const NORMAL_LOCK: usize = 118;
 
 /// 变体清单第 1 段（`NexusEvent::UserIntentEncoded` … `NexusEvent::ContextWindowSwitched`，声明序连续切片）
 ///
@@ -263,20 +264,8 @@ fn variant_samples_chunk_2() -> Vec<NexusEvent> {
             compressed_size: 1,
             ratio: 0.5,
         },
-        NexusEvent::CapabilityTiered {
-            metadata: EventMetadata::new("test"),
-            capability_id: "s".into(),
-            from_tier: "s".into(),
-            to_tier: "s".into(),
-            reason: "s".into(),
-        },
-        NexusEvent::CapabilityTierStatsReported {
-            metadata: EventMetadata::new("test"),
-            hot: 1,
-            warm: 1,
-            cold: 1,
-            ice: 1,
-        },
+        // ADR-329 W-C: CapabilityTiered 样本随变体退役删除。
+        // ADR-329 W-C: CapabilityTierStatsReported 样本随变体退役删除。
         NexusEvent::BlocksRebalanced {
             metadata: EventMetadata::new("test"),
             old_block_count: 1,
@@ -483,13 +472,7 @@ fn variant_samples_chunk_3() -> Vec<NexusEvent> {
             new_mutation_rate: 0.5,
             new_selection_pressure: 0.5,
         },
-        NexusEvent::LsctTierSwitched {
-            metadata: EventMetadata::new("test"),
-            capability_id: "s".into(),
-            from_tier: "s".into(),
-            to_tier: "s".into(),
-            reason: "s".into(),
-        },
+        // ADR-329 W-C: LsctTierSwitched 样本随变体退役删除。
         NexusEvent::McpMeshTransactionCompleted {
             metadata: EventMetadata::new("test"),
             transaction_id: "s".into(),
@@ -1184,8 +1167,8 @@ fn variant_ordinals(event: &NexusEvent) -> u32 {
         NexusEvent::SlowConsumerDropped { .. } => 32,
         NexusEvent::ContextWindowSwitched { .. } => 33,
         NexusEvent::ContextCompressed { .. } => 34,
-        NexusEvent::CapabilityTiered { .. } => 35,
-        NexusEvent::CapabilityTierStatsReported { .. } => 36,
+        // ADR-329 W-C: 序数 35（CapabilityTiered）空洞保留（退役,143 先例）。
+        // ADR-329 W-C: 序数 36（CapabilityTierStatsReported）空洞保留（退役,143 先例）。
         NexusEvent::BlocksRebalanced { .. } => 37,
         NexusEvent::ExpertActivated { .. } => 38,
         NexusEvent::ActivationThresholdAdjusted { .. } => 39,
@@ -1218,7 +1201,7 @@ fn variant_ordinals(event: &NexusEvent) -> u32 {
         NexusEvent::ChtcToolCallReceived { .. } => 66,
         NexusEvent::SsraFusionCompleted { .. } => 67,
         NexusEvent::GsoePolicyUpdated { .. } => 68,
-        NexusEvent::LsctTierSwitched { .. } => 69,
+        // ADR-329 W-C: 序数 69（LsctTierSwitched）空洞保留（退役,143 先例）。
         NexusEvent::McpMeshTransactionCompleted { .. } => 70,
         NexusEvent::CsnSubstitutionTriggered { .. } => 71,
         NexusEvent::SesaActivationCompleted { .. } => 72,
