@@ -62,24 +62,36 @@ impl EvolutionOrchestrator {
         }
     }
 
-    /// 单次进化迭代（含 L4 形式化验证门）
+    /// 单次进化迭代（含 L4 形式化验证门）— ADR-330 W-C1 实装
     ///
     /// # 流程
-    /// 1. 获取 7 个形式化属性的验证结果（来自 EmptyFormalProvider → 全 Skipped）
-    /// 2. 调用 engine.evolve_with_formal_verification 执行进化 + 门禁裁决
-    /// 3. 许可则应用新策略，否决则回退并发布 Critical 事件
+    /// 1. 从 `EmptyFormalProvider` 获取 7 个形式化属性结果（全 Skipped——
+    ///    诚实登记:真实验证器数据管道未建成,门禁 fail-closed 拒绝=设计行为）
+    /// 2. 调用 `engine.evolve_with_formal_verification` 执行进化 + 门禁裁决
+    /// 3. 门禁拒绝 ⇒ 发布 FormalVerificationFailed Critical 事件（engine 内部）
+    /// 4. 熔断器跳闸 ⇒ 返回 `ShadowModeCircuitBroken`
     ///
-    /// # 返回
-    /// - `Ok(())`: 进化成功
-    /// - `Err(_)`: 进化被否决（门禁失败或熔断器跳闸）
-    ///
-    /// ⚠️ TODO: This method is currently a placeholder awaiting formal API definitions.
-    /// See Phase 2 for implementation of EmptyFormalProvider.collect_results() and
-    /// GsoeEvolutionEngine::default().
+    /// # 行为变化（ADR-330 W-C,⚖ 运行时零变化——r2_unfreeze feature off/CI off）
+    /// placeholder 返回 Ok 掩盖了「门禁会拒绝」的事实 ⇒ 实装后 step() 正确
+    /// 返回 Err(门禁 fail-closed)——这是 designed fail-closed 语义,不是 bug。
     pub async fn step(&mut self) -> Result<(), gsoe_evolution::error::GsoeError> {
-        // Placeholder implementation - returns Ok to allow compilation during Phase 1
-        // Full implementation will be added in Phase 2 when formal APIs are defined
-        tracing::warn!("EvolutionOrchestrator::step() is a placeholder (Phase 1)");
+        use gsoe_evolution::formal_gate::NamedPropertyResult;
+        use nexus_contracts::spec::formal_props::{EmptyFormalProvider, FormalResultProvider};
+
+        // 1. 收集 7 属性验证结果（EmptyFormalProvider → 全 Skipped 诚实登记;
+        //    真实验证器数据管道为后续批次遗留）
+        let provider = EmptyFormalProvider;
+        let raw = provider.collect_results();
+        let formal_results: Vec<NamedPropertyResult> = raw
+            .into_iter()
+            .map(|(property, result)| NamedPropertyResult::new(property, result))
+            .collect();
+
+        // 2. 进化 + 门禁裁决（fail-closed:全 Skipped ⇒ 门禁拒绝 = designed）
+        self.engine
+            .evolve_with_formal_verification(&formal_results, &mut self.breaker, Some(&self.event_bus))
+            .await?;
+
         Ok(())
     }
 }
