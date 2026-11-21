@@ -26,8 +26,7 @@ use tracing::{error, warn};
 use crate::asa_ppo::PpoCritic;
 use crate::asa_score_fusion::ScoreFusion;
 use crate::error::SecCoreError;
-use crate::sandbox::Sandbox;
-use crate::types::{Command, ExecutionResult, RiskLevel};
+use crate::types::RiskLevel;
 
 /// 干预动作 — ASA 审计后的处置决策。
 ///
@@ -576,67 +575,7 @@ fn build_ppo_state(keyword_count: usize, history_rate: f32, complexity: f32) -> 
     ]
 }
 
-/// ASA-沙箱协同器 — 串联 ASA 审计与沙箱执行。
-///
-/// 协同流程:
-/// 1. ASA 事中审计(Allow/Warn/Block)
-/// 2. Block 的操作不进入沙箱(事中拦截优先),直接返回 Err
-/// 3. Allow/Warn 的操作进入沙箱执行
-/// 4. 沙箱执行结果反馈到 ASA 历史失败率(反馈闭环)
-pub struct AsaSandboxCoordinator {
-    /// ASA 审计器
-    auditor: AsaAuditor,
-    /// 零信任沙箱
-    sandbox: Sandbox,
-}
-
-impl AsaSandboxCoordinator {
-    /// 创建协同器,持有审计器与沙箱。
-    pub fn new(auditor: AsaAuditor, sandbox: Sandbox) -> Self {
-        Self { auditor, sandbox }
-    }
-
-    /// 审计并执行操作 — ASA 事中拦截 + 沙箱执行 + 反馈闭环。
-    ///
-    /// 注意:此方法用 `&mut self` 而非 `&self`,因为 Sandbox::audit_and_execute
-    /// 需要 `&mut self`(沙箱的 audit_chain 有状态)。
-    ///
-    /// # 参数
-    /// - `input`:操作审计信息(用于 ASA 评分)
-    /// - `command`:待执行的命令(将 clone 后传入沙箱)
-    ///
-    /// # 返回
-    /// - `Ok(ExecutionResult)`:ASA 通过 + 沙箱执行成功
-    /// - `Err(SecCoreError::AsaBlocked)`:ASA Block,操作未进入沙箱
-    /// - `Err(SecCoreError::*)`:沙箱执行失败(已更新 ASA 历史失败率)
-    pub async fn execute_with_audit(
-        &mut self,
-        input: &OperationAuditInput,
-        command: &Command,
-    ) -> Result<ExecutionResult, SecCoreError> {
-        // 步骤1:ASA 事中审计(Allow/Warn/Block)
-        // Block 级别在此返回 Err,不进入沙箱(事中拦截优先)
-        self.auditor.audit_and_intervene(input)?;
-
-        // 步骤2:Allow/Warn 的操作进入沙箱执行
-        // WHY: command clone 因为 Sandbox::audit_and_execute 需要 owned Command
-        match self.sandbox.audit_and_execute(command.clone()).await {
-            Ok(result) => {
-                // 步骤3:执行成功,更新历史(成功)
-                self.auditor.record_success();
-                Ok(result)
-            }
-            Err(e) => {
-                // 步骤4:执行失败(沙箱违规),更新历史(失败)
-                // 反馈闭环:失败率上升,后续审计更严格
-                self.auditor.record_failure(&input.operation_id);
-                Err(e)
-            }
-        }
-    }
-
-    /// 获取 ASA 审计器引用(用于测试与监控)。
-    pub fn auditor(&self) -> &AsaAuditor {
-        &self.auditor
-    }
-}
+// ADR-330 W-A（2026-11-21）: AsaSandboxCoordinator 随 Sandbox 执行体链尾退役
+// （生产调用数=0,audit.rs:16-19 书面自认;唯一调用方是本文件自身的
+// audit_and_execute 转发链——零外部消费者）。Sandbox 本体保留为审计/观测面
+// （拦截率报告器 + doctor 探针,ADR-330 D2）。

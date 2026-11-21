@@ -36,8 +36,6 @@
 //! seccore 保持纯安全职责:沙箱/审计/衰减/零孤儿,不承载构建验证与输出契约。
 //!
 //! # Phase 4 新增模块(v3.4.0 §9)
-//! - §9.1 Paddock-Sandbox 解耦(paddock_sandbox.rs,SandboxRuntime trait 抽象,
-//!   铁律10: Paddock 不依赖 Sandbox 具体实现)
 //! - §9.3 错误签名收集器(error_signature_collector.rs,5 正则模式 + SHA-256 哈希
 //!   去重聚类,铁律7;哈希计算与 L3 idx_error_hash 对齐)
 //! - §9.3 六类状态反馈集成器(execution_feedback.rs,ExecutionFeedbackIntegrator
@@ -85,17 +83,14 @@ pub mod merkle;
 /// 后端降级链 Seatbelt→Landlock→Bwrap→ProcessFence;Windows 实现 ProcessFence
 /// （命令校验 + 逃逸静态拒绝,决策级快照）;进程级快照由 Linux/macOS CI 承接。
 pub mod os_backend;
-/// Phase 4 §9.1:Paddock-Sandbox 解耦(Dressage what-to-do/where-it-runs,铁律10)
-pub mod paddock_sandbox;
 pub mod policy;
 pub mod rl_security;
 pub mod sandbox;
-pub mod sandbox_wasm;
 pub mod types;
 
 // === 公开 API 导出 ===
 pub use asa::{
-    AsaAuditor, AsaConfig, AsaSandboxCoordinator, AuditResult, InterventionAction,
+    AsaAuditor, AsaConfig, AuditResult, InterventionAction,
     OperationAuditInput,
 };
 pub use asa_ppo::PpoCritic;
@@ -129,11 +124,10 @@ pub use sandbox::Sandbox;
 pub use sandbox::spawn_interception_reporter;
 // §16.5(Phase 10 Wave 6):拦截率统计器(原子计数,可独立采样)
 pub use interception_stats::InterceptorStats;
-// SandboxBackend 始终可用(默认 Process 变体);Wasm 变体仅 wasm-sandbox feature 启用时可用
-pub use sandbox_wasm::SandboxBackend;
-// WasmSandbox / WasmExecutionResult 仅 wasm-sandbox feature 启用时可用(ADR-035 决策 2)
-#[cfg(feature = "wasm-sandbox")]
-pub use sandbox_wasm::{WasmExecutionResult, WasmSandbox};
+// ADR-330 W-A（2026-11-21）: sandbox_wasm.rs（SandboxBackend/WasmSandbox）与
+// paddock_sandbox.rs（Paddock 9 类型）随双死面退役——SandboxBackend 声称的
+// audit_and_execute 分发从未兑现（sandbox.rs 零 backend 引用）,wasmtime PoC
+// 退役记录见 ADR-035 修订节。
 pub use types::{
     AttackType, Command, CommandSpec, EscalationTier, ExecutionResult, GvisorConfig, RiskLevel,
 };
@@ -143,8 +137,5 @@ pub use types::{
 pub use error_signature_collector::{compute_error_hash, ErrorSignatureCollector};
 // §9.3 六类状态反馈集成器(ExecutionFeedbackIntegrator 纯函数,铁律8)
 pub use execution_feedback::ExecutionFeedbackIntegrator;
-// §9.1 Paddock-Sandbox 解耦(Dressage,铁律10: Paddock 仅依赖 SandboxRuntime trait)
-pub use paddock_sandbox::{
-    Paddock, ProcessSandboxRuntime, RolloutContext, RolloutOutcome, SandboxExecutionOutput,
-    SandboxProvider, SandboxRuntime, SandboxType, StepResult,
-};
+// ADR-330 W-A: paddock_sandbox 9 类型随死面退役（全仓零引用,唯一仓内调用者
+// ProcessSandboxRuntime 是 Sandbox 执行链尾,同批退场）。

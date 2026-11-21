@@ -98,17 +98,6 @@ pub enum SecCoreError {
         reason: String,
     },
 
-    /// WASM 沙箱执行错误(ADR-035 决策 2,仅 `wasm-sandbox` feature 启用时产生)。
-    ///
-    /// WHY: wasmtime safe API 的失败路径(模块编译/实例化/调用/fuel 耗尽)需统一错误类型,
-    /// 与进程级隔离的 `SandboxError` 区分,便于上层诊断是 WASM 后端失败还是进程后端失败。
-    ///
-    /// 触发场景:
-    /// - WASM 模块字节码无效(`Module::new` 失败)
-    /// - 实例化失败(导入不匹配,`Instance::new` 失败)
-    /// - 函数调用失败(`Func::call` 返回 trap)
-    /// - Fuel 耗尽(`Trap::OutOfFuel`)
-    /// - 超时(执行超过 `WasmSandbox::execution_timeout`)
-    #[error("WASM 沙箱执行错误: {0}")]
-    WasmSandboxError(String),
+    // ADR-330 W-A: WasmSandboxError 随 sandbox_wasm.rs 死面退役（唯一使用点
+    // 是该文件自身,全仓其它引用为零）。
 }
