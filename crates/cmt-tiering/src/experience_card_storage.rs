@@ -17,8 +17,9 @@
 //! # 设计约束（铁律 + 红线）
 //!
 //! - **铁律3（不可变）**: 卡片只读持久化（存储不修改卡片内容），UPSERT 幂等
-//! - **rusqlite 红线（D-5）**: 所有 SQLite 操作经 `spawn_blocking` 包装
-//!   （Connection 非 Sync，Mutex 短临界区在 spawn_blocking 闭包内同步执行）
+//! - **rusqlite 红线（D-5）**: 所有 SQLite 操作经 [`run_blocking`]（L1 单一真值源,
+//!   ADR-328 S5-6 收敛;原 11 处手写 `spawn_blocking().await.map_err(join)?` 形态
+//!   全部退役）包装（Connection 非 Sync，Mutex 短临界区在阻塞池闭包内同步执行）
 //! - **红线 R8**: 三因子 Top-K 用 `select_nth_unstable_by`（O(n)），禁 `sort_by`
 //! - **ADR-004**: metadata / 证据载荷用 MessagePack（rmp-serde）紧凑序列化
 //! - **v2.3 §(b.5)**: 训练证据落盘前经 `nexus_contracts::sensitive::scan` 拦截
@@ -35,6 +36,9 @@ use rusqlite::{params, Connection};
 use tracing::warn;
 
 use crate::error::CmtError;
+// L1 IO 调度原语（ADR-328 W5-5/S5-6 收敛）：run_blocking 是阻塞池降级逻辑的
+// 单一真值源;IoDispatchError 泛型错误由下方薄适配映射到 CmtError
+use nexus_core::io_dispatch::{run_blocking as l1_run_blocking, IoDispatchError};
 
 /// 热缓存默认容量
 const DEFAULT_HOT_CAPACITY: usize = 256;
@@ -48,6 +52,38 @@ const DEFAULT_HOT_CAPACITY: usize = 256;
 /// mlc-engine 等）仍各有一份，跨 crate 单源属 L0 契约库职责，未授权前先登记。
 fn evidence_scan_policy() -> nexus_contracts::sensitive::ScanPolicy {
     crate::hard_payload_scan_policy()
+}
+
+/// L1 [`nexus_core::io_dispatch::run_blocking`] 的本 crate 薄适配（ADR-328 S5-6 收敛）
+///
+/// WHY 仍留薄适配而非调用点直连：降级逻辑（有 runtime → 阻塞池;无 runtime →
+/// 同步执行）已收敛 **L1 单一真值源**（此前 11 个 async 入口各自手写
+/// `spawn_blocking().await.map_err(join)?` 同一形态）。本适配只剩错误映射：
+/// 业务错误 `E: Display` 原样透传进 [`CmtError::StorageError`]（本 crate 全部
+/// 调用点的 E 均为 `rusqlite::Error`/`CmtError::StorageError`，to_string 无损），
+/// join 失败带 per-site `label` 诊断。`label` 为静态字面量（&'static 语义由
+/// 调用点字面量保证）。
+async fn run_blocking<F, T, E>(f: F, label: &'static str) -> Result<T, CmtError>
+where
+    F: FnOnce() -> Result<T, E> + Send + 'static,
+    T: Send + 'static,
+    // Debug：通配分支以 {:?} 直出 L1 未知变体（IoDispatchError derive(Debug) 传播到 E;
+    // 全部调用点的 E = rusqlite::Error / CmtError,均已有 Debug）
+    E: std::fmt::Display + std::fmt::Debug + Send + 'static,
+{
+    match l1_run_blocking(f).await {
+        Ok(v) => Ok(v),
+        Err(IoDispatchError::Inner(e)) => Err(CmtError::StorageError(e.to_string())),
+        Err(IoDispatchError::Join(reason)) => Err(CmtError::StorageError(format!(
+            "{label}: 阻塞池任务 join 失败(panic/关闭): {reason}"
+        ))),
+        // L1 错误面 #[non_exhaustive]（G-167 硬判据:下游必须留通配分支）;
+        // Debug 格式化——IoDispatchError 的 Display 要求 E: Display 已满足,
+        // 但 {other} 会双重包一层,用 {:?} 直出更清晰
+        Err(other) => Err(CmtError::StorageError(format!(
+            "{label}: L1 io_dispatch 未知错误变体: {other:?}"
+        ))),
+    }
 }
 
 /// 提取待落盘条目的自由文本面（供扫描）。
@@ -93,20 +129,14 @@ impl ExperienceCardStorage {
     /// async 体内直调 open,被 G-78 命名扫描计入“异步构造”2 例——本批迁移后
     /// `sqlite_blocking_allowlist.txt` 对应两行删除,只减不增）。
     pub async fn new_in_memory(hot_capacity: usize) -> Result<Self, CmtError> {
-        let conn = tokio::task::spawn_blocking(Connection::open_in_memory)
-            .await
-            .map_err(|e| CmtError::StorageError(format!("open_in_memory 任务失败: {e}")))?
-            .map_err(|e| CmtError::StorageError(e.to_string()))?;
+        let conn = run_blocking(Connection::open_in_memory, "open_in_memory").await?;
         Self::from_connection(conn, hot_capacity).await
     }
 
     /// 创建文件数据库存储（生产持久化;WI-G15② 同 `new_in_memory`,open 入 spawn_blocking）
     pub async fn new(db_path: &str, hot_capacity: usize) -> Result<Self, CmtError> {
         let path = db_path.to_string();
-        let conn = tokio::task::spawn_blocking(move || Connection::open(&path))
-            .await
-            .map_err(|e| CmtError::StorageError(format!("open 任务失败: {e}")))?
-            .map_err(|e| CmtError::StorageError(e.to_string()))?;
+        let conn = run_blocking(move || Connection::open(&path), "open").await?;
         Self::from_connection(conn, hot_capacity).await
     }
 
@@ -143,32 +173,35 @@ impl ExperienceCardStorage {
     /// WHY 在 `spawn_blocking` 内：G-78 红线——`async fn` 体内禁同步 rusqlite。
     async fn apply_pragmas(&self) -> Result<(), CmtError> {
         let conn = Arc::clone(&self.conn);
-        tokio::task::spawn_blocking(move || {
-            use nexus_core::PragmaCapable;
+        run_blocking(
+            move || {
+                use nexus_core::PragmaCapable;
 
-            let conn = conn.lock().unwrap_or_else(|e| e.into_inner());
-            let pragma = crate::storage_impl::PragmaConn(&conn);
-            pragma
-                .pragma_update_string("journal_mode", "WAL")
-                .map_err(|e| {
-                    CmtError::StorageError(format!("设置 journal_mode=WAL 失败: {e}"))
-                })?;
-            nexus_core::apply_performance_pragmas(&pragma)
-                .map_err(|e| CmtError::StorageError(format!("应用性能 PRAGMA 失败: {e}")))?;
-            Ok::<(), CmtError>(())
-        })
+                let conn = conn.lock().unwrap_or_else(|e| e.into_inner());
+                let pragma = crate::storage_impl::PragmaConn(&conn);
+                pragma
+                    .pragma_update_string("journal_mode", "WAL")
+                    .map_err(|e| {
+                        CmtError::StorageError(format!("设置 journal_mode=WAL 失败: {e}"))
+                    })?;
+                nexus_core::apply_performance_pragmas(&pragma)
+                    .map_err(|e| CmtError::StorageError(format!("应用性能 PRAGMA 失败: {e}")))?;
+                Ok::<(), CmtError>(())
+            },
+            "PRAGMA 设置",
+        )
         .await
-        .map_err(|e| CmtError::StorageError(format!("PRAGMA 设置任务失败: {e}")))?
     }
 
-    /// 初始化表与五复合索引（spawn_blocking，rusqlite 红线）
+    /// 初始化表与五复合索引（经 L1 run_blocking,rusqlite 红线）
     pub async fn init(&self) -> Result<(), CmtError> {
         let conn = Arc::clone(&self.conn);
-        tokio::task::spawn_blocking(move || {
-            let conn = conn.lock().unwrap_or_else(|e| e.into_inner());
-            // 经验卡片表（card_id 主键，node_id 唯一）
-            conn.execute(
-                "CREATE TABLE IF NOT EXISTS experience_cards (
+        run_blocking(
+            move || {
+                let conn = conn.lock().unwrap_or_else(|e| e.into_inner());
+                // 经验卡片表（card_id 主键，node_id 唯一）
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS experience_cards (
                     card_id TEXT PRIMARY KEY,
                     task_id TEXT NOT NULL,
                     node_id TEXT NOT NULL UNIQUE,
@@ -192,48 +225,48 @@ impl ExperienceCardStorage {
                     skills_used TEXT,
                     metadata BLOB
                 )",
-                [],
-            )?;
-            // 五复合索引（OpenMLE 三因子 + 错误签名 + 方法家族 + 时间 + 任务状态）
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_three_factor ON experience_cards \
+                    [],
+                )?;
+                // 五复合索引（OpenMLE 三因子 + 错误签名 + 方法家族 + 时间 + 任务状态）
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_three_factor ON experience_cards \
                  (task_id, quality DESC, progress DESC, novelty DESC)",
-                [],
-            )?;
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_error_hash ON experience_cards (error_hash)",
-                [],
-            )?;
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_method_family ON experience_cards \
+                    [],
+                )?;
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_error_hash ON experience_cards (error_hash)",
+                    [],
+                )?;
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_method_family ON experience_cards \
                  (method_family, score DESC)",
-                [],
-            )?;
-            conn.execute(
+                    [],
+                )?;
+                conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_created_at ON experience_cards (created_at DESC)",
                 [],
             )?;
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_task_status ON experience_cards \
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_task_status ON experience_cards \
                  (task_id, execution_status)",
-                [],
-            )?;
-            // 训练证据表（TokenLedgerEntry MessagePack 载荷，补 Phase 1 WAL 遗留）
-            conn.execute(
-                "CREATE TABLE IF NOT EXISTS token_evidence (
+                    [],
+                )?;
+                // 训练证据表（TokenLedgerEntry MessagePack 载荷，补 Phase 1 WAL 遗留）
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS token_evidence (
                     entry_id TEXT PRIMARY KEY,
                     session_id TEXT NOT NULL,
                     turn_id INTEGER NOT NULL,
                     payload BLOB NOT NULL,
                     stored_at TEXT NOT NULL
                 )",
-                [],
-            )?;
-            Ok::<(), rusqlite::Error>(())
-        })
+                    [],
+                )?;
+                Ok::<(), rusqlite::Error>(())
+            },
+            "init",
+        )
         .await
-        .map_err(|e| CmtError::StorageError(format!("init spawn_blocking 失败: {e}")))?
-        .map_err(|e| CmtError::StorageError(e.to_string()))
     }
 
     /// 持久化经验卡片 — 热缓存 + SQLite UPSERT（铁律3 只读，幂等）
@@ -246,12 +279,14 @@ impl ExperienceCardStorage {
         // SQLite UPSERT（spawn_blocking，rusqlite 红线）
         let card_clone = card.clone();
         let conn = Arc::clone(&self.conn);
-        tokio::task::spawn_blocking(move || {
-            let conn = conn.lock().unwrap_or_else(|e| e.into_inner());
-            Self::upsert_card(&conn, &card_clone)
-        })
+        run_blocking(
+            move || {
+                let conn = conn.lock().unwrap_or_else(|e| e.into_inner());
+                Self::upsert_card(&conn, &card_clone)
+            },
+            "store",
+        )
         .await
-        .map_err(|e| CmtError::StorageError(format!("store spawn_blocking 失败: {e}")))?
     }
 
     /// 热缓存更新 — 高分/未满载入缓存，超容量驱逐最低分
@@ -369,12 +404,14 @@ impl ExperienceCardStorage {
         // 回源 SQLite（spawn_blocking）
         let task_id_owned = task_id.to_string();
         let conn = Arc::clone(&self.conn);
-        let db_results = tokio::task::spawn_blocking(move || {
-            let conn = conn.lock().unwrap_or_else(|e| e.into_inner());
-            Self::query_cards_sql(&conn, &task_id_owned, min_quality, k)
-        })
-        .await
-        .map_err(|e| CmtError::StorageError(format!("query spawn_blocking 失败: {e}")))??;
+        let db_results = run_blocking(
+            move || {
+                let conn = conn.lock().unwrap_or_else(|e| e.into_inner());
+                Self::query_cards_sql(&conn, &task_id_owned, min_quality, k)
+            },
+            "query",
+        )
+        .await?;
         // 合并热缓存与 DB 结果，去重后 Top-K
         let mut merged = hot_results;
         for card in db_results {
@@ -471,10 +508,11 @@ impl ExperienceCardStorage {
     ) -> Result<Vec<ExperienceCard>, CmtError> {
         let hash_owned = error_hash.to_string();
         let conn = Arc::clone(&self.conn);
-        tokio::task::spawn_blocking(move || {
-            let conn = conn.lock().unwrap_or_else(|e| e.into_inner());
-            let mut stmt = conn.prepare(
-                "SELECT card_id, task_id, node_id, parent_id, operator, score, delta_vs_parent,
+        run_blocking(
+            move || {
+                let conn = conn.lock().unwrap_or_else(|e| e.into_inner());
+                let mut stmt = conn.prepare(
+                    "SELECT card_id, task_id, node_id, parent_id, operator, score, delta_vs_parent,
                         method_family, error_hash, error_type, quality, progress, novelty,
                         execution_status, created_at, execution_time_ms, prompt_tokens,
                         completion_tokens, total_tokens, lines_changed, skills_used, metadata
@@ -482,41 +520,42 @@ impl ExperienceCardStorage {
                  WHERE error_hash = ?1
                  ORDER BY score DESC, created_at DESC
                  LIMIT ?2",
-            )?;
-            let rows = stmt.query_map(params![hash_owned, limit as i64], |row| {
-                Ok(CardRow {
-                    card_id: row.get(0)?,
-                    task_id: row.get(1)?,
-                    node_id: row.get(2)?,
-                    parent_id: row.get(3)?,
-                    operator: row.get(4)?,
-                    score: row.get(5)?,
-                    delta_vs_parent: row.get(6)?,
-                    method_family: row.get(7)?,
-                    error_hash: row.get(8)?,
-                    error_type: row.get(9)?,
-                    quality: row.get(10)?,
-                    progress: row.get(11)?,
-                    novelty: row.get(12)?,
-                    execution_status: row.get(13)?,
-                    created_at: row.get(14)?,
-                    execution_time_ms: row.get(15)?,
-                    prompt_tokens: row.get(16)?,
-                    completion_tokens: row.get(17)?,
-                    total_tokens: row.get(18)?,
-                    lines_changed: row.get(19)?,
-                    skills_used: row.get(20)?,
-                    metadata: row.get(21)?,
-                })
-            })?;
-            let mut cards = Vec::new();
-            for row in rows {
-                cards.push(row_to_card(&row?)?);
-            }
-            Ok::<Vec<ExperienceCard>, CmtError>(cards)
-        })
+                )?;
+                let rows = stmt.query_map(params![hash_owned, limit as i64], |row| {
+                    Ok(CardRow {
+                        card_id: row.get(0)?,
+                        task_id: row.get(1)?,
+                        node_id: row.get(2)?,
+                        parent_id: row.get(3)?,
+                        operator: row.get(4)?,
+                        score: row.get(5)?,
+                        delta_vs_parent: row.get(6)?,
+                        method_family: row.get(7)?,
+                        error_hash: row.get(8)?,
+                        error_type: row.get(9)?,
+                        quality: row.get(10)?,
+                        progress: row.get(11)?,
+                        novelty: row.get(12)?,
+                        execution_status: row.get(13)?,
+                        created_at: row.get(14)?,
+                        execution_time_ms: row.get(15)?,
+                        prompt_tokens: row.get(16)?,
+                        completion_tokens: row.get(17)?,
+                        total_tokens: row.get(18)?,
+                        lines_changed: row.get(19)?,
+                        skills_used: row.get(20)?,
+                        metadata: row.get(21)?,
+                    })
+                })?;
+                let mut cards = Vec::new();
+                for row in rows {
+                    cards.push(row_to_card(&row?)?);
+                }
+                Ok::<Vec<ExperienceCard>, CmtError>(cards)
+            },
+            "query_error",
+        )
         .await
-        .map_err(|e| CmtError::StorageError(format!("query_error spawn_blocking 失败: {e}")))?
     }
 
     /// 批量落盘训练证据 — TokenLedgerEntry MessagePack 载荷（补 Phase 1 WAL 遗留）
@@ -562,52 +601,55 @@ impl ExperienceCardStorage {
             );
         }
         let conn = Arc::clone(&self.conn);
-        tokio::task::spawn_blocking(move || {
-            let conn = conn.lock().unwrap_or_else(|e| e.into_inner());
-            let now = Utc::now().to_rfc3339();
-            let mut inserted = 0usize;
-            for (entry_id, session_id, turn_id, payload) in payloads {
-                let affected = conn.execute(
-                    "INSERT INTO token_evidence (entry_id, session_id, turn_id, payload, stored_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5)
-                     ON CONFLICT(entry_id) DO NOTHING",
-                    params![entry_id, session_id, turn_id, payload, now],
-                )?;
-                inserted += affected;
-            }
-            Ok::<usize, rusqlite::Error>(inserted)
-        })
+        run_blocking(
+            move || {
+                let conn = conn.lock().unwrap_or_else(|e| e.into_inner());
+                let now = Utc::now().to_rfc3339();
+                let mut inserted = 0usize;
+                for (entry_id, session_id, turn_id, payload) in payloads {
+                    let affected = conn.execute(
+                        "INSERT INTO token_evidence (entry_id, session_id, turn_id, payload, stored_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5)
+                         ON CONFLICT(entry_id) DO NOTHING",
+                        params![entry_id, session_id, turn_id, payload, now],
+                    )?;
+                    inserted += affected;
+                }
+                Ok::<usize, rusqlite::Error>(inserted)
+            },
+            "store_evidence",
+        )
         .await
-        .map_err(|e| CmtError::StorageError(format!("store_evidence spawn_blocking 失败: {e}")))?
-        .map_err(|e| CmtError::StorageError(e.to_string()))
     }
 
     /// SQLite 卡片总数（可观测性 / 完整性审计用）
     pub async fn card_count(&self) -> Result<u64, CmtError> {
         let conn = Arc::clone(&self.conn);
-        tokio::task::spawn_blocking(move || {
-            let conn = conn.lock().unwrap_or_else(|e| e.into_inner());
-            let count: i64 =
-                conn.query_row("SELECT COUNT(*) FROM experience_cards", [], |r| r.get(0))?;
-            Ok::<u64, rusqlite::Error>(count as u64)
-        })
+        run_blocking(
+            move || {
+                let conn = conn.lock().unwrap_or_else(|e| e.into_inner());
+                let count: i64 =
+                    conn.query_row("SELECT COUNT(*) FROM experience_cards", [], |r| r.get(0))?;
+                Ok::<u64, rusqlite::Error>(count as u64)
+            },
+            "card_count",
+        )
         .await
-        .map_err(|e| CmtError::StorageError(format!("card_count spawn_blocking 失败: {e}")))?
-        .map_err(|e| CmtError::StorageError(e.to_string()))
     }
 
     /// 证据条目总数（可观测性 / 完整性审计用）
     pub async fn evidence_count(&self) -> Result<u64, CmtError> {
         let conn = Arc::clone(&self.conn);
-        tokio::task::spawn_blocking(move || {
-            let conn = conn.lock().unwrap_or_else(|e| e.into_inner());
-            let count: i64 =
-                conn.query_row("SELECT COUNT(*) FROM token_evidence", [], |r| r.get(0))?;
-            Ok::<u64, rusqlite::Error>(count as u64)
-        })
+        run_blocking(
+            move || {
+                let conn = conn.lock().unwrap_or_else(|e| e.into_inner());
+                let count: i64 =
+                    conn.query_row("SELECT COUNT(*) FROM token_evidence", [], |r| r.get(0))?;
+                Ok::<u64, rusqlite::Error>(count as u64)
+            },
+            "evidence_count",
+        )
         .await
-        .map_err(|e| CmtError::StorageError(format!("evidence_count spawn_blocking 失败: {e}")))?
-        .map_err(|e| CmtError::StorageError(e.to_string()))
     }
 
     /// 热缓存当前条数（可观测性）
@@ -625,18 +667,19 @@ impl ExperienceCardStorage {
         let hot_cache_len = self.hot_cache.len();
         // 检测空 metadata 负载（数据损坏信号）
         let conn = Arc::clone(&self.conn);
-        let empty_payload = tokio::task::spawn_blocking(move || {
-            let conn = conn.lock().unwrap_or_else(|e| e.into_inner());
-            let count: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM experience_cards WHERE metadata IS NULL",
-                [],
-                |r| r.get(0),
-            )?;
-            Ok::<usize, rusqlite::Error>(count as usize)
-        })
-        .await
-        .map_err(|e| CmtError::StorageError(format!("integrity spawn_blocking 失败: {e}")))?
-        .map_err(|e| CmtError::StorageError(e.to_string()))?;
+        let empty_payload = run_blocking(
+            move || {
+                let conn = conn.lock().unwrap_or_else(|e| e.into_inner());
+                let count: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM experience_cards WHERE metadata IS NULL",
+                    [],
+                    |r| r.get(0),
+                )?;
+                Ok::<usize, rusqlite::Error>(count as usize)
+            },
+            "integrity",
+        )
+        .await?;
         Ok(CardStorageIntegrityReport {
             sqlite_rows,
             hot_cache_len,

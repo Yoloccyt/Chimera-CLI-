@@ -30,17 +30,23 @@ rmp-serde = { workspace = true }
 thiserror = { workspace = true }
 # 时间戳:CapabilityEntry 访问时间与衰减计算
 chrono = { workspace = true }
-# 异步运行时与 spawn_blocking(SQLite 文件 I/O 包装)
-tokio = { workspace = true }
 # 结构化日志(操作追踪与调试)
 tracing = { workspace = true }
+# ADR-328 S5-6（2026-11-21）：生产面 `tokio` 依赖随阻塞桥收敛 L1 而摘除——
+# 11 处 `tokio::task::spawn_blocking` 全部改为 `nexus_core::io_dispatch::run_blocking`
+# 薄适配（降级逻辑单一真值源在 L1）⇒ 生产代码零 tokio 引用;
+# `#[tokio::test]` 仍需 runtime ⇒ tokio 迁入下方 [dev-dependencies]（仅测试面）。
+# 副作用红利：G-30/G-31 的「声明未用」判据自证通过。
+
+[dev-dependencies]
+# 测试运行时（#[tokio::test];生产面已无 tokio 引用,见上 S5-6 注）
+tokio = { workspace = true }
 # ADR-328 W2-1/W2-2 退场后随面删除的两条依赖:
 #   - `nexus-events`:四层/LSCT 的事件构造点全部退场 ⇒ 生产零引用(G-31 判为幽灵依赖)
 #   - `rand`:唯一消费者是已退场的 `rl_replay_pool`(分层经验回放池采样)⇒ 生产零引用
 #     (G-31 只覆盖内部 workspace 依赖,故这条外部依赖由本次删除连带发现并一并摘除)
 # LSCT 策略层(tokio/serde/thiserror/tracing/dashmap/event-bus)依赖集全部为本清单既有项。
 
-[dev-dependencies]
 # 测试用临时文件/目录(跨平台安全),用于 Warm/Cold/Ice 层持久化测试
 tempfile = { workspace = true }
 # 基准测试框架(SubTask 11.1:Week 3 复审扩展)
