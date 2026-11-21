@@ -314,8 +314,18 @@ L1 公开面台账同批增长（`nexus-core pub_items 9→14, pub_fns 3→5`，
 ### D7 — 治理门
 
 - L3 硬约束面 = **15 条 Tier-A 门**（脚本本体点名 L3 crate）：G-08 / G-30·31 / G-51·53 / G-66·67 / G-77·78 / G-84·92 / G-93·94 / G-148·149（宽口径 48 条）。
-- 新增 2 门：**G-172**「L3 生产者存在性」、**G-173**「L3 锁粒度与并行度」，各带 `--selftest` 正负夹具 + 变异牙齿证明。
-- 门清单 168 → 170。
+- 新增 1 门：**G-172**「L3 生产者存在性」（`--selftest` 正负夹具；D6f 修两处自身缺陷；D6j 翻绿 `expect=0`）。
+- 门清单 168 → 169（终态，见 D7b）。
+
+### D7b — G-173 勘误撤销（2026-11-21，Approved 裁决）
+
+原文（上一节改动前形态）声称「新增 2 门：G-172 + G-173『L3 锁粒度与并行度』，门清单 168→170」。实盘核验（2026-11-21，A 级）：`gate_manifest.toml` 全文 `G-173` **0 命中**、`check_l3_lock_granularity.py` 不在 `scripts/`（NOT-FOUND）、`[[gate]]` 总数 **169** —— 落档先于实现，实现被 G-172 优先级挤占后未回写。**裁决：勘误撤销，不补实现**，理由三条：
+
+1. **判据重复**：锁跨 await 不变量已由 G-27 族双门全量覆盖 —— `scripts/check_await_across_guard.py`（`ALLOWLIST`=await_guard_allowlist.txt 与 `FREEZE_TABLE`=lock_await_freeze.txt 键集 1:1 机械复核；第二条规则=DashMap 同图重入自锁**零容差且无登记册**）+ `scripts/check_lock_await.sh`（bash 侧镜像）。两表现均**无 L3 条目**（现存 L3 代码合规）。新增第三门 = 重复判据的维护负担，违反台账只减不增。
+2. **「锁粒度」无可靠静态判据**：粒度问题（如 `Arc<Mutex<Connection>>` 持锁跨整批 flush 的跨会话串行化）是设计语义而非文本模式，Python 启发式扫描必然高误报；真正的粒度治理由本轮 S5-4/S5-5 重构本身完成，其机器裁决面是测试矩阵（计划文档 §6(a) 的并发/序/守恒断言），不是又一个 grep 门。
+3. **门清单终态 = 169**；`scripts/govd/tests/test_govd.py` census 钉点按 169 校正（G-6 同批）。
+
+Evidence 表同步：移除 `check_l3_lock_granularity.py` 引用行（见下）。
 
 ---
 
@@ -354,7 +364,7 @@ L1 公开面台账同批增长（`nexus-core pub_items 9→14, pub_fns 3→5`，
 |---|---|
 | L3 层成员 | `scripts/check_dependency_rules.sh::layer_of()`（`:91`）；`check_layer_map_parity.py` 六路对拍 EXIT=0 |
 | 事件变体 155 | `crates/nexus-events/src/types/*.rs` 分域计数（9/12/37/29/23/16/29） |
-| 门 168 → 170 | `scripts/gate_manifest.toml` `[[gate]]` 计数；`run_gate_manifest.py:660-668` 记账不闭合退 2 |
+| 门 168 → 169（终态，D7b 勘误） | `scripts/gate_manifest.toml` `[[gate]]` 计数（2026-11-21 现取 169=162 light+7 heavy）；`run_gate_manifest.py:660-668` 记账不闭合退 2 |
 | CMT 零生产者 | `crates/cmt-tiering/src/coordinator.rs::insert`；全仓 `cmt.insert` 仅 `crates/osa-coordinator/tests/e2e.rs` |
 | flush 丢批 | `crates/session-store/src/writer.rs::flush_sync`（`mem::take` 无回填） |
 | warm/cold 双实现 | `crates/cmt-tiering/src/warm.rs` / `cold.rs` 各 15 个公共方法逐一同构（≈1,372 行） |
@@ -362,7 +372,7 @@ L1 公开面台账同批增长（`nexus-core pub_items 9→14, pub_fns 3→5`，
 | `Async` 不可达 | `crates/nexus-compute/src/dispatch.rs::TaskKind::is_io_bound`（恒 `false`） |
 | 调度内核既有 | `crates/gqep-executor/src/toolplan_runner.rs::dispatch_kernel`；`scripts/govd/cli.py::ThreadPoolExecutor` |
 | 测试基线 | `docs/reports/toolchain-r11-three-domain-execution-2026-11-14.md:65`（570 targets / 12,389 passed / 2 failed） |
-| 机器可检判据 | `check_dependency_rules.sh` / `check_l3_producer_presence.py`（新增 G-172）/ `check_l3_lock_granularity.py`（新增 G-173）/ `check_l1_surface.py` / `check_event_ownership.py` |
+| 机器可检判据 | `check_dependency_rules.sh` / `check_l3_producer_presence.py`（新增 G-172）/ `check_await_across_guard.py`+`check_lock_await.sh`（G-27 族，锁不变量唯一裁决面，D7b）/ `check_l1_surface.py` / `check_event_ownership.py` |
 
 ---
 
