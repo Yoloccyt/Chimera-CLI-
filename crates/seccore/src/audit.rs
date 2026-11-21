@@ -12,12 +12,14 @@
 //!   记录,执行后更新为 Executed/Failed。这样即使执行中崩溃或 append 失败,
 //!   审计链仍保留意图痕迹,关闭"执行成功但 append 失败导致无痕"的漏洞窗口。
 //!
-//! # 装配态：DORMANT-ONLY（R2 T-16 采纳默认路径 A，2026-10-27 实测）
+//! # 装配态：生产单点接入（ADR-330 W-B 起改写原 DORMANT-ONLY 结论，2026-11-22 复核）
 //!
-//! 本链的能力是真的，但它**在生产执行路径上零流量**，这一点必须写在文件开头而不是只写在 ADR 里：
-//! - `Sandbox::audit_and_execute` 的生产调用数 **为 0**（唯一调用方是 `tests/security/owasp_top10.rs`）；
-//! - 真实命令执行走 `gqep-executor::exec_tool_executor`（ExecPolicy）与 `nexus-hook::executor`
-//!   （ProcessFence），二者**不写本链**；
+//! 本链的能力真实且已有生产流量，这一点必须写在文件开头而不是只写在 ADR 里：
+//! - `Sandbox::audit_and_execute` 的生产调用 = 1 处：`chimera-cli::tool_plane::process`
+//!   的 `ProcessToolProvider::invoke`（ADR-330 W-B 把判决与执行合并到同一沙箱链，
+//!   兑现 ADR-225 T-16；用户命令派发经此链入账）；
+//! - `gqep-executor::exec_tool_executor`（ExecPolicy）与 `nexus-hook::executor`
+//!   （ProcessFence）两条旁路执行路径仍**不写本链**；
 //! - 本链无持久化/导出 API（`impl Default` 无 load 路径）。
 //!
 //! 因此红线 #2 的有效范围是「**已入链的记录不可篡改**」（C-64a 把拦截接到链上，

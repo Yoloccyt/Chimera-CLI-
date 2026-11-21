@@ -187,14 +187,14 @@ pub struct ToolDescriptor {
     pub side_effect: SideEffectDecl,
     /// Default timeout (ms; `0` = runtime default).
     pub timeout_ms: u64,
-    /// `NOT-ENFORCED` —— 这个声明值在全库没有任何读取方：per-provider 的并发额度
-    /// 只来自 `ToolRuntimeConfig::max_provider_inflight`（见 `scheduler.rs` 的
-    /// `provider_semaphore`，它以 provider id 作键、以 config 值作容量）。
-    /// WHY 把它写成机器可见的标记而不是"提示"：文档-代码偏差只会诱使后来者以为
-    /// 声明即生效（写 provider 的人尤其容易这么假设）。阳性对照锁见
-    /// `tests/tool_descriptor_concurrency_not_enforced.rs`；启用它属**收紧**
-    /// （实测声明值 echo=8 / mcp=4 / proc=2，均 ≤ 现额度 8），须经 ADR-234 D4
-    /// 的治理裁决，并显式改写那条对照测试 —— 不允许让它静默腐烂。
+    /// per-provider 并发上限声明值（**已生效**，ADR-234 D4 治理裁决 + W5a 落地）：
+    /// 调度器以 `min(config::max_provider_inflight, 本声明值)` 作为该 provider
+    /// 的信号量容量（`scheduler.rs` 的 `provider_semaphore`，`declared_cap`
+    /// 读取点在 :157-159）。`0` = 不声明，回落纯 config 值。
+    /// WHY 保留机器锁：本值经历「声明即生效(设计) → 全库无读取方(NOT-ENFORCED
+    /// 实测) → W5a 翻转为已强制(c61ce4d4)」三阶段，行为锁
+    /// `tests/tool_descriptor_concurrency_not_enforced.rs`（文件名保留历史锁名，
+    /// 内容已是生效断言）防止它静默腐烂回任何一侧。
     pub max_concurrency: usize,
     /// Optional JSON-schema text for the input.
     #[serde(default)]
