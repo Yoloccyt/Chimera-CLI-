@@ -212,11 +212,84 @@ fn bench_wal_replay(c: &mut Criterion) {
     drop(rt);
 }
 
+/// 跨会话并行 flush 基准（ADR-328 S5-7,W5-7 记录项——不设门【待验证】）
+///
+/// 对照组 = `bench_microbatch`（单会话 64 条,串行路径）;本基准 = 8 会话 × 8 条
+/// 交错 append 后一次显式 flush(并行组路径:IoBudget 额度 4 + OrderedCollector
+/// 提交序归位 + 组自治执行)。同轮同机配对才可比,数字只入执行报告不进阈值表。
+fn bench_microbatch_parallel(c: &mut Criterion) {
+    let rt = current_thread_runtime();
+    let dir = tempfile::tempdir().expect("临时目录");
+    let mut cfg = StoreConfig::with_dir(dir.path());
+    cfg.spawn_flush_loop = false;
+    cfg.batch_size = 1024; // 不满批——由显式 flush 一次性并行处理 64 条
+    let writer = CbmrWriter::new(cfg).expect("CbmrWriter");
+    c.bench_function("microbatch_parallel_8sessions_flush", |b| {
+        let mut iter = 0u64;
+        b.iter(|| {
+            let base = iter * 100;
+            iter += 1;
+            let sids: Vec<SessionId> = (0..8)
+                .map(|i| SessionId::new(format!("bench-par-{iter}-{i}")))
+                .collect();
+            rt.block_on(async {
+                // 8 会话交错 append（组 = 单会话切片;交错保证一次 flush 出 8 组）
+                for round in 0..8u64 {
+                    for sid in &sids {
+                        writer
+                            .append(sid, ev(base + round))
+                            .await
+                            .expect("append");
+                    }
+                }
+                writer.flush().await.expect("并行 flush");
+            });
+        })
+    });
+    drop(rt);
+}
+
+/// 读连接池基准（ADR-328 S5-7,W5-7 记录项——不设门【待验证】）
+///
+/// 对照 = `read_pool_read_1`（单读者连接）;并行组 = `read_pool_read_4`
+/// （4 读者轮询）。预写 256 条后反复全量读回——衡量 WAL 多读者对纯读
+/// 吞吐的影响（单任务轮询下池轮询生效,真并发收益由负载决定）。
+fn bench_read_pool_read(c: &mut Criterion) {
+    for pool in [1usize, 4] {
+        let rt = current_thread_runtime();
+        let dir = tempfile::tempdir().expect("临时目录");
+        let mut cfg = StoreConfig::with_dir(dir.path());
+        cfg.read_pool_size = pool;
+        cfg.spawn_flush_loop = false;
+        let sid = SessionId::new("bench-pool-read");
+        let writer = rt.block_on(async {
+            let w = CbmrWriter::new(cfg).expect("CbmrWriter");
+            for i in 0..256u64 {
+                w.append(&sid, ev(i)).await.expect("append");
+            }
+            w.flush().await.expect("flush");
+            w
+        });
+        c.bench_function(&format!("read_pool_read_256_events_pool{pool}"), |b| {
+            b.iter(|| {
+                let stored = rt
+                    .block_on(async { writer.read_events(&sid, None).await })
+                    .expect("读回");
+                stored.len()
+            })
+        });
+        drop(writer);
+        drop(rt);
+    }
+}
+
 criterion_group!(
     benches,
     probe_metrics,
     bench_single_write,
     bench_microbatch,
-    bench_wal_replay
+    bench_wal_replay,
+    bench_microbatch_parallel,
+    bench_read_pool_read
 );
 criterion_main!(benches);
