@@ -1,11 +1,13 @@
 //! Process provider — the first write-capable tool.
 //!
-//! ADR-330 W-B（命令派发接线，兑现 ADR-225 T-16）:每条命令经
-//! `seccore::Sandbox::audit_and_execute` 全链执行——静态判决（六类拦截 +
-//! Merkle 审计链）→ 零信任 env 白名单 → risk 分档升级 → 隔离 spawn
-//! （kill_on_drop + 超时 kill_process_tree）。此前路径为 ProcessFence 判决
-//! + 裸 spawn（判决与执行分离，隔离层零调用），本接线把判决与执行合并到
-//! 同一沙箱链，进程级隔离首次在生产命令路径生效。
+//! ADR-330 W-B（命令派发接线，兑现 ADR-225 T-16）。
+//! 每条命令经 `seccore::Sandbox::audit_and_execute` 全链执行——静态判决
+//! （六类拦截 + Merkle 审计链）→ 零信任 env 白名单 → risk 分档升级 →
+//! 隔离 spawn（kill_on_drop + 超时 kill_process_tree）。此前路径为
+//! ProcessFence 判决 + 裸 spawn（判决与执行分离，隔离层零调用），本接线
+//! 把判决与执行合并到同一沙箱链，进程级隔离首次在生产命令路径生效。
+//!
+//! ADR-330 W-B 上文续行（非列表项）。
 //!
 //! # 行为变化登记（ADR-330 D2）
 //! - **判决语义**:ProcessFence 白名单拒绝 → Sandbox risk 分档拒绝（同一
@@ -142,9 +144,11 @@ impl ToolProvider for ProcessToolProvider {
         // + Merkle 审计链）。take/put-back 模式：guard 不跨 await（await_guard
         // 红线合规）;max_concurrency=1 保证 take 不会竞争失败。
         let mut sandbox_guard = self.sandbox.lock().await;
-        let mut sandbox = sandbox_guard
-            .take()
-            .expect("sandbox invariant: max_concurrency=1 保证唯一 invoke 持有");
+        let mut sandbox = sandbox_guard.take().ok_or_else(|| {
+            ToolError::Provider(
+                "sandbox invariant broken: max_concurrency=1 但 Sandbox 已被并发取出".into(),
+            )
+        })?;
         drop(sandbox_guard); // ← guard 在 await 之前释放（await_guard 合规）
 
         let command = seccore::Command {
