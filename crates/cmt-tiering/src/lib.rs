@@ -110,8 +110,6 @@ pub(crate) fn hard_payload_scan_policy() -> nexus_contracts::sensitive::ScanPoli
 pub mod prelude {
     pub use crate::decay::{DecayCalculator, DEMOTION_THRESHOLD};
     pub use crate::error::CmtError;
-    pub use crate::experience_card_storage::{
-        CardStorageIntegrityReport, ExperienceCardStorage,
-    };
+    pub use crate::experience_card_storage::{CardStorageIntegrityReport, ExperienceCardStorage};
     pub use crate::types::{CapabilityEntry, CapabilityId, Tier};
 }

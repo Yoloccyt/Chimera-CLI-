@@ -107,7 +107,6 @@ impl fmt::Display for CapabilityId {
 /// 零改动**；本 crate 内不再需要 `to_archive_tier()`（`Tier` 即 `ArchiveTier`）。
 pub use nexus_contracts::ArchiveTier as Tier;
 
-
 /// 能力条目 — 四级存储的统一载体
 ///
 /// 跨 Hot/Warm/Cold/Ice 复用同一结构,通过 `tier` 字段区分所在层级。
@@ -192,7 +191,6 @@ mod tests {
         assert_eq!(Tier::parse_tier("Ice"), Some(Tier::Ice));
         assert_eq!(Tier::parse_tier("Invalid"), None);
     }
-
 
     #[test]
     fn test_capability_entry_new_defaults() {
