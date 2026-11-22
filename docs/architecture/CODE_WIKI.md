@@ -389,6 +389,7 @@ L1   Core ─────── nexus-core · event-bus · nexus-events · nexus
 | **关键方法** | `Sandbox::audit_and_execute()` · `AsaAuditor::audit()` · `GvisorRuntime::detect()` · `GvisorRuntime::spawn()` |
 | **主要依赖** | tokio · serde · sha2 · hex · chrono · uuid · tracing · thiserror · event-bus |
 | **gVisor 说明** | P2-9 (2026-07-28): `Sandbox` 新增 `use_gvisor` + `gvisor_runtime` 字段，`execute_in_sandbox()` 在 Linux + runsc 可用时通过 gVisor 内核级隔离执行命令，否则降级为 `tokio::process::Command`；`GvisorRuntime` 封装 runsc 检测与子进程启动；详见 `docs/gvisor-deployment.md` |
+| **装配态** | 用户命令派发唯一执行终点 = `Sandbox::audit_and_execute`（ADR-330 W-B 接线，生产调用 = chimera-cli tool_plane process.rs 一处）；escalation Parliament 注入面 `with_escalation_handler` 生产默认不注入（fail-closed 设计意图：DefaultEscalationHandler 恒拒 risk∈[71,90]，注入属组合根决策，ADR-331 W-L4-4 登记）；`GvisorRuntime` 生产恒 None（gVisor 路径 Linux-only）；ADR-331 W-L4-3 已退役 merkle.rs spec 校验面（审计链能力在 audit.rs 不受影响） |
 | **FormalVerifier L4** | ADR-047(Proposed, 2026-07-27):L4 形式化验证器层级跃迁路线图,嵌入 seccore 而非新建独立 crate(决策 1);三阶段渐进式实施 M0 骨架(2026-08-15)/ M1 集成(2026-09-15)/ M2 完整(2026-10-15);属性语言采用 Rust 类型系统 + proptest + clippy 三层组合(决策 3,非 SMT-LIB/Lean);复用 `sandbox.rs` 资源限制 + `chimera-mas/invariants.rs` InvariantChecker 模式(决策 4);对齐 ADR-042 R2 解冻前置条件判定标准 2(ADR 落档);落地路径(ADR-047 原计划,未采用)seccore 内 `formal_verifier.rs` + 4 子模块(append-only)。**实测核对（2026-09-22，本审计 P109）**：本行前半句的 seccore 落点**未被采用**——`crates/seccore/src/` 现 22 个文件中无任何 formal* 文件，全 `crates/` 内唯一 `FormalVerifier*` 命名类型是 `FormalVerifierGate`（`crates/gsoe-evolution/src/formal_gate.rs:84`）；验证器族实际分散落地于 `parliament/src/formal/`、`gsoe-evolution/src/formal_gate.rs`、`nexus-contracts/src/spec/formal_props.rs`、`decay-engine/src/formal.rs`、`event-bus/src/formal.rs`、`omega-learner/src/formal.rs` 六处⇒ ADR-047 决策 1「嵌入 seccore 而非新建独立 crate」与实现不符，且该 ADR 状态仍为 Proposed；「M0/M1/M2 全部落地、L4 跃迁完成」的能力主张成立（E2E target `formal_verifier_e2e`/`_m1_`/`_m2_`/`_gate_` 均在 `Cargo.toml` `[[test]]` 注册），但**落点描述不可作为施工位置依据**。待裁决：补 superseding ADR 或改写 ADR-047 决策 1。 |
 
 #### [decay-engine](file:///d:/Chimera%20CLI/crates/decay-engine)
@@ -401,6 +402,7 @@ L1   Core ─────── nexus-core · event-bus · nexus-events · nexus
 | **关键类型** | `DecayEngine` · `CapabilityToken` · `DecayProfile` |
 | **关键方法** | `DecayEngine::decay()` · `DecayEngine::decay_with_policy()` · `DecayEngine::freeze()` |
 | **主要依赖** | tokio · serde · dashmap · chrono · tracing · nexus-core · event-bus |
+| **装配态** | 生产装配面 = `ShadowModeCircuitBreaker` 单面（消费方 gsoe-evolution engine.rs / chimera-mas shadow/* / chimera-cli r2_unfreeze GATED）；`DecayEngine`/`CapabilityTokenRegistry`/`DecayLearnerHolder` 三主类型为 RL/R2 解冻域保留面，生产构造 0（ADR-331 W-L4-4 诚实登记，处置待 RL 解冻裁决） |
 
 #### [qeep-protocol](file:///d:/Chimera%20CLI/crates/qeep-protocol)
 

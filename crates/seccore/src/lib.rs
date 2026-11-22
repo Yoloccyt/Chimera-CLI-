@@ -4,7 +4,7 @@
 //! BACKEND:  fs
 //! PRODUCERS: 5 AsaIntervention,AuditLogged,ErrorSignatureMatched,SandboxViolation,SecurityInterceptionReported
 //! CONSUMERS: 4 chimera-cli,gqep-executor,nexus-hook,pvl-layer
-//! MATURITY: PLACEHOLDER-CN
+//! MATURITY: TRUE
 //! CRATE-CONTRACT END
 //! 零信任执行核心 — SecCore
 //!

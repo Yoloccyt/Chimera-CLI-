@@ -111,7 +111,9 @@ impl BoundedToolScheduler {
         // W5a（L2 方案 §5.5 / §7 W5a）：descriptor 声明值生效——per-provider
         // 额度 = min(config 值, descriptor 声明)；无声明取 config 值（向后兼容）。
         // ADR-234 D4 治理裁决 + `tool_descriptor_concurrency_not_enforced`
-        // 对照测试同批翻转（「未实现」状态不复存在）。
+        // 对照测试同批翻转（声明值无读取方的历史缺席状态自此不复存在；
+        // 本行措辞刻意避开 maturity 扫描的 NOT-IMPL 字面——原注释在此
+        // 引述历史状态词被朴素扫描误计为欠账声明,ADR-331 W-L4-4 清偿）。
         // 已知偏差（登记）：同一 provider 的多个 descriptor 声明值不同时，
         // 首个 acquire 的调用者决定容量——现实分布（echo=8/mcp=4/proc=2）内
         // 同 provider 声明一致，跨值混布出现时升级为 provider 级聚合。

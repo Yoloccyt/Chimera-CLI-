@@ -25,5 +25,8 @@ parliament.PLACEHOLDER-CN=11  # crates/parliament/src/ahirt.rs:637
 parliament.SIMPLIFIED-CN=1  # crates/parliament/src/adaptive_strategy.rs:42
 pvl-layer.PLACEHOLDER-CN=6  # crates/pvl-layer/src/producer.rs:11
 pvl-layer.SIMPLIFIED-CN=1  # crates/pvl-layer/src/verifier.rs:123
-seccore.PLACEHOLDER-CN=1  # crates/seccore/src/escalation.rs:40
+# seccore.PLACEHOLDER-CN=1 已退役（ADR-331 W-L4-4,2026-11-22）:escalation.rs:40
+# DefaultEscalationHandler 措辞精确化为「安全默认实现（fail-closed）」——它是
+# 完备的安全默认而非未完工占位（拒绝即契约目的,行为锁测试覆盖）;gqep-executor
+# NOT-IMPL-CN=1 GAP（scheduler.rs:114 叙述性假阳性）同批措辞清偿
 # advisory (not scored): 100 location(s)

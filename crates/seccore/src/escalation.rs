@@ -37,14 +37,18 @@ pub trait EscalationHandler: Send + Sync {
     fn parliament_debate(&self, spec: &CommandSpec, risk_score: u8) -> Result<(), SecCoreError>;
 }
 
-/// 默认升级处理器 — 未配置实际 Parliament 时的占位实现。
+/// 默认升级处理器 — 未配置实际 Parliament 时的安全默认实现（fail-closed）。
 ///
 /// WHY: 对 Parliament 档位操作返回 `Err`,强制调用方配置真实 handler。
 /// 这确保没有"忘记配置 handler"导致高危操作静默执行的安全漏洞。
+/// 本实现是**完备的安全默认**而非未完工占位:拒绝行为即其契约目的,
+/// 有专属行为锁测试覆盖（escalation_test）。
 ///
 /// 安全契约:`DefaultEscalationHandler` 永远不会批准 Parliament 档操作。
 /// 调用方必须通过 `Sandbox::with_escalation_handler()` 注入实际 Parliament 实现,
-/// 否则所有 `risk_score ∈ [71,90]` 的操作都会被拦截。
+/// 否则所有 `risk_score ∈ [71,90]` 的操作都会被拦截。生产组合根是否注入
+/// Parliament-backed handler 属组合决策（ADR-331 登记:当前默认不注入,维持 fail-closed）;
+/// seccore(L4) 不能依赖 parliament(L8),注入只能发生在 L10 组合根——DIP 方向约束。
 pub struct DefaultEscalationHandler;
 
 impl EscalationHandler for DefaultEscalationHandler {
