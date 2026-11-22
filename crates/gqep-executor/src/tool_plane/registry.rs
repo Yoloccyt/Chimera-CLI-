@@ -103,6 +103,24 @@ impl ToolRegistry {
         self.tools.len()
     }
 
+    /// 指定 provider 的全部 descriptor 中声明 `max_concurrency > 0` 的最小值。
+    ///
+    /// WHY（P-11 注册期确定性化）：scheduler 的首 acquire 路径只能看到**单个**
+    /// descriptor 的声明，同一 provider 多 descriptor 声明值不一致时容量由
+    /// 首达调用方决定（scheduler.rs 登记的已知偏差）。本方法在注册期给出
+    /// 聚合视图（取 min），与调用顺序无关；无任何声明（全 0）⇒ `None`，
+    /// 调用方回落 config 额度（向后兼容）。
+    #[must_use]
+    pub fn provider_min_concurrency(&self, provider: &str) -> Option<usize> {
+        self.tools
+            .values()
+            .map(|(_, descriptor)| descriptor.as_ref())
+            .filter(|descriptor| descriptor.provider == provider)
+            .map(|descriptor| descriptor.max_concurrency)
+            .filter(|declared| *declared > 0)
+            .min()
+    }
+
     /// Whether the registry is empty.
     #[must_use]
     pub fn is_empty(&self) -> bool {

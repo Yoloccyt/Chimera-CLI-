@@ -130,7 +130,7 @@ pub struct AppContext {
     /// 传输环 delegate 在此**唯一装配**为 [`crate::exec_plan::BuiltinToolExecutor`]
     /// （ADR-244 D1）。此前 `exec` 路径局部再装配一份，导致同进程内两种传输语义
     /// （同名工具两种归因）；收敛后 `exec` 复用本字段，策略规则与默认动作单源。
-    pub tool_runtime: Arc<gqep_executor::tool_runtime::ToolRuntime>,
+    pub tool_runtime: Arc<gqep_executor::tool_runtime::SandBoxedDispatchChain>,
     /// SubAgent Quest 执行引擎（ADR-257 D1/D2：与 [`Self::engine`] 浅共享同一
     /// Quest 注册表；tokio 异步锁允许跨 await 持有——join_next 收 `&mut`
     /// （JoinSet 所有权语义），同一实例 spawn/join 串行化代价已登记 ADR-257）。
@@ -288,7 +288,7 @@ pub fn build_with_sharding(
     //
     // W3(ADR-248 C-A): 装配时序为「构造 → 注册批量归因计数器 → set_logger」——
     // 注册写的是 logger 内部 Registry，必须先于 Arc 收编（bus.rs:1113-1116 收值）；
-    // sink 句柄在下方 ToolRuntime 装配处经 with_batch_sink 注入。
+    // sink 句柄在下方 SandBoxedDispatchChain 装配处经 with_batch_sink 注入。
     let mut bus_logger = BusLogger::new("chimera-cli");
     let tool_batch_sink = Arc::new(crate::metrics_sink::TelemetryBatchSink::register(
         &mut bus_logger,
@@ -393,7 +393,7 @@ pub fn build_with_sharding(
             config,
         ),
     );
-    let tool_runtime = gqep_executor::tool_runtime::ToolRuntime::with_optional_delegate(
+    let tool_runtime = gqep_executor::tool_runtime::SandBoxedDispatchChain::with_optional_delegate(
         Some(tool_delegate),
         tool_rules,
         tool_default_action,
@@ -652,6 +652,11 @@ fn assemble_tool_plane(config: &ChimeraConfig) -> Result<SharedToolPlane> {
         scheduler,
         runtime_config,
     ));
+    // P-11 注册期确定性化：全部 provider 注册完成后、任何 acquire 流量之前
+    // 预设 per-provider 额度（同 provider 多 descriptor 声明取 min）——消除
+    // 「首个 acquire 调用者决定容量」的已知偏差。WHY 必须放装配点：seed 的
+    // 前置条件就是「零流量」，composition 是进程内唯一满足该条件的调用点。
+    runtime.seed_provider_caps();
     // 描述符在装配点取一次（排序后的全集），此后各轮应答只借用同一段内存。
     // WHY 这里不违反「Top-K 必须 select_nth_unstable」：Top-K 铁律针对的是
     // 「从 N 里取前 K」，本处是 N==K 的全量列举，`sort_by` 是为报告/模型的

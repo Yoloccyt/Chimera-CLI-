@@ -100,6 +100,30 @@ impl ToolRuntime {
         self.scheduler.snapshot()
     }
 
+    /// P-11 注册期确定性化：按 registry 声明预设全部 provider 额度。
+    ///
+    /// 遍历 descriptors 按 provider 分组，取「声明 `max_concurrency > 0`」的
+    /// min（聚合定义单一来源：[`ToolRegistry::provider_min_concurrency`]），
+    /// 逐个写入 scheduler；声明 0/无声明的 provider 跳过——保持首 acquire 的
+    /// config 回落路径不变。
+    ///
+    /// # 前置条件（composition 装配期专用）
+    /// 必须在任何 acquire 流量之前调用。WHY：消除「首个 acquire 调用者决定
+    /// 容量」的已知偏差（同一 provider 多 descriptor 声明值不一致时），
+    /// 注册期取 min 后容量与调用顺序无关。
+    pub fn seed_provider_caps(&self) {
+        let descriptors = self.registry.descriptors();
+        let mut providers: Vec<&str> = descriptors.iter().map(|d| d.provider.as_str()).collect();
+        providers.sort_unstable();
+        providers.dedup();
+        for provider in providers {
+            if let Some(declared_min) = self.registry.provider_min_concurrency(provider) {
+                self.scheduler
+                    .seed_provider_cap(provider, Some(declared_min));
+            }
+        }
+    }
+
     /// Execute one tool call.
     pub async fn invoke(&self, inv: ToolInvocation, cancel: &CancellationToken) -> ToolOutcome {
         let started = Instant::now();
@@ -150,9 +174,16 @@ impl ToolRuntime {
         );
         let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
 
+        // D-3 降级观测性：计量 scheduler 许可等待。`Instant::now()`/`elapsed()`
+        // 均为栈上操作、零堆分配，只在 acquire 成功臂记账（取消/超时臂的等待
+        // 不并入——调用方取消产生的等待不是调度成本）。
+        let wait_t0 = Instant::now();
         let _permit = tokio::select! {
             permit = self.scheduler.acquire(&inv, &descriptor, cancel) => match permit {
-                Ok(permit) => permit,
+                Ok(permit) => {
+                    self.metrics.record_permit_wait(wait_t0.elapsed());
+                    permit
+                }
                 Err(err) => return self.finish_error(&inv, &descriptor.provider, err, started),
             },
             _ = cancel.cancelled() => {

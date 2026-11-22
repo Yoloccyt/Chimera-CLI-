@@ -46,6 +46,12 @@ pub trait ToolScheduler: Send + Sync {
 
     /// Current scheduler state.
     fn snapshot(&self) -> SchedSnapshot;
+
+    /// 装配期预设某 provider 的额度（P-11 注册期确定性化）。
+    ///
+    /// 默认 no-op：不追踪 per-provider 额度的调度器实现（测试桩）无需感知；
+    /// [`BoundedToolScheduler`] 覆写为真实写入。
+    fn seed_provider_cap(&self, _provider: &str, _declared_min: Option<usize>) {}
 }
 
 /// Fair-ish bounded scheduler.
@@ -114,9 +120,11 @@ impl BoundedToolScheduler {
         // 对照测试同批翻转（声明值无读取方的历史缺席状态自此不复存在；
         // 本行措辞刻意避开 maturity 扫描的 NOT-IMPL 字面——原注释在此
         // 引述历史状态词被朴素扫描误计为欠账声明,ADR-331 W-L4-4 清偿）。
-        // 已知偏差（登记）：同一 provider 的多个 descriptor 声明值不同时，
-        // 首个 acquire 的调用者决定容量——现实分布（echo=8/mcp=4/proc=2）内
-        // 同 provider 声明一致，跨值混布出现时升级为 provider 级聚合。
+        // 已知偏差（P-11 已消除）：同一 provider 的多个 descriptor 声明值不同时，
+        // 首 acquire 调用者决定容量——已由 `seed_provider_cap` 注册期确定性化
+        // 消除（composition 装配期经 `ToolRuntime::seed_provider_caps` 调用，
+        // 必须在任何 acquire 流量前）。下方兜底公式仅在未 seed 的路径生效
+        // （测试直用 scheduler、未走 composition 装配）。
         let capacity = declared
             .map(|d| self.max_provider_inflight.min(d.max(1)))
             .unwrap_or(self.max_provider_inflight)
@@ -125,6 +133,32 @@ impl BoundedToolScheduler {
             map.entry(provider.to_string())
                 .or_insert_with(|| Arc::new(Semaphore::new(capacity))),
         )
+    }
+
+    /// 装配期直接写入 per-provider 额度（P-11 注册期确定性化）。
+    ///
+    /// 容量公式与 `provider_semaphore` 的兜底分支逐字一致：
+    /// `declared_min.min(config)`（config 侧归因 + `max(1)` 防零容量死锁）。
+    ///
+    /// # 前置条件（composition 装配期专用）
+    /// 必须在任何 acquire 流量**之前**调用。seed 之后该 provider 的
+    /// per-provider 条目已存在，`provider_semaphore` 将直接返回它、不再读
+    /// descriptor 声明——即 seed 值对后续流量具有权威性与确定性。
+    /// 若违反前置条件（已有流量后再 seed），已发出的许可仍按旧容量持有，
+    /// 覆盖不会回收在飞许可。
+    ///
+    /// WHY：消除「首个 acquire 调用者决定容量」的已知偏差——注册期取全部
+    /// 声明的 min，容量与调用顺序无关。
+    pub fn seed_provider_cap(&self, provider: &str, declared_min: Option<usize>) {
+        let capacity = declared_min
+            .map(|d| self.max_provider_inflight.min(d.max(1)))
+            .unwrap_or(self.max_provider_inflight)
+            .max(1);
+        let mut map = self
+            .per_provider
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.insert(provider.to_string(), Arc::new(Semaphore::new(capacity)));
     }
 
     fn interactive_in_flight(&self) -> usize {

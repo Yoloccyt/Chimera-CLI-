@@ -21,6 +21,7 @@ use event_bus::EventBus;
 use futures::stream::{FuturesUnordered, StreamExt};
 use nexus_events::{EventMetadata, NexusEvent};
 use qeep_protocol::{QeepError as QeepErr, QeepProtocol};
+use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
 use crate::config::GqepConfig;
@@ -157,7 +158,7 @@ impl GqepExecutor {
     /// `errors` 追加一个 `GlobalTimedOut`（区分于单操作超时，故此时
     /// `errors.len() == failed + 1`）。
     pub async fn gather(&self, futures: Vec<GqepFuture<String>>) -> GatherResult {
-        self.gather_generic(futures).await.stats
+        self.gather_generic(futures, None).await.stats
     }
 
     /// 聚集执行多个异步操作,并保留成功操作的返回值(泛型版,M12 / ADR-185 D3)
@@ -183,20 +184,54 @@ impl GqepExecutor {
         &self,
         futures: Vec<GqepFuture<T>>,
     ) -> GatherCollected<T> {
-        self.gather_generic(futures).await
+        self.gather_generic(futures, None).await
     }
 
-    /// 泛型聚集内核(`gather` / `gather_collected` 共用,M12)
+    /// 可取消聚集入口（D-3 降级实现）——语义对齐全局 deadline 放弃路径。
+    ///
+    /// 与 [`gather`](Self::gather) 共享同一泛型内核与全部既有契约（QEEP 孤儿
+    /// 检测、双层超时、并发上界、`not_started`/`abandoned` 分离归因），唯一
+    /// 区别是除全局 deadline 外再并一路**调用方取消**：`cancel` 触发时按
+    /// 「放弃同路径」收尾——
+    /// - 未入流项（backlog 尾部）计入 `not_started`（从未 poll，无孤儿归因）；
+    /// - 在飞项随 `FuturesUnordered` drop 触发 QEEP `OrphanGuard` 孤儿归因
+    ///   （与全局 deadline 超时的 drop 路径逐位一致）；
+    /// - `errors` 追加一个 `GqepError::GlobalTimedOut`（`deadline_ms = 0`，
+    ///   表示「调用方取消，无全局 deadline 参与」——它是唯一既有的 gather 级
+    ///   放弃错误变体，取消与 deadline 放弃同路径）；
+    /// - **`GatherTimedOut` 事件不发布**：其 `deadline_ms` 字段语义是「全局
+    ///   deadline 阈值」（见 nexus-events `GatherTimedOut` 定义），无取消语义，
+    ///   发明文会把调用方取消误归因为 deadline 超时、误导监控归因面；事件面
+    ///   缺口由 warn 日志 + 返回值 `errors` 承担。
+    /// - 全局 deadline 与取消**三路竞争**（完成/取消/deadline），deadline 仍用
+    ///   单一绝对时刻（ADR-202 I4），不因本入口退化为逐批相对超时。
+    ///
+    /// WHY 泛型 `<T: Send + 'static>`：对齐 `gather_collected` 风格，值型调用方
+    /// （如 doctor 探针）与 stats-only 调用方共用同一入口族；本入口返回
+    /// [`GatherResult`]（stats-only），带值需求请走 `gather_collected`。
+    pub async fn gather_cancellable<T: Send + 'static>(
+        &self,
+        futures: Vec<GqepFuture<T>>,
+        cancel: CancellationToken,
+    ) -> GatherResult {
+        self.gather_generic(futures, Some(&cancel)).await.stats
+    }
+
+    /// 泛型聚集内核(`gather` / `gather_collected` / `gather_cancellable` 共用,M12)
     ///
     /// 流程与原子性保证与原 `gather` 逐行等价(仅 `String` 特化提升为 `<T>`):
     /// 1. 每个 future 经 `entangle` 包裹(孤儿检测 + 单操作超时)
-    /// 2. `collect_with_deadline` 流式处理 + 全局 deadline 包裹
+    /// 2. `collect_bounded` 流式处理 + 全局 deadline 包裹 + 可选调用方取消
     /// 3. 取走(`take_orphan_reports`)孤儿报告,发布 `OrphanCallDetected`
     ///    事件(Critical,发布即清空,不重发历史孤儿)
     /// 4. 发布 `GatherCompleted` 事件
+    ///
+    /// `cancel = Some(token)` 时与全局 deadline 三路竞争（取消不是 deadline，
+    /// 语义差异见 `collect_bounded` 与 `gather_cancellable` 的 doc）。
     async fn gather_generic<T: Send + 'static>(
         &self,
         futures: Vec<GqepFuture<T>>,
+        cancel: Option<&CancellationToken>,
     ) -> GatherCollected<T> {
         let total = futures.len() as u32;
         let start = Instant::now();
@@ -248,7 +283,7 @@ impl GqepExecutor {
             abandoned,
             not_started,
         } = self
-            .collect_bounded(stream, &mut backlog, start, total)
+            .collect_bounded(stream, &mut backlog, start, total, cancel)
             .await;
 
         let latency_ms = start.elapsed().as_secs_f32() * 1000.0;
@@ -315,6 +350,16 @@ impl GqepExecutor {
     ///   `len()` 即为**从未 poll** 的操作数（`not_started`）。
     /// - `start`:gather 开始时刻(用于计算 elapsed_ms)
     /// - `total`:总操作数(用于计算被放弃数,发布事件)
+    /// - `cancel`:可选调用方取消令牌（`gather_cancellable` 专用）。`Some` 时
+    ///   与采集循环、全局 deadline **三路竞争**；取消触发时的收尾语义见下。
+    ///
+    /// # 取消（cancel 臂）与全局超时的语义差异
+    /// 两者走**同一条放弃路径**（在飞项 drop → OrphanGuard 孤儿归因；backlog
+    /// 尾部计入 `not_started`；`errors` 追加 `GlobalTimedOut`），但有两点刻意
+    /// 不同：① 取消的 `GlobalTimedOut.deadline_ms` 记 `0`（无全局 deadline 参与，
+    /// 调用方取消≠deadline 超时）；② **不发布 `GatherTimedOut` 事件**——其
+    /// `deadline_ms` 字段语义为 deadline 阈值，发明文会把取消误归因为超时。
+    /// 也不计入全局超时计数（`record_global_timeout` 仅属 deadline 分支）。
     ///
     /// # 返回
     /// [`GatherStats`]：四段守恒的全部计数 + 成功值 + 错误列表。
@@ -328,6 +373,7 @@ impl GqepExecutor {
         backlog: &mut VecDeque<GqepFuture<T>>,
         start: Instant,
         total: u32,
+        cancel: Option<&CancellationToken>,
     ) -> GatherStats<T> {
         // `total` 已知 ⇒ 两个结果容器一次定容，避免扩容时的搬移与峰值翻倍。
         // （容量只是上界，`len()` 仍是真实产出数；四段守恒的记账口径不变。）
@@ -369,18 +415,39 @@ impl GqepExecutor {
         // WHY 0=禁用:与 with_timeout 的 timeout_ms=0 语义保持一致。
         // 限流下的语义：上界只**延后**不**拒绝**（I7），故全部操作终将执行。
         let mut timed_out = false;
-        if deadline_ms == 0 {
-            collect.await;
-        } else {
-            // I4：所有批次共享同一个绝对时刻，而不是每批一个相对 duration。
-            // WHY `timeout_at` 而非 `timeout(relative)`：多批场景下若逐批重置，
-            // 总墙钟会变成 `deadline × 批数`——即 ADR-202 §7 R1 要防的放大路径。
-            let deadline_at = tokio::time::Instant::now() + Duration::from_millis(deadline_ms);
-            // 先绑定 outcome:使 Timeout 临时量在分号处 drop,释放对计数器与 backlog 的借用,
-            // 否则下方无法读 backlog.len()、也无法 move succeeded/failed/errors
-            // (Edition 2021 临时量生命周期)
-            let outcome = tokio::time::timeout_at(deadline_at, collect).await;
-            timed_out = outcome.is_err();
+        let mut cancelled = false;
+        // 四分支按 (deadline 是否禁用, 是否有取消令牌) 展开——采集闭包 `collect`
+        // 只被其中一支消费，分支互斥故移动合法。WHY 不写成「超时分支外套一层
+        // 取消检查」：取消必须能与**正在等待的** `stream.next()` 竞争，事后
+        // 检查会把取消延迟到下一个完成点才生效（在飞项全卡到取消可见为止）。
+        match (deadline_ms, cancel) {
+            (0, None) => collect.await,
+            (0, Some(token)) => {
+                tokio::select! {
+                    _ = collect => {}
+                    _ = token.cancelled() => { cancelled = true; }
+                }
+            }
+            (_, None) => {
+                // I4：所有批次共享同一个绝对时刻，而不是每批一个相对 duration。
+                // WHY `timeout_at` 而非 `timeout(relative)`：多批场景下若逐批重置，
+                // 总墙钟会变成 `deadline × 批数`——即 ADR-202 §7 R1 要防的放大路径。
+                let deadline_at = tokio::time::Instant::now() + Duration::from_millis(deadline_ms);
+                // 先绑定 outcome:使 Timeout 临时量在分号处 drop,释放对计数器与 backlog 的借用,
+                // 否则下方无法读 backlog.len()、也无法 move succeeded/failed/errors
+                // (Edition 2021 临时量生命周期)
+                let outcome = tokio::time::timeout_at(deadline_at, collect).await;
+                timed_out = outcome.is_err();
+            }
+            (_, Some(token)) => {
+                // 三路竞争：完成 / 调用方取消 / 全局 deadline（仍是单一绝对时刻，I4 不退化）。
+                let deadline_at = tokio::time::Instant::now() + Duration::from_millis(deadline_ms);
+                tokio::select! {
+                    _ = collect => {}
+                    _ = token.cancelled() => { cancelled = true; }
+                    _ = tokio::time::sleep_until(deadline_at) => { timed_out = true; }
+                }
+            }
         }
 
         // 单一记账点（I5 四段守恒，红线级）：
@@ -414,6 +481,24 @@ impl GqepExecutor {
 
             errors.push(GqepError::GlobalTimedOut {
                 deadline_ms,
+                elapsed_ms,
+            });
+        }
+
+        if cancelled {
+            // 调用方取消收尾：与全局超时同一条放弃路径（在飞项 drop → OrphanGuard
+            // 归因；backlog 尾部已计入 not_started），但刻意两处不同——
+            // ① deadline_ms 记 0：无全局 deadline 参与，调用方取消 ≠ deadline 超时；
+            // ② 不发布 GatherTimedOut 事件、不计 record_global_timeout：事件的
+            //    deadline_ms 字段语义为 deadline 阈值，发明文会把取消误归因为超时。
+            // 事件面缺口由本 warn 日志 + 返回值 errors 承担（gather_cancellable doc）。
+            let elapsed_ms = start.elapsed().as_millis() as u64;
+            warn!(
+                elapsed_ms,
+                total, abandoned, not_started, "gather cancelled by caller token"
+            );
+            errors.push(GqepError::GlobalTimedOut {
+                deadline_ms: 0,
                 elapsed_ms,
             });
         }
