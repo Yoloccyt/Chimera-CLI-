@@ -265,6 +265,21 @@ def validate(gates, *, family="gate"):
         for g in gates:
             if isinstance(g, dict) and not g.get("source"):
                 bad("SOURCE", "%s: tasks.toml rows need a source" % g.get("id", "?"))
+    # ADR-332 W-T2：组内 concurrency 一致性——调度器（cli.cmd_run）按 group
+    # 分桶后以组 cap 收紧自由任务并发，cap 取组内声明值；组内混值会让 cap
+    # 语义歧义（取 max 掩盖声明、取 min 静默降速），故在 schema 层钉死
+    # 「同 group ⇒ 同 concurrency」。
+    by_group: dict = {}
+    for g in gates:
+        if (isinstance(g, dict) and isinstance(g.get("group"), str) and g["group"]
+                and "concurrency" in g):
+            by_group.setdefault(g["group"], {}).setdefault(
+                g["concurrency"], []).append(str(g.get("id", "?")))
+    for grp, caps in sorted(by_group.items()):
+        if len(caps) > 1:
+            detail = "; ".join("cap=%s: %s" % (cap, ",".join(ids))
+                               for cap, ids in sorted(caps.items()))
+            bad("GROUP_UNIFORM", "group %r mixes concurrency caps (%s)" % (grp, detail))
     for g in gates:
         if not isinstance(g, dict):
             continue
@@ -326,6 +341,10 @@ def selftest() -> int:
         ("group-not-string", [_gate(group=123)], "TYPE"),
         ("bad-concurrency", [_gate(concurrency=0)], "CONCURRENCY"),
         ("bad-resource", [_gate(resource="gpu")], "RESOURCE"),
+        # ADR-332 W-T2：组内 concurrency 混值必红（调度器组 cap 的语义前提）。
+        ("group-cap-mixed",
+         [_gate(id="G-1", group="doc", concurrency=8),
+          _gate(id="G-2", group="doc", concurrency=4)], "GROUP_UNIFORM"),
         ("exclusive-not-string", [_gate(exclusive=True)], "TYPE"),
         ("bad-id", [_gate(id="X-1")], "ID"),
         ("empty", [], "EMPTY"),
@@ -337,6 +356,10 @@ def selftest() -> int:
     for name, rows, code in cases:
         want(name, code in codes(rows), codes(rows))
     want("task-needs-source", "SOURCE" in codes([_gate()], family="task"))
+    # ADR-332 W-T2 阳性对照：同组同 cap 不红（GROUP_UNIFORM 只打混值）。
+    want("group-cap-uniform-ok",
+         validate([_gate(id="G-1", group="doc", concurrency=8),
+                   _gate(id="G-2", group="doc", concurrency=8)]) == [])
 
     def pcodes(doc):
         return {c for c, _ in validate_policy(doc)}

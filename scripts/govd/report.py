@@ -39,6 +39,11 @@ class Telemetry:
         self._ended = None
         # exclusive key -> {"enqueued": ts, "last_end": ts | None, "wait_s": s}
         self._exclusive = {}
+        # ADR-332 W-T2: group cap observability + approximate critical path.
+        # group -> {"wait_s": f, "peak": i, "active": i, "t0": ts | None}
+        self._groups = {}
+        # (seconds, label) — label ∈ {"chain:<key>", "max-single-gate"}
+        self._critical = (0.0, "")
 
     def gate_entered(self):
         with self._lock:
@@ -83,6 +88,52 @@ class Telemetry:
             if row is not None:
                 row["last_end"] = now
 
+    # ------------------------------------------------------------------
+    # ADR-332 W-T2: group cap telemetry. The cap semaphore lives in
+    # cli.execute_capped; these methods only measure (one fact, one site).
+    # ------------------------------------------------------------------
+
+    def group_wait_begin(self, group):
+        """Record the moment a free task starts waiting on its group cap."""
+        with self._lock:
+            row = self._groups.setdefault(
+                group, {"wait_s": 0.0, "peak": 0, "active": 0, "t0": None})
+            row["t0"] = self._clock()
+
+    def group_wait_end(self, group):
+        """Accumulate the wait accrued since group_wait_begin, then clear t0.
+
+        Mirrors the exclusive family's begin/end accounting so all wait
+        numbers come from the same lock and the same clock; a never-fed group
+        still reports clean zeros (observability must never break a run).
+        """
+        with self._lock:
+            row = self._groups.get(group)
+            if row is not None:
+                if row["t0"] is not None:
+                    waited = self._clock() - row["t0"]
+                    if waited > 0:
+                        row["wait_s"] += waited
+                row["t0"] = None
+
+    def group_gate_entered(self, group):
+        with self._lock:
+            row = self._groups.setdefault(
+                group, {"wait_s": 0.0, "peak": 0, "active": 0, "t0": None})
+            row["active"] += 1
+            if row["active"] > row["peak"]:
+                row["peak"] = row["active"]
+
+    def group_gate_left(self, group):
+        with self._lock:
+            row = self._groups.get(group)
+            if row is not None and row["active"] > 0:
+                row["active"] -= 1
+
+    def set_critical_path(self, seconds, label):
+        with self._lock:
+            self._critical = (seconds, label)
+
     def stop(self):
         with self._lock:
             if self._ended is None:
@@ -95,11 +146,17 @@ class Telemetry:
             peak = self._peak
             waits = {k: round(v["wait_s"], 3)
                      for k, v in sorted(self._exclusive.items())}
+            groups = {g: {"wait_s": round(v["wait_s"], 3), "peak": v["peak"]}
+                      for g, v in sorted(self._groups.items())}
+            critical_s, critical_label = self._critical
         serial = round(sum(a.duration_s for a in attempts), 3)
         gain = round(serial / total, 3) if total > 0 else 0.0
         return {"peak_concurrency": peak, "total_wall_s": total,
                 "serial_wall_s": serial, "parallelism_gain": gain,
-                "exclusive_wait_s": waits}
+                "exclusive_wait_s": waits,
+                "group_stats": groups,
+                "critical_path_s": round(critical_s, 3),
+                "critical_path_label": critical_label}
 
 
 
@@ -148,6 +205,10 @@ def to_json(meta, attempts, skipped, telemetry=None):
         snap = telemetry.snapshot(attempts)
         doc["summary"] = {k: snap[k] for k in SUMMARY_FIELDS}
         doc["exclusive_wait_s"] = snap["exclusive_wait_s"]
+        # ADR-332 W-T2: additive keys only —— 既有键形状不变,新键只增不改名。
+        doc["group_stats"] = snap["group_stats"]
+        doc["critical_path_s"] = snap["critical_path_s"]
+        doc["critical_path_label"] = snap["critical_path_label"]
     return json.dumps(doc, indent=2, sort_keys=True, ensure_ascii=False)
 
 
@@ -197,5 +258,10 @@ def step_summary(meta, attempts, skipped, journal_sha, telemetry=None):
         lines.append("| parallelism_gain | %.3f |" % snap["parallelism_gain"])
         for key, wait_s in snap["exclusive_wait_s"].items():
             lines.append("| exclusive_wait_s.%s | %.3f |" % (key, wait_s))
+        for grp, stats in snap["group_stats"].items():
+            lines.append("| group_wait_s.%s | %.3f |" % (grp, stats["wait_s"]))
+            lines.append("| group_peak.%s | %d |" % (grp, stats["peak"]))
+        lines.append("| critical_path_s(approx) | %.3f |" % snap["critical_path_s"])
+        lines.append("| critical_path_label | %s |" % snap["critical_path_label"])
     return chr(10).join(lines) + chr(10)
 

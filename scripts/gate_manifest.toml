@@ -2106,7 +2106,7 @@ expect = 0
 kind = "light"
 test_kind = "cross_crate"
 group = "dep-layer"
-concurrency = 4
+concurrency = 8
 resource = "io"
 exclusive = ""
 note = "L3 三 crate（scc-cache/cmt-tiering/session-store）公开写侧入口逐条记账：wired=有仓外生产消费者 / internal=仅仓内调用但类型在生产链上 / dormant=已登记的休眠债（须带理由，否则不可判定）；未登记即 [NEW] 必红，登记项消失即 [STALE] 必红。expect=0（ADR-328 W3-1 起）：CMT 四层 + LSCT + 金字塔 + 回放池 + scc-cache WAL 面共 20 条死债退场后，SegmentWriter 出 crate 根（不再从 crate 根重导出 ⇒ 不再是 advertised 公开面）、预取面登记 dormant，最终读数 derived=8/registered=8 (wired=5 internal=2 dormant=1) unregistered=0 ⇒ 本门由「按设计为红」翻为「必须绿」。此后任何新增公开写入口都必须登记，否则本门立即变红"

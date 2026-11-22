@@ -1338,6 +1338,121 @@ class ExclusiveSemanticsTests(TempDirTest):
         )
 
 
+class GroupCapTests(TempDirTest):
+    """What a declared group `concurrency` buys: a per-group submission cap.
+
+    ADR-332 W-T2. The manifest has declared `group`/`concurrency` on every gate
+    since ADR-315 W-T0, but cmd_run only partitioned by `exclusive` -- the cap
+    was comment-promised, never enforced (声明-强制背离). These tests lock the
+    enforcement, mirroring ExclusiveSemanticsTests' three-leg discipline:
+
+    - same group + cap=1 + jobs=2 => intervals must NOT overlap (the cap binds);
+    - same group + cap=2 + jobs=2 => intervals MUST overlap (cap ≥ jobs is
+      a no-op -- a cap above the pool width must not cost wall time);
+    - different groups + cap=1 + jobs=2 => intervals MUST overlap (the cap is
+      per-group, not a global lock);
+    - no group (group="") + jobs=2 => MUST overlap (undeclared ⇒ uncapped --
+      the cap enforces declared values only, keeping the legacy path intact).
+    """
+
+    SLEEP = '"import time;time.sleep(0.25)"'
+
+    def drive(self, flags, tasks):
+        # Same harness shape as ExclusiveSemanticsTests.drive (interval spy).
+        order = []
+        intervals = {}
+        tick = {"n": 0}
+        lock = threading.Lock()
+        real_execute_one = cli._execute_one
+
+        def spy(task, policy_arg, bash_path, logs, n):
+            with lock:
+                tick["n"] += 1
+                start = tick["n"]
+                order.append(task.id)
+            attempt = real_execute_one(task, policy_arg, bash_path, logs, n)
+            with lock:
+                tick["n"] += 1
+                intervals[task.id] = (start, tick["n"])
+            return attempt
+
+        args = cli.build_parser().parse_args(["run", "--profile", "pr"] + flags)
+        with mock.patch.object(cli, "ROOT", self.tmp), \
+             mock.patch.object(cli, "load_all", lambda name="": (tasks, policy.load(str(POLICY)))), \
+             mock.patch.object(policy, "snapshot", side_effect=[set(), set()]), \
+             mock.patch.object(cli, "_execute_one", side_effect=spy):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = cli.cmd_run(args)
+        self.assertEqual(rc, 0, buf.getvalue())
+        self.assertEqual(set(intervals), {t.id for t in tasks},
+                         "每道门都应真跑出 attempt")
+        return intervals, order
+
+    def test_same_group_cap_one_never_overlaps_under_jobs_two(self):
+        tasks = (
+            make_task(id="T-A", cmd="{python} -c " + self.SLEEP,
+                      group="doc", concurrency=1),
+            make_task(id="T-B", cmd="{python} -c " + self.SLEEP,
+                      group="doc", concurrency=1),
+        )
+        intervals, _order = self.drive(["--jobs", "2"], tasks)
+        start_a, end_a = intervals["T-A"]
+        start_b, _end_b = intervals["T-B"]
+        self.assertTrue(
+            end_a <= start_b or end_b <= start_a,
+            "同组 cap=1 的两道门区间重叠（%s / %s）⇒ 组级并发上限未生效。"
+            % (intervals["T-A"], intervals["T-B"]),
+        )
+
+    def test_same_group_cap_ge_jobs_stays_parallel(self):
+        tasks = (
+            make_task(id="T-A", cmd="{python} -c " + self.SLEEP,
+                      group="doc", concurrency=8),
+            make_task(id="T-B", cmd="{python} -c " + self.SLEEP,
+                      group="doc", concurrency=8),
+        )
+        intervals, _order = self.drive(["--jobs", "2"], tasks)
+        start_a, end_a = intervals["T-A"]
+        start_b, _end_b = intervals["T-B"]
+        self.assertLess(
+            start_b, end_a,
+            "cap=8 ≥ jobs=2 时组限不得收紧并行（区间 %s / %s）——"
+            "高于池宽的 cap 必须是 no-op。" % (intervals["T-A"], intervals["T-B"]),
+        )
+
+    def test_different_groups_cap_one_still_parallel(self):
+        tasks = (
+            make_task(id="T-A", cmd="{python} -c " + self.SLEEP,
+                      group="doc", concurrency=1),
+            make_task(id="T-B", cmd="{python} -c " + self.SLEEP,
+                      group="lint-static", concurrency=1),
+        )
+        intervals, _order = self.drive(["--jobs", "2"], tasks)
+        start_a, end_a = intervals["T-A"]
+        start_b, _end_b = intervals["T-B"]
+        self.assertLess(
+            start_b, end_a,
+            "不同组的 cap=1 不得互串（区间 %s / %s）——"
+            "组限是按组的,不是全局锁。" % (intervals["T-A"], intervals["T-B"]),
+        )
+
+    def test_undeclared_group_stays_uncapped(self):
+        tasks = (
+            make_task(id="T-A", cmd="{python} -c " + self.SLEEP),
+            make_task(id="T-B", cmd="{python} -c " + self.SLEEP),
+        )
+        intervals, _order = self.drive(["--jobs", "2"], tasks)
+        start_a, end_a = intervals["T-A"]
+        start_b, _end_b = intervals["T-B"]
+        self.assertLess(
+            start_b, end_a,
+            "未声明 group 的任务不得被组限约束（区间 %s / %s）——"
+            "cap 只强制声明了的值,未声明组保持既有并行行为。"
+            % (intervals["T-A"], intervals["T-B"]),
+        )
+
+
 if __name__ == "__main__":
     # F30 dialect: an uncaught crash must exit 2, never borrow the interpreter's 1
     # (which would read as "ran and judged red" to run_gate_manifest).

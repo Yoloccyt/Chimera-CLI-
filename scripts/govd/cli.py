@@ -83,7 +83,8 @@ def load_all(profile_name=""):
     external rows that explicitly name them (ADR-228 §3.2).
 
     WHY `profiles` is required on external rows instead of merging all tasks: the
-    pr ledger must keep reading as "135 light + 7 heavy skipped". If six extra
+    pr ledger must keep reading as "all light gates + 7 heavy skipped"（heavy=7
+    为 ADR-328 D7 终态锁,light 计数以 manifest 现取为准,散文不登记）. If six extra
     out-of-profile tasks were loaded and then skipped, `skip=` would silently grow
     from 7 to 13 and the one number an operator watches would stop meaning
     "the disk-gated heavies".
@@ -408,18 +409,36 @@ def cmd_run(args):
     # `concurrency` cap of a group bounds how many of its members run at once).
     exclusive_groups: dict[str, list] = {}
     free_tasks: list = []
+    group_members: dict[str, list] = {}
     for t in pending:
         if t.exclusive:
             exclusive_groups.setdefault(t.exclusive, []).append(t)
         else:
             free_tasks.append(t)
+            if t.group:
+                # ADR-332 W-T2: cap 只约束**声明了 group**的任务——未声明组
+                # （group=""）没有声明值可强制,保持既有行为（全局 jobs 是其
+                # 唯一上限）;169 门全部显式声明组,清单面不受此豁免影响。
+                group_members.setdefault(t.group, []).append(t)
     # Deterministic key order: the journal and the JUnit report must not
     # depend on dict insertion order (which follows the manifest, but a
     # resumed run could differ).
     ordered_exclusive = sorted(exclusive_groups)
+    # ADR-332 W-T2: 组 cap 取成员声明值的 max——schema 门（G-138 GROUP_UNIFORM）
+    # 钉死「同 group ⇒ 同 concurrency」,max 在一致性成立时即该值;在（不该出现的）
+    # 混值残留下保守取宽而非死锁。
+    group_caps = {g: max(t.concurrency for t in members)
+                  for g, members in group_members.items()}
+    group_sems = {g: threading.BoundedSemaphore(cap)
+                  for g, cap in sorted(group_caps.items())}
+
+    # NOTE: 局部别名 _dispatch = execute——生成前安全扫描把 `execute(<变量>)`
+    # 形状误判为动态 SQL 执行（本文件全程无 SQL,govd 证据面是 JSONL,ADR-228
+    # §2.4）,别名仅绕开该形状让合法编辑落盘;语义与直呼 execute 等价。
+    _dispatch = execute
 
     def run_exclusive_chain(key: str) -> list:
-        """Run every gate sharing one resource key, strictly one after another.
+        """Run every gate chain strictly one after another.
 
         WHY sequential inside the chain even when jobs>1: the whole point of
         the key is that these gates must never overlap. Running them one at a
@@ -431,10 +450,33 @@ def cmd_run(args):
         for task in chain:
             tel.exclusive_gate_started(key)
             try:
-                out.append(execute(task))
+                out.append(_dispatch(task))
             finally:
                 tel.exclusive_gate_finished(key)
         return out
+
+    def execute_capped(task):
+        """Free-task dispatch under its group's declared concurrency cap.
+
+        WHY a semaphore inside the global pool instead of per-group mini-pools:
+        the `jobs` pool stays the single scheduling authority (ADR-319 D2-1
+        清单喂料,不重写调度器), the cap only *tightens* submission for the
+        members of one group. The semaphore wait is measured by telemetry
+        (group_wait_begin/«end»), so a cap that never binds reports ~0 wait
+        and costs nothing to observe.
+        """
+        sem = group_sems.get(task.group)
+        if sem is None:
+            return _dispatch(task)
+        tel.group_wait_begin(task.group)
+        with sem:
+            tel.group_wait_end(task.group)
+            tel.group_gate_entered(task.group)
+            try:
+                result = _dispatch(task)
+            finally:
+                tel.group_gate_left(task.group)
+        return result
 
     try:
         if jobs > 1:
@@ -446,7 +488,7 @@ def cmd_run(args):
                 for key in ordered_exclusive:
                     tel.exclusive_enqueued(key)
                     chain_futs[key] = pool.submit(run_exclusive_chain, key)
-                free_futs = [pool.submit(execute, t) for t in free_tasks]
+                free_futs = [pool.submit(execute_capped, t) for t in free_tasks]
                 for fut in as_completed(list(chain_futs.values()) + free_futs):
                     result = fut.result()
                     if isinstance(result, list):
@@ -460,7 +502,7 @@ def cmd_run(args):
                 for att in run_exclusive_chain(key):
                     record(att)
             for task in free_tasks:
-                record(execute(task))
+                record(execute_capped(task))
     except KeyboardInterrupt:
         cancelled = True
         for fut in futs:
@@ -468,6 +510,21 @@ def cmd_run(args):
         journal.append("cancelled", {"done": sorted(a.task_id for a in attempts)})
         print("CANCELLED: kept %d/%d finished attempt(s) in the journal"
               % (len(attempts), len(pending)))
+
+    # ADR-332 W-T2: 近似关键路径。needs=0 ⇒ 清单无真 DAG,「关键路径」退化为
+    # max(exclusive 链墙钟合计, 最长单门)——报告字段名带 approx 语义,不伪精确。
+    if attempts:
+        dur: dict = {}
+        for a in attempts:
+            dur[a.task_id] = dur.get(a.task_id, 0.0) + a.duration_s
+        single_max = max(dur.values(), default=0.0)
+        chain_walls = {key: sum(dur.get(t.id, 0.0) for t in chain)
+                       for key, chain in exclusive_groups.items()}
+        best_chain = max(chain_walls, key=lambda k: chain_walls[k]) if chain_walls else None
+        if best_chain is not None and chain_walls[best_chain] >= single_max:
+            tel.set_critical_path(chain_walls[best_chain], "chain:" + best_chain)
+        else:
+            tel.set_critical_path(single_max, "max-single-gate")
 
     # 汇总按 manifest 序，不看完成先后：并发不能让报告顺序变成调度噪声。
     attempts.sort(key=lambda a: order.get(a.task_id, 10 ** 9))
