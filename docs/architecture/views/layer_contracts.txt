@@ -19,7 +19,7 @@ L3  scc-cache              BACKEND=memory   PROD=4   CONS=2   MATURITY=TRUE  :: 
 L3  session-store          BACKEND=sqlite   PROD=0   CONS=2   MATURITY=TRUE  :: session-store — 会话事件流存储（append-only 段 + CBMR 微批写）
 L4  decay-engine           BACKEND=memory   PROD=2   CONS=2   MATURITY=TRUE  :: 能力衰减引擎 — 连续 [0.0, 1.0] 权限流体衰减模型
 L4  qeep-protocol          BACKEND=memory   PROD=0   CONS=1   MATURITY=TRUE  :: 量子纠缠执行协议 — 跨执行单元的零孤儿结果汇聚协议
-L4  seccore                BACKEND=fs       PROD=5   CONS=4   MATURITY=TRUE  :: 零信任执行核心 — SecCore
+L4  seccore                BACKEND=fs       PROD=4   CONS=4   MATURITY=TRUE  :: 零信任执行核心 — SecCore
 L5  gsoe-evolution         BACKEND=fs       PROD=5   CONS=3   MATURITY=PLACEHOLDER-CN :: 在线进化引擎 — GRPO 风格的引导式自组织在线进化
 L5  repo-wiki              BACKEND=sqlite   PROD=2   CONS=2   MATURITY=TRUE  :: 仓库知识沉淀 — 跨层共享索引的代码 Wiki 与知识图谱
 L6  faae-router            BACKEND=memory   PROD=4   CONS=1   MATURITY=TRUE  :: Function-as-Expert 语义路由 — 工具即专家的语义化路由调度

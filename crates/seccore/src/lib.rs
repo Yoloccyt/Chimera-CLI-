@@ -2,7 +2,7 @@
 //! LAYER:    L4
 //! ROLE:     零信任执行核心 — SecCore
 //! BACKEND:  fs
-//! PRODUCERS: 5 AsaIntervention,AuditLogged,ErrorSignatureMatched,SandboxViolation,SecurityInterceptionReported
+//! PRODUCERS: 4 AsaIntervention,AuditLogged,SandboxViolation,SecurityInterceptionReported
 //! CONSUMERS: 4 chimera-cli,gqep-executor,nexus-hook,pvl-layer
 //! MATURITY: TRUE
 //! CRATE-CONTRACT END
@@ -36,8 +36,10 @@
 //! seccore 保持纯安全职责:沙箱/审计/衰减/零孤儿,不承载构建验证与输出契约。
 //!
 //! # Phase 4 新增模块(v3.4.0 §9)
-//! - §9.3 错误签名收集器(error_signature_collector.rs,5 正则模式 + SHA-256 哈希
-//!   去重聚类,铁律7;哈希计算与 L3 idx_error_hash 对齐)
+//! - §9.3 错误签名提取(error_signature_collector.rs,5 正则模式 + SHA-256 哈希;
+//!   W3-B/L4 第二波 2026-11-22 起为自由函数面 compute_error_hash + extract——
+//!   频率聚类状态机零生产消费者已退役,ErrorSignatureMatched 随之无生产发布路径,
+//!   按实态登记 event_ownership_baseline.txt)
 //! - §9.3 六类状态反馈集成器(execution_feedback.rs,ExecutionFeedbackIntegrator
 //!   纯函数,铁律8 全链路追踪)
 //!
@@ -65,10 +67,11 @@ pub mod audit;
 /// ADR-054 决策 3(P9-T4):L0 CommandValidator trait 的 seccore 实现(parliament 注入载体)
 pub mod command_validator;
 pub mod error;
-/// Phase 4 §9.3:错误签名收集器(OpenMLE 结构化收集 + SHA-256 哈希去重聚类,铁律7)
+/// Phase 4 §9.3:错误签名提取(OpenMLE 结构化收集 + SHA-256 哈希;W3-B 后为自由函数面)
 pub mod error_signature_collector;
 pub mod escalation;
-/// P3-T4: execpolicy 命令分类规则引擎 + 六模式映射 + 单次提权（v4.0 WI-23,ADR-147）
+/// P3-T4: execpolicy 命令分类规则引擎（v4.0 WI-23,ADR-147;W3-B/L4 第二波删六模式
+/// 映射 ModePolicy/ScopeSpec 与单次提权 SingleUseToken——零生产消费者,见模块头）
 pub mod execpolicy;
 /// Phase 4 §9.3:六类状态反馈集成器(ExecutionFeedbackIntegrator 纯函数,铁律8)
 pub mod execution_feedback;
@@ -102,10 +105,7 @@ pub use command_validator::SecCoreCommandValidator;
 pub use error::SecCoreError;
 // P3-T4: execpolicy 公开 API（WI-23）
 pub use escalation::{DefaultEscalationHandler, EscalationHandler};
-pub use execpolicy::{
-    DecisionStats, ExecPolicy, ExecPolicyRule, ModePolicy, PolicyAction, RulePattern, ScopeSpec,
-    SingleUseToken,
-};
+pub use execpolicy::{DecisionStats, ExecPolicy, ExecPolicyRule, PolicyAction, RulePattern};
 pub use gvisor::GvisorRuntime;
 // ADR-331 W-L4-3: merkle.rs 已退役——4 个 spec 完整性校验函数全仓零消费者
 // （唯一域内命中为 fuzz harness_spec_parse 对 harness spec 自身
@@ -131,8 +131,9 @@ pub use types::{
 };
 
 // === Phase 4 L4 安全层新增组件导出(v3.4.0 §9) ===
-// §9.3 错误签名收集器(OpenMLE 结构化收集 + SHA-256 哈希去重聚类,铁律7)
-pub use error_signature_collector::{compute_error_hash, ErrorSignatureCollector};
+// §9.3 错误签名提取(W3-B/L4 第二波 2026-11-22:状态机 ErrorSignatureCollector 退役,
+// 保留自由函数面 compute_error_hash[pvl-layer 生产消费] + extract[纯函数])
+pub use error_signature_collector::{compute_error_hash, extract};
 // §9.3 六类状态反馈集成器(ExecutionFeedbackIntegrator 纯函数,铁律8)
 pub use execution_feedback::ExecutionFeedbackIntegrator;
 // ADR-330 W-A: paddock_sandbox 9 类型随死面退役（全仓零引用,唯一仓内调用者
