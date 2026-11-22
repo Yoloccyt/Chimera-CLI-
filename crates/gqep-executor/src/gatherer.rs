@@ -528,22 +528,9 @@ pub(crate) fn map_qeep_to_gqep(e: QeepErr) -> GqepError {
             operation_id: String::new(),
             spawn_location: String::new(),
         },
-        QeepErr::Cancelled => GqepError::OperationFailed {
-            operation_id: String::new(),
-            reason: "调用被取消".to_string(),
-        },
-        QeepErr::AlreadyCompleted => GqepError::OperationFailed {
-            operation_id: String::new(),
-            reason: "调用已完成,不能重复操作".to_string(),
-        },
-        QeepErr::AckMissing => GqepError::OperationFailed {
-            operation_id: String::new(),
-            reason: "缺少确认(Ack)".to_string(),
-        },
-        QeepErr::ReceiptMissing => GqepError::OperationFailed {
-            operation_id: String::new(),
-            reason: "缺少回执(Receipt)".to_string(),
-        },
+        // WHY 无 Cancelled/AlreadyCompleted/AckMissing/ReceiptMissing 分支:
+        // W3-A(P-8 契约面收缩)删除这 4 个零生产构造点的 QeepError 变体,
+        // 两侧同步收缩后映射仍双向完备(ADR-048 INV-GQEP-3)。
         QeepErr::SerializationError(s) => GqepError::OperationFailed {
             operation_id: String::new(),
             reason: s,

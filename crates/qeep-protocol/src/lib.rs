@@ -13,8 +13,10 @@
 //!
 //! ## 核心机制
 //!
-//! 请求(Request) → 确认(Ack) → 回执(Receipt)三元组
-//! 每个 async 操作必须经 `entangle()` 包裹,超时未回执则告警 + 重试。
+//! `entangle()` 将 future 纳入零孤儿调用保证:注册 → 确认(状态进入
+//! Acknowledged)→ `tokio::time::timeout` 超时控制 → 完成标记 → 终结清理;
+//! future 被 drop 且未完成时 `OrphanGuard::drop` 生成 `OrphanReport`。
+//! 协议内部记账由非泛型 `CallRecord`(状态机元信息)承载。
 //!
 //! ## 对应尸检教训
 //!
@@ -54,7 +56,7 @@ pub mod types;
 pub use detector::OrphanDetector;
 pub use error::QeepError;
 pub use protocol::QeepProtocol;
-pub use types::{Ack, CallState, EntangledCall, EntangledCallId, OrphanReport, Receipt, Request};
+pub use types::{CallState, EntangledCallId, OrphanReport};
 
 use std::time::Duration;
 
