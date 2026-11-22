@@ -281,6 +281,8 @@ pub const SEED_KEYS: &[&str] = &[
     // PS-2(F-6):子代理失败态势(security.rs 右栏 + app/state.rs 告警)
     "panel.security.agent_failures",
     "panel.security.agent_failure_total",
+    // L4 第三波 R-05:沙箱违规打标计数(security.rs 右栏;SecuritySync 事件计数)
+    "panel.security.sandbox_violation_flags",
     "status.agent_failure",
     "panel.security.detail_type",
     "panel.security.detail_quest",
@@ -865,6 +867,8 @@ fn lookup_table_3(key: &str) -> Option<&'static str> {
         // PS-2(F-6):子代理失败态势
         "panel.security.agent_failures" => "子代理失败",
         "panel.security.agent_failure_total" => "累计失败",
+        // L4 第三波 R-05:沙箱违规打标计数(SecuritySync 消费 SandboxViolation)
+        "panel.security.sandbox_violation_flags" => "安全违规打标",
         "status.agent_failure" => "子代理任务失败:",
         "panel.security.detail_type" => "类型:",
         "panel.security.detail_quest" => "任务:",

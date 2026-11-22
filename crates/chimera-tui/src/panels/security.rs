@@ -308,6 +308,28 @@ impl SecurityPanel {
         }
         lines
     }
+
+    /// SandboxViolation 打标计数行(L4 第三波 R-05)
+    ///
+    /// WHY 独立区块而非并入子代理失败块:两者数据源与语义不同(沙箱违规打标 vs
+    /// MAS 任务失败),右栏窄栏分块渲染,各自独立置色。单行形态(标题 + 计数),
+    /// 不侵入左栏事件列表,Layout 结构零改动。
+    /// WHY 计数 > 0 置红:沙箱违规是 Critical 安全信号,零计数保持默认色。
+    fn sandbox_violation_lines(state: &TuiState) -> Vec<Line<'static>> {
+        let count = state.security_state.sandbox_violation_count;
+        let count_style = if count > 0 {
+            Style::default().fg(Color::Red)
+        } else {
+            Style::default()
+        };
+        vec![Line::from(vec![
+            Span::styled(
+                crate::t!("panel.security.sandbox_violation_flags"),
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(format!(": {count}"), count_style),
+        ])]
+    }
 }
 
 impl Panel for SecurityPanel {
@@ -372,10 +394,12 @@ impl Panel for SecurityPanel {
         ]));
         footer.render(left_chunks[2], buf);
 
-        // 右侧:冻结能力 + 子代理失败态势(PS-2 F-6 追加区块)
+        // 右侧:冻结能力 + 子代理失败态势(PS-2 F-6)+ 沙箱违规打标(R-05)
         let mut right_lines = Self::frozen_text(state).lines;
         right_lines.push(Line::from(""));
         right_lines.extend(Self::agent_failure_lines(state));
+        right_lines.push(Line::from(""));
+        right_lines.extend(Self::sandbox_violation_lines(state));
         let right = Paragraph::new(Text::from(right_lines));
         right.render(chunks[1], buf);
     }
@@ -471,6 +495,7 @@ mod tests {
                 timestamp: Utc::now(),
             }],
             frozen_capabilities: vec!["cap1".into()],
+            sandbox_violation_count: 0,
         };
         state
     }
@@ -534,6 +559,53 @@ mod tests {
         let state = TuiState::new();
         panel.clamp_selected(&state);
         assert_eq!(panel.selected, 0);
+    }
+
+    /// 渲染面板并返回全部符号文本(WHY 200 列:右栏 30% 窄栏,
+    /// 宽画布保证计数文本不被截断)
+    fn render_panel_symbols(state: &TuiState) -> String {
+        let area = Rect::new(0, 0, 200, 30);
+        let mut buf = Buffer::empty(area);
+        let mut panel = SecurityPanel::new();
+        panel.render(state, area, &mut buf);
+        buf.content().iter().map(|c| c.symbol()).collect()
+    }
+
+    #[test]
+    fn sandbox_violation_count_shown_in_right_column() {
+        // R-05:断言串经 t! 求值(与渲染同源),中英 locale 均成立;
+        // 持 guard 防并行测试切换全局 locale。两侧同剥离空格,
+        // 兼容英文标签的多词形态("Sandbox Violation Flags")
+        let _locale_guard = crate::i18n::locale_test_guard();
+        let mut state = TuiState::new();
+        state.security_state.sandbox_violation_count = 2;
+        let rendered = render_panel_symbols(&state);
+        let label: String = crate::t!("panel.security.sandbox_violation_flags")
+            .chars()
+            .filter(|c| *c != ' ')
+            .collect();
+        let compact: String = rendered.chars().filter(|c| *c != ' ').collect();
+        assert!(
+            compact.contains(&format!("{label}:2")),
+            "right column should show sandbox violation flag count, got: {rendered}"
+        );
+    }
+
+    #[test]
+    fn sandbox_violation_count_zero_shown_by_default() {
+        // 零计数也如实展示(不省略区块),与 agent_failure 块零态同口径
+        let _locale_guard = crate::i18n::locale_test_guard();
+        let state = TuiState::new();
+        let rendered = render_panel_symbols(&state);
+        let label: String = crate::t!("panel.security.sandbox_violation_flags")
+            .chars()
+            .filter(|c| *c != ' ')
+            .collect();
+        let compact: String = rendered.chars().filter(|c| *c != ' ').collect();
+        assert!(
+            compact.contains(&format!("{label}:0")),
+            "zero count should still render the block, got: {rendered}"
+        );
     }
 }
 

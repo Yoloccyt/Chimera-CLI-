@@ -362,7 +362,8 @@ impl SecuritySync {
     /// - `RedTeamAudit`:追加到 `recent_audits`。
     /// - `AsaIntervention`:追加到 `recent_interventions`。
     /// - `CapabilityFrozen`:追加到 `frozen_capabilities`。
-    /// - `SandboxViolation`:不直接修改状态,仍进入日志流供 Log 面板展示。
+    /// - `SandboxViolation`:累计打标次数 +1(L4 第三波 R-05 接线;事件本体
+    ///   仍进入日志流供 Log 面板展示,二者不互斥)。
     pub fn apply_event(
         &mut self,
         event: &NexusEvent,
@@ -437,7 +438,13 @@ impl SecuritySync {
                 let _ = reason;
                 true
             }
-            NexusEvent::SandboxViolation { .. } => false,
+            NexusEvent::SandboxViolation { .. } => {
+                // L4 第三波 R-05:Critical 违规必须持久可见(此前只进日志流、
+                // 随滚动消失,安全面板无态势)。仅累计计数,事件载荷仍由
+                // latest_events 镜像供 Log/EventStream 面板展示。
+                self.state.sandbox_violation_count += 1;
+                true
+            }
             _ => false,
         };
 
@@ -1344,6 +1351,64 @@ impl AgentFailureSync {
     /// 失败序号(app 据此判定新失败,避免每 tick 重复上屏)
     pub fn seq(&self) -> u64 {
         self.seq
+    }
+}
+
+// ============================================================
+// L4 第三波 R-05:SecuritySync SandboxViolation 计数测试
+// ============================================================
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod security_sync_tests {
+    use super::*;
+    use nexus_events::EventMetadata;
+
+    fn sandbox_violation(violation_type: &str) -> NexusEvent {
+        NexusEvent::SandboxViolation {
+            metadata: EventMetadata::new("seccore"),
+            violation_type: violation_type.into(),
+            detail: format!("test detail {violation_type}"),
+        }
+    }
+
+    #[test]
+    fn sandbox_violation_increments_panel_flag_count() {
+        let mut sync = SecuritySync::new();
+        assert_eq!(sync.state().sandbox_violation_count, 0, "初始零打标");
+
+        sync.apply_event(&sandbox_violation("CommandBlocked"), 10, 20);
+        assert_eq!(
+            sync.state().sandbox_violation_count,
+            1,
+            "发布 SandboxViolation → 面板状态计数 1(R-05 验收)"
+        );
+
+        sync.apply_event(&sandbox_violation("CommandBlocked"), 10, 20);
+        sync.apply_event(&sandbox_violation("EnvVarBlocked"), 10, 20);
+        assert_eq!(
+            sync.state().sandbox_violation_count,
+            3,
+            "按事件累计(不分桶),与 quest-engine SecurityViolationFlags::total() 口径一致"
+        );
+    }
+
+    #[test]
+    fn unrelated_events_do_not_increment_flag_count() {
+        let mut sync = SecuritySync::new();
+        sync.apply_event(
+            &NexusEvent::RefreshStateRequested {
+                metadata: EventMetadata::new("test"),
+                requested_by: "drift-test".into(),
+            },
+            10,
+            20,
+        );
+        assert_eq!(
+            sync.state().sandbox_violation_count,
+            0,
+            "无关事件不得推进违规计数"
+        );
     }
 }
 
