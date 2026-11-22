@@ -16,12 +16,16 @@
 //! ADR-330 W-C2（2026-11-21）勘误：原注释声称 7 验证器分布于
 //! L1(event-bus)/L4(decay-engine)/L5(auto-dpo, gsoe)/L6(omega-learner)——
 //! **两处陈旧**：① auto-dpo crate 已在 workspace 中不存在（仅 ADR-042 文本
-//! 提及）;② event-bus 内无任何验证器文件。**实际接线 5/7**：
+//! 提及）;② event-bus 内无任何验证器文件。**接线 7/7（ADR-331 W-L4-2 闭合）**：
 //! decay-consistency → decay-engine formal.rs / lineage-dag + critic-monotonicity +
 //! invariant-closure → gsoe-evolution formal/ 子目录 / learning-monotonicity →
-//! omega-learner formal.rs。preference-consistency 与 causal-consistency 两属性
-//! **无实现**（全仓仅注册表/测试字符串提及）。另有计划外 parliament consensus_safety
-//! 验证器（不在 7 属性注册表内）。本门禁落 gsoe-evolution(L5),若持有验证器
+//! omega-learner formal.rs / preference-consistency → 根 E2E 夹具
+//! tests/e2e/preference_consistency_support.rs（ADR-331 W-L4-2 以无 auto-dpo
+//! 依赖的纯函数 checker 恢复，替代 W-C2 时点的「无实现」结论）/ causal-consistency →
+//! 根 E2E 夹具 tests/e2e/causal_consistency_support.rs（L1-B-3 波次迁出）。
+//! 两夹具验证器按「零生产消费者 ⇒ 住测试夹具」口径宿根 E2E（ADR-331 登记）。
+//! 另有计划外 parliament consensus_safety 验证器（不在 7 属性注册表内，
+//! G-95 NOT-IN-LEDGER 登记维持）。本门禁落 gsoe-evolution(L5),若持有验证器
 //! 实例需 `gsoe → omega-learner`(**L5→L6 向上依赖,§2.2 铁律禁止**)。因此本
 //! 门禁**只消费已算好的 `NamedPropertyResult` 切片**,验证器的调用与结果采集
 //! 由更高层编排器(或 CI/E2E 测试层,dev-dep 可依赖任意 crate)完成后向下喂送。

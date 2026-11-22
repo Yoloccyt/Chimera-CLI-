@@ -10,7 +10,7 @@
 #              lineage-dag / critic-monotonicity / preference-consistency /
 #              causal-consistency / learning-monotonicity / decay-consistency /
 #              invariant-closure
-#            实装 checker（src 内 `pub struct` 型验证器，7 个）
+#            实装 checker（`pub struct` 型验证器，8 个）
 #              LineageChecker(gsoe/formal/lineage_checker.rs:146)
 #              CriticMonotonicityChecker(gsoe/formal/critic_monotonicity.rs:27)
 #              invariant_closure 模块(gsoe/formal/invariant_closure.rs)
@@ -18,17 +18,23 @@
 #              CausalConsistencyChecker(根 E2E 夹具 tests/e2e/causal_consistency_support.rs;
 #                                      L1-B-3 波次 2026-11-16 自 event-bus/src/formal.rs 迁出:
 #                                      生产面零消费 ⇒ 迁入测试夹具,验证能力不减)
+#              PreferenceConsistencyChecker(根 E2E 夹具 tests/e2e/preference_consistency_support.rs;
+#                                      ADR-331 W-L4-2 2026-11-22 补真 checker:宿主 auto-dpo 已随
+#                                      ADR-172 退役,以无 auto-dpo 依赖的纯函数 checker 恢复,
+#                                      零生产消费者口径同 causal 夹具)
 #              LearningMonotonicityChecker(omega-learner/formal.rs)
 #              ConsensusSafetyChecker(parliament/formal/consensus_safety.rs:50)
 #
-#          ⇒ **两边各有一项对不上**：名册里的 `preference-consistency` 全库无 checker
-#          （其宿主 auto-dpo 已随 ADR-172 删除），而实装的 `consensus-safety` 不在名册里。
-#          ADR-052 §53/55、ADR-053 §33/56 又把“7/7 属性达成”当 R2 解冻前置证据 ⇒
-#          **换名册 = 改一条已签署 R2 证据的内容**，需新 ADR，本轮不擅改。
+#          ⇒ **preference-consistency 错配已消解（ADR-331 W-L4-2，2026-11-22）**：
+#          其宿主 auto-dpo 随 ADR-172 退役后，ADR-331 以无 auto-dpo 依赖的纯函数
+#          checker 恢复该属性（根 E2E 夹具 tests/e2e/preference_consistency_support.rs，
+#          按 L1-B-3 causal checker 同口径宿测试侧——零生产消费者不进生产 crate），
+#          名册↔checker 对账自此闭合。实装的 `consensus-safety` 仍不在名册里
+#          （NOT-IN-LEDGER 登记维持；纳名册 = 改 ADR-052/053 引用的名册内容，另批裁决）。
 #
-#          于是本门承担“本轮能做的全部”：把这对不上变成**机器可见且不可扩大**的事实——
-#          名册每行必须有 checker 或带理由豁免；checker 每行必须入名册或带理由登记；
-#          已登记项一旦失效（checker 文件被删、名册已修好）即判红，不许留僵尸登记。
+#          本门继续承担：名册每行必须有 checker 或带理由豁免；checker 每行必须入名册
+#          或带理由登记；已登记项一旦失效（checker 文件被删、名册已修好）即判红，
+#          不许留僵尸登记。
 #
 # 退出码: 0=对账闭合 / 1=GAP(未登记的错配) 或 STALE(登记失效) / 2=不可判定
 #         (名册源或 checker 路径读不出、表格式非法、未知旗标)。
@@ -48,6 +54,8 @@ PROVIDER = "crates/nexus-contracts/src/spec/formal_props.rs"
 ROSTER = [
     ("lineage-dag", "crates/gsoe-evolution/src/formal/lineage_checker.rs"),
     ("critic-monotonicity", "crates/gsoe-evolution/src/formal/critic_monotonicity.rs"),
+    # ADR-331 W-L4-2:preference checker 恢复,宿根 E2E 夹具(零生产消费者口径)
+    ("preference-consistency", "tests/e2e/preference_consistency_support.rs"),
     ("invariant-closure", "crates/gsoe-evolution/src/formal/invariant_closure.rs"),
     ("decay-consistency", "crates/decay-engine/src/formal.rs"),
     ("causal-consistency", "tests/e2e/causal_consistency_support.rs"),
@@ -59,22 +67,14 @@ ROSTER = [
 #   kind: NO-CHECKER = 名册有 id 但无 checker；NOT-IN-LEDGER = 实装 checker 未入名册
 #   exit  : 消解它所需的动作（两条都不是“本轮可自决”的动作，故登记而非顺手改）
 LEDGER_EXEMPT = [
-    {
-        "id": "preference-consistency",
-        "kind": "NO-CHECKER",
-        "reason": "名册第 3 位，但全库无验证器：其宿主 auto-dpo 已随 ADR-172 退役"
-                  "（现测 `crates/*/src` 内 preference 相关 checker 0 命中）。ADR-052 §53/55 与 "
-                  "ADR-053 §33/56 把“7/7 属性达成”列为 R2 解冻前置证据 ⇒ 从名册删它等于改一条"
-                  "已签署证据的内容，需新 ADR（建议与 consensus-safety 同批处理）。",
-        "exit": "新 ADR：删名册位或补真 checker（二者都会改变 R2 证据集内容）",
-    },
+    # preference-consistency 的 NO-CHECKER 登记已随 ADR-331 W-L4-2 补真 checker 而消解（2026-11-22 删行）
     {
         "id": "consensus-safety",
         "kind": "NOT-IN-LEDGER",
         "reason": "实装验证器 `ConsensusSafetyChecker`（parliament/src/formal/consensus_safety.rs:50）"
                   "存在且属 L0 枚举 `PropertyCategory::ConsensusSafety` 四类型之一，但名册里没有它 ⇒ "
                   "“7 属性”少算了一个真验证器。加它同样改变 ADR-052/053 引用的名册内容 ⇒ 需新 ADR。",
-        "exit": "新 ADR：把 consensus-safety 纳入名册（与 preference-consistency 同批）",
+        "exit": "新 ADR：把 consensus-safety 纳入名册（独立于 ADR-331 已消解的 preference 位，另批裁决）",
     },
 ]
 
@@ -315,11 +315,12 @@ def selftest():
                   rc8 == 2 and "消解出口" in "\n".join(out8)))
     # C9 未知旗标 ⇒ 退 2
     cases.append(("C9 未知旗标退 2", "rc=%s" % (r9 := main(["--porcelain"])), r9 == 2))
-    # C10 真树判定：本轮事实（名册 7、checker 7、错配 2 且均已登记）应为绿
+    # C10 真树判定：本轮事实（名册 7、checker 8[ADR-331 W-L4-2 补 preference]、
+    # 错配 1[consensus-safety NOT-IN-LEDGER]且已登记）应为绿
     rc10, out10, s10 = check(ROOT, ROSTER, LEDGER_EXEMPT)
     cases.append(("C10 真树对账闭合（错配已登记）",
                   "rc=%s, ledger=%s, checkers=%s" % (rc10, s10.get("ledger"), s10.get("checkers")),
-                  rc10 == 0 and s10.get("ledger") == 7 and s10.get("checkers") == 7))
+                  rc10 == 0 and s10.get("ledger") == 7 and s10.get("checkers") == 8))
 
     print("=== G-95 selftest：形式化名册与实装 checker 对账门 ===")
     failed = 0
