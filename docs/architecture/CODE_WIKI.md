@@ -386,7 +386,7 @@ L1   Core ─────── nexus-core · event-bus · nexus-events · nexus
 | **核心职责** | 安全核心，零信任沙箱(gVisor内核级隔离/进程隔离)、Merkle审计链、ASA自适应安全审计 |
 | **关键文件** | [lib.rs](file:///d:/Chimera%20CLI/crates/seccore/src/lib.rs) · [sandbox.rs](file:///d:/Chimera%20CLI/crates/seccore/src/sandbox.rs) · [audit.rs](file:///d:/Chimera%20CLI/crates/seccore/src/audit.rs) · [asa.rs](file:///d:/Chimera%20CLI/crates/seccore/src/asa.rs) · [policy.rs](file:///d:/Chimera%20CLI/crates/seccore/src/policy.rs) · [gvisor.rs](file:///d:/Chimera%20CLI/crates/seccore/src/gvisor.rs) · [types.rs](file:///d:/Chimera%20CLI/crates/seccore/src/types.rs) |
 | **关键类型** | `Sandbox` · `AsaAuditor` · `RiskLevel` · `GvisorRuntime` · `GvisorConfig` |
-| **关键方法** | `Sandbox::audit_and_execute()` · `AsaAuditor::audit()` · `GvisorRuntime::detect()` · `GvisorRuntime::spawn()` |
+| **关键方法** | `Sandbox::audit_and_execute()` · `AsaAuditor::audit()` · `GvisorRuntime::detect()` · `GvisorRuntime::spawn()` · `compute_error_hash()` / `extract()`（错误签名自由函数面——W3-B 退役 `ErrorSignatureCollector` 状态机后保留，pvl-layer 生产消费 `compute_error_hash`） |
 | **主要依赖** | tokio · serde · sha2 · hex · chrono · uuid · tracing · thiserror · event-bus |
 | **gVisor 说明** | P2-9 (2026-07-28): `Sandbox` 新增 `use_gvisor` + `gvisor_runtime` 字段，`execute_in_sandbox()` 在 Linux + runsc 可用时通过 gVisor 内核级隔离执行命令，否则降级为 `tokio::process::Command`；`GvisorRuntime` 封装 runsc 检测与子进程启动；详见 `docs/gvisor-deployment.md` |
 | **装配态** | 用户命令派发唯一执行终点 = `Sandbox::audit_and_execute`（ADR-330 W-B 接线，生产调用 = chimera-cli tool_plane process.rs 一处）；escalation Parliament 注入面 `with_escalation_handler` 生产默认不注入（fail-closed 设计意图：DefaultEscalationHandler 恒拒 risk∈[71,90]，注入属组合根决策，ADR-331 W-L4-4 登记）；`GvisorRuntime` 生产恒 None（gVisor 路径 Linux-only）；ADR-331 W-L4-3 已退役 merkle.rs spec 校验面（审计链能力在 audit.rs 不受影响） |
@@ -411,9 +411,10 @@ L1   Core ─────── nexus-core · event-bus · nexus-events · nexus
 | **架构层** | L4 Security |
 | **核心职责** | 量子纠缠执行协议(QEEP)，保证所有异步操作都有聚集/超时处理(零孤儿调用) |
 | **关键文件** | [lib.rs](file:///d:/Chimera%20CLI/crates/qeep-protocol/src/lib.rs) · [protocol.rs](file:///d:/Chimera%20CLI/crates/qeep-protocol/src/protocol.rs) · [detector.rs](file:///d:/Chimera%20CLI/crates/qeep-protocol/src/detector.rs) |
-| **关键类型** | `QeepProtocol` · `OrphanDetector` |
-| **关键方法** | `QeepProtocol::entangle()` · `OrphanDetector::detect_orphans()` · `QeepProtocol::call_ack()` |
+| **关键类型** | `QeepProtocol` · `OrphanDetector` · `CallState` · `EntangledCallId` · `OrphanReport` · `QeepError`（3 变体:Timeout/Orphaned/SerializationError，第二波 W3-A 由 7 收敛） |
+| **关键方法** | `QeepProtocol::entangle()` · `OrphanDetector::detect_orphans()` · `QeepProtocol::call_acknowledged_at()` |
 | **主要依赖** | tokio · serde · dashmap · uuid · chrono · tracing · thiserror |
+| **装配态** | 唯一生产消费方 = `gqep-executor`（CRATE-CONTRACT CONSUMERS=1，gatherer 映射同步）；**L4 第二波 W3-A 协议面收缩**（2026-11-22）：pub use 面收敛为本行 6 项，关键方法行同步为更名后口径，泛型三元组删除 |
 
 ***
 
@@ -542,10 +543,10 @@ L1   Core ─────── nexus-core · event-bus · nexus-events · nexus
 | 项 | 说明 |
 | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **架构层** | L7 Execution |
-| **核心职责** | 聚集-查询执行协议(GQEP)，异步操作聚集、超时处理、批量执行；**工具执行面(ADR-229)**：`tool_plane/` 承载 `ToolProvider` 契约 + `ToolRegistry`(注册名唯一、全有或全无) + `BoundedToolScheduler`(双车道 + per-provider 许可 + waiter 上限) + `ToolRuntime`(绝对 deadline、取消级联、payload UTF-8 边界截断、`invoke_batch` **保序**) + `ToolMetrics` |
-| **关键文件** | [lib.rs](file:///d:/Chimera%20CLI/crates/gqep-executor/src/lib.rs) · [gatherer.rs](file:///d:/Chimera%20CLI/crates/gqep-executor/src/gatherer.rs) · [timeout.rs](file:///d:/Chimera%20CLI/crates/gqep-executor/src/timeout.rs) · [batch.rs](file:///d:/Chimera%20CLI/crates/gqep-executor/src/batch.rs) · [tool_runtime/runtime.rs](file:///d:/Chimera%20CLI/crates/gqep-executor/src/tool_runtime/runtime.rs) · [tool_runtime/batch.rs](file:///d:/Chimera%20CLI/crates/gqep-executor/src/tool_runtime/batch.rs) · [tool_plane/](file:///d:/Chimera%20CLI/crates/gqep-executor/src/tool_plane) (types/registry/scheduler/runtime/metrics) · [toolplan_runner.rs](file:///d:/Chimera%20CLI/crates/gqep-executor/src/toolplan_runner.rs) |
-| **关键类型** | `GqepExecutor` · `BatchExecutor` · `GatherResult` · `ToolDescriptor` / `ToolInvocation` / `ToolResult` / `ToolError` / `ToolProvider` / `ToolRegistry` / `ToolScheduler` / `BoundedToolScheduler` / `ToolRuntime` / `ToolRuntimeConfig` · `InProcDispatcher` · `ToolDispatcher` · `BatchLimits` · `BatchOutcome` |
-| **关键方法** | `GqepExecutor::gather()` · `GqepExecutor::completed_count()` · `GqepExecutor::entangle_spawn()` · `ToolRuntime::new()` · `ToolRuntime::dispatch()` · `ToolRuntime::execute_batch()` · `ToolRuntime::invoke_batch()`(保序) · `BoundedToolScheduler::acquire()` |
+| **核心职责** | 聚集-查询执行协议(GQEP)，异步操作聚集、超时处理、批量执行；**工具执行面(ADR-229)**：`tool_plane/` 承载 `ToolProvider` 契约 + `ToolRegistry`(注册名唯一、全有或全无) + `BoundedToolScheduler`(双车道 + per-provider 许可 + waiter 上限) + `ToolRuntime`(绝对 deadline、取消级联、payload UTF-8 边界截断、`invoke_batch` **保序**；`ToolRuntime` 短名即本侧类型,S3 改名后全仓唯一) + `ToolMetrics`；`tool_runtime/` 承载四环强制派发链 `SandBoxedDispatchChain`(policy→sandbox→route→transport,`DispatcherBuilder` 唯一组装入口)。**L4 第二波(2026-11-22)**:S3 四环链由原 `ToolRuntime` 更名 `SandBoxedDispatchChain` 消歧;S4 `streaming_dispatch` 流式面退役(`dispatch.rs` 留 tombstone 锚点,WI-17 恢复锚=本批 git 历史);S2' 增量 = `seed_provider_caps`(装配期 provider 容量注册期确定性化)+ `gather_cancellable`(调用方取消令牌聚集,ADR-325 D4 降级版)+ `permit_wait_hist`(per-provider 许可等待 8 桶直方图,配 `wait_us_total`) |
+| **关键文件** | [lib.rs](file:///d:/Chimera%20CLI/crates/gqep-executor/src/lib.rs) · [gatherer.rs](file:///d:/Chimera%20CLI/crates/gqep-executor/src/gatherer.rs) · [timeout.rs](file:///d:/Chimera%20CLI/crates/gqep-executor/src/timeout.rs) · [batch.rs](file:///d:/Chimera%20CLI/crates/gqep-executor/src/batch.rs) · [tool_runtime/](file:///d:/Chimera%20CLI/crates/gqep-executor/src/tool_runtime) (dispatch/chain/runtime/batch/inproc/sandbox_gate) · [tool_plane/](file:///d:/Chimera%20CLI/crates/gqep-executor/src/tool_plane) (types/registry/scheduler/runtime/metrics) · [toolplan_runner.rs](file:///d:/Chimera%20CLI/crates/gqep-executor/src/toolplan_runner.rs) |
+| **关键类型** | `GqepExecutor` · `GatherResult` · `ToolDescriptor` / `ToolInvocation` / `ToolError` / `ToolProvider` / `ToolRegistry` / `ToolScheduler` / `BoundedToolScheduler` / `tool_plane::ToolRuntime` / `ToolRuntimeConfig` · `SandBoxedDispatchChain`(四环派发链,S3 更名消歧) · `InProcDispatcher` · `ToolDispatcher` · `BatchLimits` · `BatchOutcome` |
+| **关键方法** | `GqepExecutor::gather()` · `GqepExecutor::completed_count()` · `GqepExecutor::entangle_spawn()` · `SandBoxedDispatchChain::dispatch()` · `SandBoxedDispatchChain::execute_batch()` · `tool_plane::ToolRuntime::invoke()` · `tool_plane::ToolRuntime::invoke_batch()`(保序) · `BoundedToolScheduler::acquire()` |
 | **主要依赖** | 现取(2026-10-31，以 `crates/gqep-executor/Cargo.toml` `[dependencies]` 为准)：nexus-contracts · seccore · nexus-core · event-bus · qeep-protocol · tokio · **tokio-util**(ADR-229 `CancellationToken` 注入) · serde · serde_json · thiserror · tracing · futures · async-trait · criterion(dev) —— 旧记「dashmap · rand · chrono · uuid」在本 crate 已不存在，属过期行 |
 | **依赖方向** | **L7 不依赖任何 L8-L10 成员**——工具的具体 provider(`EchoToolProvider` / `ProcessToolProvider` / `McpToolProvider`)实现于 L10 `chimera-cli::tool_plane`，L7 只持 `dyn ToolProvider`(ADR-229 D2 三层倒置：契约 L0 `nexus-contracts::spec::tool_plan` → trait L7 → 适配器 L10) |
 | **架构例外** | 无 —— 原「跨层渗透例外(ADR-048 Accepted)」已于 wave 3c / ADR-185 D4 **收编**:`gqep-executor`(L7)→`qeep-protocol`(L4) 是**合法向下边**,治理脚本 `scripts/check_dependency_rules.sh:217` 不再为其保留豁免条目;「推迟至三环重组根治」一项亦已完成(Phase 9 P9-T1~T12, v2.24.0) |
@@ -1028,7 +1029,7 @@ pub enum EventSeverity {
 > **双清单口径(2026-10-28 代码级复算,规模以代码常量为唯一事实源、勿抄数字)**:本表覆盖 **`severity()=Critical` 事件(共 22 个 = 18 mpsc 旁路 + 4 broadcast-only)**；
 > ⚠ 本节数字是**快照**，且**已在同一天连改两次**：C-135 先把误写的 20/16 校正为 21/17（补上漏记的 `ShadowBreakerTripped`），C-64b 又把 `SandboxViolation`（沙箱拦截）由 Normal 升为 Critical ⇒ **22 = 18 + 4**。两处常量（`CRITICAL_TOTAL` / `CRITICAL_MPSC_VARIANTS`）与 `LANE_FORBIDDEN_SHARD` 已同批对齐。
 > 权威源为 `crates/event-bus/src/registry.rs` 的 `define_event_registry!` 注册表 severity 列(单点展开生成,types.rs 保留 enum 本体,勿引行号)。
-> **mpsc 旁路清单为 severity-Critical 的子集(18 个,`bus.rs::is_critical_mpsc_event()` matches 臂唯一事实源,规模常量 `CRITICAL_MPSC_VARIANTS`=18)**:含 `SkepticVeto/RedTeamAudit/BudgetExceeded/AgentTaskFailed/AsaIntervention/AffinityQuotaExhausted/R2FreezeViolation/R2FreezeRollbackFailed/FormalViolation/VetoOverridden/R1ShadowRollbackFailed/StopRulingIssued/ErrorSignatureMatched/FormalVerificationFailed/CertifyIssued/FailureRegistered/ShadowBreakerTripped/SandboxViolation`（`ShadowBreakerTripped` 由 C-13/M09 于 2026-10-25 升入、`SandboxViolation` 由 C-64b 于 2026-10-28 升入）。
+> **mpsc 旁路清单为 severity-Critical 的子集(17 个,`bus.rs::is_critical_mpsc_event()` matches 臂唯一事实源,规模常量 `CRITICAL_MPSC_VARIANTS`=17)**:含 `SkepticVeto/RedTeamAudit/BudgetExceeded/AgentTaskFailed/AsaIntervention/AffinityQuotaExhausted/R2FreezeViolation/R2FreezeRollbackFailed/FormalViolation/VetoOverridden/R1ShadowRollbackFailed/StopRulingIssued/FormalVerificationFailed/CertifyIssued/FailureRegistered/ShadowBreakerTripped/SandboxViolation`（`ShadowBreakerTripped` 由 C-13/M09 于 2026-10-25 升入、`SandboxViolation` 由 C-64b 于 2026-10-28 升入；`ErrorSignatureMatched` 由第三波 U3 于 2026-11-22 经用户授权六锁删除——ADR-329 先例）。
 > **broadcast-only 注记**:`CheckpointSaved/ConsensusReached/SlowConsumerDropped/OrphanCallDetected` 4 个为 severity-Critical 但**不进 mpsc 旁路**(记忆/协商/慢消费者/孤儿检测语义,依赖 broadcast 重订阅恢复;总规模常量 `CRITICAL_TOTAL`=22)。历史:`VetoOverridden`/`R1ShadowRollbackFailed` 于 Phase 10 W5 补入旁路;`FormalVerificationFailed` 曾按 ADR-159 被当作 `GsoeError` 变体剔除,复证 types.rs 有其枚举变体且已定级 Critical 后纳入旁路;v2.3 Certify 体系补入 `CertifyIssued`/`FailureRegistered`(旧文档值 14 由此到 16)。
 >   **v2.10.0-omega 时点(历史)**:Critical 事件清单彼时保持 13 不变;新增 3 个
 >   **Normal 级**观测事件(`DebateCompleted` / `DelegationCompleted` /
@@ -1056,7 +1057,6 @@ pub enum EventSeverity {
 | `AffinityQuotaExhausted` | 厂商额度耗尽必须触发降级链切换,丢失导致请求持续打向死通道 | ADR-065 (MCA M0) |
 | `FormalViolation` | 形式化验证违反,丢失导致契约违反无人审议、候选继续进入后续阶段 | P1-5 |
 | `StopRulingIssued` | 停止裁决丢失导致 Quest 无界运行,必须保证投递到 quest-engine 取消路径 | Phase 10 W4 (v2.27.0) |
-| `ErrorSignatureMatched` | 错误签名匹配丢失导致 Debug 算子无法检索同签名兄弟 | Phase 10 W4 (v2.27.0) |
 | `FormalVerificationFailed` | 验证器否决候选必须送达,丢失则违规候选继续进入后续阶段(与 FormalViolation 同语义) | L4 深度优化 P1-1(复证纳入旁路) |
 | `CertifyIssued` | 认证签发事件必达(v2.3 Certify 体系 b.1) | v2.3(b.1) |
 | `FailureRegistered` | 失败登记事件必达(v2.3 FailureRegistry b.4) | v2.3(b.4) |
@@ -1069,7 +1069,7 @@ pub enum EventSeverity {
 >
 > * `R2FreezeViolation` / `R2FreezeRollbackFailed` 必须返回 `Critical`(ADR-042 决策 4)
 >
-> * `StopRulingIssued` / `ErrorSignatureMatched` 必须返回 `Critical`(Phase 10 §16.4,ADR-085 双清单对齐)
+> * `StopRulingIssued` 必须返回 `Critical`(Phase 10 §16.4,ADR-085 双清单对齐;原同列的 `ErrorSignatureMatched` 已由第三波 U3 授权删除)
 >
 > - 权威源:`NexusEvent::severity()` 方法(`registry.rs` `define_event_registry!` 注册表展开生成,types.rs 保留 enum 本体,`event_types.rs` 镜像已按 ADR-160 退役),通过无通配符 `match`(fail-closed)确保新增 Critical 事件必须同步注册表
 
@@ -1108,13 +1108,12 @@ pub enum EventSeverity {
 | `StopRulingIssued` \[Critical] | L9 Quest 停止姿态 | `chimera-cli/quest_loop.rs` (ThreeFactorAdjudicator)→`quest-engine/control.rs`(cancel\_quest) | quest\_id, reason, payload | W4 |
 | `VariantApproved` | L5 GSOE 变体批准 | `quest_loop.rs`→`faae-router/variant_subscriber.rs`(批准注册表) | variant\_id, approval | W4 |
 | `ParentSelected` | L9 终局父本 | `quest_loop.rs`→`faae-router/variant_subscriber.rs`(register\_visit 同步 UCB) | parent\_id, child | W4 |
-| `ErrorSignatureMatched` \[Critical] | L4 零信任错误签名 | `seccore/error_signature_collector.rs::extract_and_publish`→组合根订阅器(待 Debug 算子路由装配) | signature, context | W4 |
 | `TokenLedgerRecorded` | L1 token 账本 | token\_ledger 记录路径→L3 持久化 | ledger\_id, delta | W4 |
 | `AssessmentUpdated` | L9 自我评估 | RuntimeAuditor 周期报告(组合根装配)→L9 策略调整 | assessment, score | W4 |
 | `BusThroughputReported` | L1 EventBus 吞吐量 | `event-bus/bus.rs::spawn_throughput_reporter`→订阅器 | published\_total, rate | W6 |
 | `SecurityInterceptionReported` | L4 沙箱拦截率 | `seccore/interception_stats.rs` + `sandbox.rs::spawn_interception_reporter`→订阅器 | total\_requests, blocked\_requests, interception\_rate | W6 |
 
-> **诚实数据原则 (v4.0 预留)**:`ErrorSignatureMatched` 的消费端、L10 用户满意度、L4 误拦截率、
+> **诚实数据原则 (v4.0 预留)**:~~`ErrorSignatureMatched` 的消费端~~(该变体已随第三波 U3 授权删除)、L10 用户满意度、L4 误拦截率、
 > RLTrajectory 下游训练消费均无真实数据源,**禁止实施伪造采集**,仅在真实通道上线后激活
 > (见 `phase10-cross-layer-closure-report.md` §三)。
 

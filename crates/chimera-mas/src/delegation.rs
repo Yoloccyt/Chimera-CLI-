@@ -848,8 +848,8 @@ async fn execute_single_task(
 
     // tokio::time::timeout 包装执行(零孤儿调用,§6.1 红线)
     // WHY tokio::time::timeout 而非 gqep_executor:
-    // gqep_executor::gather() 返回 GatherResult(仅统计,不保留独立结果),
-    // 语义不匹配 DelegationExecutor 需返回 Vec<TaskResult> 的需求(SubTask 13.4 决策)
+    // gather_collected 已泛型带值(M12),但本处因委托归因需保留调用级结果,
+    // 故选择自管超时(SubTask 13.4 决策)
     let outcome = tokio::time::timeout(timeout, runner(task)).await;
 
     let duration = start.elapsed();
