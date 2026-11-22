@@ -25,7 +25,7 @@ use chimera_cli::composition;
 use chimera_cli::config::ChimeraConfig;
 use chimera_cli::error::ChimeraCliError;
 use chimera_cli::exec_plan::{self, BuiltinToolExecutor, RuntimeToolExecutor};
-use gqep_executor::tool_runtime::ToolRuntime;
+use gqep_executor::tool_runtime::SandBoxedDispatchChain;
 use gqep_executor::ToolExecutor;
 use nexus_contracts::spec::tool_plan::{PlanEdge, SideEffectDecl, ToolNode, ToolOp, ToolPlan};
 use scc_cache::ContextId;
@@ -183,7 +183,7 @@ async fn invalid_plan_yields_engine_error_exit_3() {
 // 4a. 策略拒绝归因 `policy:`
 #[tokio::test]
 async fn policy_denial_is_attributed_to_policy_layer() {
-    let runtime = ToolRuntime::with_optional_delegate(
+    let runtime = SandBoxedDispatchChain::with_optional_delegate(
         Some(Arc::new(BuiltinToolExecutor)),
         vec![ExecPolicyRule {
             pattern: RulePattern::new("text.echo", "*"),
@@ -205,7 +205,7 @@ async fn policy_denial_is_attributed_to_policy_layer() {
 // 4b. 沙箱拦截归因 `sandbox:`
 #[tokio::test]
 async fn sandbox_block_is_attributed_to_sandbox_layer() {
-    let runtime = ToolRuntime::with_optional_delegate(
+    let runtime = SandBoxedDispatchChain::with_optional_delegate(
         Some(Arc::new(BuiltinToolExecutor)),
         vec![],
         PolicyAction::Allow,
@@ -300,7 +300,7 @@ async fn plan_from_stdin_is_supported() {
 #[tokio::test]
 async fn policy_denial_skips_delegate_invocation() {
     let hits = Arc::new(AtomicUsize::new(0));
-    let runtime = ToolRuntime::with_optional_delegate(
+    let runtime = SandBoxedDispatchChain::with_optional_delegate(
         Some(Arc::new(CountingDelegate {
             hits: Arc::clone(&hits),
         })),
@@ -458,7 +458,7 @@ fn cli_timeout_flags_parse_and_reject_invalid() {
 #[tokio::test]
 async fn sandbox_block_skips_delegate_invocation() {
     let hits = Arc::new(AtomicUsize::new(0));
-    let runtime = ToolRuntime::with_optional_delegate(
+    let runtime = SandBoxedDispatchChain::with_optional_delegate(
         Some(Arc::new(CountingDelegate {
             hits: Arc::clone(&hits),
         })),

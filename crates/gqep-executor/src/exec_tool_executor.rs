@@ -89,7 +89,7 @@ impl ToolExecutor for ExecPolicyToolExecutor {
 
     // W4/N-6（ADR-249）:能力表透传——修复「包装件单独作 PlanRunner executor
     // 时能力表静默失效（trait 默认空集 ⇒ 整层保守串行）」的 fail-closed 盲区。
-    // 透传是加性修复而非语义漂移：`ToolRuntime::with_optional_delegate` 路径
+    // 透传是加性修复而非语义漂移：`SandBoxedDispatchChain::with_optional_delegate` 路径
     // 的能力视图在包装前就地保留（runtime.rs 既有纪律,不受本转发影响）,本
     // 转发只影响「把包装件直接当 delegate 传入」的场景,使其与直传原始执行器
     // 的行为拉齐（ADR-254 残留清单项,深审 §3.7）。
@@ -104,7 +104,7 @@ impl ToolExecutor for ExecPolicyToolExecutor {
     // 批量副作用声明透传（R11 W1 / ADR-295 D1）——与 W4/N-6 capability_of
     // 透传同一场景：「包装件单独作 PlanRunner executor」时批量声明表若在此
     // 断链，effective_side_effect 第三优先级查表拿到的恒是空集 ⇒ 整层保守
-    // 串行。ToolRuntime 生产路径经 capabilities 视图绕过本包装件（不受本
+    // 串行。SandBoxedDispatchChain 生产路径经 capabilities 视图绕过本包装件（不受本
     // 转发影响），本透传只影响直连场景，与直传原始执行器行为拉齐。
     fn declared_side_effects(&self) -> Vec<(String, nexus_contracts::tool_plan::SideEffectDecl)> {
         self.delegate.declared_side_effects()

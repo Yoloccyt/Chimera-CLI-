@@ -10,9 +10,9 @@
 //! 纯度约束（G-99）：仅依赖 `std`（`fmt` / `future::Future` / `pin::Pin`），
 //! **不引入 `futures`**——L0 外部依赖白名单只有 serde / chrono / uuid / thiserror。
 //!
-//! 与 `streaming_dispatch` 的区别：流式派发面向增量解析与副作用上报
-//! （`SideEffect`），本层只表达「一次工具调用」的请求/结果，且必须能作为
-//! `Arc<dyn ToolDispatcher>` 的对象安全接口被装饰器链持有。
+//! 与原 `streaming_dispatch` 流式面（已随 S4 退役）的区别曾在于：流式派发面向
+//! 增量解析与副作用上报（`SideEffect`）；本层只表达「一次工具调用」的请求/结果，
+//! 且必须能作为 `Arc<dyn ToolDispatcher>` 的对象安全接口被装饰器链持有。
 
 use std::fmt;
 use std::future::Future;

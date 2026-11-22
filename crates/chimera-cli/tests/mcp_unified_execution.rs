@@ -29,7 +29,9 @@ use chimera_cli::ChimeraConfig;
 use gqep_executor::tool_plane::{
     BoundedToolScheduler, ToolRegistry, ToolRuntime, ToolRuntimeConfig,
 };
-use gqep_executor::tool_runtime::{DispatchError, DispatchRequest, ToolRuntime as FourRingRuntime};
+use gqep_executor::tool_runtime::{
+    DispatchError, DispatchRequest, SandBoxedDispatchChain as FourRingRuntime,
+};
 use gqep_executor::ToolExecutor;
 use mcp_mesh::protocol::CommandGate;
 

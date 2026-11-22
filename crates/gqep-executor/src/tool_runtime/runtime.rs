@@ -1,7 +1,9 @@
-//! 工具运行时 — 生产接线的唯一组装点（T1-2）
+//! `SandBoxedDispatchChain` — 沙箱四环派发链成品装配的生产接线唯一组装点（T1-2）
 //!
 //! 把四环链（policy → sandbox → route → transport）与真实执行者装配成一个
 //! 可直接使用的运行时：链头做准入前置，链尾落到进程内执行。
+//! （S3 改名消歧：原名 `ToolRuntime`，现名以装配形态命名——全仓 `ToolRuntime`
+//! 短名自此只剩 `tool_plane` 执行面一个。）
 //!
 //! # WHY 双策略评估（刻意保留两处 `ExecPolicy` 判定）
 //!
@@ -10,7 +12,7 @@
 //!    后续环（含沙箱与执行）之前短路；
 //! 2. [`ExecPolicyToolExecutor`]（嵌在 [`InProcDispatcher`] 之内）—— 保证该执行者
 //!    被**单独**作为 `ToolExecutor` 复用时（`PlanRunner::new(Box::new(ex))` 等既有
-//!    接线）仍受同一策略约束，不会因为绕过 `ToolRuntime` 而失去审批。
+//!    接线）仍受同一策略约束，不会因为绕过 `SandBoxedDispatchChain` 而失去审批。
 //!
 //! 两处使用**同源同策略**（`Arc::clone(&policy)`），因此判定结果一致；代价是
 //! `DecisionStats` 会计两次决策。这是预期的防御性重复：安全前置宁可多算一次，
@@ -35,15 +37,20 @@ use nexus_contracts::tool_plan::SideEffectDecl;
 /// 准入前置环组 — 与四环链**共用同一 `Arc`**（单一策略/沙箱实例）
 ///
 /// WHY 单独存一份而不是从链里反取：环是私有装饰器，反取需要下行转换；
-/// 存同源 `Arc` 只是两次引用计数递增，却让 [`ToolRuntime::admit`] 与链内
+/// 存同源 `Arc` 只是两次引用计数递增，却让 [`SandBoxedDispatchChain::admit`] 与链内
 /// 前两环共用同一判决体（`chain::evaluate_policy` / `chain::check_sandbox`）。
 struct AdmissionRings {
     policy: Arc<ExecPolicy>,
     sandbox: Arc<dyn SandboxGate>,
 }
 
-/// 工具运行时 — 强制沙箱四环链的成品装配
-pub struct ToolRuntime {
+/// 沙箱四环派发链成品装配（原名 `ToolRuntime`，S3 改名消歧）
+///
+/// WHY 改名：全仓曾有两个同名 `ToolRuntime`（本结构与 `tool_plane::ToolRuntime`
+/// 执行面），同名不同物让接线审查与静态检索都要二次消歧。改名后全仓
+/// `ToolRuntime` 短名只剩 `tool_plane` 一侧，本结构以装配形态命名
+/// （四环链 = policy → sandbox → route → transport 的成品）。
+pub struct SandBoxedDispatchChain {
     /// 四环齐备的派发器（唯一构造入口为 [`DispatcherBuilder::build`]）
     dispatcher: SandboxedDispatcher,
     /// 原始 delegate 的能力视图 —— 仅供 `capability_of` / `declared_tools` 查询
@@ -56,19 +63,19 @@ pub struct ToolRuntime {
     capabilities: Option<Arc<dyn ToolExecutor>>,
     /// 批量归因出口（W3/ADR-248）——`None` = 改造前行为（L1 等价，单点可回退）
     batch_sink: Option<Arc<dyn BatchAttributionSink>>,
-    /// 准入前置环组（见 [`ToolRuntime::admit`]）
+    /// 准入前置环组（见 [`SandBoxedDispatchChain::admit`]）
     admission: AdmissionRings,
 }
 
-impl std::fmt::Debug for ToolRuntime {
+impl std::fmt::Debug for SandBoxedDispatchChain {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ToolRuntime")
+        f.debug_struct("SandBoxedDispatchChain")
             .field("dispatcher", &self.dispatcher)
             .finish()
     }
 }
 
-impl ToolRuntime {
+impl SandBoxedDispatchChain {
     /// 生产接线：构造 `ExecPolicyToolExecutor` 并组装四环链
     ///
     /// 这是**唯一**在非测试代码中构造 [`ExecPolicyToolExecutor`] 的位置。
@@ -125,7 +132,7 @@ impl ToolRuntime {
     /// 走 `dispatch` 需先构造拥有型 `DispatchRequest`（2 次堆分配），
     /// 而这份拥有型数据在派发结束后即被丢弃 —— 纯浪费。
     ///
-    /// 契约：与 [`ToolRuntime::dispatch`] 的结果**完全一致**（含错误变体与
+    /// 契约：与 [`SandBoxedDispatchChain::dispatch`] 的结果**完全一致**（含错误变体与
     /// 文案）—— 两者走同一套四环，只是入参形态不同。
     pub fn dispatch_borrowed<'a>(
         &'a self,
@@ -153,8 +160,8 @@ impl ToolRuntime {
 
     /// 生产接线（组合根用）：策略可配置 + 委托执行器可缺省
     ///
-    /// 与 [`ToolRuntime::new`] 的唯一差异：
-    /// 1. 策略的「未命中默认动作」可指定（[`ToolRuntime::new`] 固定用
+    /// 与 [`SandBoxedDispatchChain::new`] 的唯一差异：
+    /// 1. 策略的「未命中默认动作」可指定（[`SandBoxedDispatchChain::new`] 固定用
     ///    `ExecPolicy::new()` 的零信任默认 `Deny`）；
     /// 2. `delegate` 可为 `None` —— 此时传输环装一个**恒拒绝**执行器，
     ///    而非虚构一个能"成功"的执行器。
@@ -169,7 +176,7 @@ impl ToolRuntime {
     /// 正确姿态是：四环链的**安全骨架**（policy → sandbox → route → transport）
     /// 先真实装配起来并可被检验，而传输环对「没有真实执行器」这一事实**如实
     /// fail-closed**（返回 `DispatchError::Transport`）。上层一旦注入真实
-    /// delegate（`ToolRuntime::new`），行为立即切换为可执行。
+    /// delegate（`SandBoxedDispatchChain::new`），行为立即切换为可执行。
     ///
     /// # 参数
     /// - `delegate`: 真实工具执行者；`None` 表示「本进程尚未接入真实执行器」
@@ -178,7 +185,7 @@ impl ToolRuntime {
     ///
     /// # 安全不变量
     /// 可缺省委托**只影响传输环**。policy 与 sandbox 两环的行为与
-    /// [`ToolRuntime::new`] **完全一致** —— 拒绝仍发生在任何副作用之前。
+    /// [`SandBoxedDispatchChain::new`] **完全一致** —— 拒绝仍发生在任何副作用之前。
     pub fn with_optional_delegate(
         delegate: Option<Arc<dyn ToolExecutor>>,
         rules: Vec<seccore::execpolicy::ExecPolicyRule>,
@@ -263,7 +270,7 @@ impl ToolRuntime {
 }
 
 #[async_trait]
-impl ToolExecutor for ToolRuntime {
+impl ToolExecutor for SandBoxedDispatchChain {
     async fn execute(&self, tool_name: &str, args_json: &str) -> Result<String, String> {
         let req = DispatchRequest {
             tool_name: tool_name.to_string(),
@@ -297,7 +304,7 @@ impl ToolExecutor for ToolRuntime {
     /// WHY 必须透传：`effective_side_effect` 的第三优先级查表（计划显式声明 >
     /// `capability_of` > 本表 > 未知按写）依赖本方法。R9 引入本方法时只接到了
     /// `McpToolExecutor`/`CompositeToolExecutor` 自身，本层漏转发 ⇒ 生产链
-    /// （PlanRunner → 装饰器 → ToolRuntime）上配置表被静默丢弃，MCP 工具恒判
+    /// （PlanRunner → 装饰器 → SandBoxedDispatchChain）上配置表被静默丢弃，MCP 工具恒判
     /// 「可能写」整层串行（并行封顶 = 0，ADR-295 背景③）。
     /// 与 `capability_of`/`declared_tools` 同读 `self.capabilities`（包装前就地
     /// 保留的原始 delegate），不穿透 ExecPolicy 包装件——同一处可能漏，逐层零转发。
@@ -414,7 +421,7 @@ mod tests {
     async fn allow_rule_dispatches_and_echoes_content() {
         let calls = Arc::new(AtomicUsize::new(0));
         let runtime =
-            ToolRuntime::new(delegate(&calls), allow_policy("echo")).expect("五环齐备应成功");
+            SandBoxedDispatchChain::new(delegate(&calls), allow_policy("echo")).expect("五环齐备应成功");
 
         let outcome = runtime
             .dispatch(&request("echo", r#"{"k":"v"}"#))
@@ -428,7 +435,7 @@ mod tests {
     #[tokio::test]
     async fn zero_trust_policy_denies_before_delegate() {
         let calls = Arc::new(AtomicUsize::new(0));
-        let runtime = ToolRuntime::new(delegate(&calls), Arc::new(ExecPolicy::new()))
+        let runtime = SandBoxedDispatchChain::new(delegate(&calls), Arc::new(ExecPolicy::new()))
             .expect("零信任策略同样是合法装配");
 
         let result = runtime.dispatch(&request("echo", "{}")).await;
@@ -447,7 +454,7 @@ mod tests {
             pattern: RulePattern::new("bash", "*"),
             action: PolicyAction::Ask,
         }));
-        let runtime = ToolRuntime::new(delegate(&calls), policy).expect("装配应成功");
+        let runtime = SandBoxedDispatchChain::new(delegate(&calls), policy).expect("装配应成功");
 
         match runtime
             .dispatch(&request("bash", r#"{"cmd":"git push"}"#))
@@ -466,7 +473,7 @@ mod tests {
     async fn injection_args_blocked_by_sandbox() {
         let calls = Arc::new(AtomicUsize::new(0));
         let runtime =
-            ToolRuntime::new(delegate(&calls), allow_policy("repo.search")).expect("装配应成功");
+            SandBoxedDispatchChain::new(delegate(&calls), allow_policy("repo.search")).expect("装配应成功");
 
         let result = runtime
             .dispatch(&request("repo.search", "$(rm -rf /)"))
@@ -483,7 +490,7 @@ mod tests {
     async fn execute_error_carries_policy_prefix() {
         let calls = Arc::new(AtomicUsize::new(0));
         let runtime =
-            ToolRuntime::new(delegate(&calls), Arc::new(ExecPolicy::new())).expect("装配应成功");
+            SandBoxedDispatchChain::new(delegate(&calls), Arc::new(ExecPolicy::new())).expect("装配应成功");
 
         let err = runtime
             .execute("bash", r#"{"cmd":"rm -rf /"}"#)
@@ -497,7 +504,7 @@ mod tests {
     #[tokio::test]
     async fn execute_returns_content_on_allow() {
         let calls = Arc::new(AtomicUsize::new(0));
-        let runtime = ToolRuntime::new(delegate(&calls), allow_policy("echo")).expect("装配应成功");
+        let runtime = SandBoxedDispatchChain::new(delegate(&calls), allow_policy("echo")).expect("装配应成功");
 
         let out = runtime
             .execute("echo", r#"{"k":"v"}"#)
@@ -511,7 +518,7 @@ mod tests {
     #[tokio::test]
     async fn execute_batch_matches_serial_through_full_chain() {
         let calls = Arc::new(AtomicUsize::new(0));
-        let runtime = ToolRuntime::new(delegate(&calls), allow_policy("echo")).expect("装配应成功");
+        let runtime = SandBoxedDispatchChain::new(delegate(&calls), allow_policy("echo")).expect("装配应成功");
         let requests = vec![
             request("echo", r#"{"i":0}"#),
             request("blocked", r#"{"i":1}"#),

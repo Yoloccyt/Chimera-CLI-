@@ -4,7 +4,7 @@
 //! 把声明式 [`ToolPlan`] 接进真实工具执行内核：
 //! - [`BuiltinToolExecutor`]：进程内置工具（`text.echo` / `fs.read` / `fs.list`），
 //!   路径受限（仅相对路径、拒绝 `..`），`fs.read` 有 256 KiB 上限；
-//! - [`RuntimeToolExecutor`]：委托 [`ToolRuntime`] 四环链
+//! - [`RuntimeToolExecutor`]：委托 [`SandBoxedDispatchChain`] 四环链
 //!   （policy → sandbox → route → transport），错误自带 `policy:` / `sandbox:` 归因前缀；
 //! - [`OpTimeoutExecutor`]：单操作超时层；
 //! - [`run_plan_with_failures`] / [`run_plan`]：计划级执行 + 三层超时防护 + SccCache 单点回写。
@@ -21,7 +21,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use gqep_executor::tool_runtime::ToolRuntime;
+use gqep_executor::tool_runtime::SandBoxedDispatchChain;
 use gqep_executor::toolplan_runner::NodeExecCtx;
 use gqep_executor::{PlanGuards, PlanRunner, PlanSummary, ToolExecutor};
 use nexus_contracts::spec::tool_plan::ToolPlan;
@@ -41,7 +41,7 @@ pub(crate) const FS_READ_MAX_BYTES: u64 = 256 * 1024;
 
 /// 进程内置工具执行器 — `text.echo` / `fs.read` / `fs.list`
 ///
-/// 作为 [`ToolRuntime`] 的真实 transport delegate 使用；未知工具**恒失败**，
+/// 作为 [`SandBoxedDispatchChain`] 的真实 transport delegate 使用；未知工具**恒失败**，
 /// 绝不返回成功（避免把「未实现」伪装成「执行成功」）。
 #[derive(Debug, Default, Clone, Copy)]
 pub struct BuiltinToolExecutor;
@@ -175,13 +175,13 @@ pub(crate) fn safe_relative_path(raw: &str, tool: &str) -> Result<PathBuf, Strin
     Ok(path.to_path_buf())
 }
 
-/// 四环链执行器 — 委托 [`ToolRuntime::execute`]（policy → sandbox → route → transport）
+/// 四环链执行器 — 委托 [`SandBoxedDispatchChain::execute`]（policy → sandbox → route → transport）
 ///
-/// WHY 不直接给 L7 的 `ToolRuntime` 加 blanket impl：L7 已持有 `ToolExecutor` 实现，
+/// WHY 不直接给 L7 的 `SandBoxedDispatchChain` 加 blanket impl：L7 已持有 `ToolExecutor` 实现，
 /// 本层只做「计划装配点的显式命名」，避免跨层实现耦合。
 pub struct RuntimeToolExecutor {
     /// 四环链运行时（共享 Arc）
-    pub inner: Arc<ToolRuntime>,
+    pub inner: Arc<SandBoxedDispatchChain>,
 }
 
 #[async_trait]
@@ -204,7 +204,7 @@ impl ToolExecutor for RuntimeToolExecutor {
         ToolExecutor::execute_typed(self.inner.as_ref(), ctx, tool_name, args_json).await
     }
 
-    /// 能力视图必须逐层转发到 [`ToolRuntime`]
+    /// 能力视图必须逐层转发到 [`SandBoxedDispatchChain`]
     ///
     /// WHY 关键:`PlanRunner` 的 `effective_side_effect` 拿到的是**装饰器链最外层**，
     /// 任何一跳省略本方法都会让能力表在现网静默失效（而单测直接用 ProbeExecutor
@@ -633,7 +633,7 @@ mod tests {
     }
 
     /// R11 W1（ADR-295 D1）：CountingExecutor 的批量声明表逐层转发——
-    /// 计数层是生产计划链最外层（Counting → OpTimeout → Runtime → ToolRuntime），
+    /// 计数层是生产计划链最外层（Counting → OpTimeout → Runtime → SandBoxedDispatchChain），
     /// 任何一层漏转发，MCP 配置驱动的只读声明就到不了 `effective_side_effect`
     /// 查表点（并行封顶保持 0）。修复前本测试必红（trait 默认空集）。
     #[tokio::test]

@@ -35,7 +35,7 @@ use gqep_executor::tool_runtime::{DispatchError, DispatchRequest};
 
 /// 组合根装配的工具运行时必须存在且可派发。
 ///
-/// WHY 不是 `is_some()`：字段类型是 `Arc<ToolRuntime>`（非 Option）——
+/// WHY 不是 `is_some()`：字段类型是 `Arc<SandBoxedDispatchChain>`（非 Option）——
 /// 组合根**必须**装配它，没有「不装配」这条路径。这正是本测试要锁的：
 /// 若将来有人把字段改成 Option 并默认 None，本测试会红。
 ///

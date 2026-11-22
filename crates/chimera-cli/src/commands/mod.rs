@@ -225,7 +225,7 @@ pub async fn dispatch(cli: &Cli, cfg: &ChimeraConfig) -> Result<()> {
             parliament::execute_with_ctx(ctx_ref(&ctx)?, proposal, cli.json || *json, &perm).await
         }
         // Task 1.8: MCP 量子网格管理 — 全局 --json 传递;perm 供 mcp call 使用;dry_run 供 mcp call 预览
-        // ADR-273：仅 `mcp call` 取 AppContext（消费唯一 ToolRuntime 做 policy+sandbox
+        // ADR-273：仅 `mcp call` 取 AppContext（消费唯一 SandBoxedDispatchChain 做 policy+sandbox
         // 前置）；list/inspect/serve 仍 NoContext，零装配税。
         Some(Commands::Mcp { action }) => {
             let runtime = match action {

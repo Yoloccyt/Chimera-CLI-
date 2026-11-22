@@ -1,10 +1,10 @@
-//! `ToolRuntime` 零信任不变量属性测试（T1-2）
+//! `SandBoxedDispatchChain` 零信任不变量属性测试（T1-2）
 //!
 //! # 验证的不变量（64 cases）
 //! 任意 tool / args 组合下，零信任策略（`ExecPolicy::new()`，无任何规则）经
 //! `ToolExecutor::execute` 路径**恒**返回 `Err`，且委托执行器调用次数恒为 0。
 //!
-//! WHY：`ToolRuntime` 是生产接线的唯一入口；若某条输入能穿过策略前置，
+//! WHY：`SandBoxedDispatchChain` 是生产接线的唯一入口；若某条输入能穿过策略前置，
 //! 真实副作用已经发生。这里用任意输入把「零信任 = 全拒」锁成机器不变量，
 //! 而不是只依赖手写的几个样例。
 #![allow(deprecated)] // W4b(ADR-325 D6): legacy `execute` deprecated 一版本窗, 夹具直调保留
@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use gqep_executor::{ToolExecutor, ToolRuntime};
+use gqep_executor::{ToolExecutor, SandBoxedDispatchChain};
 use proptest::prelude::*;
 use seccore::execpolicy::ExecPolicy;
 
@@ -42,7 +42,7 @@ proptest! {
         args_json in any::<String>(),
     ) {
         let calls = Arc::new(AtomicUsize::new(0));
-        let runtime = ToolRuntime::new(
+        let runtime = SandBoxedDispatchChain::new(
             Arc::new(CountingExecutor { calls: Arc::clone(&calls) }),
             Arc::new(ExecPolicy::new()),
         ).map_err(|e| TestCaseError::fail(e.to_string()))?;

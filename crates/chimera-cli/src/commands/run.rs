@@ -177,7 +177,7 @@ pub fn build_batch_requests(quest: &Quest) -> Vec<DispatchRequest> {
         .collect()
 }
 
-/// 经组合根唯一 ToolRuntime 批量执行 Quest 任务（F-13 首个生产调用方）
+/// 经组合根唯一 SandBoxedDispatchChain 批量执行 Quest 任务（F-13 首个生产调用方）
 ///
 /// # 语义契约
 /// - 有界并发 + 输入序结果（`results[i]` ↔ 任务列表第 i 项,gqep 契约）;
@@ -514,7 +514,7 @@ pub async fn execute_with_ctx(
     // 4. 输出 / 执行
     if execute {
         // ADR-247(F-02/F-13):授权已通过——Quest 分解结果映射为 text.echo 批量,
-        // 经组合根唯一 ToolRuntime 有界并发派发(F-13 首个生产调用方),结果按
+        // 经组合根唯一 SandBoxedDispatchChain 有界并发派发(F-13 首个生产调用方),结果按
         // ADR-060 矩阵归因退出码。W3 起逐批归因统一由 ToolBatchAttributed 承载,
         // 本处 tracing::info! 为过渡态(不新增事件变体,棘轮余量 I2 顶格)。
         let outcome = execute_quest_tool_batch(ctx, &quest).await?;

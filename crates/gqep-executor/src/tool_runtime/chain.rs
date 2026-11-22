@@ -47,7 +47,7 @@ impl ToolDispatcher for PolicyLayer {
     }
 }
 
-/// 策略环判决 — **唯一判决体**（`PolicyLayer` 与 `ToolRuntime::admit` 共用）
+/// 策略环判决 — **唯一判决体**（`PolicyLayer` 与 `SandBoxedDispatchChain::admit` 共用）
 ///
 /// WHY 抽成自由函数：命令面准入前置（ADR-273）也要做同一判决，但**不能**
 /// 重新实现一遍 —— 文案/三态映射一旦分叉，两条路径就会给出不同结论。
@@ -89,7 +89,7 @@ impl ToolDispatcher for SandboxLayer {
     }
 }
 
-/// 沙箱环判决 — 唯一判决体（`SandboxLayer` 与 `ToolRuntime::admit` 共用）
+/// 沙箱环判决 — 唯一判决体（`SandboxLayer` 与 `SandBoxedDispatchChain::admit` 共用）
 pub(crate) fn check_sandbox(
     gate: &dyn SandboxGate,
     req: &DispatchRequest,

@@ -130,7 +130,9 @@ async fn subagent_event_publishes_agent_task() {
 }
 
 /// 集成 5（反向）：SubAgent 闭包仅 `create_quest`——生产文本扫描无第二执行链
-/// （零旁路 ToolRuntime:适配器不派发工具、不经四环以外执行面）。
+/// （零旁路沙箱派发链:适配器不派发工具、不经四环以外执行面；
+/// S3 改名后四环链类型为 `SandBoxedDispatchChain`，旧名 `ToolRuntime` 仍一并禁扫
+/// ——tool_plane 执行面亦不得成为旁路）。
 #[test]
 fn subagent_delegation_not_bypassing_tool_runtime() {
     let src = include_str!("../../nexus-app-server/src/subagent_engine.rs");
@@ -139,16 +141,17 @@ fn subagent_delegation_not_bypassing_tool_runtime() {
         src.contains("engine.create_quest"),
         "适配器执行体应经 QuestEngine::create_quest"
     );
-    // 反向:无第二执行链（不派发工具/不触碰 ToolRuntime/不直调 mesh）
+    // 反向:无第二执行链（不派发工具/不触碰四环链/工具面运行时/不直调 mesh）
     for banned in [
         "tool_runtime",
         "ToolRuntime",
+        "SandBoxedDispatchChain",
         ".dispatch(",
         "execute_transaction",
     ] {
         assert!(
             !src.contains(banned),
-            "适配器不得引入旁路执行链（{banned}）——零旁路 ToolRuntime 不变量"
+            "适配器不得引入旁路执行链（{banned}）——零旁路沙箱派发链不变量"
         );
     }
 }

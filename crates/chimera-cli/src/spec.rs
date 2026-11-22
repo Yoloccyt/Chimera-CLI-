@@ -84,7 +84,7 @@ pub fn plan(cmd: Option<&Commands>) -> CommandPlan {
         | Some(Doctor { .. }) => CommandPlan::FullContext {
             sharding: ShardingPolicy::Off,
         },
-        // ADR-273：`mcp call` 需要 AppContext —— 复用组合根唯一 ToolRuntime 的
+        // ADR-273：`mcp call` 需要 AppContext —— 复用组合根唯一 SandBoxedDispatchChain 的
         // policy+sandbox 两环做准入前置（此前命令面直调 mesh，无策略/沙箱）。
         // one-shot（秒级退出）⇒ Off。必须排在下面的 `Mcp { .. }` 之前。
         Some(Commands::Mcp {

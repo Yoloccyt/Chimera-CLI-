@@ -171,8 +171,9 @@ pub trait ToolExecutor: Send + Sync {
     /// 加性是硬要求 —— 既有实现（含测试夹具）零改动即保持今日行为，
     /// `tests/toolplan_concurrency_proptest.rs` 的四条不变量因此原样成立。
     ///
-    /// WHY 真值源放在执行器而不是工具名前缀表（`streaming_dispatch::SideEffect::classify`）:
-    /// 前缀表只认 `read:` / `query:` / `search:`，对 `text.echo` / `fs.read` / `fs.list`
+    /// WHY 真值源放在执行器而不是工具名前缀启发表（原 streaming_dispatch 面，
+    /// 该模块已随 S4 退役——前缀表只认 `read:` / `query:` / `search:`）:
+    /// 前缀表对 `text.echo` / `fs.read` / `fs.list`
     /// 一律判 Write ⇒ 接了等于没接；而**要执行该工具的对象**才知道它是否只读。
     /// 计划里的显式声明优先级仍高于本方法（见 `effective_side_effect`）。
     fn capability_of(&self, _tool_name: &str) -> Option<SideEffectDecl> {

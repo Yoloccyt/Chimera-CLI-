@@ -289,11 +289,11 @@ proptest! {
 // ===========================================================================
 //
 // 修复前的事实链：McpToolExecutor.declared_side_effects() 已返回配置表
-// （R10 WP-T1），但 ToolRuntime / exec_plan.rs 三装饰器只转发
+// （R10 WP-T1），但 SandBoxedDispatchChain / exec_plan.rs 三装饰器只转发
 // capability_of / declared_tools，批量声明表在装饰器链被静默丢弃 ⇒
 // `effective_side_effect` 第三优先级查表恒空 ⇒ MCP 工具恒判「可能写」
 // 整层串行（并行封顶 = 0）。以下测试锁住修复后的两条语义：
-// ① 声明表穿透全链（build() 组合根 → 装饰器 → ToolRuntime → Composite → Mcp）；
+// ① 声明表穿透全链（build() 组合根 → 装饰器 → SandBoxedDispatchChain → Composite → Mcp）；
 // ② 声明只读的工具在计划层内真并行，未声明仍保守串行（fail-closed 不放宽）。
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -302,7 +302,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use chimera_cli::exec_plan::{OpTimeoutExecutor, RuntimeToolExecutor};
-use gqep_executor::tool_runtime::ToolRuntime;
+use gqep_executor::tool_runtime::SandBoxedDispatchChain;
 use gqep_executor::toolplan_runner::{PlanGuards, PlanRunner, ToolExecutor};
 use nexus_contracts::tool_plan::{SideEffectDecl, ToolNode, ToolOp, ToolPlan};
 
@@ -373,7 +373,7 @@ fn probe_plan(n: usize) -> ToolPlan {
 fn probe_chain(readonly_names: Vec<String>) -> (OpTimeoutExecutor, Arc<AtomicUsize>) {
     let probe = Arc::new(SideEffectProbeExecutor::new(readonly_names));
     let peak = Arc::clone(&probe.peak);
-    let runtime = ToolRuntime::with_optional_delegate(
+    let runtime = SandBoxedDispatchChain::with_optional_delegate(
         Some(probe as Arc<dyn ToolExecutor>),
         Vec::new(),
         seccore::execpolicy::PolicyAction::Allow,
@@ -410,7 +410,7 @@ async fn declared_side_effects_flow_through_full_decorator_chain() {
     assert_eq!(
         table.len(),
         1,
-        "声明表必须穿透装饰器链+ToolRuntime+CompositeToolExecutor 到达最外层，实得 {table:?}"
+        "声明表必须穿透装饰器链+SandBoxedDispatchChain+CompositeToolExecutor 到达最外层，实得 {table:?}"
     );
     assert_eq!(table[0].0, "mcp.docsrv.search");
     assert_eq!(table[0].1, SideEffectDecl::ReadOnly);
@@ -431,7 +431,7 @@ async fn declared_side_effects_flow_through_full_decorator_chain() {
 }
 
 /// 行为契约（解封正向）：声明只读的工具经生产构造入口 + 装饰器链后层内真并行。
-/// 修复前本测试必红——声明表在 ToolRuntime/装饰器层被丢弃，恒整层串行。
+/// 修复前本测试必红——声明表在 SandBoxedDispatchChain/装饰器层被丢弃，恒整层串行。
 #[tokio::test]
 async fn declared_readonly_tools_run_concurrent_through_production_chain() {
     let n = 4;
