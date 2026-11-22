@@ -14,7 +14,6 @@ AffinityCapabilityNegotiated  #  prod_ctor=0 test_ctor=3 consumers=crates/effici
 AgentHeartbeat  #  prod_ctor=0 test_ctor=17 consumers=crates/chimera-mas/src/orchestrator.rs,crates/event-bus/src/membrane.rs
 BenchmarkMetricsCollected  #  RESERVED-BY-ADR-159 决策4/ADR-160:70 正式预留(禁删)，无自然发布流；prod_ctor=0 test_ctor=2 consumers=crates/event-bus/src/membrane.rs
 DpoPairGenerated  #  prod_ctor=0 test_ctor=2 consumers=-
-ErrorSignatureMatched  #  prod_ctor=0 test_ctor=7 consumers=crates/event-bus/src/bus/mod.rs W3-B(L4 第二波 2026-11-22)删除 seccore error_signature_collector::extract_and_publish——本事件唯一生产发布路径；其「组合根入口」承诺全仓零调用(P-7 虚假承诺),频率聚类状态机整体零生产消费者随案 A 退役(Ω₁-Sparse);wire 帧反序列化路径不受影响,mpsc 旁路消费清单(event-bus bus/mod.rs)保留
 ModelRouteSelected  #  prod_ctor=0 test_ctor=6 consumers=crates/chimera-tui/src/panels/event_stream.rs,crates/chimera-tui/src/panels/log.rs
 QuestCompleted  #  prod_ctor=0 test_ctor=11 consumers=crates/chimera-cli/src/quest_loop.rs,crates/chimera-tui/src/chat_cards.rs,crates/chimera-tui/src/data/sync.rs,crates/chimera-tui/src/panels/event_stream.rs,crates/chimera-tui/src/panels/log.rs 内构造均为测试夹具；2026-09-25 恢复误删行
 QuestListUpdated  #  prod_ctor=0 test_ctor=7 consumers=crates/chimera-tui/src/data/pipeline.rs,crates/chimera-tui/src/data/sync.rs,crates/chimera-tui/src/panels/event_stream.rs,crates/chimera-tui/src/panels/log.rs
@@ -33,4 +32,7 @@ R2FreezeViolation  #  prod_ctor=0 test_ctor=13 consumers=crates/event-bus/src/bu
 R2FreezeRollbackFailed  #  prod_ctor=0 test_ctor=11 consumers=crates/event-bus/src/bus.rs,crates/event-bus/src/membrane.rs R2FreezeViolation（回滚失败告警无生产发出点）
 R1ShadowRollbackFailed  #  prod_ctor=0 test_ctor=9 consumers=crates/event-bus/src/bus.rs,crates/event-bus/src/membrane.rs 本身也零生产构造，见 N-6）
 FailureRegistered  #  prod_ctor=0 test_ctor=4 consumers=crates/event-bus/src/bus.rs 旁路清单在册但无生产者；TUI 侧已如实判 NotForTui（event_coverage_drift_test.rs:157）
-# total 151 variant(s): 135 owned / 16 without a production ctor
+# total 150 variant(s): 133 owned / 17 without a production ctor
+# (ADR-333 前批 U3,2026-11-22: ErrorSignatureMatched 行已随变体六锁删除。
+#  本行计数由 `check_event_ownership.py --emit` 实读派生;此前手抄值曾两度漂移
+#  (135/16、135/15 均与门实读不符),现以 --emit 输出为唯一权威。)

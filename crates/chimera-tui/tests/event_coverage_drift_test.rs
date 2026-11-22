@@ -2,7 +2,7 @@
 //! 都必须被显式分类:TUI 消费(Consumed)或明确不消费(NotForTui)。
 //!
 //! # 强制机制(三层)
-//! 1. **编译期**:`classify` 对 145 个变体**穷尽匹配、无 `_` 兜底** ——
+//! 1. **编译期**:`classify` 对 150 个变体**穷尽匹配、无 `_` 兜底** ——
 //!    event-bus 新增变体时本文件编译失败(E0004),强制开发者显式分类,
 //!    杜绝"新增面向 TUI 的事件被 sync.rs 的 `_ =>` 兜底静默吞掉"(评估报告 F-5)。
 //! 2. **审计期**:`CONSUMED_NAMES` 锁定 Consumed 集合(规模见测试),防止有人
@@ -119,7 +119,7 @@ pub const CONSUMED_NAMES: &[&str] = &[
 /// WHY 测试 Crate 而非生产代码:本分类是**策略对账单**而非运行时行为,
 /// 强制力来自穷尽性(编译期)与名单锁(运行期);置于 tests/ 与
 /// `key_drift_regression_test`/`dual_source_invariant_test` 同范式,
-/// 且不向生产二进制引入 145 臂的死代码。
+/// 且不向生产二进制引入 150 臂的死代码。
 pub fn classify(event: &NexusEvent) -> TuiEventClass {
     use NexusEvent::*;
     match event {
@@ -199,7 +199,8 @@ pub fn classify(event: &NexusEvent) -> TuiEventClass {
         DpoPairGenerated { .. } => TuiEventClass::NotForTui,
         EfficiencyAlertTriggered { .. } => TuiEventClass::Consumed,
         EntropyBalanced { .. } => TuiEventClass::NotForTui,
-        ErrorSignatureMatched { .. } => TuiEventClass::NotForTui,
+        // ADR-333 前批 U3(2026-11-22 用户书面授权):ErrorSignatureMatched 已退役
+        // (变体删除),分类臂删除。先例同 CachePrefetched/CapabilityTiered(ADR-329)。
         EvolutionTriggered { .. } => TuiEventClass::NotForTui,
         ExecutionCompleted { .. } => TuiEventClass::NotForTui,
         ExpertActivated { .. } => TuiEventClass::NotForTui,

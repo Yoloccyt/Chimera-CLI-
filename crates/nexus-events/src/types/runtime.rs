@@ -540,18 +540,9 @@ macro_rules! variants_runtime {
                 /// 新颖性因子
                 novelty: f32,
             },
-            /// 错误签名匹配成功 — L4 Security → L2/L5(规范 §16.4,Critical)
-            ///
-            /// 铁律7 错误签名哈希去重聚类命中时发布(Debug 算子“相同错误签名
-            /// 兄弟”检索的事件化通道);Critical 保障错误修复路径不丢失。
-            ErrorSignatureMatched {
-                /// 事件元数据
-                metadata: EventMetadata,
-                /// 错误签名哈希
-                error_hash: String,
-                /// 命中的卡片 ID 列表
-                matched_card_ids: Vec<String>,
-            },
+            // ErrorSignatureMatched 已退役（ADR-333 前批 U3，2026-11-22 用户授权）：原构造面随 seccore W3-B 归零，六锁删除
+            // （唯一生产发布路径 error_signature_collector::extract_and_publish 已随频率聚类
+            //   状态机退役;序数 142 空洞保留,遵 ADR-197「序数只增不改」惯例,143/49 先例）。
             /// 自我评估更新 — L10 Interface → L9(规范 §16.4,规范标 Low;
             /// EventSeverity 无 Low 变体,映射 Normal——丢失可由下周期报告补偿)
             ///

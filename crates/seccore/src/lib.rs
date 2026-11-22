@@ -38,8 +38,9 @@
 //! # Phase 4 新增模块(v3.4.0 §9)
 //! - §9.3 错误签名提取(error_signature_collector.rs,5 正则模式 + SHA-256 哈希;
 //!   W3-B/L4 第二波 2026-11-22 起为自由函数面 compute_error_hash + extract——
-//!   频率聚类状态机零生产消费者已退役,ErrorSignatureMatched 随之无生产发布路径,
-//!   按实态登记 event_ownership_baseline.txt)
+//!   频率聚类状态机零生产消费者已退役,ErrorSignatureMatched 随之无生产发布路径;
+//!   该事件于 ADR-333 前批 U3(2026-11-22,用户书面授权)六锁整面退役,原实态
+//!   登记行已随变体删除从 event_ownership_baseline.txt 移除)
 //! - §9.3 六类状态反馈集成器(execution_feedback.rs,ExecutionFeedbackIntegrator
 //!   纯函数,铁律8 全链路追踪)
 //!

@@ -129,8 +129,9 @@ pub enum ImmutableSurface {
     CriticalFormalViolation,
     /// C13: StopRulingIssued（停止裁定发布，mpsc 旁路）
     CriticalStopRulingIssued,
-    /// C14: ErrorSignatureMatched（错误签名匹配，mpsc 旁路）
-    CriticalErrorSignatureMatched,
+    // ADR-333 前批 U3（2026-11-22，用户书面授权）: C14 CriticalErrorSignatureMatched
+    // 已随 NexusEvent::ErrorSignatureMatched 变体退役整面移除——镜像面与变体同生命周期,
+    // 六锁删除（enum 成员/all()/ALL_CONST/as_str/category/计数 33→32 同批）。
     /// C15: FormalVerificationFailed（形式化验证失败，mpsc 旁路）
     CriticalFormalVerificationFailed,
     /// C16: CertifyIssued（认证签发，mpsc 旁路）
@@ -167,7 +168,7 @@ pub enum ImmutableSurface {
 
 impl ImmutableSurface {
     /// 返回所有不可进化面（用于 validate() 全集检查）
-    pub const fn all() -> [ImmutableSurface; 33] {
+    pub const fn all() -> [ImmutableSurface; 32] {
         [
             // 8 条红线
             Self::RedlineLockAcrossAwait,
@@ -192,7 +193,7 @@ impl ImmutableSurface {
             Self::CriticalAffinityQuotaExhausted,
             Self::CriticalFormalViolation,
             Self::CriticalStopRulingIssued,
-            Self::CriticalErrorSignatureMatched,
+            // ADR-333 前批 U3: CriticalErrorSignatureMatched 已随 NexusEvent 变体退役移除。
             Self::CriticalFormalVerificationFailed,
             Self::CriticalCertifyIssued,
             Self::CriticalFailureRegistered,
@@ -241,7 +242,7 @@ impl ImmutableSurface {
             Self::CriticalAffinityQuotaExhausted => "critical-affinity-quota-exhausted",
             Self::CriticalFormalViolation => "critical-formal-violation",
             Self::CriticalStopRulingIssued => "critical-stop-ruling-issued",
-            Self::CriticalErrorSignatureMatched => "critical-error-signature-matched",
+            // ADR-333 前批 U3: "critical-error-signature-matched" 已随变体退役移除。
             Self::CriticalFormalVerificationFailed => "critical-formal-verification-failed",
             Self::CriticalCertifyIssued => "critical-certify-issued",
             Self::CriticalFailureRegistered => "critical-failure-registered",
@@ -284,7 +285,7 @@ impl ImmutableSurface {
             | Self::CriticalAffinityQuotaExhausted
             | Self::CriticalFormalViolation
             | Self::CriticalStopRulingIssued
-            | Self::CriticalErrorSignatureMatched
+            // ADR-333 前批 U3: CriticalErrorSignatureMatched 已随变体退役移除。
             | Self::CriticalFormalVerificationFailed
             | Self::CriticalCertifyIssued
             | Self::CriticalFailureRegistered
@@ -999,7 +1000,7 @@ impl HarnessSpec {
     /// WHY 提供: gsoe-evolution SpecRegistry（P4-W15.2）调用此方法
     /// 验证 spec 是否试图突破不可进化面。返回不可进化面全集，
     /// SpecRegistry 据此与 spec 字段引用对比
-    pub fn immutable_surfaces() -> &'static [ImmutableSurface; 33] {
+    pub fn immutable_surfaces() -> &'static [ImmutableSurface; 32] {
         &ImmutableSurface::ALL_CONST
     }
 }
@@ -1015,7 +1016,7 @@ impl ImmutableSurface {
     /// - all() 是 const fn，可在 const 上下文调用
     /// - ALL_CONST 是 const 静态关联常量，可返回 &'static 引用
     /// - immutable_surfaces() 需返回 &'static 引用，必须用 const 变量
-    pub const ALL_CONST: [ImmutableSurface; 33] = [
+    pub const ALL_CONST: [ImmutableSurface; 32] = [
         // 8 条红线
         ImmutableSurface::RedlineLockAcrossAwait,
         ImmutableSurface::RedlineRusqliteBlocking,
@@ -1039,7 +1040,7 @@ impl ImmutableSurface {
         ImmutableSurface::CriticalAffinityQuotaExhausted,
         ImmutableSurface::CriticalFormalViolation,
         ImmutableSurface::CriticalStopRulingIssued,
-        ImmutableSurface::CriticalErrorSignatureMatched,
+        // ADR-333 前批 U3: CriticalErrorSignatureMatched 已随 NexusEvent 变体退役移除。
         ImmutableSurface::CriticalFormalVerificationFailed,
         ImmutableSurface::CriticalCertifyIssued,
         ImmutableSurface::CriticalFailureRegistered,
@@ -1160,11 +1161,12 @@ mod tests {
     // ============================================================
 
     #[test]
-    fn test_immutable_surface_all_returns_33() {
-        // 验证不可进化面总数 = 33（8 红线 + 19 Critical + 3 INV + 2 沙箱/QEEP + 1 验证器；
-        // C-13/M09 后 17+1=18，C18=ShadowBreakerTripped）
+    fn test_immutable_surface_all_returns_32() {
+        // 验证不可进化面总数 = 32（8 红线 + 18 Critical + 3 INV + 2 沙箱/QEEP + 1 验证器；
+        // C-13/M09 后 17+1=18，C18=ShadowBreakerTripped；ADR-333 前批 U3(2026-11-22)
+        // -CriticalErrorSignatureMatched 随 NexusEvent 变体退役，33→32、Critical 19→18）
         let all = ImmutableSurface::all();
-        assert_eq!(all.len(), 33);
+        assert_eq!(all.len(), 32);
     }
 
     #[test]
@@ -1700,9 +1702,9 @@ mod tests {
     #[test]
     fn test_immutable_surfaces_returns_static_ref() {
         let surfaces = HarnessSpec::immutable_surfaces();
-        assert_eq!(surfaces.len(), 33);
+        assert_eq!(surfaces.len(), 32);
         // 验证返回值与 ALL_CONST 内容一致
-        // WHY 不用 std::ptr::eq: immutable_surfaces() 返回 &[T; 33] 切片引用，
+        // WHY 不用 std::ptr::eq: immutable_surfaces() 返回 &[T; 32] 切片引用，
         // 在调用点可能产生临时切片，指针比较不稳定。值相等是更可靠的检查
         assert_eq!(surfaces, &ImmutableSurface::ALL_CONST);
         // 验证包含所有不可进化面类别

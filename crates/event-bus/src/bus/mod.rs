@@ -70,21 +70,25 @@ pub const CRITICAL_CHANNEL_CAPACITY: usize = 4096;
 /// 熔断跳闸为不可逆 fail-closed 状态变更,丢失则治理面无从感知;升级把
 /// 「API 决定旁路」(gsoe 侧 publish_critical 无条件入旁路而定级 Normal)
 /// 的失配收敛为「分类决定旁路」的一致语义(ADR-224 D2)。
-pub const CRITICAL_MPSC_VARIANTS: usize = 18;
+/// ADR-333 前批 U3(2026-11-22,用户书面授权):ErrorSignatureMatched 退役,
+/// 旁路 18 → 17——其唯一生产发布路径 seccore error_signature_collector::
+/// extract_and_publish 已随频率聚类状态机删除(W3-B 归零),变体六锁同批删除
+/// (registry 注册行/事件声明点/旁路清单与 matches 臂/计数锁/台账/登记面)。
+pub const CRITICAL_MPSC_VARIANTS: usize = 17;
 
 /// severity() 返回 Critical 的变体总数 — D-8 口径
 ///
 /// 总数 = CRITICAL_TOTAL 常量 = CRITICAL_MPSC_VARIANTS(mpsc 旁路)+ 4(历史 Critical 只走 broadcast:
 /// CheckpointSaved / ConsensusReached / SlowConsumerDropped / OrphanCallDetected)。
 /// 本任务不改变 4 个历史 Critical 事件的通道归属(既定设计,推演 D-8 裁决)。
-pub const CRITICAL_TOTAL: usize = 22;
+pub const CRITICAL_TOTAL: usize = 21;
 
-/// 分片禁区声明 — 22 个 Critical 变体名清单(T12 分片时使用)
+/// 分片禁区声明 — 21 个 Critical 变体名清单(T12 分片时使用)
 ///
 /// WHY 声明但不实现:T12 分片改造(SPSC 环阵列 + 分片总线)将按此清单
 /// 禁止把 Critical 单流切片 —— Critical 分片会破坏"发布方 → 订阅方"的
 /// 全序投递语义与 mpsc 旁路免背压保证(推演 9:Critical 背压 = 死锁源)。
-/// 本任务只声明常量 + 测试守护(断言 22 个名字与 severity() Critical 清单
+/// 本任务只声明常量 + 测试守护(断言 21 个名字与 severity() Critical 清单
 /// 一一对应),不实现分片总线。
 pub const LANE_FORBIDDEN_SHARD: &[&str] = &[
     "CheckpointSaved",
@@ -103,7 +107,7 @@ pub const LANE_FORBIDDEN_SHARD: &[&str] = &[
     "AffinityQuotaExhausted",
     "FormalViolation",
     "StopRulingIssued",
-    "ErrorSignatureMatched",
+    // ErrorSignatureMatched 已退役（ADR-333 前批 U3，2026-11-22 用户授权）：原构造面随 seccore W3-B 归零，六锁删除
     // L4 深度优化 P1-1:验证器失败升入 Critical(双清单同步)
     "FormalVerificationFailed",
     // v2.3 (b.1)/(b.4): Certify 与 FailureRegistry 进分片禁区(Critical)
@@ -124,7 +128,7 @@ pub const LANE_FORBIDDEN_SHARD: &[&str] = &[
 /// - `severity()` 是事件总线背压级别(同步函数,不依赖运行时值;
 ///   AsaIntervention 自 P1-W2.1.4 起统一返回 Critical,见 registry.rs 注册表定级)
 /// - `is_critical_mpsc_event` 是 mpsc 旁路通道判定,权威清单即下方 matches! 臂,
-///   规模锚定 [`CRITICAL_MPSC_VARIANTS`](当前 18)
+///   规模锚定 [`CRITICAL_MPSC_VARIANTS`](当前 17)
 ///
 /// WHY 单独定义:AsaIntervention 的 severity() 曾返回 Normal(P1-W2.1.4 修复前),
 /// 旁路判定因此独立于 severity() 存在;修复后两清单语义已对齐,由 D-8/R7
@@ -174,7 +178,7 @@ fn is_critical_mpsc_event(event: &NexusEvent) -> bool {
             // §16.4 新增 Critical(Phase 10 Wave 4):停止裁决丢失导致 Quest
             // 无界运行;错误签名匹配丢失导致 Debug 算子无法检索同签名兄弟。
             | NexusEvent::StopRulingIssued { .. }
-            | NexusEvent::ErrorSignatureMatched { .. }
+            // ErrorSignatureMatched 已退役（ADR-333 前批 U3，2026-11-22 用户授权）：原构造面随 seccore W3-B 归零，六锁删除
             // L4 深度优化 P1-1:FormalVerificationFailed 纳入 mpsc 旁路——
             // 验证器否决候选必须确保投递(丢失则违规候选继续进入后续阶段,
             // 与 FormalViolation 同语义;双清单同步红线,registry.rs 定级对齐)
@@ -241,7 +245,7 @@ impl DsRuntime {
 ///
 /// # Critical 事件双通道(§6.2 红线,2026-06-29)
 /// Critical 安全/治理告警事件(权威清单 = [`is_critical_mpsc_event`],
-/// 规模锚定 [`CRITICAL_MPSC_VARIANTS`],当前 18 类)额外走 mpsc 旁路通道,
+/// 规模锚定 [`CRITICAL_MPSC_VARIANTS`],当前 17 类)额外走 mpsc 旁路通道,
 /// 确保在 broadcast Lagged 场景下仍能被订阅者接收。订阅者通过
 /// [`subscribe_critical_events`](Self::subscribe_critical_events)
 /// 获取 mpsc Receiver。旁路通道按需初始化(首次订阅时创建),无订阅者时

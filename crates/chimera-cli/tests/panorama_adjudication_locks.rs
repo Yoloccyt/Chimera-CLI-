@@ -137,8 +137,10 @@ fn variant_count_lock_unchanged() {
     // ADR-329 W-C:-cmt 三零生产四变体后 155→151（本锁又一漏同步点,由
     // ADR-331 W-F 全量回归当场抓获——doc/ freeze 面已 reconcile 而锁面漏,
     // 再次印证:退役批次必须 grep 锁面全仓清单,不能只扫 doc/freeze 面）
+    // ADR-333 前批 U3:-ErrorSignatureMatched 后 151→150（U3 删 ErrorSignatureMatched,
+    // 2026-11-22 用户书面授权;六锁同批:声明点/注册行/旁路清单/计数锁/台账/登记面）。
     assert!(
-        test.contains("VARIANT_COUNT_LOCK: usize = 151"),
-        "事件变体计数锁必须与 event-bus variant_count_test 同值（当前 151）"
+        test.contains("VARIANT_COUNT_LOCK: usize = 150"),
+        "事件变体计数锁必须与 event-bus variant_count_test 同值（当前 150）"
     );
 }

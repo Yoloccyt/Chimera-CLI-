@@ -686,7 +686,9 @@ impl SpecRegistry {
     /// 做安全审计。此方法透传 `HarnessSpec::immutable_surfaces()`
     // C-64b：冻结面 32→33（SandboxViolation 升 Critical 后 +1），
     // 本处是委托 `HarnessSpec::immutable_surfaces()`，返回类型长度须同批对齐。
-    pub fn immutable_surfaces() -> &'static [ImmutableSurface; 33] {
+    // ADR-333 前批 U3（2026-11-22）：冻结面 33→32（ErrorSignatureMatched 随
+    // NexusEvent 变体六锁退役,-CriticalErrorSignatureMatched），同批对齐。
+    pub fn immutable_surfaces() -> &'static [ImmutableSurface; 32] {
         HarnessSpec::immutable_surfaces()
     }
 
@@ -1299,12 +1301,13 @@ mod tests {
     // ============================================================
 
     #[test]
-    fn test_immutable_surfaces_returns_33_variants() {
-        // 与 nexus-contracts `ImmutableSurface::all()` 同源：33 = 8 红线 + 19 Critical
+    fn test_immutable_surfaces_returns_32_variants() {
+        // 与 nexus-contracts `ImmutableSurface::all()` 同源：32 = 8 红线 + 18 Critical
         // + 3 不变量 + 2 沙箱/QEEP + 1 验证器（ADR-212 B-P1-5 20→31；C-13/M09
-        // 2026-10-25 ShadowBreakerTripped 升入 mpsc 旁路后 31→32）。
+        // 2026-10-25 ShadowBreakerTripped 升入 mpsc 旁路后 31→32；ADR-333 前批 U3
+        // 2026-11-22 -CriticalErrorSignatureMatched 后 33→32）。
         let surfaces = SpecRegistry::immutable_surfaces();
-        assert_eq!(surfaces.len(), 33);
+        assert_eq!(surfaces.len(), 32);
     }
 
     // ============================================================

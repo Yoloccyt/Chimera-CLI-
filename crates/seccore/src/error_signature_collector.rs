@@ -13,8 +13,10 @@
 //! 同源保留）。频率聚类无消费者，且 extract_and_publish 自陈「组合根调用入口」但
 //! 全仓零调用（P-7 虚假承诺），故状态机物理删除，`extract` 收敛为纯自由函数
 //! （提取语义与原收集器逐位一致）。`ErrorSignatureMatched` 事件的唯一生产发布路径
-//! 随 extract_and_publish 同删，事件按实态登记 scripts/event_ownership_baseline.txt
-//! （ADR-188 决策 1 带证据登记；wire 帧反序列化路径不受影响）。
+//! 随 extract_and_publish 同删；该事件本身已于 ADR-333 前批 U3（2026-11-22，用户
+//! 书面授权）六锁整面退役（变体/注册行/mpsc 旁路清单/计数锁/台账/登记面同批删除，
+//! 序数 142 空洞保留）,原实态登记行 scripts/event_ownership_baseline.txt 已按
+//! 「变体不存在 ⇒ 登记行必删」规则移除（wire 帧反序列化路径不受影响）。
 //!
 //! # 核心职责
 //! - **5 个已知模式正则**: CompilationError / RuntimePanic / AssertionFailure /

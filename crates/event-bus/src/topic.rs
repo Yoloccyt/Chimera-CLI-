@@ -34,7 +34,7 @@ use crate::types::NexusEvent;
 /// # 使用场景
 /// - TTG 仲裁层只需 Parliament + Budget 事件，无需接收全部事件变体
 ///   （变体计数以 `tests/variant_count_test.rs` 的 `VARIANT_COUNT_LOCK`
-///   为权威，散文不登记数值；主题分类仍覆盖全部 151 个 NexusEvent 变体）
+///   为权威，散文不登记数值；主题分类仍覆盖全部 150 个 NexusEvent 变体）
 /// - N9 PrerequisiteChecker 只需 Routing 事件
 /// - 减少无关事件对消费者缓冲区的占用
 ///
