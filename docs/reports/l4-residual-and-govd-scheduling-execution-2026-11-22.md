@@ -24,7 +24,8 @@
 | 时点 | 读数 |
 |---|---|
 | 基线（edcebc39，本会话首跑） | ok=142 / **mismatch=19** / env-fail=1 / skip=7（登记终态 10 + ADR-329 遗留 9） |
-| W-L4-1a 后 + 全批收官 | **ok=151 / mismatch=10 / env-fail=1 / skip=7** —— 逐键回到登记终态（ADR-328 期终态） |
+| W-L4-1a 后 + 全批收官 | ok=151 / mismatch=10 / env-fail=1 / skip=7 —— 逐键回到登记终态（ADR-328 期终态） |
+| W-F fixup（`5e985eab`）后终跑 | **ok=152 / mismatch=9 / env-fail=1 / skip=7** —— 严格优于登记基线：登记 10 条中的 **G-53（check_impl_maturity_claims，gqep NOT-IMPL-CN 假阳性）被 W-L4-4 措辞清偿转绿** |
 
 9 条遗留 mismatch 的清偿映射：G-37（doc_count_freeze 155→151 重锁 + 4 处 DECLS reconcile）、
 G-70（emit_architecture_views --write）、G-105/107/150/152（l0_{pubfn,root_reexport,const,sibling}_
