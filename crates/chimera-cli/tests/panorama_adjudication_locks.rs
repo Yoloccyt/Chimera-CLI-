@@ -127,8 +127,11 @@ fn variant_count_lock_unchanged() {
     // 「变体新增必须同批同步全部锁面」的六锁纪律（本锁自身即当时的漏同步点，
     // 吸收验收 R9b 补齐——引以为戒：锁面清单以 grep VARIANT_COUNT_LOCK 全仓为准）
     // B5/ADR-312:-TokenLedgerRecorded 后 156→155。
+    // ADR-329 W-C:-cmt 三零生产四变体后 155→151（本锁又一漏同步点,由
+    // ADR-331 W-F 全量回归当场抓获——doc/ freeze 面已 reconcile 而锁面漏,
+    // 再次印证:退役批次必须 grep 锁面全仓清单,不能只扫 doc/freeze 面）
     assert!(
-        test.contains("VARIANT_COUNT_LOCK: usize = 155"),
-        "事件变体计数锁必须与 event-bus variant_count_test 同值（当前 155）"
+        test.contains("VARIANT_COUNT_LOCK: usize = 151"),
+        "事件变体计数锁必须与 event-bus variant_count_test 同值（当前 151）"
     );
 }
