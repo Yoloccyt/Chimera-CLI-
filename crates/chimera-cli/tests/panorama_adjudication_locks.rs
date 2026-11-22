@@ -41,9 +41,16 @@ async fn u20_metrics_dump_env_path() {
     std::env::set_var("CHIMERA_METRICS_DUMP_PATH", &dump);
 
     let ctx = build(&ChimeraConfig::default()).expect("组合根装配应成功");
-    let _handles = spawn_experience_loop(ctx.bus, std::sync::Arc::new(ctx.engine), false)
-        .await
-        .expect("经验闭环装配应成功");
+    // W1-A（P-4）：第 4 参 = 进程唯一 SandboxOwner（共享拦截率计数真源）；
+    // 用共享单例与组合根同实例，测试不另起 Sandbox。
+    let _handles = spawn_experience_loop(
+        ctx.bus,
+        std::sync::Arc::new(ctx.engine),
+        false,
+        chimera_cli::tool_plane::shared_sandbox_owner(),
+    )
+    .await
+    .expect("经验闭环装配应成功");
 
     // dump 周期 5s(首个 tick 跳过,第二个 tick 落盘)——等 6.5s 覆盖一个写点
     tokio::time::sleep(std::time::Duration::from_millis(6_500)).await;

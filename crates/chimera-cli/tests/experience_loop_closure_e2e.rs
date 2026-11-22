@@ -24,10 +24,15 @@ async fn experience_loop_closure_end_to_end() {
     let bus = EventBus::new();
     let engine = Arc::new(QuestEngine::new(bus.clone()));
 
-    // 组合根装配(Wave 1 主链)
-    let handles = spawn_experience_loop(bus.clone(), Arc::clone(&engine), false)
-        .await
-        .expect("装配成功");
+    // 组合根装配(Wave 1 主链)——W1-A:第 4 参 = 共享 SandboxOwner(拦截率计数真源)
+    let handles = spawn_experience_loop(
+        bus.clone(),
+        Arc::clone(&engine),
+        false,
+        chimera_cli::tool_plane::shared_sandbox_owner(),
+    )
+    .await
+    .expect("装配成功");
 
     // L7 模拟:PVL 验证完成发布 PredictionVerified(高分走 Critical)
     bus.publish(NexusEvent::PredictionVerified {
@@ -91,9 +96,14 @@ async fn quest_lifecycle_bridge_publishes_stop_ruling() {
 async fn auditor_publishes_assessment_events() {
     let bus = EventBus::new();
     let engine = Arc::new(QuestEngine::new(bus.clone()));
-    let handles = spawn_experience_loop(bus.clone(), Arc::clone(&engine), false)
-        .await
-        .expect("装配成功");
+    let handles = spawn_experience_loop(
+        bus.clone(),
+        Arc::clone(&engine),
+        false,
+        chimera_cli::tool_plane::shared_sandbox_owner(),
+    )
+    .await
+    .expect("装配成功");
 
     // 发布若干事件供 auditor 计数
     bus.publish(NexusEvent::PredictionVerified {

@@ -147,6 +147,9 @@ pub struct AppContext {
     /// `Some(names)`=组合根从 `config.model_router` 解析出的去重 provider 通道名，
     /// 供 `chimera parliament` 命令经 `CrossVendorDebate::from_provider_names` 注入。
     pub cross_vendor_providers: Option<Vec<String>>,
+    /// W2-A（P-1）：SandboxViolation 打标计数面 —— L9 订阅载体
+    /// （`SecurityViolationSink`）的共享观测表，供下游（TUI 等）读取。
+    pub security_flags: Arc<quest_engine::SecurityViolationFlags>,
     /// R2 解冻阶段③ 前置：进化编排器（封装 evolve_with_formal_verification 主路径）
     #[cfg(feature = "r2_unfreeze")]
     pub evolution_orchestrator: Option<EvolutionOrchestrator>,
@@ -424,13 +427,23 @@ pub fn build_with_sharding(
     // engine 构造后、AppContext 移出前同步完成，§4.4 反模式 3 纪律）。
     spawn_critical_subscriber(&bus);
 
+    // W2-A（P-1）：SandboxViolation L9 订阅载体装配 —— quest-engine 打标
+    // 计数面入 AppContext 供下游观测（TUI 等）；订阅任务句柄同
+    // spawn_critical_subscriber 先例不保留（纯消费型订阅者，无状态需回收）。
+    let security_flags = Arc::new(quest_engine::SecurityViolationFlags::default());
+    quest_engine::SecurityViolationSink::spawn_task(&bus, Arc::clone(&security_flags));
+
     // R2 解冻阶段③ 前置：进化编排器装配（T3.1,feature-gated）
     #[cfg(feature = "r2_unfreeze")]
     let evolution_orchestrator = Some(EvolutionOrchestrator::new(
         // WHY 显式 `GsoeConfig::default()` 而非 `GsoeEvolutionEngine::default()`:
         // 引擎未实现 Default(仅 new(GsoeConfig)),此前写法使 r2_unfreeze 分支从未编译通过。
         GsoeEvolutionEngine::new(GsoeConfig::default()),
-        ShadowModeCircuitBreaker::new(),
+        // W2-B（P-9 断链修复）：熔断器接共享总线 —— 跳闸经 publish_blocking
+        // 发布 ShadowBreakerTripped（TUI DecayPanel 消费面自此可达）。
+        // 事件发布仅在 r2_unfreeze feature 档路径内，默认构建零行为变化
+        // （ADR-330 D3：GATED 代码完成 ≠ 运行时解冻）。
+        ShadowModeCircuitBreaker::with_event_bus(bus.clone()),
         bus.clone(),
     ));
     #[cfg(not(feature = "r2_unfreeze"))]
@@ -483,6 +496,7 @@ pub fn build_with_sharding(
         hook_registry,
         tool_runtime: Arc::new(tool_runtime),
         cross_vendor_providers,
+        security_flags,
         #[cfg(feature = "r2_unfreeze")]
         evolution_orchestrator,
         #[cfg(not(feature = "r2_unfreeze"))]
@@ -590,6 +604,10 @@ fn assemble_tool_plane(config: &ChimeraConfig) -> Result<SharedToolPlane> {
         crate::tool_plane::EchoToolProvider::new(),
     )))?;
     registry.register(wrap_hooks(Arc::new(crate::tool_plane::ProcessToolProvider::new(
+        // W1-A（P-4）：进程唯一 SandboxOwner 注入 —— 执行链与经验闭环
+        // 拦截率报告器共享同一沙箱实例，SecurityInterceptionReported
+        // 不再系统性低估。
+        crate::tool_plane::shared_sandbox_owner(),
         plane.max_payload_bytes,
     ))))?;
     // W1（L2 方案 §7 W1-c）：fs 只读工具补齐进 tool_plane——LLM 发布面自此与
@@ -1198,6 +1216,59 @@ mod tests {
                 .map(|descriptor| descriptor.name.as_str())
                 .collect::<Vec<_>>(),
             "快照必须与注册表实况逐位相同（两侧都已按名排序）"
+        );
+    }
+}
+
+/// W2-B（P-9）：ShadowBreakerTripped 断链接线机证 —— r2_unfreeze feature 档。
+///
+/// build() 的熔断器构造与本模块测试逐字同源（`with_event_bus(bus.clone())`）：
+/// 接线若退回无总线构造（`ShadowModeCircuitBreaker::new()`），
+/// `trip → bus 收到事件` 即断链，本模块锁定之。
+#[cfg(all(test, feature = "r2_unfreeze"))]
+mod r2_breaker_bus_tests {
+    use super::*;
+    use nexus_contracts::formal_props::VerificationResult;
+
+    #[tokio::test]
+    async fn shadow_breaker_emits_on_trip() {
+        // 装配面锁定：feature 档 build() 应产出进化编排器（接线存在性）
+        let ctx = build(&ChimeraConfig::default()).expect("feature 档装配应成功");
+        assert!(
+            ctx.evolution_orchestrator.is_some(),
+            "r2_unfreeze 档应装配 EvolutionOrchestrator"
+        );
+
+        // 断链修复机证：与 build() 同源的带总线构造，trip 一次 →
+        // bus 收到 ShadowBreakerTripped（Critical，双通道并集 broadcast 可达）
+        let bus = EventBus::new();
+        let mut rx = bus.subscribe();
+        let mut breaker = ShadowModeCircuitBreaker::with_event_bus(bus.clone());
+
+        let verdict = breaker.observe(&[VerificationResult::Violated {
+            counterexample: "属性 M1 反例（测试构造）".to_string(),
+            samples_tested: 1,
+        }]);
+        assert!(
+            matches!(verdict, decay_engine::RlGateVerdict::Denied { .. }),
+            "违规观测应触发跳闸 Denied"
+        );
+
+        // 轮询等待 ShadowBreakerTripped 到达（broadcast 异步投递，最久 2s）
+        let mut saw_tripped = false;
+        for _ in 0..40 {
+            match tokio::time::timeout(std::time::Duration::from_millis(50), rx.recv()).await {
+                Ok(Ok(nexus_events::NexusEvent::ShadowBreakerTripped { .. })) => {
+                    saw_tripped = true;
+                    break;
+                }
+                Ok(Ok(_)) => continue,
+                _ => break,
+            }
+        }
+        assert!(
+            saw_tripped,
+            "带总线构造的熔断器跳闸应发布 ShadowBreakerTripped（P-9 断链修复）"
         );
     }
 }

@@ -36,17 +36,20 @@ use seccore::os_backend::{ProcessFence, SandboxMode};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
+use crate::tool_plane::sandbox_owner::SandboxOwner;
+
 /// Runs an allowlisted program through the full seccore sandbox chain.
 ///
 /// ADR-330 W-B:execution face wired — 判决+隔离执行统一走
 /// `Sandbox::audit_and_execute`（此前仅 ProcessFence 判决 + 裸 spawn）。
+/// W1-A（P-4）：沙箱实例改经 `Arc<SandboxOwner>` 共享 —— 与经验闭环的
+/// 拦截率报告器同一实例，执行链拦截计数不再系统性低估。
 pub struct ProcessToolProvider {
     fence: Mutex<ProcessFence>,
-    /// 零信任沙箱（判决 + 隔离执行 + 审计链）。`audit_and_execute` 需
-    /// `&mut self` 且跨 await ⇒ tokio Mutex + `Option<Sandbox>` take/put-back
-    /// （await_guard 红线合规:guard 不跨 await;max_concurrency=1 保证
-    /// take 竞争不会失败）。
-    sandbox: tokio::sync::Mutex<Option<seccore::Sandbox>>,
+    /// 组合根唯一沙箱所有者（共享实例，见 sandbox_owner.rs）。
+    /// `audit_and_execute` 经 `with_lease` take/put-back 租赁，
+    /// 持锁禁跨 await 红线由 SandboxOwner 内部模式合规满足。
+    owner: Arc<SandboxOwner>,
     max_output_bytes: usize,
 }
 
@@ -60,19 +63,17 @@ impl std::fmt::Debug for ProcessToolProvider {
 
 impl ProcessToolProvider {
     /// New provider with a `default_secure` process fence + full sandbox chain.
+    ///
+    /// `owner` 由组合根注入（进程内唯一 `SandboxOwner`），执行链与观测链共享。
     #[must_use]
-    pub fn new(max_output_bytes: usize) -> Self {
+    pub fn new(owner: Arc<SandboxOwner>, max_output_bytes: usize) -> Self {
         let fence = ProcessFence::new(
             Arc::new(CommandPolicy::default_secure()),
             SandboxMode::Standard,
         );
-        let sandbox = tokio::sync::Mutex::new(Some(
-            seccore::Sandbox::with_default_policy()
-                .with_timeout(std::time::Duration::from_millis(30_000)),
-        ));
         Self {
             fence: Mutex::new(fence),
-            sandbox,
+            owner,
             max_output_bytes,
         }
     }
@@ -141,29 +142,21 @@ impl ToolProvider for ProcessToolProvider {
         }
 
         // ADR-330 W-B:全链沙箱执行（判决 + env 零信任 + risk 分档 + 隔离 spawn
-        // + Merkle 审计链）。take/put-back 模式：guard 不跨 await（await_guard
-        // 红线合规）;max_concurrency=1 保证 take 不会竞争失败。
-        let mut sandbox_guard = self.sandbox.lock().await;
-        let mut sandbox = sandbox_guard.take().ok_or_else(|| {
-            ToolError::Provider(
-                "sandbox invariant broken: max_concurrency=1 但 Sandbox 已被并发取出".into(),
-            )
-        })?;
-        drop(sandbox_guard); // ← guard 在 await 之前释放（await_guard 合规）
-
+        // + Merkle 审计链）。W1-A 起租赁收口到 SandboxOwner::with_lease
+        // （take/put-back 在其内部完成，guard 不跨 await 红线合规）;
+        // max_concurrency=1 保证租赁竞争不会失败。
         let command = seccore::Command {
             program: program.to_string(),
             args,
             env: std::collections::HashMap::new(),
         };
-        let result = sandbox
-            .audit_and_execute(command)
+        let result = self
+            .owner
+            .with_lease(async |sandbox: &mut seccore::Sandbox| {
+                sandbox.audit_and_execute(command).await
+            })
             .await
             .map_err(|error| ToolError::Provider(error.to_string()));
-
-        // put-back 归还（无论成功失败——Sandbox 状态可复用）
-        drop(self.sandbox.lock().await.replace(sandbox));
-
         let result = result?;
         let stdout = truncate_lossy(result.stdout.as_bytes(), self.max_output_bytes);
         let stderr = truncate_lossy(result.stderr.as_bytes(), self.max_output_bytes);

@@ -299,7 +299,10 @@ pub(super) fn check_auth_keys() -> HealthCheck {
 /// 创建默认策略沙箱并验证命令分类器：安全命令（ls）通过、
 /// 危险命令（rm -rf）被拦截。验证零信任防线在役。
 pub(super) fn check_seccore() -> HealthCheck {
-    // 沙箱构造（默认策略，含攻击类型规则）——验证沙箱运行时在役
+    // 沙箱构造（默认策略，含攻击类型规则）——验证沙箱运行时在役。
+    // W1-A 登记：本探针刻意使用独立 Sandbox 实例（不取进程唯一
+    // `shared_sandbox_owner`），避免探针的分类器验证流量混入生产审计链
+    // 与拦截率统计（SecurityInterceptionReported 口径不被 doctor 污染）。
     let sandbox = Sandbox::with_default_policy();
     // 拦截统计接口可用性（零信任防线数据面）
     let (_, _, _) = sandbox.interception_stats();

@@ -282,6 +282,9 @@ pub async fn execute_with_ctx(
             bus.clone(),
             Arc::clone(&engine),
             config.enable_strategy_cap,
+            // W1-A（P-4）：进程唯一沙箱所有者 —— 拦截率报告器与命令执行链
+            // 共享同一沙箱实例（SecurityInterceptionReported 不再低估）。
+            crate::tool_plane::shared_sandbox_owner(),
         )
     );
     // WHY 下划线前缀持有:绑定存活至函数结束,保持后台任务与 Arc 句柄生命周期。

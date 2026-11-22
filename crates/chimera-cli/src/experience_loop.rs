@@ -80,8 +80,6 @@ pub struct ExperienceLoopHandles {
     pub router: SharedOperatorRouter,
     /// L3 卡片存储(持久化端)
     pub storage: Arc<ExperienceCardStorage>,
-    /// L4 零信任沙箱(命令执行注入点,§16.5 拦截率统计载体)
-    pub sandbox: Arc<std::sync::Mutex<seccore::Sandbox>>,
     /// 后台任务句柄(生命周期管理)
     pub join_handles: Vec<JoinHandle<()>>,
 }
@@ -125,6 +123,11 @@ pub async fn spawn_experience_loop(
     nexus_bus: EventBus,
     engine: Arc<QuestEngine>,
     enable_strategy_cap: bool,
+    // W1-A（P-4）：进程唯一沙箱所有者由组合根注入 —— §16.5 拦截率报告器
+    // 挂同一实例的 InterceptorStats，与 tool_plane 执行链共享计数真源
+    // （此前本函数自建第二实例，统计恒为零 = SecurityInterceptionReported
+    // 系统性低估的病灶）。
+    sandbox_owner: Arc<crate::tool_plane::sandbox_owner::SandboxOwner>,
 ) -> anyhow::Result<ExperienceLoopHandles> {
     let mut join_handles: Vec<JoinHandle<()>> = Vec::new();
 
@@ -158,7 +161,8 @@ pub async fn spawn_experience_loop(
     // 4b. 分区 B:订阅器群(原 §5~§A1 各点**顺序逐字保留**,每点内部
     //     subscribe-before-spawn 红线原样成立;成员仅依赖 nexus_bus/engine,
     //     与 storage 打开互无数据依赖)。惰性 async 块,join! 才执行;
-    //     auditor/sandbox 随块返回供 handles 暴露。
+    //     auditor 随块返回供 handles 暴露(W1-A 起沙箱改由参数注入,
+    //     不再随块构造返回)。
     let bus_side_fut = async {
         let mut handles: Vec<JoinHandle<()>> = Vec::new();
 
@@ -260,18 +264,13 @@ pub async fn spawn_experience_loop(
         //     修复审计发现的"L4 拦截率/误拦截率比率统计"缺失——零信任沙箱
         //     真实采集请求/拦截原子计数(误拦截率需人工真值,标注 v4.0 预留),
         //     周期发布 SecurityInterceptionReported 观测面事件。
-        //     Sandbox 共享句柄暴露在 handles 供命令执行路径注入(未来装配)。
-        let sandbox = Arc::new(std::sync::Mutex::new(
-            seccore::Sandbox::with_default_policy().with_event_bus(nexus_bus.clone()),
+        //     W1-A（P-4）：统计源改挂组合根注入的共享 SandboxOwner ——
+        //     与命令执行链同一沙箱实例，拦截计数不再低估。
+        handles.push(seccore::spawn_interception_reporter(
+            nexus_bus.clone(),
+            sandbox_owner.interception_stats(),
+            60,
         ));
-        {
-            let sb = sandbox.lock().unwrap_or_else(|e| e.into_inner());
-            handles.push(seccore::spawn_interception_reporter(
-                nexus_bus.clone(),
-                sb.interception_stats_handle(),
-                60,
-            ));
-        }
 
         // A1/ADR-197: L1 计算池饱和观测周期报告器 —— 与上面两个报告器同族。
         // WHY 在装配层启动:计算面(nexus-compute)拥有池统计但不持 EventBus(热路径不引 IO 侧依赖),
@@ -288,14 +287,14 @@ pub async fn spawn_experience_loop(
         // handles 同报告器族生命周期纪律(反模式 #7,不 fire-and-forget)。
         handles.push(event_bus::attribution::spawn_attribution_tap(&nexus_bus).into_task());
 
-        anyhow::Ok((auditor, sandbox, handles))
+        anyhow::Ok((auditor, handles))
     };
 
     // 5. 并行汇合:storage 打开 ↔ 订阅器群装配(两条互无数据依赖的支线;
     //    两支线各自可失败,错误语义与改造前逐位一致——任一失败即整装配失败)
     let (storage_res, bus_side) = tokio::join!(storage_fut, bus_side_fut);
     let storage = storage_res?;
-    let (auditor, sandbox, bus_handles) = bus_side?;
+    let (auditor, bus_handles) = bus_side?;
     join_handles.extend(bus_handles);
 
     // 2b. 双流持久化订阅(broadcast + Critical;subscribe-before-spawn 红线)。
@@ -324,7 +323,6 @@ pub async fn spawn_experience_loop(
         auditor,
         router,
         storage,
-        sandbox,
         join_handles,
     })
 }
@@ -493,6 +491,13 @@ pub fn spawn_card_generation_trigger(
 mod tests {
     use super::*;
 
+    /// 测试用沙箱所有者：独立实例（不取进程单例），避免跨测试耦合。
+    fn test_sandbox_owner() -> Arc<crate::tool_plane::sandbox_owner::SandboxOwner> {
+        Arc::new(crate::tool_plane::sandbox_owner::SandboxOwner::new(
+            seccore::Sandbox::with_default_policy(),
+        ))
+    }
+
     #[test]
     fn experience_db_path_is_under_chimera_home() {
         let path = experience_db_path();
@@ -507,9 +512,14 @@ mod tests {
         let bus = EventBus::new();
         let engine = Arc::new(QuestEngine::new(bus.clone()));
         // 测试场景用内存降级路径无关紧要:SQLite 失败自动降级
-        let handles = spawn_experience_loop(bus.clone(), Arc::clone(&engine), false)
-            .await
-            .expect("装配成功");
+        let handles = spawn_experience_loop(
+            bus.clone(),
+            Arc::clone(&engine),
+            false,
+            test_sandbox_owner(),
+        )
+        .await
+        .expect("装配成功");
 
         // 五个接线点全部就绪
         assert!(Arc::strong_count(&handles.card_bus) >= 1);
@@ -534,7 +544,7 @@ mod tests {
         // ADR-179);未注入路径中性 0.5 的口径在 efficiency-monitor 单元测试覆盖
         let bus = EventBus::new();
         let engine = Arc::new(QuestEngine::new(bus.clone()));
-        let handles = spawn_experience_loop(bus, Arc::clone(&engine), false)
+        let handles = spawn_experience_loop(bus, Arc::clone(&engine), false, test_sandbox_owner())
             .await
             .expect("装配成功");
 
@@ -553,9 +563,14 @@ mod tests {
         // Wave 3 源头接线验证:PredictionVerified → 卡片生成 → 卡片总线 → 双流持久化
         let bus = EventBus::new();
         let engine = Arc::new(QuestEngine::new(bus.clone()));
-        let handles = spawn_experience_loop(bus.clone(), Arc::clone(&engine), false)
-            .await
-            .expect("装配成功");
+        let handles = spawn_experience_loop(
+            bus.clone(),
+            Arc::clone(&engine),
+            false,
+            test_sandbox_owner(),
+        )
+        .await
+        .expect("装配成功");
 
         // 发布验证完成事件(模拟 L7 verifier)
         bus.publish(NexusEvent::PredictionVerified {
@@ -628,9 +643,10 @@ mod tests {
         let bus = EventBus::new();
         let mut rx = bus.subscribe();
         let engine = Arc::new(QuestEngine::new(bus.clone()));
-        let handles = spawn_experience_loop(bus.clone(), Arc::clone(&engine), true)
-            .await
-            .expect("装配成功");
+        let handles =
+            spawn_experience_loop(bus.clone(), Arc::clone(&engine), true, test_sandbox_owner())
+                .await
+                .expect("装配成功");
 
         for i in 0..3 {
             publish_ratio_report(&bus, 2.0, i as f64 * 0.1).await;
@@ -667,9 +683,14 @@ mod tests {
         let bus = EventBus::new();
         let mut rx = bus.subscribe();
         let engine = Arc::new(QuestEngine::new(bus.clone()));
-        let handles = spawn_experience_loop(bus.clone(), Arc::clone(&engine), false)
-            .await
-            .expect("装配成功");
+        let handles = spawn_experience_loop(
+            bus.clone(),
+            Arc::clone(&engine),
+            false,
+            test_sandbox_owner(),
+        )
+        .await
+        .expect("装配成功");
 
         for i in 0..3 {
             publish_ratio_report(&bus, 2.0, i as f64 * 0.1).await;

@@ -13,6 +13,7 @@ pub mod hooked_provider;
 pub mod mcp;
 pub mod mcp_connect;
 pub mod process;
+pub mod sandbox_owner;
 pub mod unified_adapter;
 
 pub use config::{ToolPlaneConfig, ToolPlaneMode};
@@ -21,4 +22,5 @@ pub use fs_tools::FsToolsProvider;
 pub use mcp::McpToolProvider;
 pub use mcp_connect::{assemble as assemble_mcp, FenceGate, McpPlane};
 pub use process::ProcessToolProvider;
+pub use sandbox_owner::{shared_sandbox_owner, SandboxOwner};
 pub use unified_adapter::UnifiedExecutorAdapter;
