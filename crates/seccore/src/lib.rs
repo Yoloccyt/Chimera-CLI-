@@ -76,8 +76,6 @@ pub mod execution_feedback;
 pub mod gvisor;
 /// §16.5(Phase 10 Wave 6):沙箱拦截率统计(真实采集,误拦截率 v4.0 预留)
 pub mod interception_stats;
-/// P4-W15.1.3: Spec Merkle 完整性校验(复用 audit.rs SHA-256 实现)
-pub mod merkle;
 /// P2-T7: OS 级沙箱后端（v4.0 WI-14,四后端三档 + snapshot/fork/restore）
 ///
 /// 后端降级链 Seatbelt→Landlock→Bwrap→ProcessFence;Windows 实现 ProcessFence
@@ -109,10 +107,10 @@ pub use execpolicy::{
     SingleUseToken,
 };
 pub use gvisor::GvisorRuntime;
-// P4-W15.1.3: Merkle 完整性校验公共 API
-pub use merkle::{
-    compute_merkle_root, hash_spec_canonical_input, verify_merkle_root, verify_spec_integrity,
-};
+// ADR-331 W-L4-3: merkle.rs 已退役——4 个 spec 完整性校验函数全仓零消费者
+// （唯一域内命中为 fuzz harness_spec_parse 对 harness spec 自身
+// canonical_merkle_input() 方法的引用,与本模块无关）;审计链 Merkle 能力
+// 由 audit.rs::AuditChain 承载,不受本删除影响（红线:审计链完整性不可篡改）
 pub use policy::{
     validate_command, validate_command_verdict, validate_env, BlockedPattern, CommandPolicy,
     EnvPolicy,

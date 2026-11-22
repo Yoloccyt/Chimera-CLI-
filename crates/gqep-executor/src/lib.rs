@@ -74,11 +74,9 @@ use std::sync::atomic::Ordering;
 
 pub mod batch;
 pub mod config;
-/// P2-T11: 神经符号一致性守护（v4.0 WI-27）
-///
-/// Invariant trait + ProjectCompilesInvariant（写文件后 cargo check,大仓库
-/// 降级局部 check）;奖励信号映射（+3.0/−1.0）供 WI-30 Shadow 消费。
-pub mod consistency_guardian;
+// ADR-331 W-L4-3: consistency_guardian 已退役——ProjectCompilesInvariant 全仓
+// 零消费者（WI-30 Shadow 奖励消费从未接线）,且其 cargo check 子进程 spawn 面
+// 不该保留在零调用模块里
 pub mod error;
 /// P4-T3: ToolExecutor × execpolicy 审批流水线接线（WI-16 安全不变量兑现）
 pub mod exec_tool_executor;
