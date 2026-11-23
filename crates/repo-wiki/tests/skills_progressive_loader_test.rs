@@ -115,7 +115,7 @@ async fn max_index_count_limits_candidates() {
 /// 同时验证无 body_provider 时占位**显式声明未接线**(不伪装已加载)。
 #[tokio::test]
 async fn skill_full_chain_graph_to_loader_composition() {
-    use repo_wiki::skill_graph::{SkillGraph, SkillUsagePattern};
+    use repo_wiki::skills::graph::{SkillGraph, SkillUsagePattern};
     use repo_wiki::skill_metadata_from_graph;
 
     // 1. 图进化: 两个高频技能入图(频次 ≥ 3),序列相邻建依赖(parse → compile)

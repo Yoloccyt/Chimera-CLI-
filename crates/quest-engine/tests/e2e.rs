@@ -24,8 +24,9 @@ use event_bus::{EventBus, NexusEvent};
 // 架构减法批次(2026-09-20):model-router 已按 ADR-172 退役删除,
 // 原路由集成块随之移除;LLM 通道级 E2E 由 mca_quota_switch_e2e 承接。
 use nexus_contracts::{MultimodalInput, TaskStatus, ThinkingMode, UserIntent};
+use nexus_contracts::VectorStore;
 use quest_engine::{QuestConfig, QuestEngine};
-use repo_wiki::{Layer, VectorIndex, WikiGenerator, WikiStore};
+use repo_wiki::{HnswStore, Layer, WikiGenerator, WikiStore};
 use tempfile::TempDir;
 
 /// 构造测试用 UserIntent — 三句话对应三个 Task,模拟"分析→设计→实现"工作流
@@ -122,7 +123,8 @@ async fn test_e2e_full_pipeline_happy_path() {
     // 重新从 engine 获取最新 Quest(Task 状态已更新为 Completed)
     let quest = engine.get_quest(&quest.quest_id).unwrap();
     let store = WikiStore::open(&tmp.path().join("wiki.db")).unwrap();
-    let vector_index = VectorIndex::new(512);
+    // W1-R1:VectorIndex 退役,向量索引场景由 HnswStore 承接
+    let vector_index = HnswStore::with_dim(512);
 
     let wiki_start = Instant::now();
     let entries = WikiGenerator::from_quest_result(&quest);
@@ -141,7 +143,7 @@ async fn test_e2e_full_pipeline_happy_path() {
     for entry in &entries {
         store.insert(entry.clone()).await.unwrap();
         vector_index
-            .upsert(&entry.entry_id, &entry.embedding)
+            .upsert(&entry.entry_id, &entry.embedding, ())
             .unwrap();
     }
     assert_eq!(store.count().await.unwrap(), 3, "WikiStore 应有 3 条记录");
@@ -149,7 +151,7 @@ async fn test_e2e_full_pipeline_happy_path() {
     // ========== 阶段 5:向量检索性能基准 ==========
     let query = entries[0].embedding.clone();
     let search_start = Instant::now();
-    let results = vector_index.search(&query, 3).unwrap();
+    let results = vector_index.top_k(&query, 3, "").unwrap();
     let search_elapsed = search_start.elapsed();
 
     // C-83（M63）：原硬写 `< 50ms`。向量检索是同步 CPU 路径，50ms 在满并行下
@@ -163,9 +165,9 @@ async fn test_e2e_full_pipeline_happy_path() {
 
     // 验证:Top-1 应是查询向量自身(余弦相似度 = 1.0)
     assert_eq!(results.len(), 3, "应返回 3 个结果");
-    assert_eq!(results[0].0, entries[0].entry_id, "Top-1 应是自身");
+    assert_eq!(results[0].id, entries[0].entry_id, "Top-1 应是自身");
     assert!(
-        (results[0].1 - 1.0).abs() < 1e-5,
+        (results[0].score - 1.0).abs() < 1e-5,
         "自身余弦相似度应接近 1.0"
     );
 
@@ -309,12 +311,13 @@ async fn test_e2e_wiki_generation_and_retrieval() {
 
     // 阶段 3:持久化
     let store = WikiStore::open(&tmp.path().join("wiki.db")).unwrap();
-    let vector_index = VectorIndex::new(512);
+    // W1-R1:VectorIndex 退役,向量索引场景由 HnswStore 承接
+    let vector_index = HnswStore::with_dim(512);
     // WHY entry.clone() + .await:WikiStore::insert 按值接收 WikiEntry 且为 async fn
     for entry in &entries {
         store.insert(entry.clone()).await.unwrap();
         vector_index
-            .upsert(&entry.entry_id, &entry.embedding)
+            .upsert(&entry.entry_id, &entry.embedding, ())
             .unwrap();
     }
 
@@ -333,11 +336,11 @@ async fn test_e2e_wiki_generation_and_retrieval() {
 
     // 阶段 6:向量检索排序验证
     let query = entries[1].embedding.clone();
-    let results = vector_index.search(&query, 3).unwrap();
+    let results = vector_index.top_k(&query, 3, "").unwrap();
     assert_eq!(results.len(), 3, "应返回 3 个结果");
     // Top-1 应是 entries[1](查询向量自身)
-    assert_eq!(results[0].0, entries[1].entry_id, "Top-1 应是查询自身");
-    assert!((results[0].1 - 1.0).abs() < 1e-5, "自身相似度应接近 1.0");
+    assert_eq!(results[0].id, entries[1].entry_id, "Top-1 应是查询自身");
+    assert!((results[0].score - 1.0).abs() < 1e-5, "自身相似度应接近 1.0");
 }
 
 /// 无孤儿事件测试 — 验证全流程发布的事件均被订阅者接收
@@ -481,18 +484,18 @@ async fn test_e2e_performance_benchmarks() {
         "Wiki 生成耗时 {wiki_elapsed:?} 超过 2s"
     );
 
-    // 构建向量索引
-    let vector_index = VectorIndex::new(512);
+    // 构建向量索引(W1-R1:VectorIndex 退役,改 HnswStore)
+    let vector_index = HnswStore::with_dim(512);
     for entry in &entries {
         vector_index
-            .upsert(&entry.entry_id, &entry.embedding)
+            .upsert(&entry.entry_id, &entry.embedding, ())
             .unwrap();
     }
 
     // 基准 3:向量检索 < 50ms
     let query = entries[0].embedding.clone();
     let start = Instant::now();
-    let _ = vector_index.search(&query, 3).unwrap();
+    let _ = vector_index.top_k(&query, 3, "").unwrap();
     let search_elapsed = start.elapsed();
     assert!(
         search_elapsed < Duration::from_millis(50),

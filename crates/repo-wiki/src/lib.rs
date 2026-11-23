@@ -2,9 +2,20 @@
 //! LAYER:    L5
 //! ROLE:     仓库知识沉淀 — 跨层共享索引的代码 Wiki 与知识图谱
 //! BACKEND:  sqlite
-//! PRODUCERS: 2 AffinityUnknownField,WikiUpdated
+//! PRODUCERS: 1 WikiUpdated
 //! CONSUMERS: 2 chimera-cli,chimera-mas
 //! MATURITY: TRUE
+//!
+//! # 模块面状态(W1 波次登记,消除"可达≠被用"第三态)
+//!
+//! - LIVE: store / fts / search / vector::hnsw_store / agent_grep /
+//!   metrics / types / error
+//! - GATED(有设计基线+测试资产,零生产消费,接线窗口 v3.1.0):
+//!   skills(graph/lifecycle/loader) / iscm(锚点面) / contradiction +
+//!   relation(矛盾检测写路径) / generator(§5.2 Wiki 沉淀路径)
+//! - RETIRED(W1 已物理删除):vector 内存 KNN 三面 / rules_layer /
+//!   procedural_blueprint / experience_bank / behavior_localization(BGPD 通道)
+//!
 //! CRATE-CONTRACT END
 //! 仓库知识沉淀 — 跨层共享索引的代码 Wiki 与知识图谱
 //!
@@ -24,15 +35,22 @@
 //! - **P1-2 检索收敛**(2026-08):`WikiStore::hybrid_query` 为 L5 唯一融合
 //!   入口(HNSW dense + FTS5 sparse + RRF),chimera-mas WikiRetriever 与
 //!   chimera-cli wiki 命令均已收敛到此入口(Ω₆-Reuse)。
-//! - **Task 5 双层经验库**(2026-08,文档 §10.2 问题 4):`DualExperienceBank`
-//!   落于本 crate(案例级 = WikiEntry,全局蒸馏 = distilled_insights 表),
-//!   不触碰 L2 mlc-engine(记忆层职责边界)。
+//! - **Task 5 双层经验库**(2026-08 登记,2026-11 W1-R3 退役):repo-wiki 版
+//!   `DualExperienceBank` 已物理删除(零生产构造点;唯一实现归属 L2
+//!   mlc-engine,见 ADR-L5-5);`distilled_insights` 表保留零写入。
 //! - 文档 §20 规划的独立 crate(dual-experience-bank 等)经 ADR-049 决策 1
 //!   否决,以模块形式落地于现有 crate。
 //! - **测试外移**(2026-08):store.rs 公共 API 测试迁至
 //!   `tests/store_public_api.rs`;search.rs RRF 公共 API 单元测试迁至
 //!   `tests/search_public_api.rs`;vector/(hnsw/memory_knn)与 fts.rs 内嵌
 //!   测试依赖私有字段/私有 sanitize 函数,逐例判定保留原地。
+//! - **W0-F3 HNSW 失效信号**(本次):脏布尔标记改 epoch 版本计数
+//!   (`hnsw_epoch`/`hnsw_built_epoch`)+ 重建单飞闸,修复重建收尾无条件
+//!   清脏与并发写竞争的 lost-update(dense 召回静默漏条目)。
+//! - **W0-F4 幽灵事件生产者摘除**(本次):`AffinityUnknownField` 的
+//!   repo-wiki 生产者已删除——wiki 命中 doc_id(UUID/自定义串)与
+//!   `provider/model` 形态判定永不匹配,每次检索逐命中发布该事件属
+//!   语义错配;事件变体保留,mca-gateway 为合法生产者。
 //!
 //! # 架构红线
 //! - 写操作通过专用写入线程(mpsc + oneshot)序列化,读操作通过只读连接池
@@ -42,7 +60,7 @@
 //!
 //! # 快速示例
 //! ```
-//! use repo_wiki::{WikiStore, WikiEntry, VectorIndex};
+//! use repo_wiki::{WikiStore, WikiEntry};
 //! use std::path::Path;
 //!
 //! # #[tokio::main] async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -68,34 +86,22 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs, clippy::all)]
 
-/// polish-v2.7 closure Stage B-9:Agent Grep 双通道结构化搜索(jcode,ADR-049)
+/// polish-v2.7 closure Stage B-9:Agent Grep 结构化知识搜索(jcode,ADR-049;
+/// W1-R6 起单通道,原 BGPD 代码通道已随 behavior_localization 模块退役)
 ///
-/// 知识通道(FTS5→LIKE 降级)+ 代码通道(BGPD 三级披露)合成,零新增索引。
+/// 知识通道(FTS5→LIKE 降级),零新增索引。
 pub mod agent_grep;
-/// polish-v2.7 P4-8:行为定位(BGPD 三级渐进披露导航,腾讯 Handbook,ADR-049)
-pub mod behavior_localization;
 pub mod config;
 pub mod contradiction;
 pub mod error;
-/// P1-3(计划 Task 5): 双层经验库 — 案例级(WikiEntry)+ 全局蒸馏(DistilledInsight)
-pub mod experience_bank;
 pub mod fts;
 pub mod generator;
 pub mod iscm;
 pub mod metrics;
-/// polish-v2.7 P4-7:流程蓝图提取器(轨迹→蓝图沉淀,北大 DataFlow,ADR-049)
-pub mod procedural_blueprint;
 pub mod relation;
-/// v4.0 WI-33:分层项目规则收集(rules as code, CHIMERA.md/AGENTS.md 就近优先)
-pub mod rules_layer;
-/// RAG 混合检索融合 — Reciprocal Rank Fusion (RRF),融合 HNSW dense 与 FTS5 sparse 结果
 pub mod search;
-/// polish-v2.7 P4-6:技能依赖图与复用率优先推荐(Ω₆ Reuse,ADR-049)
-pub mod skill_graph;
-/// Phase 5 §10.5:Skill 生命周期状态机(MSCE Probationary→Active→Archived,ADR-049 内嵌)
-pub mod skill_lifecycle;
-/// Phase 6 §11.1:Skills 渐进加载(PenguinHarness Index First/Body on Demand,ADR-049 内嵌)
-pub mod skills_progressive_loader;
+/// W1-R4 合并:Skills 能力面(graph/lifecycle/loader),GATED(见模块头)
+pub mod skills;
 pub mod store;
 pub mod types;
 pub mod vector;
@@ -105,8 +111,6 @@ pub use contradiction::{
     ContradictionDetector, ContradictionResult, DEFAULT_CONTRADICTION_THRESHOLD,
 };
 pub use error::WikiError;
-/// P1-3(计划 Task 5): 双层经验库公开 API 重导出
-pub use experience_bank::{DistilledInsight, DualExperienceBank};
 pub use fts::FtsCapability;
 pub use generator::WikiGenerator;
 pub use iscm::{IscmAnchor, Layer};
@@ -115,20 +119,16 @@ pub use relation::{EntryRelation, RelationKind};
 /// RAG 混合检索融合 — RRF 算法融合 HNSW dense 与 FTS5 sparse 结果(Task 3)
 pub use search::{hybrid_search, rrf_fuse, HybridSearchConfig, HybridSearchResult};
 /// Phase 5 §10.5: Skill 生命周期管理器公开 API 重导出
-pub use skill_lifecycle::SkillLifecycleManager;
+pub use skills::lifecycle::SkillLifecycleManager;
 /// Phase 6 §11.1: Skills 渐进加载器公开 API 重导出
-pub use skills_progressive_loader::{
+pub use skills::loader::{
     skill_metadata_from_graph, BodyProvider, LoadedSkill, LoaderStats, ProgressiveSkillLoader,
     SkillBody, SkillMetadata,
 };
 pub use store::WikiStore;
 pub use types::{HnswConfig, WikiConfig, WikiEntry};
-/// HNSW 向量存储生产路径实现(P2-W8.1)
+/// HNSW 向量存储生产路径实现(P2-W8.1;W1-R1 后为唯一向量索引实现)
 pub use vector::hnsw_store::HnswStore;
-/// 内存 KNN 向量存储 fallback 路径实现(P2-W8.2)
-pub use vector::memory_knn_store::MemoryKnnStore;
-/// 向量索引 — 历史类型名,现为 `MemoryKnnStore` 的类型别名(向后兼容)
-pub use vector::VectorIndex;
 
 /// 预导入模块 — 提供最常用类型
 pub mod prelude {
@@ -136,8 +136,6 @@ pub mod prelude {
         ContradictionDetector, ContradictionResult, DEFAULT_CONTRADICTION_THRESHOLD,
     };
     pub use crate::error::WikiError;
-    /// P1-3(计划 Task 5): 双层经验库 prelude 导出
-    pub use crate::experience_bank::{DistilledInsight, DualExperienceBank};
     pub use crate::fts::FtsCapability;
     pub use crate::generator::WikiGenerator;
     pub use crate::iscm::{IscmAnchor, Layer};
@@ -147,10 +145,6 @@ pub mod prelude {
     pub use crate::search::{hybrid_search, rrf_fuse, HybridSearchConfig, HybridSearchResult};
     pub use crate::store::WikiStore;
     pub use crate::types::{HnswConfig, WikiConfig, WikiEntry};
-    /// HNSW 向量存储生产路径实现(P2-W8.1)
+    /// HNSW 向量存储生产路径实现(P2-W8.1;W1-R1 后为唯一向量索引实现)
     pub use crate::vector::hnsw_store::HnswStore;
-    /// 内存 KNN 向量存储 fallback 路径实现(P2-W8.2)
-    pub use crate::vector::memory_knn_store::MemoryKnnStore;
-    /// 向量索引 — 历史类型名(向后兼容)
-    pub use crate::vector::VectorIndex;
 }

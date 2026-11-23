@@ -8,7 +8,7 @@
 #![forbid(unsafe_code)]
 
 use nexus_core::CLV;
-use repo_wiki::skill_graph::{SkillGraph, SkillUsagePattern};
+use repo_wiki::skills::graph::{SkillGraph, SkillUsagePattern};
 
 /// 构造技能使用模式（sequence 相邻技能建依赖边：后者依赖前者）
 fn pattern(skill_id: &str, sequence: Vec<&str>, frequency: u32) -> SkillUsagePattern {

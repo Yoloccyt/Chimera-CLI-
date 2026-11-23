@@ -75,10 +75,6 @@ proptest = { workspace = true }
 
 
 [[bench]]
-name = "e2e_parallel"
-harness = false
-
-[[bench]]
 name = "store_bench"
 harness = false
 
@@ -97,11 +93,6 @@ harness = false
 # Task 3.6: RAG 混合检索(RRF) vs dense-only 延迟对比基准
 [[bench]]
 name = "hybrid_search_bench"
-harness = false
-
-# P1-T14(WI-34): 批量 KNN 并行注入基准（串行 vs 并行,两种并行模式）
-[[bench]]
-name = "knn_parallel"
 harness = false
 
 # E-5 lint ratchet opt-in (docs/reports/arch-quality-deep-review-2026-09-25.md)

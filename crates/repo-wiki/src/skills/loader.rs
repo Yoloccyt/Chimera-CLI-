@@ -20,7 +20,7 @@
 //!   大规模索引应前置 CLV 近似检索，文档如实声明规模边界）
 //! - **body_provider 注入**: body 内容由调用方注入（避免本模块与 WikiStore
 //!   循环依赖），未注入时返回**显式"未接线"占位**而非伪装成已加载的内容
-//!  （铁律1 零运行时外部依赖 + 诚实降级：占位不得诱导调用方误用）
+//!   （铁律1 零运行时外部依赖 + 诚实降级：占位不得诱导调用方误用）
 //! - **L5→L1 向下合规**: CLV 来自 nexus-core
 
 use std::collections::HashMap;
@@ -30,7 +30,7 @@ use chrono::{DateTime, Utc};
 use nexus_core::CLV;
 use tokio::sync::Mutex;
 
-use crate::skill_graph::SkillGraph;
+use crate::skills::graph::SkillGraph;
 
 /// 技能元数据索引 — Index First 阶段的轻量索引条目
 #[derive(Clone, Debug)]

@@ -153,7 +153,7 @@ impl HybridSearchConfig {
 ///
 /// # Top-K 选择
 /// 用 `select_nth_unstable_by`(O(n))做 Top-K 选择,禁止 `sort_by`(O(n log n))
-/// 做 Top-K(工程约定,见 `VectorIndex::search`)。最终对前 K 元素做
+/// 做 Top-K(工程约定,见 `HnswStore` 的 top_k 同款模式)。最终对前 K 元素做
 /// `sort_by`(K log K)降序排列(此为最终排序,非 Top-K 选择)。
 ///
 /// # 示例
@@ -244,7 +244,7 @@ pub fn rrf_fuse(
 
     // 前 K 元素已是无序的 Top-K 集合,做最终降序排序(K log K,非 Top-K 选择)
     // WHY 此处 sort_by 合法:仅对前 K 元素排序(K log K),不是用 sort_by 做
-    // Top-K 选择(那是 O(n log n))。与 VectorIndex::search 模式一致。
+    // Top-K 选择(那是 O(n log n))。与 HnswStore::top_k 的 xts_top_k_by 模式一致。
     let k = top_k.min(results.len());
     results[..k].sort_by(|a, b| {
         b.rrf_score

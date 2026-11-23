@@ -17,7 +17,7 @@ use chrono::Utc;
 use event_bus::{EventBus, EventMetadata, NexusEvent};
 use nexus_contracts::domain::{Quest, Task, ThinkingMode};
 use nexus_contracts::task::TaskStatus;
-use repo_wiki::{VectorIndex, WikiEntry, WikiGenerator, WikiStore};
+use repo_wiki::{HnswStore, WikiEntry, WikiGenerator, WikiStore};
 use std::time::{Duration, Instant};
 
 /// 构造测试用 WikiEntry
@@ -114,15 +114,18 @@ async fn test_10_entries_crud() {
 // 场景 2:向量相似度检索(延迟 < 50ms)
 // ============================================================
 
+// W1-R1:原 VectorIndex(内存 KNN fallback)已退役,向量检索场景改由
+// HnswStore 承接(生产唯一向量索引实现);检索延迟红线 < 50ms 不变。
 #[test]
 fn test_vector_search_latency_under_50ms() {
-    let idx = VectorIndex::new(512);
+    use nexus_contracts::VectorStore;
+    let idx = HnswStore::with_dim(512);
 
     // 插入 5 条向量(使用不同的占位向量)
     for i in 0..5 {
         let mut emb = vec![0.0_f32; 512];
         emb[i] = 1.0; // 每个向量在不同维度为 1.0,形成正交基
-        idx.upsert(&format!("e-{i}"), &emb).unwrap();
+        idx.upsert(&format!("e-{i}"), &emb, ()).unwrap();
     }
 
     // 构造查询向量(与 e-0 完全相同)
@@ -131,13 +134,13 @@ fn test_vector_search_latency_under_50ms() {
 
     // 测量 KNN 检索延迟
     let start = Instant::now();
-    let results = idx.search(&query, 3).unwrap();
+    let results = idx.top_k(&query, 3, "").unwrap();
     let elapsed = start.elapsed();
 
     assert_eq!(results.len(), 3);
     // 最相似的应是 e-0(余弦相似度 = 1.0)
-    assert_eq!(results[0].0, "e-0");
-    assert!((results[0].1 - 1.0).abs() < 1e-5);
+    assert_eq!(results[0].id, "e-0");
+    assert!((results[0].score - 1.0).abs() < 1e-5);
 
     // 延迟应 < 50ms(实际通常 < 1ms)
     assert!(
@@ -307,17 +310,19 @@ fn test_placeholder_embedding_deterministic_across_calls() {
 }
 
 // ============================================================
-// 场景 7:delete 同步删除向量索引
+// 场景 7:delete 后 dense 索引经 epoch 失效重建,不再召回已删条目
 // ============================================================
 
+// W1-R1:原测试验证"外部 VectorIndex 手动双写同步"——该结构已不存在
+// (store 不再持有外部索引)。改写为 store 级语义:删除后 dense 通道
+// 经 hnsw_epoch 失效 + 重建,W0-F3 修复的正是这条路径的正确性。
 #[tokio::test]
 async fn test_delete_syncs_vector_index() {
     let tmp = tempfile::tempdir().unwrap();
     let db_path = tmp.path().join("test_sync_delete.db");
     let store = WikiStore::open(&db_path).unwrap();
-    let idx = VectorIndex::new(512);
 
-    // 插入 3 条条目,同步写入 VectorIndex
+    // 插入 3 条条目
     for i in 0..3 {
         let mut emb = vec![0.0_f32; 512];
         emb[i] = 1.0;
@@ -326,37 +331,36 @@ async fn test_delete_syncs_vector_index() {
             &format!("Entry {i}"),
             &format!("Content {i}"),
             vec!["test".into()],
-            emb.clone(),
+            emb,
         );
-        // 先 upsert 向量索引(借用 entry),再 insert(转移 entry 所有权)
-        idx.upsert(&entry.entry_id, &emb).unwrap();
         store.insert(entry).await.unwrap();
     }
-
     assert_eq!(store.count().await.unwrap(), 3);
-    assert_eq!(idx.len().unwrap(), 3);
 
-    // 删除 e-1:同时删除 SQLite 记录与向量索引
+    // dense 通道基线:查询 e-1 的向量,e-1 必须命中
+    let mut query = vec![0.0_f32; 512];
+    query[1] = 1.0;
+    let before = store
+        .hybrid_query("Entry", Some(&query), 10)
+        .await
+        .unwrap();
+    assert!(before.iter().any(|r| r.doc_id == "e-1" && r.dense_rank.is_some()));
+
+    // 删除 e-1
     store.delete("e-1".to_string()).await.unwrap();
-    idx.delete("e-1").unwrap();
-
-    // SQLite 中 e-1 不存在
     assert!(store.get("e-1".to_string()).await.unwrap().is_none());
     assert_eq!(store.count().await.unwrap(), 2);
 
-    // 向量索引中 e-1 不存在
-    assert_eq!(idx.len().unwrap(), 2);
-
-    // KNN 检索不应返回 e-1
-    let mut query = vec![0.0_f32; 512];
-    query[1] = 1.0;
-    let results = idx.search(&query, 10).unwrap();
-    assert!(!results.iter().any(|(id, _)| id == "e-1"));
-    assert_eq!(results.len(), 2);
+    // dense 通道重建后不应再召回 e-1(hnsw_epoch 失效 → 重建)
+    let after = store
+        .hybrid_query("Entry", Some(&query), 10)
+        .await
+        .unwrap();
+    assert!(!after.iter().any(|r| r.doc_id == "e-1"));
 }
 
 // ============================================================
-// 综合场景:WikiGenerator → WikiStore → VectorIndex 端到端
+// 综合场景:WikiGenerator → WikiStore → hybrid_query 端到端
 // ============================================================
 
 #[tokio::test]
@@ -364,17 +368,15 @@ async fn test_end_to_end_pipeline() {
     let tmp = tempfile::tempdir().unwrap();
     let db_path = tmp.path().join("test_e2e.db");
     let store = WikiStore::open(&db_path).unwrap();
-    let idx = VectorIndex::new(512);
 
     // 1. 从 Quest 生成 Wiki 条目
     let quest = make_quest_with_completed_tasks("q-e2e", 5);
     let entries = WikiGenerator::from_quest_result(&quest);
     assert_eq!(entries.len(), 5);
 
-    // 2. 持久化到 SQLite + 同步向量索引
+    // 2. 持久化到 SQLite(dense 索引由 store 惰性构建)
     for entry in &entries {
         store.insert(entry.clone()).await.unwrap();
-        idx.upsert(&entry.entry_id, &entry.embedding).unwrap();
     }
 
     // 3. 按 tag 过滤(所有条目都应有 "quest" 和 "q-e2e" 标签)
@@ -386,10 +388,10 @@ async fn test_end_to_end_pipeline() {
 
     // 4. 向量检索:用第一个条目的嵌入作为查询,应返回自身为 Top-1
     let query = entries[0].embedding.clone();
-    let results = idx.search(&query, 3).unwrap();
+    let results = store.hybrid_query("任务", Some(&query), 3).await.unwrap();
     assert_eq!(results.len(), 3);
-    assert_eq!(results[0].0, entries[0].entry_id);
-    assert!((results[0].1 - 1.0).abs() < 1e-5);
+    assert_eq!(results[0].doc_id, entries[0].entry_id);
+    assert!(results[0].dense_rank.is_some(), "Top-1 应含 dense 命中");
 
     // 5. 全文搜索
     let found = store.search_fulltext("任务".to_string()).await.unwrap();

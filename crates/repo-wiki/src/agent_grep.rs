@@ -1,42 +1,45 @@
-//! Agent Grep — 面向 Agent 的结构化代码搜索(polish-v2.7 closure Stage B-9)
+//! Agent Grep — 面向 Agent 的结构化知识搜索(polish-v2.7 closure Stage B-9;
+//! W1-R6 起为单通道,原代码通道已下线)
 //!
 //! 对应架构层: L5 Knowledge(repo-wiki 子模块)
 //! 对应 ADR: ADR-049 决策 1(agent-grep 落点 repo-wiki)
 //! 对应设计源: `chimera_ultimate_polish_v2.7.md` §3.2(jcode agent-grep:面向 Agent 的代码搜索)
 //!
-//! # 核心思想(jcode)
+//! # W1-R6 代码通道下线(ADR-L5-7)
 //!
-//! Agent 的代码搜索与人类不同:人类要"匹配行列表",Agent 要**结构化、
-//! 分层、带出处**的检索结果——知识层命中(Wiki 条目,回答"是什么/为什么")
-//! 与代码层命中(代码单元,回答"在哪里改"),一次查询双通道返回。
+//! 原设计为双通道:知识层命中(Wiki 条目)+ 代码层命中(BGPD 定位)。
+//! 下线性依据:代码通道依赖 `behavior_localization::HarnessHandbook`,而
+//! Handbook 的自动生成(L1/L2 数据填充)从未实现——两处生产构造点
+//! (`chimera-cli/src/commands/grep.rs`、本文件 doc 示例)均传
+//! `HarnessHandbook::default()`(空 stages/units),`localize` 恒返回空
+//! Vec,代码通道是"功能标志式半成品"(用户可见输出恒零命中)。
+//! 下线后本模块为单通道知识检索;`behavior_localization` 模块同步退役。
+//! 若将来 BGPD Handbook 数据生成落地,双通道可经 ADR 复活(事件/git 留痕
+//! 可查本提交)。
 //!
 //! # 设计决策(WHY)
 //!
 //! - **组合而非新建检索**: 知识通道复用 `fts` 模块(FTS5 MATCH → LIKE 降级),
-//!   代码通道复用 `behavior_localization::BehaviorLocalizer`(BGPD 三级披露),
 //!   本模块零新增索引/零新增依赖——只做结果合成(ADR-049 "与 ISCM 检索融合"方向)
 //! - **同步 rusqlite 签名**: 与 fts 模块一致,由调用方负责 `spawn_blocking`
 //!   包装(§4.4 红线 2:rusqlite 不得在 async 上下文直接调用)
-//! - **命中上限**: 双通道各截断 Top-N(默认 10),防止大库检索撑爆 Agent 上下文
+//! - **命中上限**: 通道截断 Top-N(默认 10),防止大库检索撑爆 Agent 上下文
 //!   (Ω₁ Sparse:检索结果也要稀疏化)
 //!
 //! # 使用示例
 //!
 //! ```no_run
 //! use repo_wiki::agent_grep::{AgentGrep, AgentGrepConfig};
-//! use repo_wiki::behavior_localization::{BehaviorLocalizer, HarnessHandbook};
 //! use rusqlite::Connection;
 //!
 //! let conn = Connection::open_in_memory().unwrap();
-//! let localizer = BehaviorLocalizer::new(HarnessHandbook::default());
-//! let grep = AgentGrep::new(localizer, AgentGrepConfig::default());
+//! let grep = AgentGrep::new(AgentGrepConfig::default());
 //!
 //! // 调用方在 spawn_blocking 中执行(rusqlite 同步约束)
 //! let report = grep.search(&conn, "verifier timeout").unwrap();
-//! println!("knowledge={} code={}", report.knowledge_hits.len(), report.code_hits.len());
+//! println!("knowledge={}", report.knowledge_hits.len());
 //! ```
 
-use crate::behavior_localization::BehaviorLocalizer;
 use crate::error::WikiError;
 use crate::fts;
 use crate::types::WikiEntry;
@@ -47,23 +50,20 @@ use serde::{Deserialize, Serialize};
 // 配置与结果类型
 // ============================================================
 
-/// 双通道各自的默认命中上限(Ω₁ Sparse:防检索结果撑爆 Agent 上下文)
+/// 通道默认命中上限(Ω₁ Sparse:防检索结果撑爆 Agent 上下文)
 pub const DEFAULT_MAX_HITS_PER_CHANNEL: usize = 10;
 
-/// Agent Grep 配置
+/// Agent Grep 配置(W1-R6 起仅知识通道)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentGrepConfig {
     /// 知识通道命中上限
     pub max_knowledge_hits: usize,
-    /// 代码通道命中上限
-    pub max_code_hits: usize,
 }
 
 impl Default for AgentGrepConfig {
     fn default() -> Self {
         Self {
             max_knowledge_hits: DEFAULT_MAX_HITS_PER_CHANNEL,
-            max_code_hits: DEFAULT_MAX_HITS_PER_CHANNEL,
         }
     }
 }
@@ -79,64 +79,51 @@ pub struct KnowledgeHit {
     pub snippet: String,
 }
 
-/// 代码通道命中 — BGPD 定位的代码单元
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct CodeHit {
-    /// 代码单元标识(如 "pvl-layer::verifier::verify")
-    pub unit_id: String,
-    /// 源文件路径
-    pub file_path: String,
-}
-
-/// Agent Grep 结构化报告 — 双通道命中 + 查询回显
+/// Agent Grep 结构化报告 — 知识通道命中 + 查询回显(W1-R6 起无代码通道)
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgentGrepReport {
     /// 原始查询(回显供 Agent 校对)
     pub query: String,
     /// 知识通道命中(Wiki 条目,"是什么/为什么")
     pub knowledge_hits: Vec<KnowledgeHit>,
-    /// 代码通道命中(代码单元,"在哪里改")
-    pub code_hits: Vec<CodeHit>,
     /// 知识通道是否走了 LIKE 降级(FTS5 不可用/语法错时 true,供诊断)
     pub knowledge_degraded: bool,
 }
 
 impl AgentGrepReport {
-    /// 双通道是否均无命中
+    /// 是否无命中
     pub fn is_empty(&self) -> bool {
-        self.knowledge_hits.is_empty() && self.code_hits.is_empty()
+        self.knowledge_hits.is_empty()
     }
 }
 
 // ============================================================
-// AgentGrep — 双通道检索合成器
+// AgentGrep — 单通道检索合成器
 // ============================================================
 
 /// 摘要截断长度(字符数)
 const SNIPPET_CHARS: usize = 200;
 
-/// Agent Grep — 知识 + 代码双通道结构化搜索
+/// Agent Grep — 知识通道结构化搜索(W1-R6 起单通道)
 ///
-/// 持有 `BehaviorLocalizer`(代码通道);知识通道每次查询传入 `Connection`
-/// (与 fts 模块同款无状态连接使用方式,便于上层连接池管理)。
+/// 无状态结构:知识通道每次查询传入 `Connection`(与 fts 模块同款
+/// 无状态连接使用方式,便于上层连接池管理)。
 #[derive(Debug, Default)]
 pub struct AgentGrep {
-    localizer: BehaviorLocalizer,
     config: AgentGrepConfig,
 }
 
 impl AgentGrep {
-    /// 创建 Agent Grep(注入行为定位器与配置)
-    pub fn new(localizer: BehaviorLocalizer, config: AgentGrepConfig) -> Self {
-        Self { localizer, config }
+    /// 创建 Agent Grep(注入配置)
+    pub fn new(config: AgentGrepConfig) -> Self {
+        Self { config }
     }
 
-    /// 双通道结构化搜索
+    /// 结构化知识搜索
     ///
     /// # 通道语义
     /// - **知识通道**: `fts::search_fts`(FTS5 MATCH);失败或空结果时降级
     ///   `fts::search_like`(LIKE 全表扫描),`knowledge_degraded` 标记降级
-    /// - **代码通道**: `BehaviorLocalizer::localize`(BGPD 三级披露)
     ///
     /// # 同步约束(§4.4 红线 2)
     /// rusqlite 同步调用,async 上下文必须经 `spawn_blocking` 包装。
@@ -158,22 +145,9 @@ impl AgentGrep {
             .map(entry_to_hit)
             .collect();
 
-        // 代码通道:BGPD 定位
-        let code_hits = self
-            .localizer
-            .localize(query)
-            .into_iter()
-            .take(self.config.max_code_hits)
-            .map(|unit| CodeHit {
-                unit_id: unit.unit_id.clone(),
-                file_path: unit.file_path.clone(),
-            })
-            .collect();
-
         Ok(AgentGrepReport {
             query: query.to_string(),
             knowledge_hits,
-            code_hits,
             knowledge_degraded: degraded,
         })
     }
@@ -198,9 +172,7 @@ fn entry_to_hit(entry: &WikiEntry) -> KnowledgeHit {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use crate::behavior_localization::{CodeUnit, ExecutionStage, HarnessHandbook};
     use crate::fts::init_fts_table;
-    use std::collections::HashMap;
 
     /// 构建带 entries 表 + FTS5 索引的内存库(schema 与 store.rs 生产定义对齐)
     fn setup_conn() -> Connection {
@@ -236,29 +208,8 @@ mod tests {
         fts::sync_fts_insert_new(conn, &entry).unwrap();
     }
 
-    /// 构建含一个 verifier 阶段的 Handbook
-    fn sample_localizer() -> BehaviorLocalizer {
-        let mut units = HashMap::new();
-        units.insert(
-            "pvl::verify".to_string(),
-            CodeUnit {
-                unit_id: "pvl::verify".to_string(),
-                file_path: "crates/pvl-layer/src/verifier.rs".to_string(),
-            },
-        );
-        BehaviorLocalizer::new(HarnessHandbook {
-            stages: vec![ExecutionStage {
-                name: "verification".to_string(),
-                keywords: vec!["verifier".to_string(), "verify".to_string()],
-                code_units: vec!["pvl::verify".to_string()],
-            }],
-            units,
-            call_edges: HashMap::new(),
-        })
-    }
-
     #[test]
-    fn test_search_dual_channel_hits() {
+    fn test_search_knowledge_channel_hits() {
         let conn = setup_conn();
         insert_entry(
             &conn,
@@ -266,23 +217,18 @@ mod tests {
             "verifier timeout root cause",
             "verifier timeout is caused by lock contention",
         );
-        let grep = AgentGrep::new(sample_localizer(), AgentGrepConfig::default());
+        let grep = AgentGrep::new(AgentGrepConfig::default());
         let report = grep.search(&conn, "verifier timeout").unwrap();
 
         assert_eq!(report.knowledge_hits.len(), 1);
         assert_eq!(report.knowledge_hits[0].entry_id, "e1");
-        assert_eq!(report.code_hits.len(), 1);
-        assert_eq!(report.code_hits[0].unit_id, "pvl::verify");
         assert!(!report.is_empty());
     }
 
     #[test]
     fn test_search_no_hits_is_empty() {
         let conn = setup_conn();
-        let grep = AgentGrep::new(
-            BehaviorLocalizer::new(HarnessHandbook::default()),
-            AgentGrepConfig::default(),
-        );
+        let grep = AgentGrep::new(AgentGrepConfig::default());
         let report = grep.search(&conn, "nonexistent-topic-xyz").unwrap();
         assert!(report.is_empty());
     }
@@ -300,9 +246,8 @@ mod tests {
         }
         let config = AgentGrepConfig {
             max_knowledge_hits: 5,
-            max_code_hits: 5,
         };
-        let grep = AgentGrep::new(sample_localizer(), config);
+        let grep = AgentGrep::new(config);
         let report = grep.search(&conn, "verifier").unwrap();
         assert_eq!(report.knowledge_hits.len(), 5);
     }
@@ -313,7 +258,7 @@ mod tests {
         // 内容含多字节字符且远超 200 字符:截断必须按字符边界
         let long_content = "验".repeat(500) + " verifier";
         insert_entry(&conn, "e1", "verifier 中文文档", &long_content);
-        let grep = AgentGrep::new(sample_localizer(), AgentGrepConfig::default());
+        let grep = AgentGrep::new(AgentGrepConfig::default());
         let report = grep.search(&conn, "verifier").unwrap();
         assert_eq!(report.knowledge_hits[0].snippet.chars().count(), 200);
     }
@@ -321,7 +266,7 @@ mod tests {
     #[test]
     fn test_query_echoed_in_report() {
         let conn = setup_conn();
-        let grep = AgentGrep::new(sample_localizer(), AgentGrepConfig::default());
+        let grep = AgentGrep::new(AgentGrepConfig::default());
         let report = grep.search(&conn, "verify").unwrap();
         assert_eq!(report.query, "verify");
     }

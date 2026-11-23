@@ -38,7 +38,7 @@ use nexus_events::{EventMetadata, NexusEvent};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use sha2::{Digest, Sha256};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, RwLock};
 use tokio::sync::oneshot;
 use tokio::task::spawn_blocking;
@@ -46,7 +46,6 @@ use uuid::Uuid;
 
 use crate::contradiction::ContradictionDetector;
 use crate::error::WikiError;
-use crate::experience_bank::DistilledInsight;
 use crate::fts::{self, FtsCapability};
 use crate::iscm::{IscmAnchor, Layer};
 use crate::metrics::WikiMetrics;
@@ -97,8 +96,6 @@ enum WriteOp {
         /// 响应通道
         respond: oneshot::Sender<Result<bool, WikiError>>,
     },
-    /// 写入全局蒸馏洞察(P1-3 计划 Task 5 双层经验库)— UPSERT 幂等
-    InsertDistilledInsight(DistilledInsight, oneshot::Sender<Result<(), WikiError>>),
 }
 
 /// Wiki 存储器 — 封装 SQLite Connection,提供线程安全的条目 CRUD
@@ -147,12 +144,26 @@ pub struct WikiStore {
     /// 避免 open 时全量加载 embedding 的开销;`None` 表示尚未构建。
     /// 构建在 spawn_blocking 内从 DB 全量读取,构建完成后只读共享。
     hnsw: Arc<RwLock<Option<HnswStore>>>,
-    /// HNSW 索引脏标记 — 写操作(insert/delete)后置 true,下次 dense 检索前重建
+    /// HNSW 索引数据版本 — 写操作(insert/delete)后 `fetch_add(1)`
     ///
-    /// WHY 脏标记而非同步更新:写线程持有 SQLite 连接,而索引构建需要
-    /// 读连接池查询全量数据;异步重建 + 脏标记避免写热路径上的索引同步开销。
-    hnsw_dirty: Arc<AtomicBool>,
-    /// WS-4B:可选事件总线 — 混合检索命中未知亲和字段时发布 `AffinityUnknownField`
+    /// WHY epoch 版本计数替代布尔脏标记(W0-F3,修复 lost-update):
+    /// 旧实现的重建收尾"无条件 dirty=false"与并发写(store(true))竞争时,
+    /// 会丢失该次写入的失效信号(dense 召回静默漏条目)。epoch 语义下,
+    /// 重建只把"已构建版本号"推进到构建启动时观测到的版本;构建期间
+    /// 新增的写入使版本号继续前移,下一次检索必然检测到
+    /// `hnsw_epoch != hnsw_built_epoch` 而再次重建——失效信号不可能丢失。
+    hnsw_epoch: Arc<AtomicUsize>,
+    /// 内存索引最近一次重建所对应的数据版本
+    ///
+    /// `usize::MAX` = 从未构建(初始态,首次 dense 检索必然触发构建)。
+    /// 重建完成后设为构建启动时观测到的 `hnsw_epoch` 值。
+    hnsw_built_epoch: Arc<AtomicUsize>,
+    /// dense 索引重建单飞闸 — 并发 `hybrid_query` 只允许一个重建者
+    ///
+    /// WHY tokio::sync::Mutex(而非 std):锁需跨 `spawn_blocking` 的 await
+    /// 持有(重建全程单飞),std::sync::MutexGuard 跨 await 违反 §4.4 反模式 1。
+    hnsw_rebuild_lock: Arc<tokio::sync::Mutex<()>>,
+    /// 可选事件总线 — 写入路径发布 `WikiUpdated` 的注入点(B4′)
     bus: Option<EventBus>,
 }
 
@@ -168,7 +179,9 @@ impl Clone for WikiStore {
             metrics: Arc::clone(&self.metrics),
             entry_count: Arc::clone(&self.entry_count),
             hnsw: Arc::clone(&self.hnsw),
-            hnsw_dirty: Arc::clone(&self.hnsw_dirty),
+            hnsw_epoch: Arc::clone(&self.hnsw_epoch),
+            hnsw_built_epoch: Arc::clone(&self.hnsw_built_epoch),
+            hnsw_rebuild_lock: Arc::clone(&self.hnsw_rebuild_lock),
             bus: self.bus.clone(),
         }
     }
@@ -193,9 +206,9 @@ impl Drop for WikiStore {
 
 // v2.3 §(b.5) 写入敏感扫描策略(单点定义)。
 //
-// WHY 抽取：本文件四个 `pub` 写入口(insert / insert_batch /
-// insert_with_contradiction_check / insert_distilled_insight)必须共用同一
-// 判定;内联字面量复制四份会让“只改一处策略”成为可能——与抽取前语义
+// WHY 抽取：本文件 pub 写入口(insert / insert_batch /
+// insert_with_contradiction_check)必须共用同一
+// 判定;内联字面量复制多份会让“只改一处策略”成为可能——与抽取前语义
 // 逐字等价(同一 ScanPolicy 字面量)。与 `cmt-tiering/src/ice.rs:78-82`
 // 保持同口径。
 fn wiki_scan_policy() -> nexus_contracts::sensitive::ScanPolicy {
@@ -303,14 +316,18 @@ impl WikiStore {
             fts_capability,
             metrics,
             entry_count: Arc::new(AtomicUsize::new(initial_count as usize)),
-            // P1-2:惰性 HNSW 索引初始未构建,首次 dense 检索时重建
+            // P1-2:惰性 HNSW 索引初始未构建(版本 0、未构建哨兵 usize::MAX),
+            // 首次 dense 检索时重建
             hnsw: Arc::new(RwLock::new(None)),
-            hnsw_dirty: Arc::new(AtomicBool::new(true)),
+            hnsw_epoch: Arc::new(AtomicUsize::new(0)),
+            hnsw_built_epoch: Arc::new(AtomicUsize::new(usize::MAX)),
+            hnsw_rebuild_lock: Arc::new(tokio::sync::Mutex::new(())),
             bus: None,
         })
     }
 
-    /// 链式注入事件总线 — 混合检索命中未知亲和字段时发布 `AffinityUnknownField`(WS-4B)。
+    /// 链式注入事件总线 — 写入路径(`insert`/`insert_batch`/
+    /// `insert_with_contradiction_check`)发布 `WikiUpdated` 的注入点。
     #[must_use]
     pub fn with_event_bus(mut self, bus: EventBus) -> Self {
         self.bus = Some(bus);
@@ -381,8 +398,8 @@ impl WikiStore {
         }
         let count = self.entry_count.load(Ordering::Relaxed) as u32;
         self.metrics.set_entries(count);
-        // P1-2:写操作后 HNSW 索引置脏,下次 dense 检索前重建
-        self.hnsw_dirty.store(true, Ordering::Relaxed);
+        // P1-2/W0-F3:写操作后 HNSW 索引数据版本前移,下次 dense 检索前重建
+        self.hnsw_epoch.fetch_add(1, Ordering::Relaxed);
         self.publish_wiki_updated(&wiki_hash, u32::from(is_new));
         Ok(())
     }
@@ -420,8 +437,8 @@ impl WikiStore {
             .fetch_add(newly_inserted, Ordering::Relaxed);
         let count = self.entry_count.load(Ordering::Relaxed) as u32;
         self.metrics.set_entries(count);
-        // P1-2:批量写后 HNSW 索引置脏
-        self.hnsw_dirty.store(true, Ordering::Relaxed);
+        // P1-2/W0-F3:批量写后 HNSW 索引数据版本前移
+        self.hnsw_epoch.fetch_add(1, Ordering::Relaxed);
         // 一次批量写入 = 一条事件(delta 为其中真实新增的条数),不是每条一事件
         self.publish_wiki_updated(&wiki_hash, newly_inserted as u32);
         Ok(())
@@ -494,8 +511,8 @@ impl WikiStore {
         }
         let count = self.entry_count.load(Ordering::Relaxed) as u32;
         self.metrics.set_entries(count);
-        // P1-2:矛盾检测写入(标记 Historical)同样影响 dense 索引,置脏
-        self.hnsw_dirty.store(true, Ordering::Relaxed);
+        // P1-2/W0-F3:矛盾检测写入(标记 Historical)同样影响 dense 索引,版本前移
+        self.hnsw_epoch.fetch_add(1, Ordering::Relaxed);
         // delta 只记新条目是否真新增;被归档的旧条目是"变更"而非"新增",
         // 其数量在 `ContradictionResult.contradictions` 里由调用方直接取,不必绕事件
         self.publish_wiki_updated(&wiki_hash, u32::from(is_new));
@@ -551,8 +568,8 @@ impl WikiStore {
     /// 异步删除条目并联动标记悬空锚点
     ///
     /// 若条目不存在,返回 `Ok(())`(幂等)。
-    /// 注意:此方法仅删除 SQLite 中的记录,不删除 VectorIndex 中的向量;
-    /// 调用方需同步调用 `VectorIndex::delete` 保持一致性。
+    /// dense 索引一致性:删除后 `hnsw_epoch` 前移,下次 dense 检索前
+    /// 自动重建惰性 HNSW 索引(`ensure_hnsw_index`),无需调用方手动同步。
     ///
     /// WHY 不再调用 `refresh_metrics`:与 insert 对称,通过写入线程返回的
     /// 真实删除结果原子更新计数缓存与 gauge,避免 delete 热路径上的 SELECT COUNT(*)。
@@ -571,8 +588,8 @@ impl WikiStore {
         }
         let count = self.entry_count.load(Ordering::Relaxed) as u32;
         self.metrics.set_entries(count);
-        // P1-2:删除后 HNSW 索引置脏
-        self.hnsw_dirty.store(true, Ordering::Relaxed);
+        // P1-2/W0-F3:删除后 HNSW 索引数据版本前移
+        self.hnsw_epoch.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
@@ -719,12 +736,8 @@ impl WikiStore {
                         actual: qe.len(),
                     });
                 }
-                // 惰性构建:脏标记或未构建时重建索引
-                if self.hnsw_dirty.load(Ordering::Relaxed)
-                    || self.hnsw.read().map(|g| g.is_none()).unwrap_or(true)
-                {
-                    self.rebuild_hnsw_index().await?;
-                }
+                // 惰性构建:版本过期(写入后)或从未构建时,经单飞闸重建
+                self.ensure_hnsw_index().await?;
                 // WHY 同步 top_k:索引在内存,HNSW 检索 SLO < 10ms,短暂阻塞
                 // 可接受;锁在无 await 区间持有,不违反"禁止持锁 await"红线。
                 let guard = self
@@ -747,34 +760,7 @@ impl WikiStore {
         // 3. RRF 融合两路排名
         let results = rrf_fuse(&dense_ids, &sparse_ids, &self.config.hybrid_search, top_k);
 
-        // WS-4B:命中未知亲和字段留痕(非 provider/model 形态的检索 doc_id)
-        self.publish_unknown_affinity_fields(&results);
-
         Ok(results)
-    }
-
-    /// 发布 `AffinityUnknownField` 事件 — 混合检索命中未知亲和字段(WS-4B)。
-    ///
-    /// 当检索结果中出现不符合 `provider/model` 亲和路由形态的 doc_id 时,
-    /// 视为"未知亲和字段命中"并留痕。`route_key` 取 doc_id,`raw_excerpt`
-    /// 截断为前 64 字符避免大 payload 进 broadcast。未注入 EventBus 时
-    /// 静默跳过;发布失败仅 warn,不影响检索主语义。
-    fn publish_unknown_affinity_fields(&self, results: &[crate::search::HybridSearchResult]) {
-        if let Some(bus) = &self.bus {
-            for r in results {
-                if !is_valid_affinity_route(&r.doc_id) {
-                    let event = NexusEvent::AffinityUnknownField {
-                        metadata: EventMetadata::new("repo-wiki"),
-                        route_key: r.doc_id.clone(),
-                        dialect: "repo-wiki/rrf".to_string(),
-                        raw_excerpt: r.doc_id.chars().take(64).collect(),
-                    };
-                    if let Err(e) = bus.publish_blocking(event) {
-                        tracing::warn!(error = %e, "发布 AffinityUnknownField 事件失败");
-                    }
-                }
-            }
-        }
     }
 
     /// 计算一次 Wiki 写入的 `wiki_hash` — 变更 entry_id **集合**的 SHA-256 hex。
@@ -814,8 +800,7 @@ impl WikiStore {
     /// 维度分子 ⇒ delta 把"更新"算成"新增"会让沉淀率虚高,这是本函数唯一的硬语义。
     ///
     /// 未注入 EventBus 时静默跳过;发布失败仅 warn —— 条目已落库,通知是旁路观测面,
-    /// 不得因广播通道满而把成功的写入报成失败(与同 crate
-    /// [`Self::publish_unknown_affinity_fields`] 同款纪律)。
+    /// 不得因广播通道满而把成功的写入报成失败(广播类事件的同款投递纪律)。
     ///
     /// WHY 同步 + `publish_blocking`(§4.4 反模式 8):三个调用点都已拿到写线程回执,
     /// 再 `.await` 一次 publish 会改变各自 async 状态机;同步投递既够
@@ -838,15 +823,45 @@ impl WikiStore {
         }
     }
 
+    /// 确保 dense 索引可用且未过期(单飞闸 + 双重校验,W0-F3)
+    ///
+    /// 快路径:无锁比对版本号(`hnsw_epoch == hnsw_built_epoch` 且索引已构建),
+    /// 热路径零竞争成本。慢路径:获取单飞闸后重检(等待期间另一查询可能已
+    /// 完成重建),仍过期才真正重建——并发 `hybrid_query` 不会双重全量重建。
+    async fn ensure_hnsw_index(&self) -> Result<(), WikiError> {
+        let is_fresh = self.hnsw_built_epoch.load(Ordering::Acquire)
+            == self.hnsw_epoch.load(Ordering::Relaxed)
+            && self.hnsw.read().map(|g| g.is_some()).unwrap_or(false);
+        if is_fresh {
+            return Ok(());
+        }
+
+        // 单飞:重建全程只允许一个执行者;tokio::sync::Mutex 允许跨 await 持有
+        let _guard = self.hnsw_rebuild_lock.lock().await;
+        let observed_epoch = self.hnsw_epoch.load(Ordering::Relaxed);
+        let is_fresh_after_lock = self.hnsw_built_epoch.load(Ordering::Acquire)
+            == observed_epoch
+            && self.hnsw.read().map(|g| g.is_some()).unwrap_or(false);
+        if is_fresh_after_lock {
+            return Ok(());
+        }
+        self.rebuild_hnsw_index(observed_epoch).await
+    }
+
     /// 重建惰性 HNSW 索引 — 从 DB 全量加载 embedding 并在阻塞线程池构建
+    ///
+    /// `build_epoch`:构建启动时观测到的数据版本,完成后写入
+    /// `hnsw_built_epoch`。构建期间到达的写操作使 `hnsw_epoch` 继续前移,
+    /// 下一次检索必然检测到版本不一致而再次重建——失效信号不可能丢失
+    /// (旧布尔脏标记实现在此处无条件清脏,与并发写竞争会静默丢信号)。
     ///
     /// WHY spawn_blocking:全量扫描 + HNSW 图构建是 CPU 密集操作,
     /// 不得阻塞 async runtime 工作线程(与所有 SQLite 读操作同款理由)。
-    async fn rebuild_hnsw_index(&self) -> Result<(), WikiError> {
+    async fn rebuild_hnsw_index(&self, build_epoch: usize) -> Result<(), WikiError> {
         let dim = self.config.vector_dim;
         let read_conns = Arc::clone(&self.read_conns);
         let hnsw = Arc::clone(&self.hnsw);
-        let dirty = Arc::clone(&self.hnsw_dirty);
+        let built = Arc::clone(&self.hnsw_built_epoch);
 
         spawn_blocking(move || -> Result<(), WikiError> {
             // 全量读取 entry_id + embedding(只读连接池中任取一个)
@@ -881,7 +896,8 @@ impl WikiStore {
                 .write()
                 .map_err(|e| WikiError::VectorIndexError(format!("hnsw lock poisoned: {e}")))? =
                 Some(index);
-            dirty.store(false, Ordering::Relaxed);
+            // Release 序:保证索引替换先于版本推进对读者可见
+            built.store(build_epoch, Ordering::Release);
             Ok(())
         })
         .await
@@ -942,47 +958,8 @@ impl WikiStore {
         Ok(())
     }
 
-    /// 异步写入全局蒸馏洞察(UPSERT 幂等,P1-3 计划 Task 5 双层经验库)
-    ///
-    /// 通过写入线程序列化(与 entries 写入同款模式),保证蒸馏写入与
-    /// 其他写操作顺序一致。
-    pub async fn insert_distilled_insight(
-        &self,
-        insight: DistilledInsight,
-    ) -> Result<(), WikiError> {
-        // v2.3 §(b.5) 入口级补齐:`DistilledInsight.content` 自陈“自然语言,规则
-        // 模板生成”(experience_bank.rs:44-45),模板输入源自案例条目正文 → 同属可
-        // 控自由文本落盘面,与 entries 写入同口径扫描。
-        let scan_policy = wiki_scan_policy();
-        if nexus_contracts::sensitive::scan(&insight.content, &scan_policy).is_blocked() {
-            return Err(WikiError::SensitiveContent(insight.insight_id.clone()));
-        }
-        let (tx, rx) = oneshot::channel();
-        self.write_tx
-            .send(WriteOp::InsertDistilledInsight(insight, tx))
-            .map_err(|_| WikiError::WriteChannelClosed)?;
-        rx.await.map_err(|_| WikiError::WriteChannelClosed)?
-    }
-
-    /// 异步列出全部蒸馏洞察(读连接池)
-    pub async fn list_distilled_insights(&self) -> Result<Vec<DistilledInsight>, WikiError> {
-        self.with_read_conn(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT insight_id, content, tags, embedding, confidence, source_count, created_at
-                 FROM distilled_insights ORDER BY source_count DESC;",
-            )?;
-            let rows = stmt.query_map([], row_to_insight)?;
-            let mut insights = Vec::new();
-            for row in rows {
-                insights.push(row?);
-            }
-            Ok(insights)
-        })
-        .await
-    }
-
     // ============================================================
-    // ISCM 跨层共享锚点方法(Week 2 Task 5)
+    // ISCM 跨层共享锚点方法(Week 2 Task 5;W1-R5 起 pub(crate),GATED)
     // ============================================================
 
     /// 异步创建跨层共享锚点
@@ -1187,7 +1164,9 @@ fn init_schema(conn: &Connection) -> Result<(), WikiError> {
 
     // P1-3 计划 Task 5: 创建 distilled_insights 表(双层经验库的全局蒸馏层)
     // WHY IF NOT EXISTS 增量迁移:老库无此表时自动补建,非破坏。
-    // 蒸馏洞察由 DualExperienceBank 规则式生成(UPSERT 幂等写入)。
+    // W1-R3:DualExperienceBank(repo-wiki 版)已退役(ADR-L5-3),写路径
+    // 删除;表保留(零写入)以维持 schema 零破坏承诺——历史库中已有
+    // 数据仍可被外部工具读取。
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS distilled_insights (
             insight_id   TEXT PRIMARY KEY,
@@ -1261,74 +1240,8 @@ fn run_writer(mut conn: Connection, rx: mpsc::Receiver<WriteOp>, fts: FtsCapabil
                     &mut conn, entry, target_ids, relations, fts,
                 ));
             }
-            // P1-3 计划 Task 5: 全局蒸馏洞察写入(UPSERT 幂等)
-            WriteOp::InsertDistilledInsight(insight, respond) => {
-                let _ = respond.send(writer_insert_distilled_insight(&conn, &insight));
-            }
         }
     }
-}
-
-/// 写入线程:执行 distilled_insights 表写入(UPSERT 幂等,P1-3 计划 Task 5)
-///
-/// 洞察 ID 为确定性规则生成(`single:tag` / `pair:a+b`),重复蒸馏
-/// 覆盖而非追加,保证全局蒸馏层可重复构建。
-fn writer_insert_distilled_insight(
-    conn: &Connection,
-    insight: &DistilledInsight,
-) -> Result<(), WikiError> {
-    let tags_json = serde_json::to_string(&insight.tags)?;
-    // embedding BLOB 小端序 f32 编码(与 entries 表同款)
-    let blob: Vec<u8> = insight
-        .embedding
-        .iter()
-        .flat_map(|v| v.to_le_bytes())
-        .collect();
-    conn.execute(
-        "INSERT OR REPLACE INTO distilled_insights
-         (insight_id, content, tags, embedding, confidence, source_count, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7);",
-        params![
-            insight.insight_id,
-            insight.content,
-            tags_json,
-            blob,
-            insight.confidence,
-            insight.source_count,
-            insight.created_at.to_rfc3339()
-        ],
-    )?;
-    Ok(())
-}
-
-/// 将 distilled_insights 行转换为 DistilledInsight
-fn row_to_insight(row: &rusqlite::Row<'_>) -> rusqlite::Result<DistilledInsight> {
-    let insight_id: String = row.get(0)?;
-    let content: String = row.get(1)?;
-    let tags_json: String = row.get(2)?;
-    let embedding_blob: Vec<u8> = row.get(3)?;
-    let confidence: f32 = row.get(4)?;
-    let source_count: i64 = row.get(5)?;
-    let created_iso: String = row.get(6)?;
-
-    let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
-    let embedding = embedding_blob
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect();
-    let created_at = DateTime::parse_from_rfc3339(&created_iso)
-        .map(|dt| dt.with_timezone(&Utc))
-        .unwrap_or_else(|_| Utc::now());
-
-    Ok(DistilledInsight {
-        insight_id,
-        content,
-        tags,
-        embedding,
-        confidence,
-        source_count: u32::try_from(source_count).unwrap_or(0),
-        created_at,
-    })
 }
 
 /// 写入线程:执行 entries 表写入(INSERT OR IGNORE + UPDATE),返回是否真实新增。
@@ -1816,102 +1729,10 @@ fn row_to_anchor(row: &rusqlite::Row<'_>) -> rusqlite::Result<IscmAnchor> {
     })
 }
 
-/// 判定检索 doc_id 是否符合亲和路由键 `provider/model` 形态(WS-4B 生产者辅助)。
-///
-/// 不符合该形态视为"未知亲和字段命中",混合检索会对其发布
-/// `AffinityUnknownField` 留痕。两段均须非空,且仅含字母数字/`-`/`_`。
-fn is_valid_affinity_route(doc_id: &str) -> bool {
-    let mut split = doc_id.splitn(2, '/');
-    let provider = split.next().unwrap_or("");
-    let model = split.next();
-    let provider_ok = !provider.is_empty()
-        && provider
-            .chars()
-            .all(|c| c.is_alphanumeric() || c == '-' || c == '_');
-    provider_ok
-        && matches!(
-            model,
-            Some(m)
-                if !m.is_empty()
-                    && m.chars()
-                        .all(|c| c.is_alphanumeric() || c == '-' || c == '_')
-        )
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-
-    /// WS-4B:AffinityUnknownField 幽灵事件生产者验证 —
-    /// 混合检索命中未知亲和字段(非 provider/model 形态 doc_id)时发布。
-    #[test]
-    fn test_unknown_affinity_field_published_on_hybrid_results() {
-        let bus = EventBus::new();
-        let mut rx = bus.subscribe();
-
-        let dir = tempfile::TempDir::new().expect("创建临时目录");
-        // 遵循同 crate 约定:SQLite 库路径 = tempdir/库文件名(而非目录本身)
-        let store = WikiStore::open(&dir.path().join("wiki.db"))
-            .expect("打开 WikiStore")
-            .with_event_bus(bus);
-
-        // 有效路由(openai/gpt-4)不触发;未知形态(无 '/' 的 doc_id)触发
-        store.publish_unknown_affinity_fields(&[
-            crate::search::HybridSearchResult {
-                doc_id: "openai/gpt-4".into(),
-                rrf_score: 0.5,
-                dense_rank: Some(1),
-                sparse_rank: None,
-            },
-            crate::search::HybridSearchResult {
-                doc_id: "unknown-route-no-slash".into(),
-                rrf_score: 0.4,
-                dense_rank: Some(2),
-                sparse_rank: None,
-            },
-        ]);
-
-        // publish_blocking 同步投递,try_recv 立即可取
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
-        let event = loop {
-            if let Ok(Some(e)) = rx.try_recv() {
-                break e;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "接收 AffinityUnknownField 事件超时"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        };
-
-        assert_eq!(
-            event.metadata().source,
-            "repo-wiki",
-            "AffinityUnknownField 事件 source 应为 repo-wiki"
-        );
-        match event {
-            nexus_events::NexusEvent::AffinityUnknownField {
-                route_key,
-                raw_excerpt,
-                ..
-            } => {
-                assert_eq!(route_key, "unknown-route-no-slash");
-                assert_eq!(raw_excerpt, "unknown-route-no-slash");
-            }
-            other => panic!("期望 AffinityUnknownField 事件,收到 {other:?}"),
-        }
-    }
-
-    /// WS-4B:未知亲和字段形态判定辅助
-    #[test]
-    fn test_is_valid_affinity_route() {
-        assert!(is_valid_affinity_route("openai/gpt-4"));
-        assert!(is_valid_affinity_route("deep_seek/deepseek-v4-flash"));
-        assert!(!is_valid_affinity_route("unknown-route-no-slash"));
-        assert!(!is_valid_affinity_route("no-slash"));
-        assert!(!is_valid_affinity_route("a/"));
-    }
 
     #[test]
     fn test_embedding_blob_roundtrip() {
@@ -1999,18 +1820,6 @@ mod tests {
         )
     }
 
-    fn distilled_insight(id: &str, content: &str) -> DistilledInsight {
-        DistilledInsight {
-            insight_id: id.to_string(),
-            content: content.to_string(),
-            tags: vec!["rust".to_string()],
-            embedding: vec![0.0; 512],
-            confidence: 0.5,
-            source_count: 1,
-            created_at: chrono::Utc::now(),
-        }
-    }
-
     #[tokio::test]
     async fn insert_blocks_sensitive_entry() {
         let dir = tempfile::TempDir::new().expect("创建临时目录");
@@ -2070,39 +1879,6 @@ mod tests {
             .expect("benign 条目不得被误拦");
         assert!(ok.inserted, "首次写入应记为真实新增");
         assert_eq!(store.count().await.expect("计数"), 1);
-    }
-
-    #[tokio::test]
-    async fn insert_distilled_insight_blocks_sensitive_content() {
-        // W5-1 R-1 入口级补齐:蒸馏洞察正文同为可控自由文本。
-        let dir = tempfile::TempDir::new().expect("创建临时目录");
-        let store = WikiStore::open(&dir.path().join("wiki.db")).expect("打开 WikiStore");
-
-        let err = store
-            .insert_distilled_insight(distilled_insight("single:rust", SENSITIVE_PEM))
-            .await
-            .expect_err("含私钥 PEM 的洞察必须拒绝");
-        assert!(
-            matches!(err, WikiError::SensitiveContent(ref id) if id == "single:rust"),
-            "应报 insight_id,实测 {err:?}"
-        );
-        assert!(
-            store
-                .list_distilled_insights()
-                .await
-                .expect("列表")
-                .is_empty(),
-            "被拒洞察不得落库"
-        );
-        // 反向对照:benign 洞察正常写入
-        store
-            .insert_distilled_insight(distilled_insight("single:go", "错误处理优先用 Result"))
-            .await
-            .expect("benign 洞察不得被误拦");
-        assert_eq!(
-            store.list_distilled_insights().await.expect("列表").len(),
-            1
-        );
     }
 
     #[tokio::test]
