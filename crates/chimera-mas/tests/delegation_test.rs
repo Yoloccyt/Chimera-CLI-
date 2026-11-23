@@ -381,6 +381,64 @@ async fn test_execute_delegation_default_timeout_fallback() {
 }
 
 #[tokio::test]
+async fn test_execute_delegation_per_task_timeout_diversity() {
+    // ADR-333 D4(A4 负面裁决锁定用例):同批内 per-task 超时多样性——
+    // 短 acceptable_latency 的任务按各自时限超时失败,未设限的兄弟任务照常
+    // 成功,且不被超时任务的等待阻塞(失败继续语义)。gqep 的均匀单操作超时
+    // (config.default_timeout_ms)无法表达同批异限,该行为是保留自管超时、
+    // 不迁移 gather_cancellable 的核心归因理由。
+    let bus = EventBus::new();
+    // 单 runner 注入点,按 task_id 分支:慢任务睡 5s,其余立即成功
+    let mixed_runner: TaskRunner = Arc::new(|task: AgentTask| {
+        Box::pin(async move {
+            if task.inner.task_id == "t-slow" {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                Ok("should-not-reach".into())
+            } else {
+                Ok(format!("done-{}", task.inner.task_id))
+            }
+        })
+    });
+    let executor = DelegationExecutor::with_runner(bus, Duration::from_secs(10), mixed_runner);
+    let slow = make_task("t-slow", Duration::from_millis(50));
+    let fast = make_task("t-fast", Duration::ZERO);
+
+    let start = std::time::Instant::now();
+    let results = executor
+        .execute_delegation("parent-1", vec![slow, fast])
+        .await
+        .expect("应成功");
+    let elapsed = start.elapsed();
+
+    assert_eq!(results.len(), 2, "超时不得吞掉兄弟任务的结果");
+    let slow_result = results
+        .iter()
+        .find(|r| r.task_id == "t-slow")
+        .expect("t-slow 应有结果");
+    let fast_result = results
+        .iter()
+        .find(|r| r.task_id == "t-fast")
+        .expect("t-fast 应有结果");
+    assert!(
+        !slow_result.success,
+        "t-slow 应在 acceptable_latency=50ms 超时失败"
+    );
+    assert!(
+        slow_result.summary.contains("超时"),
+        "失败摘要应注明超时,实际: {}",
+        slow_result.summary
+    );
+    assert!(fast_result.success, "t-fast 应成功");
+    assert_eq!(fast_result.summary, "done-t-fast");
+    // 判别间距(C-83 同款口径,刻意不写紧):走对路径 ≈50ms(超时限),
+    // 走错(等慢任务 5s 或串行排队)≫2s,调度噪声吃不穿该间距
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "兄弟任务不得被超时任务阻塞,实际 {elapsed:?}"
+    );
+}
+
+#[tokio::test]
 async fn test_execute_delegation_task_result_fields_populated() {
     let bus = EventBus::new();
     let executor = DelegationExecutor::with_runner(bus, Duration::from_secs(10), success_runner());
