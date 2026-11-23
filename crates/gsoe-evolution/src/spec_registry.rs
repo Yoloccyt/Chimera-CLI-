@@ -63,7 +63,6 @@
 //!   active/candidate 指针，不修改 spec 内容本身
 
 use crate::error::GsoeError;
-use crate::{SpecEdge, SpecNode, SPEC_DAG};
 // Task 3.10: EventMetadata 已下沉至 L0 nexus-contracts(ADR-033 扩展)
 use event_bus::EventBus;
 use nexus_contracts::{EventMetadata, HarnessSpec, HarnessSpecError, ImmutableSurface};
@@ -425,50 +424,6 @@ impl SpecRegistry {
             }
         }
 
-        // 9. P1-3: 更新全进程谱系 DAG 快照(节点 + evolves 边)
-        // WHY 注册成功后更新:快照只记录已生效的谱系事实,校验失败不污染快照。
-        {
-            let mut snapshot = SPEC_DAG
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let node_id = format!("{name}@v{version}");
-            // 初始版本(parent=None)直接激活;子版本为 registered(待 promote)
-            let status = if parent.is_none() {
-                "active"
-            } else {
-                "registered"
-            };
-            match snapshot.nodes.iter_mut().find(|n| n.id == node_id) {
-                Some(node) => {
-                    // 已存在节点(重注册场景):仅当当前状态非 active 时更新
-                    if node.status != "active" {
-                        node.status = status.to_string();
-                    }
-                }
-                None => snapshot.nodes.push(SpecNode {
-                    id: node_id.clone(),
-                    version: version.into(),
-                    status: status.to_string(),
-                }),
-            }
-            // parent 边:父版本 → 当前版本(evolves 关系,去重)
-            if let Some(parent_version) = parent {
-                let edge_from = format!("{name}@v{parent_version}");
-                let edge_to = format!("{name}@v{version}");
-                if !snapshot
-                    .edges
-                    .iter()
-                    .any(|e| e.from == edge_from && e.to == edge_to)
-                {
-                    snapshot.edges.push(SpecEdge {
-                        from: edge_from,
-                        to: edge_to,
-                        relation: "evolves".to_string(),
-                    });
-                }
-            }
-        }
-
         Ok(version)
     }
 
@@ -591,23 +546,6 @@ impl SpecRegistry {
 
         // 设置 active 为 parent 版本
         self.active.insert(name.to_string(), parent_version);
-
-        // P1-3: 更新全进程谱系 DAG 快照(回滚状态迁移)
-        // 被回滚版本标 deprecated,恢复的 parent 版本标 active。
-        {
-            let rolled_back_id = format!("{name}@v{active_version}");
-            let restored_id = format!("{name}@v{parent_version}");
-            let mut snapshot = SPEC_DAG
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            for node in snapshot.nodes.iter_mut() {
-                if node.id == rolled_back_id {
-                    node.status = "deprecated".to_string();
-                } else if node.id == restored_id {
-                    node.status = "active".to_string();
-                }
-            }
-        }
 
         Ok(parent_version)
     }

@@ -4,7 +4,17 @@
 //! BACKEND:  fs
 //! PRODUCERS: 5 EvolutionTriggered,FormalVerificationFailed,GsoePolicyUpdated,ShadowBreakerTripped,SpecRegistered
 //! CONSUMERS: 3 chimera-cli,chimera-mas,faae-router
-//! MATURITY: PLACEHOLDER-CN
+//! MATURITY: TRUE
+//!
+//! # 模块面状态(W2 波次登记)
+//! - LIVE: engine / policy / four_operators / three_factor_selector /
+//!   formal_gate / formal / ci_gate / unfreeze_scope / unfreeze_governor
+//! - GATED(有设计基线+测试资产,零生产消费,接线窗口 v3.1.0):
+//!   aegis / spec_loader / spec_registry / significance(待 W2-G4 接线)/
+//!   rtl_shadow / epts / self_improvement / meta_adapter / checkpoint_preserver
+//! - RETIRED(W2 已物理删除):SPEC_DAG 全局快照机器(spec_dag_snapshot/
+//!   reset_spec_dag/SpecNode/SpecEdge/SpecDagSnapshot,TUI 已事件流派生)
+//!
 //! CRATE-CONTRACT END
 //! 在线进化引擎 — GRPO 风格的引导式自组织在线进化
 //!
@@ -14,9 +24,12 @@
 //! 设计来源:DeepSeek V4 GRPO + ADR-025
 //!
 //! # 核心机制
-//! GRPO 风格的在线强化学习,基于议会共识与红队审计生成策略更新。
-//! 订阅 `ConsensusReached`(议会共识,作为进化奖励)与 `RedTeamAudit`
-//! (红队审计,作为对抗进化信号),驱动策略参数的变异与选择。
+//! GRPO 风格的在线强化学习,基于议会共识与红队审计信号驱动策略参数的
+//! 变异与选择。信号经 `handle_consensus_reached()` / `handle_red_team_audit()`
+//! 手动注入(W2-G2 裁决修订:lib.rs 原文档宣称"订阅 ConsensusReached/
+//! RedTeamAudit 事件"属设计愿景,实际生产接线在 `r2_unfreeze` feature 门后
+//! (chimera-cli composition.rs,默认构建关闭,ADR-330)——事件订阅接线
+//! 随该 feature 解冻时落地,见 ADR-L5-2)。
 //!
 //! # 文档-代码偏差记录(《最新版》§10 对齐,P1-3 深度优化)
 //! - **AEGIS 落点偏差**:文档 §10.3.1/§20 规划独立 `aegis-engine` crate,
@@ -29,10 +42,12 @@
 //!   (文档 §19 L5 防御 = AEGIS Critic 奖励欺骗检测),形式化验证器
 //!   按 ADR-047/052 裁决分布于本 crate 与 parliament/omega-learner/
 //!   decay-engine 四 crate,属历史裁决,记录而非重构。
-//! - **P1-3 增量**(2026-08):`spec_dag_snapshot` 接入 SpecRegistry 真实谱系
-//!   (原空快照 TODO 关闭);`checkpoint_preserver`(文档 §10.2 问题 3,
-//!   RSIBench 保留历史最佳)与 `self_improvement`(文档 §10.2 问题 5,
-//!   PenguinHarness 四步降级实现)均已落地。
+//! - **P1-3 增量**(2026-08 登记,2026-11 W2-G5 摘除):全局谱系 DAG 快照
+//!   机器(SPEC_DAG/spec_dag_snapshot)曾接入 SpecRegistry 真实谱系;
+//!   因生产消费为零(TUI 已事件流派生)整体退役,谱系事实经
+//!   `SpecRegistry::lineage()` 实例级获取。`checkpoint_preserver`
+//!   (文档 §10.2 问题 3,RSIBench 保留历史最佳)与 `self_improvement`
+//!   (文档 §10.2 问题 5,PenguinHarness 四步降级实现)均已落地(GATED)。
 //!
 //! # 快速示例
 //! ```no_run
@@ -182,90 +197,13 @@ pub use types::{
     EvolutionPolicy, EvolutionResult, FitnessReport, GrpoRollout, MutationCandidate, MutationType,
 };
 
-// === Task 3.5: L10 TUI 跨层协同 — 谱系 DAG 快照 ===
-
-/// 谱系节点 — Spec DAG 中的单个规范版本节点(Task 3.5)
-///
-/// WHY 独立 struct 而非复用 SpecRegistry: SpecRegistry 是运行时变异结构,
-/// TUI 面板只需只读快照,用简单 struct 避免持有锁或引用复杂状态。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SpecNode {
-    /// 节点唯一标识(如 spec id)
-    pub id: String,
-    /// 版本号(单调递增)
-    pub version: u64,
-    /// 状态简述(如 "active"/"deprecated"/"experimental")
-    pub status: String,
-}
-
-/// 谱系边 — Spec DAG 中的有向关系边(Task 3.5)
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SpecEdge {
-    /// 源节点 id
-    pub from: String,
-    /// 目标节点 id
-    pub to: String,
-    /// 关系类型(如 "evolves"/"deprecates"/"forks")
-    pub relation: String,
-}
-
-/// 谱系 DAG 快照 — 规范版本演化有向无环图(Task 3.5)
-///
-/// TUI DagVizPanel 调用 `spec_dag_snapshot()` 获取节点/边计数,
-/// 展示谱系演化规模。P1-3 起由 SpecRegistry 注册/回滚路径真实更新,
-/// 不再返回空快照。
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct SpecDagSnapshot {
-    /// 谱系节点列表
-    pub nodes: Vec<SpecNode>,
-    /// 谱系边列表
-    pub edges: Vec<SpecEdge>,
-}
-
-/// P1-3:全进程谱系 DAG 快照缓存
-///
-/// WHY 全局只读缓存:spec_dag_snapshot() 是同步纯渲染路径(TUI dag_viz
-/// 面板),无法访问任意 SpecRegistry 实例;SpecRegistry 可能存在多个实例
-/// (with_event_bus / new),全局快照是它们的并集(全进程谱系累积)。
-///
-/// WHY 不用 event-bus:dag_viz 面板消费函数是同步纯渲染路径,SpecRegistered
-/// 事件管道改造 TUI 状态成本高于收益;快照为 append-only 只读缓存,
-/// 唯一写入点 = SpecRegistry 注册/回滚路径,无隐式可变状态。
-static SPEC_DAG: std::sync::LazyLock<std::sync::RwLock<SpecDagSnapshot>> =
-    std::sync::LazyLock::new(|| std::sync::RwLock::new(SpecDagSnapshot::default()));
-
-/// 返回谱系 DAG 快照(Task 3.5 跨层 Panel 数据管道;P1-3 接入真实数据)
-///
-/// TUI DagVizPanel 调用此函数显示"谱系"节点/边计数。
-/// 快照由 `SpecRegistry::register` / `rollback` 路径增量更新,
-/// 跨多个 SpecRegistry 实例累积(全进程谱系)。
-///
-/// # 示例
-///
-/// ```
-/// use gsoe_evolution::spec_dag_snapshot;
-///
-/// let snapshot = spec_dag_snapshot();
-/// // 快照为全进程谱系累积:未注册时为 0,注册后为实际节点/边数
-/// let _total = snapshot.nodes.len() + snapshot.edges.len();
-/// ```
-pub fn spec_dag_snapshot() -> SpecDagSnapshot {
-    SPEC_DAG
-        .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone()
-}
-
-/// 重置全局谱系快照 — 仅测试隔离用(生产代码不得调用)
-///
-/// WHY:全局快照跨测试累积会污染断言,测试需可重置;用 #[doc(hidden)]
-/// 标注避免误入公共 API 文档。
-#[doc(hidden)]
-pub fn reset_spec_dag() {
-    *SPEC_DAG
-        .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = SpecDagSnapshot::default();
-}
+// === Task 3.5: L10 TUI 跨层协同 — 谱系 DAG 快照(W2-G5 已整体摘除)===
+//
+// 原全局机器(SPEC_DAG / spec_dag_snapshot / reset_spec_dag / SpecNode /
+// SpecEdge / SpecDagSnapshot)生产消费为零(TUI DagVizPanel 自 PS-2 批次3
+// 起改事件流派生,不再直调),注册/回滚热路径上的全局写锁 + 线性去重
+// 仅为测试存在,随本波次整体摘除。谱系事实仍可通过
+// `SpecRegistry::lineage()`(实例级)获取。
 
 /// 预导入模块 — 提供最常用类型
 pub mod prelude {
