@@ -5,12 +5,14 @@
 //! MCP/Hook/SubAgent crates: providers are injected as `Arc<dyn ToolProvider>`
 //! by the L10 composition root, keeping the dependency direction L10 → L7.
 
+pub mod budget;
 pub mod metrics;
 pub mod registry;
 pub mod runtime;
 pub mod scheduler;
 pub mod types;
 
+pub use budget::{ArbiterPermit, ArbiterSnapshot, BudgetArbiter, BudgetLayer};
 pub use metrics::{ToolMetrics, ToolMetricsSnapshot};
 pub use registry::ToolRegistry;
 pub use runtime::{ToolRuntime, ToolRuntimeConfig};

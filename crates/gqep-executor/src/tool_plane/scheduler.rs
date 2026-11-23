@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 
+use super::budget::{ArbiterPermit, BudgetArbiter, BudgetLayer};
 use super::types::{ToolDescriptor, ToolError, ToolInvocation, ToolPriority};
 
 /// Snapshot for diagnostics/tests.
@@ -26,11 +27,14 @@ pub struct SchedSnapshot {
     pub peak_in_flight: usize,
 }
 
-/// RAII permit: dropping it returns the lane and provider capacity.
+/// RAII permit: dropping it returns the lane, provider and arbiter budget.
 #[derive(Debug)]
 pub struct ToolPermit {
     _lane: OwnedSemaphorePermit,
     _provider: OwnedSemaphorePermit,
+    /// 跨执行面仲裁许可（ADR-333 D4）：`None` = 仲裁面未启用或饱和
+    /// fail-open，许可照常签发、仅不占全局预算。随本 permit 同生命周期。
+    _arbiter: Option<ArbiterPermit>,
 }
 
 /// Scheduler abstraction (tests can substitute a deterministic implementation).
@@ -65,6 +69,9 @@ pub struct BoundedToolScheduler {
     peak_in_flight: AtomicUsize,
     max_waiters: usize,
     max_provider_inflight: usize,
+    /// 跨执行面预算仲裁面（ADR-333 D2）：`None` = 禁用 = 现状零行为变化。
+    /// 仅装配期经 [`Self::with_arbiter`] 注入，热路径 None 分支零分配。
+    arbiter: Option<Arc<BudgetArbiter>>,
 }
 
 impl BoundedToolScheduler {
@@ -90,7 +97,21 @@ impl BoundedToolScheduler {
             peak_in_flight: AtomicUsize::new(0),
             max_waiters,
             max_provider_inflight: max_provider_inflight.max(1),
+            arbiter: None,
         }
+    }
+
+    /// 装配期注入跨执行面预算仲裁面（ADR-333 D2，builder 消费 self）。
+    ///
+    /// `None` = 禁用（默认，`new` 即此态）= 现状零行为变化；
+    /// `Some(arbiter)` = 启用：此后每次 `acquire` 在取 lane 许可前
+    /// consult 仲裁面，签发成功则随 `ToolPermit` 持有 RAII 预算许可。
+    /// WHY 不用 `new` 增参：既有 `new` 签名与全部调用方（composition /
+    /// 测试 / benches）不动，opt-in 能力面经装配期 builder 注入。
+    #[must_use]
+    pub fn with_arbiter(mut self, arbiter: Option<Arc<BudgetArbiter>>) -> Self {
+        self.arbiter = arbiter;
+        self
     }
 
     fn lane(&self, priority: ToolPriority) -> Arc<Semaphore> {
@@ -211,6 +232,14 @@ impl ToolScheduler for BoundedToolScheduler {
                 return Err(ToolError::Cancelled(inv.call_id.clone()));
             }
         };
+        // ADR-333 D4：consult 仲裁面（取 lane 许可前）。**fail-open**——
+        // `None`（未启用或饱和）直接继续，不拒绝、不挂起、不引入新错误面：
+        // 仲裁面只做预算分配，准入语义仍由 lane/provider/窗口三层原样执行。
+        // 未启用分支（`arbiter=None`）仅一次 None 判空，零分配、零行为变化。
+        let permit_arb = match &self.arbiter {
+            Some(arbiter) => arbiter.try_acquire(BudgetLayer::ToolPlane),
+            None => None,
+        };
         let lane_permit = tokio::select! {
             permit = lane.acquire_owned() => permit.map_err(|_| {
                 ToolError::Cancelled(inv.call_id.clone())
@@ -227,6 +256,7 @@ impl ToolScheduler for BoundedToolScheduler {
         Ok(ToolPermit {
             _lane: lane_permit,
             _provider: provider_permit,
+            _arbiter: permit_arb,
         })
     }
 

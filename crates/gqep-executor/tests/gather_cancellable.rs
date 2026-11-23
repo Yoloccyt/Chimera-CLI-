@@ -24,6 +24,7 @@ fn no_deadline_config() -> GqepConfig {
         default_timeout_ms: 10_000,
         gather_deadline_ms: 0,
         batch_atomic_enabled: true,
+        arbiter_total: None,
     }
 }
 
