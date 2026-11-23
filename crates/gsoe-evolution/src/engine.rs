@@ -58,6 +58,16 @@ pub struct GsoeEvolutionEngine {
     pending_red_team_count: u32,
 }
 
+/// 进化候选(未提交):propose 阶段的纯计算产物
+///
+/// WHY 拆分 propose/commit(ADR-L5-1,W0-F1):`evolve_with_formal_verification`
+/// 必须在形式化门禁裁决通过前保持引擎状态零污染,兑现 INV-042 单调性
+/// ("旧策略始终保留")。候选只携带提交所需数据,不含任何已变更状态。
+struct EvolutionCandidate {
+    new_policy: EvolutionPolicy,
+    improvement: f32,
+}
+
 impl GsoeEvolutionEngine {
     /// 构造进化引擎(无 EventBus 连接)
     pub fn new(config: GsoeConfig) -> Self {
@@ -116,10 +126,11 @@ impl GsoeEvolutionEngine {
         );
     }
 
-    /// 执行单轮进化
+    /// 纯计算阶段(步骤 0-5):采样 → 优势 → 适应度 → 精英 → 变异 → 改进幅度
     ///
-    /// 完整流程:采样 → 评估 → 选择 → 变异 → 发布事件
-    pub async fn evolve_once(&mut self) -> Result<EvolutionResult, GsoeError> {
+    /// 零状态变更:不递增 generation、不替换 current_policy、
+    /// 不清除待处理信号、不发布事件。信号清除语义见 commit_evolution。
+    fn propose_evolution(&self) -> Result<EvolutionCandidate, GsoeError> {
         // ADR-042 决策 4 运行时检测:断言 R2 路径未激活
         // WHY cfg(debug_assertions) + if cfg!:在 debug build 中 panic 阻止 R2 路径激活
         // (奖励黑客风险立即生效),release build 中整段代码编译期消除无开销。
@@ -162,6 +173,22 @@ impl GsoeEvolutionEngine {
         // (elite 代表新策略方向,种群代表旧策略水平)
         let improvement = elite_avg_fitness - old_avg_fitness;
 
+        Ok(EvolutionCandidate {
+            new_policy,
+            improvement,
+        })
+    }
+
+    /// 提交阶段(步骤 6-7b):状态变更 + 事件发布
+    ///
+    /// 只有调用方确认候选可提交(裸进化路径,或 formal gate + 熔断器双双许可)
+    /// 后才执行。此处消费待处理信号:信号在 propose 的采样阶段已被使用,
+    /// 提交即消费;若候选在门禁处被否决,信号不被清除、留给下一轮进化
+    /// (未被成功消费的信号不应丢失——W0-F1 修复附带的语义收紧)。
+    async fn commit_evolution(&mut self, candidate: EvolutionCandidate) -> EvolutionResult {
+        let new_policy = candidate.new_policy;
+        let improvement = candidate.improvement;
+
         // 步骤 6:更新状态
         self.generation += 1;
         let old_policy = self.current_policy.clone();
@@ -187,49 +214,59 @@ impl GsoeEvolutionEngine {
             "进化完成"
         );
 
-        Ok(EvolutionResult {
+        EvolutionResult {
             new_policy,
             improvement,
             generation: self.generation,
-        })
+        }
     }
 
-    /// 带形式化验证的进化主路径（append-only，不修改既有 evolve_once）
+    /// 执行单轮进化
+    ///
+    /// 完整流程:propose_evolution(纯计算)→ commit_evolution(提交+事件)
+    pub async fn evolve_once(&mut self) -> Result<EvolutionResult, GsoeError> {
+        let candidate = self.propose_evolution()?;
+        Ok(self.commit_evolution(candidate).await)
+    }
+
+    /// 带形式化验证的进化主路径(先裁决后提交,gate → commit 排序)
     ///
     /// # 流程
-    /// 1. 调用 evolve_once() 完成 L3 进化（采样→评估→选择→变异）
+    /// 1. propose_evolution() 完成 L3 进化的纯计算(采样→评估→选择→变异),零状态变更
     /// 2. FormalVerifierGate::evaluate 聚合 7 属性裁决
     /// 3. ShadowModeCircuitBreaker::observe 观察后悔率趋势
-    /// 4. 许可则应用新策略，否决则回退并发布 Critical 事件
+    /// 4. 许可才 commit_evolution() 提交状态并发布事件;否决则直接返回 Err,
+    ///    引擎状态保持进化前原样(无需回滚——污染根本不会发生)
     ///
-    /// # 不变量（INV-042）
-    /// - fail-closed：任一违规或证据不足即否决
-    /// - 单调性：旧策略始终保留（不会因进化失败而丢失）
-    /// - 零 R2 路径：不含梯度更新/策略网络等 RL 训练关键词
+    /// # 不变量(INV-042)
+    /// - fail-closed:任一违规或证据不足即否决
+    /// - 单调性:旧策略始终保留(不会因进化失败而丢失)——否决路径不触碰
+    ///   generation/current_policy/事件流,信号计数也保留给下一轮
+    /// - 零 R2 路径:不含梯度更新/策略网络等 RL 训练关键词
     ///
     /// # 参数
-    /// - `formal_results`: 7 个形式化属性的验证结果（来自 omega-learner 或其他验证器）
-    /// - `breaker`: 影子模式熔断器引用（L4 Security fail-closed 门）
-    /// - `event_bus`: 可选的事件总线（用于发布 Critical 事件）
+    /// - `formal_results`: 7 个形式化属性的验证结果(来自 omega-learner 或其他验证器)
+    /// - `breaker`: 影子模式熔断器引用(L4 Security fail-closed 门)
+    /// - `event_bus`: 可选的事件总线(用于发布 Critical 事件)
     ///
     /// # 返回
-    /// - `Ok(EvolutionResult)`: 门禁通过，进化成功
-    /// - `Err(GsoeError::FormalVerificationRejected)`: 门禁失败，进化否决
-    /// - `Err(GsoeError::ShadowModeCircuitBroken)`: 熔断器跳闸，进化否决
+    /// - `Ok(EvolutionResult)`: 门禁通过,进化成功
+    /// - `Err(GsoeError::FormalVerificationRejected)`: 门禁失败,进化否决(状态未变)
+    /// - `Err(GsoeError::ShadowModeCircuitBroken)`: 熔断器跳闸,进化否决(状态未变)
     pub async fn evolve_with_formal_verification(
         &mut self,
         formal_results: &[crate::formal_gate::NamedPropertyResult],
         breaker: &mut decay_engine::ShadowModeCircuitBreaker,
         event_bus: Option<&event_bus::EventBus>,
     ) -> Result<EvolutionResult, GsoeError> {
-        // 步骤 1: L3 进化
-        let result = self.evolve_once().await?;
+        // 步骤 1: L3 进化(仅提议,零状态变更——门禁否决时无回滚义务)
+        let candidate = self.propose_evolution()?;
 
         // 步骤 2: L4 门禁裁决
         let gate = crate::formal_gate::FormalVerifierGate::default();
         let gate_verdict = gate.evaluate(formal_results);
         if !gate_verdict.passed {
-            // 门禁失败：发布 Critical 事件（如果 EventBus 已连接）
+            // 门禁失败:发布 Critical 事件(如果 EventBus 已连接)
             if let Some(bus) = event_bus {
                 for failure in &gate_verdict.failures {
                     // Critical 送达失败不改变否决语义(fail-closed:裁决优先),
@@ -270,8 +307,8 @@ impl GsoeEvolutionEngine {
             });
         }
 
-        // 步骤 4: 许可应用
-        Ok(result)
+        // 步骤 4: 许可提交(唯一的状态变更点)
+        Ok(self.commit_evolution(candidate).await)
     }
 
     /// 带信号加成的采样

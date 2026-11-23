@@ -404,9 +404,10 @@ pub enum CiGateError {
 ///
 /// ## boxed Future 而非 async fn in trait
 ///
-/// - 项目未引入 `async-trait` 依赖(workspace Cargo.toml 无此包)
-/// - `Pin<Box<dyn Future>>` 是兼容 `dyn Trait` 的标准模式
-/// - 与 `auto-dpo::JudgeClient` trait 模式一致
+/// - 项目虽已引入 `async-trait`(four_operators 使用),但本 trait 沿用
+///   `Pin<Box<dyn Future>>` 模式:与 dyn Trait 兼容性等价,且无需为
+///   单一 trait 引入宏展开开销
+/// - 与仓内其他 dyn-Future trait(如 omega-learner 注入接缝)模式一致
 ///
 /// ## trait 不提供默认实现
 ///
@@ -512,20 +513,32 @@ impl CiGate for CargoCiGate {
 
             // 步骤 2 & 3: cargo test + clippy(若启用子进程)
             if self.enable_subprocess {
-                // 生产路径:异步执行 cargo 子进程
-                // WHY tokio::process::Command: 异步子进程,不阻塞 runtime
-                // 注:实际生产环境需注入 cargo 可执行路径与工作目录
-                // 测试环境通过 with_subprocess_enabled(false) 跳过此路径
-                match execute_cargo_test().await {
-                    Ok(()) => {}
-                    Err(reason) => {
-                        failures.push(CiFailure::new(CiFailureKind::TestFailed, reason));
-                    }
-                }
-                match execute_cargo_clippy().await {
-                    Ok(()) => {}
-                    Err(reason) => {
-                        failures.push(CiFailure::new(CiFailureKind::LintFailed, reason));
+                // 生产路径:tokio::process 异步子进程 + 超时(W0-F2)。
+                // 语义分层(WHY):"执行故障"(子进程不可达/超时)与
+                // "检查未通过"(退出码非零)必须分离——前者映射
+                // Err(CiGateError)(系统故障,中止本次执行),后者映射
+                // CiGateResult.failures(正常否决路径)。此前 std::process
+                // 同步阻塞且无超时,两类语义被混为一谈,SubprocessTimeout
+                // 变体生产不可达。
+                for (args, failure_kind, label) in [
+                    (
+                        ["test", "--workspace", "--", "--quiet"].as_slice(),
+                        CiFailureKind::TestFailed,
+                        "cargo test",
+                    ),
+                    (
+                        ["clippy", "--all-targets", "--", "-D", "warnings"].as_slice(),
+                        CiFailureKind::LintFailed,
+                        "cargo clippy",
+                    ),
+                ] {
+                    let output = run_cargo_subprocess(args).await?;
+                    if !output.status.success() {
+                        let stderr = String::from_utf8_lossy(&output.stderr);
+                        failures.push(CiFailure::new(
+                            failure_kind,
+                            format!("{label} 失败: {}", stderr.trim()),
+                        ));
                     }
                 }
             }
@@ -543,42 +556,54 @@ impl CiGate for CargoCiGate {
     }
 }
 
-/// 异步执行 `cargo test --workspace` 子进程
+/// cargo 子进程超时上限(秒)
 ///
-/// 生产路径:返回 `Ok(())` 表示测试通过,`Err(reason)` 表示失败。
-/// 失败原因可能是子进程不可达 / 测试失败 / 超时。
-///
-/// WHY 独立函数:便于未来扩展(如 timeout 配置、环境变量注入)。
-async fn execute_cargo_test() -> Result<(), String> {
-    // 使用 tokio::process::Command 异步执行 cargo
-    // 注:此处使用标准库 Command 而非 tokio::process,因 workspace
-    // 可能未启用 tokio 的 process feature。生产环境如需异步子进程,
-    // 可注入 tokio::process::Command。
-    let output = std::process::Command::new("cargo")
-        .args(["test", "--workspace", "--", "--quiet"])
-        .output()
-        .map_err(|e| format!("cargo test 子进程不可达: {e}"))?;
+/// WHY 600:全 workspace `cargo test` 在大型 workspace 实测可达数分钟;
+/// 超时属于"执行故障"而非"检查未通过",映射 `CiGateError::SubprocessTimeout`。
+/// 该变体自引入以来从未在生产路径可达(此前 std::process 无超时概念),
+/// 本次(W0-F2)落地兑现。workspace tokio 依赖已启用 `full` features
+/// (根 Cargo.toml,含 process),`tokio::process::Command` 可直接使用。
+const CARGO_SUBPROCESS_TIMEOUT_SECS: u64 = 600;
 
-    if output.status.success() {
-        Ok(())
-    } else {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        Err(format!("cargo test 失败: {}", stderr.trim()))
-    }
+/// 异步执行 cargo 子进程并施加超时(W0-F2)
+///
+/// 返回 `Ok(Output)` 表示子进程正常退出(退出码可能非零——那是"检查未通过",
+/// 由调用方映射为 `CiFailure`);返回 `Err(CiGateError)` 表示"执行本身失败"
+/// (子进程不可达 / 等待异常 / 超时),调用方应中止本次执行并向上传播。
+///
+/// WHY tokio::process 而非 std::process:trait 的 Future 在 async 上下文被
+/// `.await`,std::process::output() 会阻塞 tokio worker 线程数分钟级
+/// (整个 workspace 的 test/clippy),在常驻进程内造成全局假死。
+async fn run_cargo_subprocess(args: &[&str]) -> Result<std::process::Output, CiGateError> {
+    run_cargo_with_timeout(args, std::time::Duration::from_secs(CARGO_SUBPROCESS_TIMEOUT_SECS))
+        .await
 }
 
-/// 异步执行 `cargo clippy -- -D warnings` 子进程
-async fn execute_cargo_clippy() -> Result<(), String> {
-    let output = std::process::Command::new("cargo")
-        .args(["clippy", "--all-targets", "--", "-D", "warnings"])
-        .output()
-        .map_err(|e| format!("cargo clippy 子进程不可达: {e}"))?;
+/// 带可注入超时的 cargo 子进程执行(超时值独立参数以便测试)
+async fn run_cargo_with_timeout(
+    args: &[&str],
+    timeout: std::time::Duration,
+) -> Result<std::process::Output, CiGateError> {
+    let child = tokio::process::Command::new("cargo")
+        .args(args)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| CiGateError::SubprocessUnavailable {
+            reason: format!("{e}"),
+        })?;
 
-    if output.status.success() {
-        Ok(())
-    } else {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        Err(format!("cargo clippy 失败: {}", stderr.trim()))
+    match tokio::time::timeout(timeout, child.wait_with_output()).await {
+        // 子进程正常退出(可能非零)
+        Ok(Ok(output)) => Ok(output),
+        // 等待子进程本身出错(如 OS 级异常)
+        Ok(Err(e)) => Err(CiGateError::SubprocessUnavailable {
+            reason: format!("等待子进程失败: {e}"),
+        }),
+        // 超时:kill 由 tokio 在 drop 时触发,返回超时错误
+        Err(_elapsed) => Err(CiGateError::SubprocessTimeout {
+            timeout_secs: timeout.as_secs(),
+        }),
     }
 }
 
@@ -702,6 +727,7 @@ impl CiGate for MockCiGate {
 mod tests {
     use super::*;
     use nexus_contracts::{HarnessMeta, RetryPolicy};
+    use std::time::Duration;
 
     /// 构造最小合法 spec 用于测试
     fn make_test_spec() -> HarnessSpec {
@@ -971,6 +997,32 @@ mod tests {
             reason: "dfs panic".into(),
         };
         assert!(e.to_string().contains("不变量检查异常"));
+    }
+
+    // ============================================================
+    // W0-F2:tokio::process 异步子进程 + 超时(真实行为测试)
+    // ============================================================
+
+    #[tokio::test]
+    async fn test_run_cargo_subprocess_success_path() {
+        // 真实执行 `cargo --version`(毫秒级):验证异步子进程正常退出路径,
+        // 且不阻塞 runtime(该测试自身在 #[tokio::test] 中通过即为佐证)。
+        let output = run_cargo_with_timeout(["--version"].as_slice(), Duration::from_secs(30))
+            .await
+            .expect("cargo --version 应正常退出");
+        assert!(output.status.success());
+        assert!(String::from_utf8_lossy(&output.stdout).contains("cargo"));
+    }
+
+    #[tokio::test]
+    async fn test_run_cargo_subprocess_timeout_fires() {
+        // 1ms 超时对任何真实子进程都必然触发:验证 SubprocessTimeout 变体
+        // 在生产路径首次可达(W0-F2 前该变体是死代码,std Command 无超时)。
+        let result = run_cargo_with_timeout(["--version"].as_slice(), Duration::from_millis(1)).await;
+        match result {
+            Err(CiGateError::SubprocessTimeout { .. }) => {}
+            other => panic!("期望 SubprocessTimeout,实际: {other:?}"),
+        }
     }
 
     // ============================================================
