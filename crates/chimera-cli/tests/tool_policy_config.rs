@@ -93,6 +93,7 @@ fn declarative_rules_map_to_execpolicy() {
     let cfg = config_with_policy(ToolPolicyConfig {
         default_action: ToolPolicyAction::Allow,
         rules: vec![deny_rule("rm"), deny_rule("git push")],
+        arbiter_total: None,
     });
     let (rules, action) = tool_runtime_policy(&cfg);
     assert_eq!(action, seccore::execpolicy::PolicyAction::Allow);
@@ -141,6 +142,7 @@ async fn declarative_deny_blocks_tool_at_policy_ring() {
     let cfg = config_with_policy(ToolPolicyConfig {
         default_action: ToolPolicyAction::Allow,
         rules: vec![deny_rule("text.echo")],
+        arbiter_total: None,
     });
     let ctx = build(&cfg).expect("组合根装配应成功");
     let req = DispatchRequest {
@@ -162,6 +164,7 @@ async fn deny_rule_is_surgical() {
     let cfg = config_with_policy(ToolPolicyConfig {
         default_action: ToolPolicyAction::Allow,
         rules: vec![deny_rule("repo.search")],
+        arbiter_total: None,
     });
     let ctx = build(&cfg).expect("组合根装配应成功");
     let req = DispatchRequest {
@@ -248,6 +251,7 @@ fn empty_program_rule_is_skipped() {
             },
             deny_rule("rm"),
         ],
+        arbiter_total: None,
     });
     let (rules, _) = tool_runtime_policy(&cfg);
     assert_eq!(rules.len(), 1, "空 program 规则应被跳过，有效规则必须保留");

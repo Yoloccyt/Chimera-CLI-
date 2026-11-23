@@ -420,8 +420,8 @@ mod tests {
     #[tokio::test]
     async fn allow_rule_dispatches_and_echoes_content() {
         let calls = Arc::new(AtomicUsize::new(0));
-        let runtime =
-            SandBoxedDispatchChain::new(delegate(&calls), allow_policy("echo")).expect("五环齐备应成功");
+        let runtime = SandBoxedDispatchChain::new(delegate(&calls), allow_policy("echo"))
+            .expect("五环齐备应成功");
 
         let outcome = runtime
             .dispatch(&request("echo", r#"{"k":"v"}"#))
@@ -472,8 +472,8 @@ mod tests {
     #[tokio::test]
     async fn injection_args_blocked_by_sandbox() {
         let calls = Arc::new(AtomicUsize::new(0));
-        let runtime =
-            SandBoxedDispatchChain::new(delegate(&calls), allow_policy("repo.search")).expect("装配应成功");
+        let runtime = SandBoxedDispatchChain::new(delegate(&calls), allow_policy("repo.search"))
+            .expect("装配应成功");
 
         let result = runtime
             .dispatch(&request("repo.search", "$(rm -rf /)"))
@@ -489,8 +489,8 @@ mod tests {
     #[tokio::test]
     async fn execute_error_carries_policy_prefix() {
         let calls = Arc::new(AtomicUsize::new(0));
-        let runtime =
-            SandBoxedDispatchChain::new(delegate(&calls), Arc::new(ExecPolicy::new())).expect("装配应成功");
+        let runtime = SandBoxedDispatchChain::new(delegate(&calls), Arc::new(ExecPolicy::new()))
+            .expect("装配应成功");
 
         let err = runtime
             .execute("bash", r#"{"cmd":"rm -rf /"}"#)
@@ -504,7 +504,8 @@ mod tests {
     #[tokio::test]
     async fn execute_returns_content_on_allow() {
         let calls = Arc::new(AtomicUsize::new(0));
-        let runtime = SandBoxedDispatchChain::new(delegate(&calls), allow_policy("echo")).expect("装配应成功");
+        let runtime = SandBoxedDispatchChain::new(delegate(&calls), allow_policy("echo"))
+            .expect("装配应成功");
 
         let out = runtime
             .execute("echo", r#"{"k":"v"}"#)
@@ -518,7 +519,8 @@ mod tests {
     #[tokio::test]
     async fn execute_batch_matches_serial_through_full_chain() {
         let calls = Arc::new(AtomicUsize::new(0));
-        let runtime = SandBoxedDispatchChain::new(delegate(&calls), allow_policy("echo")).expect("装配应成功");
+        let runtime = SandBoxedDispatchChain::new(delegate(&calls), allow_policy("echo"))
+            .expect("装配应成功");
         let requests = vec![
             request("echo", r#"{"i":0}"#),
             request("blocked", r#"{"i":1}"#),

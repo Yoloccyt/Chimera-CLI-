@@ -619,6 +619,12 @@ pub struct ToolPolicyConfig {
     /// 规则表,声明顺序即优先序(先命中先裁决)
     #[serde(default)]
     pub rules: Vec<ToolPolicyRuleDef>,
+    /// 跨执行面预算仲裁面总池(ADR-333 D2):Some(t) 且 t>0 = 装配期注入
+    /// `BudgetArbiter`(全局在飞预算总池,fail-open,不做拒绝判定);
+    /// None 或 0 = 禁用 = 现状零行为变化。装配期能力面,非运行时开关
+    /// (ADR-034 灰度=能力场精神)。
+    #[serde(default)]
+    pub arbiter_total: Option<usize>,
 }
 
 impl Default for ToolPolicyConfig {
@@ -626,6 +632,7 @@ impl Default for ToolPolicyConfig {
         Self {
             default_action: ToolPolicyAction::Allow,
             rules: Vec::new(),
+            arbiter_total: None,
         }
     }
 }
@@ -994,6 +1001,11 @@ mod tests {
         assert!(
             cfg.tool_policy.rules.is_empty(),
             "tool_policy.rules 缺省必须为空"
+        );
+        // ADR-333 D2:仲裁面默认禁用(opt-in),缺省 None = 现状零行为变化
+        assert!(
+            cfg.tool_policy.arbiter_total.is_none(),
+            "tool_policy.arbiter_total 缺省必须为 None"
         );
         assert!(cfg.evolution.enabled, "evolution.enabled = true");
         assert!(

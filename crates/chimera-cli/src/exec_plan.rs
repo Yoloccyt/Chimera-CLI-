@@ -392,6 +392,9 @@ impl PlanGuardOverrides {
             // CLI 无对应覆写开关 ⇒ 原样透传基线值：本结构的方法契约是"只能收紧、绝不放宽"，
             // 凭空给一个默认值会悄悄改变 `run_with` 的在飞窗口上界。
             max_parallel: base.max_parallel,
+            // 同上传透传（ADR-333 D3）：CLI 无写窗口覆写开关，Exclusive/Batched
+            // 由配置基线决定，覆写层不替他做选择。
+            write_window: base.write_window,
         }
     }
 }

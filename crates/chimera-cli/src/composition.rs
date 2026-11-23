@@ -631,12 +631,28 @@ fn assemble_tool_plane(config: &ChimeraConfig) -> Result<SharedToolPlane> {
     if !mcp_provider.descriptors().is_empty() {
         registry.register(wrap_hooks(mcp_provider))?;
     }
-    let scheduler = Arc::new(gqep_executor::tool_plane::BoundedToolScheduler::new(
-        plane.max_inflight,
-        plane.max_inflight,
-        256,
-        plane.max_inflight,
-    ));
+    // ADR-333 D2：跨执行面预算仲裁面 opt-in（`[tool_policy] arbiter_total`）。
+    // 总池 Some(t) 且 t>0 时装配 `BudgetArbiter`，经 `with_arbiter` 注入 scheduler；
+    // None/0 = 不注入 = 现状零行为变化。装配期零流量约束同下方
+    // `seed_provider_caps` 注释区：仲裁 consult 点在 acquire 内，注入必须在
+    // **任何流量前** —— composition 是进程内唯一满足条件的调用点。
+    // WHY 无重复注入风险：assemble_tool_plane 每次调用都新建 scheduler（无状态
+    // builder），注入随构造一次性完成；静态单例槽 SHARED_TOOL_PLANE 只缓存首个
+    // 成功装配的结果，后续调用拿到同一份，不存在二次叠加。
+    let arbiter_total = config.tool_policy.arbiter_total;
+    let arbiter = arbiter_total.and_then(|t| {
+        std::num::NonZeroUsize::new(t)
+            .map(|total| Arc::new(gqep_executor::tool_plane::BudgetArbiter::new(total)))
+    });
+    let scheduler = Arc::new(
+        gqep_executor::tool_plane::BoundedToolScheduler::new(
+            plane.max_inflight,
+            plane.max_inflight,
+            256,
+            plane.max_inflight,
+        )
+        .with_arbiter(arbiter),
+    );
     let runtime_config = gqep_executor::tool_plane::ToolRuntimeConfig {
         interactive_inflight: plane.max_inflight,
         background_inflight: plane.max_inflight,

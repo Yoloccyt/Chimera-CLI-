@@ -213,6 +213,28 @@ pub trait ToolExecutor: Send + Sync {
     }
 }
 
+/// 写窗口策略（ADR-333 D3）—— 写屏障的尾随并发口径
+///
+/// # WHY 只有两档而非通用并发模型
+/// 写屏障的红线是「写/写、写/读永不并发」（审计链可复现的前提，ADR-281）。
+///  Exclusive 即现状（写节点独占窗口）；Batched 是**唯一**被允许的放宽：
+/// 声明序在写节点之后、且与写无依赖边的只读节点，可在写完成前尾随并发
+/// 至多 `max_reads_behind_write` 个 —— 它们是纯读，并发不改变可观测结果，
+/// 只压缩墙钟。DAG 依赖序由 Graph 就绪队列保证，与本策略正交。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteWindowPolicy {
+    /// 现状写屏障：写节点准入后独占整个派发窗口（本轮停止填充），
+    /// 读写/写写在飞永不重叠。默认值 = 零行为变化。
+    Exclusive,
+    /// 集束写窗口：写节点准入后，允许至多 `max_reads_behind_write` 个
+    /// 尾随读安全节点并发在飞（额度耗尽即停填，窗口排空后恢复无约束）。
+    /// 写/写不并发红线不变（第二个写仍须等在飞排空）。
+    Batched {
+        /// 每个写节点后允许尾随并发的读安全节点上限
+        max_reads_behind_write: usize,
+    },
+}
+
 /// 计划守卫 — WI-16 硬约束（可覆盖默认值）
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PlanGuards {
@@ -237,6 +259,12 @@ pub struct PlanGuards {
     /// 独立的行为锁定测试，任何一个旋钮都不该同时移动两处。默认值同为 8，故默认
     /// 配置下两者的数字观感一致，但**永不互相写入**。
     pub max_parallel: usize,
+    /// 写窗口策略（默认 [`WriteWindowPolicy::Exclusive`] = 现状写屏障零变化）
+    ///
+    /// 用途：[`PlanRunner::run_with`] 的 `dispatch_kernel` 填窗循环按本字段决定
+    /// 写节点准入后是否允许尾随读并发。`Copy` 保持：枚举仅含 `usize`，
+    /// 不破坏 [`PlanGuards`] 的 `Copy` 派生（既有调用方按值传递的用法不动）。
+    pub write_window: WriteWindowPolicy,
 }
 
 impl Default for PlanGuards {
@@ -247,6 +275,7 @@ impl Default for PlanGuards {
             budget_bytes: guards::MAX_BUDGET_BYTES,
             readonly_only: false,
             max_parallel: 8,
+            write_window: WriteWindowPolicy::Exclusive,
         }
     }
 }
@@ -438,7 +467,8 @@ impl PlanRunner {
     /// 执行计划 — 校验即拒（冲突计划 100% 拒绝），**统一依赖就绪内核**（W-U1 / ADR-326 D1）
     ///
     /// # 执行模型（ADR-326）
-    /// 单内核 = 依赖就绪派发 + 写屏障独占窗口（原 `run_with` 机制，`dispatch_kernel`）；
+    /// 单内核 = 依赖就绪派发 + 写屏障窗口（口径由 [`PlanGuards::write_window`] 定，
+    /// 原 `run_with` 机制，`dispatch_kernel`）；
     /// 本入口叠加 legacy 公开契约：
     /// - **软截止**（D2）：deadline 触界 → Ok + `truncated=true` + `truncation=PlanTimeout`
     ///   （部分 env 摘要，CLI `--plan-strict` 退出码 4 链路逐字保留）；
@@ -624,7 +654,10 @@ impl PlanRunner {
     /// # 写屏障（派发准入与 legacy 同一真值源）
     /// 每个待派发节点都过 [`node_is_read_safe`]（进而 [`effective_side_effect`]）:
     /// **非读安全节点（显式 Write / 未声明但执行器未报只读）独占窗口** —— 只有在飞为空时
-    /// 才派发它，派发后立即停止填充窗口，于是「写/读」与「写/写」永不并发。
+    /// 才派发它；默认 [`WriteWindowPolicy::Exclusive`] 下派发后立即停止填充窗口，
+    /// 于是「写/读」与「写/写」永不并发。[`WriteWindowPolicy::Batched`] 是 ADR-333 D3
+    /// 唯一允许的放宽：写准入后至多 `max_reads_behind_write` 个**尾随**读安全节点
+    /// 可并发在飞（声明序在写后、与写无依赖边），写/写不并发红线不变。
     ///
     /// WHY 不能沿用「整层无条件 `FuturesUnordered`」:那会按 `node.side_effect == Some(Write)`
     /// 之外的判据放行，**省略 `side_effect` 字段即可绕过写屏障**（F-A21 的同一类缺陷），
@@ -680,7 +713,7 @@ impl PlanRunner {
         })
     }
 
-    /// 统一派发内核（W-U1 / ADR-326 D1）——依赖就绪派发 + 写屏障独占 + 单点提交
+    /// 统一派发内核（W-U1 / ADR-326 D1）——依赖就绪派发 + 写屏障窗口 + 单点提交
     ///
     /// 全仓唯一的计划派发循环：`run`（软截止包装）与 `run_with`（硬契约）共用；
     /// 终端聚合是包装层的纯函数（D3），内核只产出 env/counters/终止态。
@@ -733,6 +766,13 @@ impl PlanRunner {
         };
 
         let mut in_flight: FuturesUnordered<_> = FuturesUnordered::new();
+        // 写集束窗口的尾随读额度（ADR-333 D3）：
+        // `usize::MAX` = 哨兵「本集束周期内尚无写准入」——此刻读安全节点不受
+        // 尾随约束（与现状逐位一致，纯读 DAG 行为不变）；写准入时重置为
+        // `max_reads_behind_write`，尾随读准入递减一，归零即停填（写仍在飞，
+        // 不再补任何节点）；派发迭代顶检测到窗口排空（= 写已完成，写只在
+        // 空窗准入、必在窗口内到完成）即恢复哨兵，开始新的集束周期。
+        let mut trailing: usize = usize::MAX;
         let mut stop = KernelExit::Completed;
         'dispatch: loop {
             // 取消/deadline 的判定点放在**派发顶**：每提交一个节点就重判一次，
@@ -759,6 +799,11 @@ impl PlanRunner {
                 }
                 break 'dispatch;
             }
+            if in_flight.is_empty() {
+                // 窗口排空 ⇒ 无写集束在飞（写只在空窗准入），恢复读无约束态，
+                // 防止「尾随额度归零」泄漏到下一个集束周期饿死后续读节点。
+                trailing = usize::MAX;
+            }
 
             // 窗口未满就把已就绪的节点发出去 —— 不再等整层。
             while in_flight.len() < max_parallel {
@@ -767,17 +812,40 @@ impl PlanRunner {
                 };
                 let node = &plan.nodes[pos];
                 // 写屏障：读安全节点随时可填窗口；「可能写」节点必须等在飞排空（独占窗口）。
+                // 注意 break 语义 = 「停止填充」：被准入的节点必须**先推入在飞集**再断，
+                // 顺序颠倒会让写节点从就绪队列弹出却永不执行（行为锁定锁可抓）。
                 let read_safe =
                     node_is_read_safe(node, self.executor.as_ref(), &self.declared_index);
-                if read_safe || in_flight.is_empty() {
+                let mut stop_filling = false;
+                if read_safe {
+                    if trailing == 0 {
+                        // Batched 尾随额度耗尽：写仍在飞，停止填充（Exclusive 下
+                        // trailing 恒为哨兵值、永不归零，不会触发本 break）。
+                        break;
+                    }
+                    trailing -= 1; // 哨兵值减一仍为哨兵；Batched 尾随读消耗真实额度
                     graph.ready.pop_front();
+                } else if in_flight.is_empty() {
+                    graph.ready.pop_front();
+                    match self.guards.write_window {
+                        // 现状：写节点独占窗口——准入后本轮不再补充（break 在推入后）
+                        WriteWindowPolicy::Exclusive => stop_filling = true,
+                        WriteWindowPolicy::Batched {
+                            max_reads_behind_write,
+                        } => {
+                            // 放宽：写准入后不停止填充，允许至多 max 个尾随读
+                            // 安全节点并发在飞（写/写不并发红线不变——下一个写
+                            // 节点仍须等在飞排空，DAG 依赖序由 Graph 保证）。
+                            trailing = max_reads_behind_write;
+                        }
+                    }
                 } else {
                     break;
                 }
                 let input = inputs_of_precomputed(&preds, &env, &node.id);
                 in_flight.push(self.node_future(node, input, deadline, cancel, plan_ctx));
-                if !read_safe {
-                    break; // 写节点独占：窗口本轮不再补充，避免读写并发
+                if stop_filling {
+                    break;
                 }
             }
 

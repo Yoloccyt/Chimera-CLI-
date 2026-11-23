@@ -111,8 +111,8 @@ const N: usize = 64;
 
 fn bench_dispatch_borrowed_chain(c: &mut Criterion) {
     let rt = tokio::runtime::Runtime::new().expect("tokio multi-thread runtime build failed");
-    let runtime =
-        SandBoxedDispatchChain::new(Arc::new(EchoExecutor), allow_policy()).expect("生产装配链应构造成功");
+    let runtime = SandBoxedDispatchChain::new(Arc::new(EchoExecutor), allow_policy())
+        .expect("生产装配链应构造成功");
     let owned_req = request();
     // 借用视图构造在计时区外（借自循环外拥有缓冲）
     let borrowed_req = gqep_executor::tool_runtime::DispatchRequestRef::from(&owned_req);

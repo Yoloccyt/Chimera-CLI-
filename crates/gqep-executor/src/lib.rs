@@ -1,4 +1,4 @@
-﻿//! CRATE-CONTRACT BEGIN
+//! CRATE-CONTRACT BEGIN
 //! LAYER:    L7
 //! ROLE:     聚集查询执行协议 — 并发异步操作的聚集汇聚与超时治理
 //! BACKEND:  memory
@@ -82,14 +82,14 @@ pub mod error;
 pub mod exec_tool_executor;
 pub mod gatherer;
 pub mod timeout;
-/// T2-3/T2-4: 四环派发链执行面（S3 改名后类型为 `SandBoxedDispatchChain`）
-/// — 强制沙箱四环派发链（policy→sandbox→route→transport）
-pub mod tool_runtime;
 /// Tool execution plane（L7）— 合并自 feat/toolplane-execution（ADR-233 追加节九）：
 /// 统一 ToolRuntime / Provider / Scheduler / Registry。与本 crate 根的 `tool_runtime`
 /// **并存不互替**：S3 改名消歧后，`ToolRuntime` 短名全仓只剩 `tool_plane` 这一侧；
 /// 四环链成品装配在 `tool_runtime` 侧，类型名 `SandBoxedDispatchChain`。
 pub mod tool_plane;
+/// T2-3/T2-4: 四环派发链执行面（S3 改名后类型为 `SandBoxedDispatchChain`）
+/// — 强制沙箱四环派发链（policy→sandbox→route→transport）
+pub mod tool_runtime;
 /// P3-T8: 声明式 ToolPlan 解释执行（v4.0 WI-16,PTC 计划批编排）
 pub mod toolplan_runner;
 pub mod types;
@@ -103,6 +103,7 @@ pub use timeout::with_timeout;
 // P3-T8: PTC 计划批编排公开 API（WI-16）
 pub use toolplan_runner::{
     PlanGuards, PlanRunError, PlanRunOptions, PlanRunner, PlanSummary, ToolExecutor,
+    WriteWindowPolicy,
 };
 // P4-T3: execpolicy 接线公开 API
 pub use exec_tool_executor::ExecPolicyToolExecutor;
@@ -111,7 +112,7 @@ pub use exec_tool_executor::ExecPolicyToolExecutor;
 // 消费方本就经 `tool_runtime::DispatchOutcome` 全路径取用，根上不新增同名导出）。
 pub use tool_runtime::{
     AllowAllSandboxGate, DispatchError, DispatchFuture, DispatchRequest, DispatcherBuilder,
-    InProcDispatcher, SandboxGate, SandboxedDispatcher, SandBoxedDispatchChain, SeccoreSandboxGate,
+    InProcDispatcher, SandBoxedDispatchChain, SandboxGate, SandboxedDispatcher, SeccoreSandboxGate,
     ToolDispatcher,
 };
 // Tool execution plane 公开 API — `ToolRuntime` 短名即本侧类型（S3 改名消歧后

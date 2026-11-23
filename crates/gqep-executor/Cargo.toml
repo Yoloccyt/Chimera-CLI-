@@ -96,6 +96,12 @@ harness = false
 name = "sched_plane"
 harness = false
 
+# ADR-333 §5 步骤 6：仲裁面热路径开销基准 —— try_acquire/release 裸循环与
+# 注入仲裁面的 scheduler acquire/release 结构判据（在飞 ≤ total）。
+[[bench]]
+name = "budget_overhead"
+harness = false
+
 # 合并自 feat/toolplane-execution（ADR-233 追加节九）：ToolPlan 并行/串行对照基座。
 # 与上方 R12 W0 的两个基准并存：那两个测「调度形状」，本项测「计划路径的串行 vs 并行」。
 [[bench]]
