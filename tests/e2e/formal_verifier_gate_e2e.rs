@@ -8,11 +8,11 @@
 //!
 //! 本 E2E 在测试层(dev-dep 可依赖任意 crate)采集真实验证器输出,喂给
 //! `FormalVerifierGate` 聚合为 CI 裁决——演示门禁的完整采集接线:
-//! 各 crate 验证器 → NamedPropertyResult 切片 → 门禁 evaluate → CiGateResult。
+//! 各 crate 验证器 → 候选绑定 FormalEvidence → 门禁 evaluate → CiGateResult。
 //!
 //! # 三路径覆盖(用户要求 1)
 //!
-//! - **正常路径**:多验证器全 Satisfied → 门禁通过
+//! - **正常路径**:七属性全 Satisfied → 门禁通过
 //! - **边界条件**:全 Skipped(证据不足)→ 门禁失败但非违规;min_satisfied 门槛
 //! - **异常场景**:任一验证器 Violated → 门禁失败，携带属性名 + 反例
 //!
@@ -24,25 +24,28 @@ mod causal_support;
 #[path = "preference_consistency_support.rs"]
 mod preference_support;
 
+use decay_engine::formal::critic_monotonicity::CriticMonotonicityChecker;
+use decay_engine::formal::invariant_closure::{InvariantClosureChecker, InvariantEdge};
+use decay_engine::formal::lineage_checker::{
+    LineageChecker, LineageEdge, LineageGraph, LineageNode,
+};
 use decay_engine::formal::{DecayConsistencyChecker, DecayEventKind, LevelTransition};
 use decay_engine::shadow_breaker::ShadowModeCircuitBreaker;
 use event_bus::EventMetadata;
-use gsoe_evolution::formal::invariant_closure::{
-    InvariantClosureChecker, InvariantEdge, InvariantNode,
+use gsoe_evolution::formal_gate::FormalVerifierGate;
+use nexus_contracts::spec::formal_props::{
+    CandidateDigest, EvidenceBinding, FormalEvidence, FormalPropertyId, ProposalId, SignalCounts,
+    VerificationResult,
 };
-use gsoe_evolution::formal_gate::{FormalVerifierGate, NamedPropertyResult};
+use omega_learner::formal::LearningMonotonicityChecker;
 use preference_support::{PreferenceConsistencyChecker, PreferencePair};
 
 fn tr(event: DecayEventKind, before: f32, after: f32) -> LevelTransition {
     LevelTransition::new(event, before, after)
 }
 
-/// 采集真实验证器输出为具名结果切片(正常合法数据)
-///
-/// ADR-331 W-L4-2 起覆盖 6 项判据(4 项 crate 验证器 + 2 项夹具验证器)——
-/// 注册表 7 属性中 learning-monotonicity 由 omega-learner e2e 面独立覆盖,
-/// 本采集链不重复喂送(避免双计数)。
-fn collect_healthy_results() -> Vec<NamedPropertyResult> {
+/// 采集七个注册属性的真实验证器输出（正常合法数据）。
+fn collect_healthy_results() -> Vec<(FormalPropertyId, VerificationResult)> {
     let decay = DecayConsistencyChecker::new();
     let seq = [
         tr(DecayEventKind::TimeDecay, 1.0, 0.9),
@@ -50,11 +53,7 @@ fn collect_healthy_results() -> Vec<NamedPropertyResult> {
         tr(DecayEventKind::Freeze, 0.5, 0.0),
     ];
     let closure = InvariantClosureChecker::new();
-    let nodes = [
-        InvariantNode::new("inv-9", true, true),
-        InvariantNode::new("derived", true, false),
-    ];
-    let edges = [InvariantEdge::new("derived", "inv-9")];
+    let closure_edges = [InvariantEdge::new("derived", "inv-9")];
     let preference = PreferenceConsistencyChecker::new();
     let healthy_pairs = [
         PreferencePair::new("traj-a", "traj-b"),
@@ -65,27 +64,68 @@ fn collect_healthy_results() -> Vec<NamedPropertyResult> {
         .iter()
         .map(|source| EventMetadata::new(*source))
         .collect();
+    let lineage = LineageGraph::with_nodes_and_edges(
+        vec![LineageNode::new("spec@v1"), LineageNode::new("spec@v2")],
+        vec![LineageEdge::new("spec@v1", "spec@v2")],
+    );
 
     vec![
-        NamedPropertyResult::new("decay-monotonic", decay.verify_decay_monotonic(&seq)),
-        NamedPropertyResult::new("decay-bounded", decay.verify_level_bounded(&seq)),
-        NamedPropertyResult::new(
-            "invariant-acyclic",
-            closure.verify_dependency_acyclic(&edges),
+        (
+            FormalPropertyId::LineageDag,
+            LineageChecker::verify_dag_property(&lineage),
         ),
-        NamedPropertyResult::new(
-            "invariant-terminal",
-            closure.verify_terminal_anchored(&nodes),
+        (
+            FormalPropertyId::CriticMonotonicity,
+            CriticMonotonicityChecker::new().verify_monotonicity(&[0.1, 0.2], &[0.1, 0.2]),
         ),
-        NamedPropertyResult::new(
-            "preference-consistency",
+        (
+            FormalPropertyId::PreferenceConsistency,
             preference.verify_preference_asymmetry(&healthy_pairs),
         ),
-        NamedPropertyResult::new(
-            "causal-consistency",
+        (
+            FormalPropertyId::CausalConsistency,
             causal.verify_event_id_ordering(&events),
         ),
+        (
+            FormalPropertyId::LearningMonotonicity,
+            LearningMonotonicityChecker::new().verify_steps_monotonic(&[1, 5, 10]),
+        ),
+        (
+            FormalPropertyId::DecayConsistency,
+            decay.verify_decay_monotonic(&seq),
+        ),
+        (
+            FormalPropertyId::InvariantClosure,
+            closure.verify_dependency_acyclic(&closure_edges),
+        ),
     ]
+}
+
+fn evidence(results: &[(FormalPropertyId, VerificationResult)]) -> FormalEvidence {
+    FormalEvidence::from_results(
+        EvidenceBinding::new(
+            ProposalId::new("formal-verifier-gate-e2e"),
+            CandidateDigest::new([11; 32]),
+            3,
+            SignalCounts {
+                consensus: 2,
+                red_team: 1,
+            },
+        ),
+        results.iter().cloned(),
+    )
+}
+
+fn replace_result(
+    results: &mut [(FormalPropertyId, VerificationResult)],
+    property: FormalPropertyId,
+    result: VerificationResult,
+) {
+    let entry = results
+        .iter_mut()
+        .find(|entry| entry.0 == property)
+        .expect("健康证据必须覆盖七个注册属性");
+    entry.1 = result;
 }
 
 // ============================================================
@@ -96,13 +136,16 @@ fn collect_healthy_results() -> Vec<NamedPropertyResult> {
 fn test_normal_real_verifiers_gate_passes() {
     let gate = FormalVerifierGate::new();
     let results = collect_healthy_results();
-    let verdict = gate.evaluate(&results);
-    assert!(verdict.passed, "真实验证器全 Satisfied 应通过 CI 门禁");
+    let verdict = gate.evaluate(&evidence(&results));
+    assert!(
+        verdict.passed,
+        "七属性真实验证器全 Satisfied 应通过 CI 门禁"
+    );
     assert!(verdict.failures.is_empty());
 
-    let summary = gate.summarize(&results);
+    let summary = gate.summarize(&evidence(&results));
     assert_eq!(summary.violated, 0);
-    assert!(summary.satisfied >= 1);
+    assert_eq!(summary.satisfied, 7);
 }
 
 // ============================================================
@@ -112,44 +155,49 @@ fn test_normal_real_verifiers_gate_passes() {
 #[test]
 fn test_exception_real_decay_violation_fails_gate() {
     let decay = DecayConsistencyChecker::new();
-    // 衰减单调性违反(权限提升攻击面)
     let bad = [tr(DecayEventKind::ViolationPenalty, 0.5, 0.9)];
-    let results = [NamedPropertyResult::new(
-        "decay-monotonic",
+    let mut results = collect_healthy_results();
+    replace_result(
+        &mut results,
+        FormalPropertyId::DecayConsistency,
         decay.verify_decay_monotonic(&bad),
-    )];
-    let verdict = FormalVerifierGate::new().evaluate(&results);
+    );
+    let verdict = FormalVerifierGate::new().evaluate(&evidence(&results));
     assert!(!verdict.passed, "衰减违规应门禁失败");
-    assert!(verdict.failures[0].message.contains("decay-monotonic"));
+    assert!(verdict.failures[0].message.contains("decay-consistency"));
 }
 
 #[test]
 fn test_exception_real_invariant_cycle_fails_gate() {
     let closure = InvariantClosureChecker::new();
     let cyclic = [InvariantEdge::new("a", "b"), InvariantEdge::new("b", "a")];
-    let results = [NamedPropertyResult::new(
-        "invariant-acyclic",
+    let mut results = collect_healthy_results();
+    replace_result(
+        &mut results,
+        FormalPropertyId::InvariantClosure,
         closure.verify_dependency_acyclic(&cyclic),
-    )];
-    let verdict = FormalVerifierGate::new().evaluate(&results);
+    );
+    let verdict = FormalVerifierGate::new().evaluate(&evidence(&results));
     assert!(!verdict.passed, "不变量环应门禁失败");
+    assert!(verdict.failures[0].message.contains("invariant-closure"));
 }
 
 /// 异常:偏好非对称违反(A ≻ B 与 B ≻ A 并存)→ 门禁失败(ADR-331 W-L4-2 实装)
 #[test]
 fn test_exception_real_preference_asymmetry_violation_fails_gate() {
     let checker = PreferenceConsistencyChecker::new();
-    let bad = [
-        PreferencePair::new("a", "b"),
-        PreferencePair::new("b", "a"),
-    ];
-    let results = [NamedPropertyResult::new(
-        "preference-consistency",
+    let bad = [PreferencePair::new("a", "b"), PreferencePair::new("b", "a")];
+    let mut results = collect_healthy_results();
+    replace_result(
+        &mut results,
+        FormalPropertyId::PreferenceConsistency,
         checker.verify_preference_asymmetry(&bad),
-    )];
-    let verdict = FormalVerifierGate::new().evaluate(&results);
+    );
+    let verdict = FormalVerifierGate::new().evaluate(&evidence(&results));
     assert!(!verdict.passed, "偏好非对称违反应门禁失败");
-    assert!(verdict.failures[0].message.contains("preference-consistency"));
+    assert!(verdict.failures[0]
+        .message
+        .contains("preference-consistency"));
 }
 
 /// 异常:偏好传递闭包成环(A ≻ B ≻ C ≻ A)→ 门禁失败(ADR-331 W-L4-2 实装)
@@ -161,70 +209,87 @@ fn test_exception_real_preference_cycle_violation_fails_gate() {
         PreferencePair::new("b", "c"),
         PreferencePair::new("c", "a"),
     ];
-    let results = [NamedPropertyResult::new(
-        "preference-consistency",
+    let mut results = collect_healthy_results();
+    replace_result(
+        &mut results,
+        FormalPropertyId::PreferenceConsistency,
         checker.verify_preference_transitive_closure(&bad),
-    )];
-    let verdict = FormalVerifierGate::new().evaluate(&results);
+    );
+    let verdict = FormalVerifierGate::new().evaluate(&evidence(&results));
     assert!(!verdict.passed, "偏好环应门禁失败");
 }
 
 /// 边界:空偏好集/单事件 → Skipped → 证据不足失败(非违规,fail-closed)
-/// ——恢复原 TODO 注释登记的语义(空偏好对 → Skipped → 证据不足失败)。
-/// 注:门禁对 Skipped 的失败消息是聚合措辞「正面验证证据不足」(evaluate 第 2 段
-/// 不携带属性名——属性名只随 Violated 出现),断言按真实契约对齐。
 #[test]
 fn test_boundary_real_skipped_fails_closed_not_violation() {
     let preference = PreferenceConsistencyChecker::new();
-    let results = [NamedPropertyResult::new(
-        "preference-consistency",
+    let mut results = collect_healthy_results();
+    replace_result(
+        &mut results,
+        FormalPropertyId::PreferenceConsistency,
         preference.verify_preference_asymmetry(&[]),
-    )];
-    let verdict = FormalVerifierGate::new().evaluate(&results);
-    assert!(!verdict.passed, "仅 Skipped 证据不足应失败");
+    );
+    let verdict = FormalVerifierGate::new().evaluate(&evidence(&results));
+    assert!(!verdict.passed, "Skipped 证据不足应失败");
     assert!(
-        verdict.failures[0].message.contains("正面验证证据不足"),
-        "Skipped 走证据不足措辞: {}",
-        verdict.failures[0].message
+        verdict
+            .failures
+            .iter()
+            .any(|failure| failure.message.contains("Skipped")),
+        "Skipped 应给出证据不足措辞: {:?}",
+        verdict.failures
     );
 
     let causal = causal_support::CausalConsistencyChecker::new();
     let single = vec![EventMetadata::new("only-source")];
-    let results = [NamedPropertyResult::new(
-        "causal-consistency",
+    let mut results = collect_healthy_results();
+    replace_result(
+        &mut results,
+        FormalPropertyId::CausalConsistency,
         causal.verify_event_id_ordering(&single),
-    )];
-    let verdict = FormalVerifierGate::new().evaluate(&results);
+    );
+    let verdict = FormalVerifierGate::new().evaluate(&evidence(&results));
     assert!(!verdict.passed, "单事件 Skipped 证据不足应失败");
-    assert!(verdict.failures[0].message.contains("1 skipped"));
 }
 
 // ============================================================
 // 边界条件
 // ============================================================
 
-/// 边界:min_satisfied 门槛(采集链现含 6 项判据,ADR-331 W-L4-2 起)
+/// 边界:min_satisfied 门槛不能削弱 Strict 的七属性完整性要求。
 #[test]
 fn test_boundary_strict_min_satisfied_threshold() {
-    let results = collect_healthy_results(); // 6 个 Satisfied
-                                             // 要求 ≥4 Satisfied,低于实际数,应通过
-    let strict = FormalVerifierGate::with_min_satisfied(4);
-    assert!(strict.evaluate(&results).passed, "4 ≤ 6 应通过");
-    // 要求 ≥6 Satisfied,恰好达门槛
-    let exact = FormalVerifierGate::with_min_satisfied(6);
-    assert!(exact.evaluate(&results).passed, "恰好达门槛应通过");
-    // 要求 ≥7 Satisfied,不足
-    let stricter = FormalVerifierGate::with_min_satisfied(7);
+    let results = collect_healthy_results();
     assert!(
-        !stricter.evaluate(&results).passed,
-        "Satisfied 6 < 7 应失败"
+        FormalVerifierGate::with_min_satisfied(4)
+            .evaluate(&evidence(&results))
+            .passed
+    );
+    assert!(
+        FormalVerifierGate::with_min_satisfied(7)
+            .evaluate(&evidence(&results))
+            .passed
+    );
+
+    let mut incomplete = results;
+    replace_result(
+        &mut incomplete,
+        FormalPropertyId::LearningMonotonicity,
+        nexus_contracts::formal_props::VerificationResult::Skipped {
+            reason: "无学习证据".to_string(),
+        },
+    );
+    assert!(
+        !FormalVerifierGate::with_min_satisfied(6)
+            .evaluate(&evidence(&incomplete))
+            .passed
     );
 }
 
 /// 边界:空输入 → fail-closed 失败
 #[test]
 fn test_boundary_empty_fails() {
-    assert!(!FormalVerifierGate::new().evaluate(&[]).passed);
+    assert!(!FormalVerifierGate::new().evaluate(&evidence(&[])).passed);
 }
 
 // ============================================================
@@ -237,18 +302,20 @@ fn test_gate_and_breaker_consistent_on_violation() {
     let closure = InvariantClosureChecker::new();
     let cyclic = [InvariantEdge::new("a", "b"), InvariantEdge::new("b", "a")];
     let cycle_result = closure.verify_dependency_acyclic(&cyclic);
+    let mut results = collect_healthy_results();
+    replace_result(
+        &mut results,
+        FormalPropertyId::InvariantClosure,
+        cycle_result.clone(),
+    );
 
-    // CI 门禁:失败
-    let gate_verdict = FormalVerifierGate::new()
-        .evaluate(&[NamedPropertyResult::new("inv", cycle_result.clone())]);
+    let gate_verdict = FormalVerifierGate::new().evaluate(&evidence(&results));
     assert!(!gate_verdict.passed);
 
-    // 熔断器:跳闸拒绝
     let mut cb = ShadowModeCircuitBreaker::new();
     let breaker_verdict = cb.observe(&[cycle_result]);
     assert!(!breaker_verdict.is_permitted());
     assert!(cb.is_tripped());
 
-    // 两者对同一违规裁决一致(都拒绝)
     assert_eq!(gate_verdict.passed, breaker_verdict.is_permitted());
 }

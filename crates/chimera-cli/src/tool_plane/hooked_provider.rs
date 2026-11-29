@@ -25,7 +25,7 @@
 //! TUI 面板另批登记。
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -34,14 +34,50 @@ use gqep_executor::tool_plane::{ToolDescriptor, ToolError, ToolInvocation, ToolP
 use nexus_hook::config::{HookConfig, TrustLevel};
 use nexus_hook::executor::HookExecutor;
 use nexus_hook::lifecycle::LifecycleEvent;
+use tokio::sync::{mpsc, watch, Notify};
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 /// Pre 拒否计数（进程级；TUI/诊断最小数据流）
 static PRE_DENIED: AtomicU64 = AtomicU64::new(0);
-/// Post 审计触发计数（进程级）
+/// Post 审计入队计数（进程级）。
 static POST_TOTAL: AtomicU64 = AtomicU64::new(0);
+/// Post 审计队列满导致的显式丢弃计数（进程级）。
+static POST_DROPPED: AtomicU64 = AtomicU64::new(0);
+/// Post 审计已完成计数（进程级；完成不等于业务成功）。
+static POST_COMPLETED: AtomicU64 = AtomicU64::new(0);
 
-/// hook 审计计数快照 — `(pre 拒否数, post 审计数)`（TUI 状态行/诊断面消费）
+/// Post audit 生命周期快照；入队、完成、丢弃三者语义分离。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HookAuditSnapshot {
+    /// PreToolUse denied calls.
+    pub pre_denied: u64,
+    /// PostToolUse audits accepted into the bounded queue.
+    pub post_enqueued: u64,
+    /// PostToolUse audit attempts processed by the worker.
+    pub post_completed: u64,
+    /// PostToolUse audits rejected because the queue was full or closed.
+    pub post_dropped: u64,
+}
+
+/// Snapshot the PostToolUse enqueue/completion/drop lifecycle counters.
+#[must_use]
+pub fn hook_audit_snapshot() -> HookAuditSnapshot {
+    HookAuditSnapshot {
+        pre_denied: PRE_DENIED.load(Ordering::Relaxed),
+        post_enqueued: POST_TOTAL.load(Ordering::Relaxed),
+        post_completed: POST_COMPLETED.load(Ordering::Relaxed),
+        post_dropped: POST_DROPPED.load(Ordering::Relaxed),
+    }
+}
+
+/// Post 审计丢弃计数（诊断面单独消费，不改变既有二元统计接口）。
+#[must_use]
+pub fn hook_audit_dropped() -> u64 {
+    POST_DROPPED.load(Ordering::Relaxed)
+}
+
+/// hook 审计计数快照 — `(pre 拒否数, post 入队数)`（TUI 状态行/诊断面消费）
 #[must_use]
 pub fn hook_audit_stats() -> (u64, u64) {
     (
@@ -78,10 +114,133 @@ fn default_hooks_path() -> PathBuf {
     PathBuf::from(home).join(".chimera").join("hooks.toml")
 }
 
-/// Hook 审计链装配句柄（组合根一次性构建，注册面按 provider 包裹）
+const POST_QUEUE_CAPACITY: usize = 1024;
+
+struct PostAuditState {
+    accepting: AtomicBool,
+    enqueue_in_flight: AtomicUsize,
+    shutdown_started: AtomicBool,
+    shutdown: Notify,
+    done: watch::Sender<bool>,
+}
+
+impl Default for PostAuditState {
+    fn default() -> Self {
+        Self {
+            accepting: AtomicBool::new(false),
+            enqueue_in_flight: AtomicUsize::new(0),
+            shutdown_started: AtomicBool::new(false),
+            shutdown: Notify::new(),
+            done: watch::channel(false).0,
+        }
+    }
+}
+
+/// 有界 PostToolUse 审计队列：单 worker，满时显式丢弃并计数。
+#[derive(Clone)]
+struct PostAuditQueue {
+    sender: mpsc::Sender<String>,
+    state: Arc<PostAuditState>,
+    _worker: Option<Arc<JoinHandle<()>>>,
+}
+
+impl PostAuditQueue {
+    fn new(hooks: Arc<HookExecutor>) -> Self {
+        let (sender, mut receiver) = mpsc::channel::<String>(POST_QUEUE_CAPACITY);
+        let state = Arc::new(PostAuditState {
+            accepting: AtomicBool::new(true),
+            ..PostAuditState::default()
+        });
+        let worker_state = Arc::clone(&state);
+        let worker = tokio::spawn(async move {
+            loop {
+                let tool = tokio::select! {
+                    biased;
+                    _ = worker_state.shutdown.notified() => {
+                        while let Ok(tool) = receiver.try_recv() {
+                            Self::run_audit(&hooks, tool).await;
+                        }
+                        while worker_state.enqueue_in_flight.load(Ordering::Acquire) != 0 {
+                            tokio::task::yield_now().await;
+                        }
+                        while let Ok(tool) = receiver.try_recv() {
+                            Self::run_audit(&hooks, tool).await;
+                        }
+                        break;
+                    }
+                    tool = receiver.recv() => match tool {
+                        Some(tool) => tool,
+                        None => break,
+                    },
+                };
+                Self::run_audit(&hooks, tool).await;
+            }
+            let _ = worker_state.done.send_replace(true);
+        });
+        Self {
+            sender,
+            state,
+            _worker: Some(Arc::new(worker)),
+        }
+    }
+
+    async fn run_audit(hooks: &HookExecutor, tool: String) {
+        let results = hooks
+            .trigger(LifecycleEvent::PostToolUse, Some(&tool), None, None)
+            .await;
+        if results.iter().any(|result| result.exit_code != Some(0)) {
+            tracing::warn!(tool = %tool, ?results, "PostToolUse 审计执行失败");
+        }
+        POST_COMPLETED.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn try_enqueue(&self, tool: String) -> bool {
+        self.state.enqueue_in_flight.fetch_add(1, Ordering::AcqRel);
+        if !self.state.accepting.load(Ordering::Acquire) {
+            self.state.enqueue_in_flight.fetch_sub(1, Ordering::Release);
+            POST_DROPPED.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        let accepted = match self.sender.try_send(tool) {
+            Ok(()) => {
+                POST_TOTAL.fetch_add(1, Ordering::Relaxed);
+                true
+            }
+            Err(error) => {
+                POST_DROPPED.fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(error = %error, "PostToolUse 审计队列已满，显式丢弃");
+                false
+            }
+        };
+        self.state.enqueue_in_flight.fetch_sub(1, Ordering::Release);
+        accepted
+    }
+
+    async fn shutdown(&self) {
+        if self
+            .state
+            .shutdown_started
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            self.state.accepting.store(false, Ordering::Release);
+            // notify_one 保留一个许可，避免 worker 尚在处理审计时丢失 shutdown 唤醒。
+            self.state.shutdown.notify_one();
+        }
+        let mut done = self.state.done.subscribe();
+        while !*done.borrow_and_update() {
+            if done.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
+/// Hook 审计链装配句柄（组合根一次性构建，注册面按 provider 包裹）。
 pub struct HookChain {
     hooks: Arc<HookExecutor>,
     pre_timeout_ms: u64,
+    post_queue: PostAuditQueue,
 }
 
 impl HookChain {
@@ -118,10 +277,18 @@ impl HookChain {
         };
         // omega.yaml trust 权威（覆盖挂载文件默认；单一旋钮，ADR-327 D2）
         hook_config.trust = TrustLevel::parse(&config.hooks.trust);
+        let hooks = Arc::new(HookExecutor::with_config(hook_config));
+        let post_queue = PostAuditQueue::new(Arc::clone(&hooks));
         Some(Self {
-            hooks: Arc::new(HookExecutor::with_config(hook_config)),
+            hooks,
             pre_timeout_ms: config.hooks.pre_timeout_ms.max(1),
+            post_queue,
         })
+    }
+
+    /// Stop accepting PostToolUse audits, drain queued work, and return.
+    pub async fn shutdown(&self) {
+        self.post_queue.shutdown().await;
     }
 
     /// 包裹一个 provider（Pre/PostToolUse 审计链挂调用边界）
@@ -131,6 +298,7 @@ impl HookChain {
             inner: provider,
             hooks: Arc::clone(&self.hooks),
             pre_budget: Duration::from_millis(self.pre_timeout_ms),
+            post_queue: self.post_queue.clone(),
         })
     }
 }
@@ -139,8 +307,10 @@ impl HookChain {
 pub struct HookedToolProvider {
     inner: Arc<dyn ToolProvider>,
     hooks: Arc<HookExecutor>,
-    /// PreToolUse 触发预算（超时 = 放行 + warn，D3 可用性裁决）
+    /// PreToolUse 触发预算（超时 = 放行 + warn，D3 可用性裁决）。
     pre_budget: Duration,
+    /// PostToolUse 有界审计队列。
+    post_queue: PostAuditQueue,
 }
 
 impl HookedToolProvider {
@@ -151,10 +321,12 @@ impl HookedToolProvider {
         hooks: Arc<HookExecutor>,
         pre_timeout_ms: u64,
     ) -> Self {
+        let post_queue = PostAuditQueue::new(Arc::clone(&hooks));
         Self {
             inner,
             hooks,
             pre_budget: Duration::from_millis(pre_timeout_ms.max(1)),
+            post_queue,
         }
     }
 }
@@ -168,6 +340,14 @@ impl ToolProvider for HookedToolProvider {
     fn descriptors(&self) -> Vec<ToolDescriptor> {
         // 描述符全集透传：审计链不改变工具面（注册表见到的仍是真工具集）
         self.inner.descriptors()
+    }
+
+    async fn cleanup(
+        &self,
+        inv: &ToolInvocation,
+        cancel: CancellationToken,
+    ) -> gqep_executor::tool_plane::CleanupState {
+        self.inner.cleanup(inv, cancel).await
     }
 
     async fn invoke(
@@ -202,16 +382,8 @@ impl ToolProvider for HookedToolProvider {
 
         let outcome = self.inner.invoke(inv, cancel).await;
 
-        // PostToolUse：fire-and-forget 审计（不阻塞返回路径；executor 内部
-        // 自带 spec.timeout_ms 熔断；幂等审计 spawn 可接受，§4.4 #7）
-        let hooks = Arc::clone(&self.hooks);
-        let post_tool = inv.tool.clone();
-        tokio::spawn(async move {
-            let _ = hooks
-                .trigger(LifecycleEvent::PostToolUse, Some(&post_tool), None, None)
-                .await;
-        });
-        POST_TOTAL.fetch_add(1, Ordering::Relaxed);
+        // PostToolUse 不阻塞返回路径，但只进入有界队列；满时丢弃可观测。
+        self.post_queue.try_enqueue(inv.tool.clone());
         outcome
     }
 }
@@ -254,6 +426,11 @@ mod tests {
                 side_effect: nexus_contracts::tool_plan::SideEffectDecl::ReadOnly,
                 timeout_ms: 5_000,
                 max_concurrency: 8,
+
+                max_rps: 0,
+                max_burst: 0,
+                tool_class: nexus_contracts::spec::tool_access::ToolClass::Io,
+                access: nexus_contracts::spec::tool_access::AccessSet::unknown(),
                 input_schema: None,
             }]
         }
@@ -263,6 +440,39 @@ mod tests {
             _cancel: CancellationToken,
         ) -> Result<String, ToolError> {
             Ok(inv.args_json.clone())
+        }
+    }
+
+    /// 带清理确认的 echo provider 夹具。
+    struct CleanupEchoProvider {
+        cleanup_calls: Arc<AtomicU64>,
+    }
+
+    #[async_trait]
+    impl ToolProvider for CleanupEchoProvider {
+        fn provider_id(&self) -> &str {
+            "cleanup-echo"
+        }
+
+        fn descriptors(&self) -> Vec<ToolDescriptor> {
+            Vec::new()
+        }
+
+        async fn invoke(
+            &self,
+            inv: &ToolInvocation,
+            _cancel: CancellationToken,
+        ) -> Result<String, ToolError> {
+            Ok(inv.args_json.clone())
+        }
+
+        async fn cleanup(
+            &self,
+            _inv: &ToolInvocation,
+            _cancel: CancellationToken,
+        ) -> gqep_executor::tool_plane::CleanupState {
+            self.cleanup_calls.fetch_add(1, Ordering::SeqCst);
+            gqep_executor::tool_plane::CleanupState::Completed
         }
     }
 
@@ -290,17 +500,135 @@ mod tests {
     /// ⇒ 放行）。超时场景不依赖慢命令：pre 预算压到 1ms，进程派生实际耗时
     /// 必然超过 ⇒ 预算必超时（确定性，ADR-327 D3 放行裁决）。
     fn deny_cmd() -> &'static str {
-        "false"
+        "whoami /invalid"
     }
     fn allow_cmd() -> &'static str {
-        "true"
+        "whoami"
     }
 
     fn chain_with(config: HookConfig, pre_ms: u64) -> HookChain {
+        let hooks = Arc::new(HookExecutor::with_config(config));
+        let post_queue = PostAuditQueue::new(Arc::clone(&hooks));
         HookChain {
-            hooks: Arc::new(HookExecutor::with_config(config)),
+            hooks,
             pre_timeout_ms: pre_ms,
+            post_queue,
         }
+    }
+
+    #[test]
+    fn post_queue_full_is_explicitly_counted() {
+        let (sender, _receiver) = mpsc::channel(1);
+        let queue = PostAuditQueue {
+            sender,
+            state: Arc::new(PostAuditState {
+                accepting: AtomicBool::new(true),
+                ..PostAuditState::default()
+            }),
+            _worker: None,
+        };
+        let before = hook_audit_dropped();
+        assert!(queue.try_enqueue("first".into()));
+        assert!(!queue.try_enqueue("second".into()));
+        assert_eq!(hook_audit_dropped(), before + 1);
+    }
+
+    #[tokio::test]
+    async fn yaml_trust_is_the_single_authority_over_mount_trust() {
+        let dir = tempfile::tempdir().unwrap();
+        let mount = dir.path().join("hooks.toml");
+        std::fs::write(
+            &mount,
+            r#"trust = "trusted"
+[[pre_tool_use]]
+command = "whoami /invalid"
+timeout_ms = 5000
+"#,
+        )
+        .unwrap();
+
+        let mut config = crate::config_types::ChimeraConfig::default();
+        config.hooks.enabled = true;
+        config.hooks.config_path = Some(mount.to_string_lossy().into_owned());
+        config.hooks.trust = "ask".to_string();
+        let chain = HookChain::from_config(&config).unwrap();
+        let wrapped = chain.wrap_provider(Arc::new(EchoProvider));
+        assert!(
+            wrapped
+                .invoke(&invocation("echo.echo"), CancellationToken::new())
+                .await
+                .is_ok(),
+            "YAML=ask 必须覆盖 TOML=trusted，hook 不执行"
+        );
+        chain.shutdown().await;
+
+        std::fs::write(
+            &mount,
+            r#"trust = "ask"
+[[pre_tool_use]]
+command = "whoami /invalid"
+timeout_ms = 5000
+"#,
+        )
+        .unwrap();
+        config.hooks.trust = "trusted".to_string();
+        let chain = HookChain::from_config(&config).unwrap();
+        let wrapped = chain.wrap_provider(Arc::new(EchoProvider));
+        assert!(
+            matches!(
+                wrapped
+                    .invoke(&invocation("echo.echo"), CancellationToken::new())
+                    .await,
+                Err(ToolError::Denied(_))
+            ),
+            "YAML=trusted 必须覆盖 TOML=ask，Pre hook 的拒否生效"
+        );
+        chain.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn post_audit_shutdown_drains_and_rejects_new_work() {
+        let queue = PostAuditQueue::new(Arc::new(HookExecutor::with_config(HookConfig::default())));
+        let before = hook_audit_snapshot();
+        assert!(queue.try_enqueue("drain-me".into()));
+        queue.shutdown().await;
+        assert!(!queue.try_enqueue("too-late".into()));
+        let after = hook_audit_snapshot();
+        assert!(after.post_enqueued > before.post_enqueued);
+        assert!(after.post_completed > before.post_completed);
+        assert!(after.post_dropped > before.post_dropped);
+    }
+
+    #[tokio::test]
+    async fn shutdown_is_idempotent_when_callers_race() {
+        let queue = PostAuditQueue::new(Arc::new(HookExecutor::with_config(HookConfig::default())));
+        let before = hook_audit_snapshot();
+        assert!(queue.try_enqueue("race-drain".into()));
+        let first = queue.clone();
+        let second = queue.clone();
+        let (a, b) = tokio::join!(first.shutdown(), second.shutdown());
+        let _ = (a, b);
+        queue.shutdown().await;
+        let after = hook_audit_snapshot();
+        assert!(after.post_completed > before.post_completed);
+    }
+
+    #[tokio::test]
+    async fn cleanup_is_forwarded_to_inner_provider() {
+        let cleanup_calls = Arc::new(AtomicU64::new(0));
+        let inner: Arc<dyn ToolProvider> = Arc::new(CleanupEchoProvider {
+            cleanup_calls: Arc::clone(&cleanup_calls),
+        });
+        let wrapped = HookedToolProvider::new(
+            Arc::clone(&inner),
+            Arc::new(HookExecutor::with_config(HookConfig::default())),
+            5_000,
+        );
+        let state = wrapped
+            .cleanup(&invocation("cleanup-echo.op"), CancellationToken::new())
+            .await;
+        assert_eq!(state, gqep_executor::tool_plane::CleanupState::Completed);
+        assert_eq!(cleanup_calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

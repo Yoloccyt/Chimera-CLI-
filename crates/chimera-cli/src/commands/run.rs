@@ -683,29 +683,30 @@ pub async fn llm_answer_with(
     prompt: &str,
     approval: &dyn crate::llm::approval::ToolApproval,
 ) -> Result<crate::llm::LlmLoopOutcome> {
+    // 共享 ToolPlane 的首次装配决定进程内策略与 MCP 发现快照，必须先加载真实配置。
+    let config = crate::config::load(None)
+        .map_err(|e| ChimeraCliError::ConfigError(format!("配置加载失败: {e}")))?;
+    llm_answer_with_config(bus, prompt, approval, &config).await
+}
+
+/// 显式配置版 LLM 入口；首次共享装配前由调用方提供完整配置。
+pub async fn llm_answer_with_config(
+    bus: &event_bus::EventBus,
+    prompt: &str,
+    approval: &dyn crate::llm::approval::ToolApproval,
+    config: &ChimeraConfig,
+) -> Result<crate::llm::LlmLoopOutcome> {
     use crate::llm::tool_loop::{LlmToolLoop, LlmToolLoopConfig};
 
-    // WHY 默认配置：build_llm_client 的口径走 env + 内置默认，
-    // chat 的 repl_loop 与 TUI 编排器都只持 bus（Arc 廉价共享，同源事件面）
-    //
-    // W3b 配置流打通（L2 Round-2 §7 W3b / ADR-325 D4）：declared 副作用声明的
-    // 唯一权威源是用户配置面（omega.yaml + `CHIMERA_*` env），`ChimeraConfig::default()`
-    // 里恒为空集 ⇒ 四级判定的源 3 永远缺席。此处经 `config::load(None)` 取真实
-    // 配置**仅供 declared 索引**——刻意不把 loaded config 喂给 `build_llm_client`/
-    // `shared_tool_plane`：那会连带切换 LLM provider 选择与 MCP 发现面（装配
-    // OnceLock 首装配决定连接行为），属独立行为变化，不在本波范围。
-    let config = ChimeraConfig::default();
     let declared_index = if llm_side_effect_resolver_enabled() {
-        let loaded = crate::config::load(None)
-            .map_err(|e| ChimeraCliError::ConfigError(format!("配置加载失败: {e}")))?;
-        declared_index_from_config(&loaded.mcp)
+        declared_index_from_config(&config.mcp)
     } else {
         SideEffectIndex::empty()
     };
-    let client = crate::composition::build_llm_client(&config)?;
+    let client = crate::composition::build_llm_client(config)?;
     // ADR-234 S4：执行面进程内只装配一次，这里取的是共享实例；工具声明全集
     // 也是装配点取好的**借用**，不再每次应答重跑一遍 clone + sort。
-    let plane = crate::composition::shared_tool_plane()
+    let plane = crate::composition::ensure_tool_plane_from_config(config)
         .map_err(|e| ChimeraCliError::EngineError(format!("工具执行面装配失败: {e}")))?;
     let chain = LlmToolLoop::new(
         client,
@@ -738,6 +739,9 @@ fn llm_loop_to_cli_error(error: crate::llm::LlmLoopError) -> ChimeraCliError {
             ChimeraCliError::ConfigError(format!("LLM provider 不可用: {message}"))
         }
         LlmLoopError::Client(other) => ChimeraCliError::EngineError(other.to_string()),
+        LlmLoopError::BatchConservation { expected, actual } => ChimeraCliError::EngineError(
+            format!("工具批回执不守恒: expected={expected}, actual={actual}"),
+        ),
     }
 }
 

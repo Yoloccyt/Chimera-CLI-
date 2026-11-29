@@ -7,22 +7,26 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test code idiom
 #![forbid(unsafe_code)]
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use event_bus::{EventBus, NexusEvent};
 use gqep_executor::tool_plane::{
-    BoundedToolScheduler, ToolDescriptor, ToolError, ToolInvocation, ToolProvider, ToolRegistry,
-    ToolRuntime, ToolRuntimeConfig,
+    BoundedToolScheduler, CleanupState, ToolDescriptor, ToolError, ToolInvocation, ToolProvider,
+    ToolRegistry, ToolRuntime, ToolRuntimeConfig,
 };
 use nexus_contracts::affinity::{AffinityResponse, ContentBlock, MessageRole};
+use nexus_contracts::tool_admission::TruncationCause;
 use nexus_contracts::tool_effects::SideEffectIndex;
 use nexus_contracts::tool_plan::SideEffectDecl;
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
-use chimera_cli::llm::client::LlmClient;
+use chimera_cli::composition::tool_exec_policy;
+use chimera_cli::config_types::{ToolPolicyAction, ToolPolicyConfig, ToolPolicyRuleDef};
+use chimera_cli::llm::client::{LlmClient, LlmLoopError};
 use chimera_cli::llm::tool_loop::{LlmToolLoop, LlmToolLoopConfig, ASK_REQUIRED_MARKER};
 use chimera_cli::llm::{
     tool_decls, DenyWrites, LlmError, MockLlmClient, ToolApproval, TuiApproval,
@@ -83,6 +87,11 @@ impl ToolProvider for ProbeProvider {
             side_effect,
             timeout_ms: 30_000,
             max_concurrency: 16,
+
+            max_rps: 0,
+            max_burst: 0,
+            tool_class: nexus_contracts::spec::tool_access::ToolClass::Io,
+            access: nexus_contracts::spec::tool_access::AccessSet::default(),
             input_schema: Some(r#"{"type":"object"}"#.to_string()),
         };
         vec![
@@ -136,6 +145,14 @@ impl ToolProvider for ProbeProvider {
 }
 
 fn runtime() -> (Arc<ToolRuntime>, ProbeProvider) {
+    runtime_with_policy(seccore::execpolicy::ExecPolicy::with_default_action(
+        seccore::execpolicy::PolicyAction::Allow,
+    ))
+}
+
+fn runtime_with_policy(
+    policy: seccore::execpolicy::ExecPolicy,
+) -> (Arc<ToolRuntime>, ProbeProvider) {
     let provider = ProbeProvider::new();
     let mut registry = ToolRegistry::new();
     registry
@@ -144,16 +161,13 @@ fn runtime() -> (Arc<ToolRuntime>, ProbeProvider) {
     let scheduler = Arc::new(BoundedToolScheduler::new(16, 16, 256, 16));
     let runtime = Arc::new(ToolRuntime::new(
         Arc::new(registry),
-        None,
+        Arc::new(policy),
         scheduler,
         ToolRuntimeConfig {
-            interactive_inflight: 16,
-            background_inflight: 16,
-            max_waiters: 256,
-            max_provider_inflight: 16,
             default_timeout_ms: 30_000,
             max_payload_bytes: 4_096,
             max_batch: 64,
+            cleanup_timeout_ms: 30_000,
         },
     ));
     (runtime, provider)
@@ -250,6 +264,180 @@ async fn loop_executes_tool_and_feeds_result_back() {
     );
 }
 
+/// A11：LLM 直达共享 runtime 时，配置 Deny 必须在 provider 之前短路。
+#[tokio::test]
+async fn loop_direct_runtime_deny_never_calls_provider() {
+    let policy = seccore::execpolicy::ExecPolicy::with_default_action(
+        seccore::execpolicy::PolicyAction::Allow,
+    )
+    .add_rule(seccore::execpolicy::ExecPolicyRule {
+        pattern: seccore::execpolicy::RulePattern::new("probe.echo", "*"),
+        action: seccore::execpolicy::PolicyAction::Deny,
+    });
+    let (runtime, provider) = runtime_with_policy(policy);
+    let client = Arc::new(MockLlmClient::new([
+        MockLlmClient::tool_use(&[("d1", "probe.echo", r#"{"x":1}"#)]),
+        MockLlmClient::final_text("denied"),
+    ]));
+    let chain = LlmToolLoop::new(client.clone(), runtime, EventBus::new(), loop_config());
+
+    let outcome = chain
+        .run(
+            "调用被拒工具",
+            &provider.descriptors(),
+            &SideEffectIndex::empty(),
+            &CancellationToken::new(),
+            &DenyWrites,
+        )
+        .await
+        .expect("Deny 应作为工具结果回喂，而非终止循环");
+
+    assert_eq!(outcome.text, "denied");
+    assert_eq!(outcome.tool_calls, 1);
+    assert_eq!(
+        outcome.denied_tool_calls, 0,
+        "公开计数仅统计审批拒绝，runtime 策略拒绝不得改变既有口径"
+    );
+    assert!(provider.calls().is_empty(), "Deny 后 provider 必须零调用");
+    let seen = client.seen_requests();
+    assert_eq!(seen.len(), 2);
+    let fed = fed_results(&seen[1]);
+    assert_eq!(fed.len(), 1);
+    assert!(fed[0].2, "Deny 必须以 is_error 回填");
+    assert!(fed[0].1.contains("denied"), "实际: {:?}", fed[0]);
+}
+
+/// A11：显式 Ask 规则不能因工具只读而被 `approved=true` 旁路。
+#[tokio::test]
+async fn loop_readonly_policy_ask_requires_approval_before_provider() {
+    struct CountingApproval {
+        allowed: bool,
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl ToolApproval for CountingApproval {
+        async fn approve(&self, _inv: &ToolInvocation, _side_effect: SideEffectDecl) -> bool {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.allowed
+        }
+    }
+
+    let policy = seccore::execpolicy::ExecPolicy::with_default_action(
+        seccore::execpolicy::PolicyAction::Allow,
+    )
+    .add_rule(seccore::execpolicy::ExecPolicyRule {
+        pattern: seccore::execpolicy::RulePattern::new("probe.echo", "*"),
+        action: seccore::execpolicy::PolicyAction::Ask,
+    });
+    let (runtime, provider) = runtime_with_policy(policy);
+    let client = Arc::new(MockLlmClient::new([
+        MockLlmClient::tool_use(&[("a1", "probe.echo", "{}")]),
+        MockLlmClient::final_text("asked"),
+    ]));
+    let approval_calls = Arc::new(AtomicUsize::new(0));
+    let approval = CountingApproval {
+        allowed: false,
+        calls: Arc::clone(&approval_calls),
+    };
+    let chain = LlmToolLoop::new(client, runtime, EventBus::new(), loop_config());
+
+    let outcome = chain
+        .run(
+            "调用显式 Ask 的只读工具",
+            &provider.descriptors(),
+            &SideEffectIndex::empty(),
+            &CancellationToken::new(),
+            &approval,
+        )
+        .await
+        .expect("Ask 拒绝应回填模型而非终止循环");
+
+    assert_eq!(
+        approval_calls.load(Ordering::SeqCst),
+        1,
+        "显式 Ask 必须逐条审批"
+    );
+    assert!(
+        provider.calls().is_empty(),
+        "未获批的 Ask 不得调用 provider"
+    );
+    assert_eq!(outcome.denied_tool_calls, 1);
+}
+
+/// A11：配置中的历史名 `text.echo` 必须覆盖 LLM 发布的 canonical `echo.echo`。
+#[tokio::test]
+async fn loop_configured_deny_alias_never_calls_provider() {
+    struct CanonicalEchoProbe(ProbeProvider);
+
+    #[async_trait]
+    impl ToolProvider for CanonicalEchoProbe {
+        fn provider_id(&self) -> &str {
+            self.0.provider_id()
+        }
+
+        fn descriptors(&self) -> Vec<ToolDescriptor> {
+            let mut descriptors = self.0.descriptors();
+            descriptors.retain(|descriptor| descriptor.name == "probe.echo");
+            for descriptor in &mut descriptors {
+                descriptor.name = "echo.echo".to_string();
+            }
+            descriptors
+        }
+
+        async fn invoke(
+            &self,
+            inv: &ToolInvocation,
+            cancel: CancellationToken,
+        ) -> Result<String, ToolError> {
+            self.0.invoke(inv, cancel).await
+        }
+    }
+
+    let config = chimera_cli::ChimeraConfig {
+        tool_policy: ToolPolicyConfig {
+            default_action: ToolPolicyAction::Allow,
+            rules: vec![ToolPolicyRuleDef {
+                pattern: "text.echo".to_string(),
+                action: ToolPolicyAction::Deny,
+            }],
+            ..ToolPolicyConfig::default()
+        },
+        ..chimera_cli::ChimeraConfig::default()
+    };
+    let probe = ProbeProvider::new();
+    let provider = Arc::new(CanonicalEchoProbe(probe.clone()));
+    let mut registry = ToolRegistry::new();
+    registry
+        .register(provider.clone())
+        .expect("register canonical echo probe");
+    let runtime = Arc::new(ToolRuntime::new(
+        Arc::new(registry),
+        tool_exec_policy(&config),
+        Arc::new(BoundedToolScheduler::new(4, 4, 16, 4)),
+        ToolRuntimeConfig::default(),
+    ));
+    let client = Arc::new(MockLlmClient::new([
+        MockLlmClient::tool_use(&[("d1", "echo.echo", r#"{"x":1}"#)]),
+        MockLlmClient::final_text("denied"),
+    ]));
+    let chain = LlmToolLoop::new(client, runtime, EventBus::new(), loop_config());
+
+    let outcome = chain
+        .run(
+            "调用被拒工具",
+            &provider.descriptors(),
+            &SideEffectIndex::empty(),
+            &CancellationToken::new(),
+            &DenyWrites,
+        )
+        .await
+        .expect("Deny 应作为工具结果回喂，而非终止循环");
+
+    assert_eq!(outcome.text, "denied");
+    assert!(probe.calls().is_empty(), "配置 Deny 后 provider 必须零调用");
+}
+
 /// `ToolDescriptor` → `ToolDecl`：只暴露三件事，schema 缺省有兜底
 #[test]
 fn tool_decls_maps_descriptor() {
@@ -260,6 +448,11 @@ fn tool_decls_maps_descriptor() {
         side_effect: SideEffectDecl::ReadOnly,
         timeout_ms: 1,
         max_concurrency: 1,
+
+        max_rps: 0,
+        max_burst: 0,
+        tool_class: nexus_contracts::spec::tool_access::ToolClass::Io,
+        access: nexus_contracts::spec::tool_access::AccessSet::default(),
         input_schema: None,
     };
     without_schema.timeout_ms = 1;
@@ -1260,23 +1453,103 @@ async fn loop_cancels_mid_flight() {
     assert!(err.is_cancelled(), "实际: {err}");
 }
 
-/// 在飞工具被取消丢弃 ⇒ 不返回 outcome,错误里带已派发计数
+/// 在飞工具取消 ⇒ 先取消 provider child token、drain invoke、等待 cleanup，
+/// 再返回携带守恒批回执的取消错误。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn loop_cancel_drops_inflight_tools() {
-    let (runtime, provider) = runtime();
+async fn loop_cancel_drains_inflight_tools_and_waits_for_cleanup() {
+    struct DroppedOnExit(Arc<AtomicBool>);
+
+    impl Drop for DroppedOnExit {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    struct CleanupProbe {
+        started: Arc<Notify>,
+        dropped: Arc<AtomicBool>,
+        cleanup_completed: Arc<AtomicBool>,
+    }
+
+    #[async_trait]
+    impl ToolProvider for CleanupProbe {
+        fn provider_id(&self) -> &str {
+            "cleanup-probe"
+        }
+
+        fn descriptors(&self) -> Vec<ToolDescriptor> {
+            vec![ToolDescriptor {
+                name: "probe.cleanup".to_string(),
+                provider: self.provider_id().to_string(),
+                description: "cancellation cleanup probe".to_string(),
+                side_effect: SideEffectDecl::ReadOnly,
+                timeout_ms: 30_000,
+                max_concurrency: 1,
+                max_rps: 0,
+                max_burst: 0,
+                tool_class: nexus_contracts::spec::tool_access::ToolClass::Io,
+                access: nexus_contracts::spec::tool_access::AccessSet::default(),
+                input_schema: None,
+            }]
+        }
+
+        async fn invoke(
+            &self,
+            _inv: &ToolInvocation,
+            _cancel: CancellationToken,
+        ) -> Result<String, ToolError> {
+            let _drop_probe = DroppedOnExit(Arc::clone(&self.dropped));
+            self.started.notify_one();
+            std::future::pending::<()>().await;
+            Ok("unreachable".to_string())
+        }
+
+        async fn cleanup(&self, _inv: &ToolInvocation, _cancel: CancellationToken) -> CleanupState {
+            assert!(
+                self.dropped.load(Ordering::SeqCst),
+                "cleanup 前必须先 drain/abort provider future"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            self.cleanup_completed.store(true, Ordering::SeqCst);
+            CleanupState::Completed
+        }
+    }
+
+    let started = Arc::new(Notify::new());
+    let dropped = Arc::new(AtomicBool::new(false));
+    let cleanup_completed = Arc::new(AtomicBool::new(false));
+    let provider = Arc::new(CleanupProbe {
+        started: Arc::clone(&started),
+        dropped: Arc::clone(&dropped),
+        cleanup_completed: Arc::clone(&cleanup_completed),
+    });
+    let mut registry = ToolRegistry::new();
+    registry
+        .register(provider.clone())
+        .expect("register cleanup probe");
+    let runtime = Arc::new(ToolRuntime::new(
+        Arc::new(registry),
+        Arc::new(seccore::execpolicy::ExecPolicy::with_default_action(
+            seccore::execpolicy::PolicyAction::Allow,
+        )),
+        Arc::new(BoundedToolScheduler::new(4, 4, 16, 4)),
+        ToolRuntimeConfig::default(),
+    ));
     let client = Arc::new(MockLlmClient::new([
-        MockLlmClient::tool_use(&[("s1", "probe.slow", "{}")]),
+        MockLlmClient::tool_use(&[("s1", "probe.cleanup", "{}")]),
         MockLlmClient::final_text("never"),
     ]));
     let chain = LlmToolLoop::new(client, runtime, EventBus::new(), loop_config());
     let cancel = CancellationToken::new();
-    let firer = cancel.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(60)).await;
-        firer.cancel();
-    });
+    let canceller = {
+        let cancel = cancel.clone();
+        tokio::spawn(async move {
+            started.notified().await;
+            cancel.cancel();
+        })
+    };
 
-    let started = std::time::Instant::now();
+    let started_at = std::time::Instant::now();
     let result = chain
         .run(
             "慢工具",
@@ -1286,14 +1559,298 @@ async fn loop_cancel_drops_inflight_tools() {
             &DenyWrites,
         )
         .await;
-    let err = result.expect_err("在飞工具应被丢弃");
+    canceller.await.expect("canceller task");
+
+    let err = result.expect_err("在飞工具取消必须报错");
     assert!(err.is_cancelled(), "实际: {err}");
+    let report = match err {
+        LlmLoopError::Cancelled {
+            report: Some(report),
+            ..
+        } => report,
+        other => panic!("工具批取消必须携带 drain 后的守恒报告，实际: {other:?}"),
+    };
+    assert!(report.is_conserved(1), "取消报告必须四段守恒: {report:?}");
+    assert_eq!(report.truncated, Some(TruncationCause::Cancelled));
     assert!(
-        started.elapsed() < Duration::from_millis(2_000),
-        "5s 的在飞工具必须被丢弃,实测 {:?}",
-        started.elapsed()
+        cleanup_completed.load(Ordering::SeqCst),
+        "外层取消返回前 cleanup 必须已完成，不能丢弃 runtime.invoke future"
     );
-    assert_eq!(provider.calls(), vec!["probe.slow".to_string()]);
+    assert!(
+        dropped.load(Ordering::SeqCst),
+        "provider future 必须已 drain"
+    );
+    assert!(
+        started_at.elapsed() < Duration::from_millis(2_000),
+        "取消不应等待 provider 原定时长，实测 {:?}",
+        started_at.elapsed()
+    );
+}
+
+/// cleanup 超时也必须由 runtime 的绝对 deadline 兜底，循环不能提前丢弃 invoke future。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn loop_cancel_waits_for_bounded_runtime_cleanup_deadline() {
+    struct DroppedOnExit(Arc<AtomicBool>);
+
+    impl Drop for DroppedOnExit {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    struct HangingCleanupProbe {
+        started: Arc<Notify>,
+        dropped: Arc<AtomicBool>,
+        cleanup_calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl ToolProvider for HangingCleanupProbe {
+        fn provider_id(&self) -> &str {
+            "hanging-cleanup-probe"
+        }
+
+        fn descriptors(&self) -> Vec<ToolDescriptor> {
+            vec![ToolDescriptor {
+                name: "probe.cleanup".to_string(),
+                provider: self.provider_id().to_string(),
+                description: "bounded cleanup probe".to_string(),
+                side_effect: SideEffectDecl::ReadOnly,
+                timeout_ms: 30_000,
+                max_concurrency: 1,
+
+                max_rps: 0,
+                max_burst: 0,
+                tool_class: nexus_contracts::spec::tool_access::ToolClass::Io,
+                access: nexus_contracts::spec::tool_access::AccessSet::default(),
+                input_schema: None,
+            }]
+        }
+
+        async fn invoke(
+            &self,
+            _inv: &ToolInvocation,
+            _cancel: CancellationToken,
+        ) -> Result<String, ToolError> {
+            let _drop_probe = DroppedOnExit(Arc::clone(&self.dropped));
+            self.started.notify_one();
+            std::future::pending::<()>().await;
+            Ok("unreachable".to_string())
+        }
+
+        async fn cleanup(&self, _inv: &ToolInvocation, _cancel: CancellationToken) -> CleanupState {
+            self.cleanup_calls.fetch_add(1, Ordering::SeqCst);
+            std::future::pending::<CleanupState>().await
+        }
+    }
+
+    let started = Arc::new(Notify::new());
+    let dropped = Arc::new(AtomicBool::new(false));
+    let cleanup_calls = Arc::new(AtomicUsize::new(0));
+    let provider = Arc::new(HangingCleanupProbe {
+        started: Arc::clone(&started),
+        dropped: Arc::clone(&dropped),
+        cleanup_calls: Arc::clone(&cleanup_calls),
+    });
+    let mut registry = ToolRegistry::new();
+    registry
+        .register(provider.clone())
+        .expect("register hanging cleanup probe");
+    let runtime = Arc::new(ToolRuntime::new(
+        Arc::new(registry),
+        Arc::new(seccore::execpolicy::ExecPolicy::with_default_action(
+            seccore::execpolicy::PolicyAction::Allow,
+        )),
+        Arc::new(BoundedToolScheduler::new(4, 4, 16, 4)),
+        ToolRuntimeConfig {
+            cleanup_timeout_ms: 25,
+            ..ToolRuntimeConfig::default()
+        },
+    ));
+    let client = Arc::new(MockLlmClient::new([
+        MockLlmClient::tool_use(&[("s1", "probe.cleanup", "{}")]),
+        MockLlmClient::final_text("never"),
+    ]));
+    let chain = LlmToolLoop::new(client, runtime, EventBus::new(), loop_config());
+    let cancel = CancellationToken::new();
+    let canceller = {
+        let cancel = cancel.clone();
+        tokio::spawn(async move {
+            started.notified().await;
+            cancel.cancel();
+        })
+    };
+
+    let started_at = std::time::Instant::now();
+    let error = chain
+        .run(
+            "慢清理",
+            &provider.descriptors(),
+            &SideEffectIndex::empty(),
+            &cancel,
+            &DenyWrites,
+        )
+        .await
+        .expect_err("取消必须报错");
+    canceller.await.expect("canceller task");
+
+    assert!(error.is_cancelled());
+    let LlmLoopError::Cancelled {
+        report: Some(report),
+        ..
+    } = error
+    else {
+        panic!("必须返回 cleanup deadline 后的守恒报告");
+    };
+    assert!(report.is_conserved(1));
+    assert_eq!(report.segment_counts(), (0, 1, 0, 0));
+    assert!(dropped.load(Ordering::SeqCst));
+    assert_eq!(cleanup_calls.load(Ordering::SeqCst), 1);
+    assert!(
+        started_at.elapsed() < Duration::from_secs(2),
+        "有界 cleanup 不能挂住 LLM loop，实测 {:?}",
+        started_at.elapsed()
+    );
+}
+
+/// LLM 自身的取消 drain deadline 必须先于 runtime cleanup deadline 到期：
+/// 超时后丢弃尚无终态的 invoke future，但仍返回逐条守恒、显式截断的批回执。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn loop_cancel_drain_timeout_drops_cleanup_and_returns_conserved_report() {
+    struct DroppedOnExit(Arc<AtomicBool>);
+
+    impl Drop for DroppedOnExit {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    struct HangingCleanupProbe {
+        invoked: Arc<Notify>,
+        provider_dropped: Arc<AtomicBool>,
+        cleanup_dropped: Arc<AtomicBool>,
+        cleanup_calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl ToolProvider for HangingCleanupProbe {
+        fn provider_id(&self) -> &str {
+            "llm-drain-probe"
+        }
+
+        fn descriptors(&self) -> Vec<ToolDescriptor> {
+            vec![ToolDescriptor {
+                name: "probe.cleanup".to_string(),
+                provider: self.provider_id().to_string(),
+                description: "LLM drain timeout probe".to_string(),
+                side_effect: SideEffectDecl::ReadOnly,
+                timeout_ms: 30_000,
+                max_concurrency: 1,
+                max_rps: 0,
+                max_burst: 0,
+                tool_class: nexus_contracts::spec::tool_access::ToolClass::Io,
+                access: nexus_contracts::spec::tool_access::AccessSet::default(),
+                input_schema: None,
+            }]
+        }
+
+        async fn invoke(
+            &self,
+            _inv: &ToolInvocation,
+            _cancel: CancellationToken,
+        ) -> Result<String, ToolError> {
+            let _probe = DroppedOnExit(Arc::clone(&self.provider_dropped));
+            self.invoked.notify_one();
+            std::future::pending::<()>().await;
+            Ok("unreachable".to_string())
+        }
+
+        async fn cleanup(&self, _inv: &ToolInvocation, _cancel: CancellationToken) -> CleanupState {
+            let _probe = DroppedOnExit(Arc::clone(&self.cleanup_dropped));
+            self.cleanup_calls.fetch_add(1, Ordering::SeqCst);
+            std::future::pending::<CleanupState>().await
+        }
+    }
+
+    let invoked = Arc::new(Notify::new());
+    let provider_dropped = Arc::new(AtomicBool::new(false));
+    let cleanup_dropped = Arc::new(AtomicBool::new(false));
+    let cleanup_calls = Arc::new(AtomicUsize::new(0));
+    let provider = Arc::new(HangingCleanupProbe {
+        invoked: Arc::clone(&invoked),
+        provider_dropped: Arc::clone(&provider_dropped),
+        cleanup_dropped: Arc::clone(&cleanup_dropped),
+        cleanup_calls: Arc::clone(&cleanup_calls),
+    });
+    let mut registry = ToolRegistry::new();
+    registry
+        .register(provider.clone())
+        .expect("register LLM drain probe");
+    let runtime = Arc::new(ToolRuntime::new(
+        Arc::new(registry),
+        Arc::new(seccore::execpolicy::ExecPolicy::with_default_action(
+            seccore::execpolicy::PolicyAction::Allow,
+        )),
+        Arc::new(BoundedToolScheduler::new(4, 4, 16, 4)),
+        ToolRuntimeConfig {
+            cleanup_timeout_ms: 1_000,
+            ..ToolRuntimeConfig::default()
+        },
+    ));
+    let client = Arc::new(MockLlmClient::new([
+        MockLlmClient::tool_use(&[("s1", "probe.cleanup", "{}")]),
+        MockLlmClient::final_text("never"),
+    ]));
+    let mut cfg = loop_config();
+    cfg.cancel_drain_timeout_ms = 40;
+    let chain = LlmToolLoop::new(client, runtime, EventBus::new(), cfg);
+    let cancel = CancellationToken::new();
+    let canceller = {
+        let cancel = cancel.clone();
+        tokio::spawn(async move {
+            invoked.notified().await;
+            cancel.cancel();
+        })
+    };
+
+    let started_at = std::time::Instant::now();
+    let result = tokio::time::timeout(
+        Duration::from_millis(500),
+        chain.run(
+            "慢清理",
+            &provider.descriptors(),
+            &SideEffectIndex::empty(),
+            &cancel,
+            &DenyWrites,
+        ),
+    )
+    .await
+    .expect("LLM cancel_and_drain 必须由自身 deadline 返回")
+    .expect_err("在飞工具取消必须报错");
+    canceller.await.expect("canceller task");
+
+    assert!(result.is_cancelled(), "实际: {result}");
+    let LlmLoopError::Cancelled {
+        report: Some(report),
+        ..
+    } = result
+    else {
+        panic!("LLM drain 超时后仍必须携带守恒报告");
+    };
+    assert!(report.is_conserved(1), "取消报告必须四段守恒: {report:?}");
+    assert_eq!(report.segment_counts(), (0, 0, 0, 1));
+    assert_eq!(report.truncated, Some(TruncationCause::Cancelled));
+    assert_eq!(cleanup_calls.load(Ordering::SeqCst), 1);
+    assert!(provider_dropped.load(Ordering::SeqCst));
+    assert!(
+        cleanup_dropped.load(Ordering::SeqCst),
+        "LLM drain 超时必须丢弃 cleanup future，不能 detach 成无界后台任务"
+    );
+    assert!(
+        started_at.elapsed() < Duration::from_millis(300),
+        "不能等待 runtime 的 1s cleanup deadline，实测 {:?}",
+        started_at.elapsed()
+    );
 }
 
 // ============================================================

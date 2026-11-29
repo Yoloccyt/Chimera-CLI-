@@ -50,10 +50,15 @@
 //! CiGate::execute() 是 async 方法,调用方应在后台任务中 await,不阻塞推理路径。
 
 use nexus_contracts::HarnessSpec;
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::Arc;
 use thiserror::Error;
+use tokio::io::AsyncReadExt;
 
 // ============================================================
 // DelegationEdge — gsoe-evolution 内独立的 INV-9 输入类型
@@ -164,56 +169,41 @@ pub fn check_inv9_delegation_acyclic(edges: &[DelegationEdge]) -> Result<(), Vec
     Ok(())
 }
 
-/// DFS 遍历单个节点,检测环(递归实现)
-///
-/// ## 执行流程
-///
-/// 1. 将当前节点标记为 `Gray`,压入 path(DFS 栈)
-/// 2. 遍历所有邻居:
-///    - `Gray` 邻居 → 回边 → 从 path 截取环路径返回
-///    - `None`(未访问)→ 递归 DFS
-///    - `Black`(已完成)→ 跳过
-/// 3. path 弹出当前节点,标记为 `Black`
-///
-/// ## 算法复杂度
-///
-/// O(V + E) 总计(所有节点各被访问一次),空间 O(V)(递归栈 + path)
+/// 迭代 DFS 遍历单个节点；显式帧栈避免深委托图耗尽调用栈。
 fn dfs_visit_cycle<'a>(
-    node: &'a str,
+    start: &'a str,
     adj: &HashMap<&'a str, Vec<&'a str>>,
     color: &mut HashMap<&'a str, NodeColor>,
     path: &mut Vec<&'a str>,
 ) -> Option<Vec<&'a str>> {
-    color.insert(node, NodeColor::Gray);
-    path.push(node);
-
-    if let Some(neighbors) = adj.get(node) {
-        for &neighbor in neighbors {
-            match color.get(neighbor) {
-                // 回边:neighbor 在当前 DFS 栈中(Gray)→ 检测到环
-                Some(&NodeColor::Gray) => {
-                    // 从 path 中找到 neighbor 的位置,截取环路径
-                    // 环 = [neighbor, ..., node, neighbor]
-                    let cycle_start = path.iter().position(|&n| n == neighbor)?;
-                    let mut cycle: Vec<&'a str> = path[cycle_start..].to_vec();
-                    cycle.push(neighbor); // 闭合环(首尾相同)
-                    return Some(cycle);
-                }
-                // 未访问(None = White):递归 DFS
-                None => {
-                    if let Some(cycle) = dfs_visit_cycle(neighbor, adj, color, path) {
-                        return Some(cycle);
-                    }
-                }
-                // 已完成(Black):跳过,该子树已确认无环
-                Some(&NodeColor::Black) => {}
+    let mut stack = vec![(start, 0_usize)];
+    color.insert(start, NodeColor::Gray);
+    path.push(start);
+    while let Some((node, next_neighbor)) = stack.last_mut() {
+        let neighbors = adj.get(*node).map(Vec::as_slice).unwrap_or(&[]);
+        if *next_neighbor == neighbors.len() {
+            color.insert(node, NodeColor::Black);
+            path.pop();
+            stack.pop();
+            continue;
+        }
+        let neighbor = neighbors[*next_neighbor];
+        *next_neighbor += 1;
+        match color.get(neighbor).copied() {
+            Some(NodeColor::Gray) => {
+                let cycle_start = path.iter().position(|&entry| entry == neighbor)?;
+                let mut cycle = path[cycle_start..].to_vec();
+                cycle.push(neighbor);
+                return Some(cycle);
             }
+            None => {
+                color.insert(neighbor, NodeColor::Gray);
+                path.push(neighbor);
+                stack.push((neighbor, 0));
+            }
+            Some(NodeColor::Black) => {}
         }
     }
-
-    // 当前节点的所有邻居已遍历完成,弹出 path 并标记 Black
-    path.pop();
-    color.insert(node, NodeColor::Black);
     None
 }
 
@@ -310,6 +300,8 @@ pub struct CiGateResult {
     pub failures: Vec<CiFailure>,
     /// 当前连续回归次数(由调用方在多次 CI 执行间累积)
     pub regression_streak: u32,
+    /// 仅生产 CiGate 可写入的候选绑定，防止调用方伪造通过证据。
+    candidate_binding: Option<CandidateBinding>,
 }
 
 impl CiGateResult {
@@ -319,6 +311,7 @@ impl CiGateResult {
             passed: true,
             failures: Vec::new(),
             regression_streak: 0,
+            candidate_binding: None,
         }
     }
 
@@ -328,6 +321,7 @@ impl CiGateResult {
             passed: false,
             failures: vec![failure],
             regression_streak,
+            candidate_binding: None,
         }
     }
 
@@ -337,6 +331,7 @@ impl CiGateResult {
             passed: failures.is_empty(),
             failures,
             regression_streak,
+            candidate_binding: None,
         }
     }
 
@@ -353,6 +348,435 @@ impl CiGateResult {
             .iter()
             .any(|f| f.kind == CiFailureKind::BenchRegression)
     }
+}
+
+// ============================================================
+// CandidateBinding — 候选与物化工作树的内容绑定
+// ============================================================
+
+/// 规范候选序列化的 SHA-256 摘要；私有字段防止伪造任意字符串。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpecDigest(String);
+
+impl SpecDigest {
+    fn from_spec(spec: &HarnessSpec) -> Result<Self, CiGateError> {
+        let canonical = toml::to_string(spec).map_err(|error| CiGateError::InvalidCandidate {
+            reason: format!("候选 spec 无法规范化序列化: {error}"),
+        })?;
+        Ok(Self(hex_digest(canonical.as_bytes())))
+    }
+
+    /// 返回小写十六进制摘要，供审计记录使用。
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// 已物化工作树的内容修订；同时记录 HEAD 和受版本控制/未忽略文件指纹。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceRevision {
+    root: PathBuf,
+    head: String,
+    tree_digest: SpecDigest,
+}
+
+impl WorkspaceRevision {
+    /// 返回工作树根目录。
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// 返回绑定时的 HEAD；非 Git 工作树使用 `ungit`。
+    pub fn head(&self) -> &str {
+        &self.head
+    }
+}
+
+/// 把一次 CI 裁决绑定到具体候选和实际接受 cargo 检查的工作树。
+#[derive(Debug, Clone)]
+pub struct CandidateBinding {
+    spec_digest: SpecDigest,
+    // 目录必须存活到证据失效；产物内容校验使用 candidate_path。
+    _candidate_artifact: Arc<tempfile::TempDir>,
+    candidate_path: PathBuf,
+    workspace_revision: WorkspaceRevision,
+    #[cfg(test)]
+    workspace_guard: Option<Arc<tempfile::TempDir>>,
+}
+
+impl PartialEq for CandidateBinding {
+    fn eq(&self, other: &Self) -> bool {
+        self.spec_digest == other.spec_digest && self.workspace_revision == other.workspace_revision
+    }
+}
+
+impl Eq for CandidateBinding {}
+
+/// 只能由真实 CI 执行结果提取的候选通过证据。
+#[derive(Debug, Clone)]
+pub struct CandidateCiEvidence {
+    binding: CandidateBinding,
+}
+
+impl CandidateCiEvidence {
+    /// 从生产 CiGate 的结果提取证据；Mock/手工 passed 结果没有绑定，必须拒绝。
+    pub fn from_ci_result(result: CiGateResult) -> Result<Self, CiGateError> {
+        if !result.passed || !result.failures.is_empty() {
+            return Err(CiGateError::InvalidCandidate {
+                reason: "CI 未通过，不能作为候选提升证据".to_string(),
+            });
+        }
+        let binding = result
+            .candidate_binding
+            .ok_or_else(|| CiGateError::InvalidCandidate {
+                reason: "CI 结果缺少真实候选绑定证据".to_string(),
+            })?;
+        Ok(Self { binding })
+    }
+
+    /// 注册表单测使用已校验绑定，不启动嵌套 cargo；该入口不会编译进生产库。
+    #[cfg(test)]
+    pub(crate) async fn from_test_binding(
+        spec: &HarnessSpec,
+        binding: CandidateBinding,
+    ) -> Result<Self, CiGateError> {
+        binding.validate(spec).await?;
+        Ok(Self { binding })
+    }
+
+    pub(crate) fn validate_for_promote(&self, spec: &HarnessSpec) -> Result<(), CiGateError> {
+        self.binding.validate_bound_content(spec)
+    }
+}
+
+impl CandidateBinding {
+    /// 将候选规范 TOML 写入独立临时目录，并只捕获工作树自身指纹。
+    pub async fn materialize(
+        spec: &HarnessSpec,
+        workspace_root: &Path,
+    ) -> Result<Self, CiGateError> {
+        let canonical = canonical_spec(spec)?;
+        let spec_digest = SpecDigest::from_spec(spec)?;
+        let root = workspace_root.to_path_buf();
+        let (artifact, workspace_revision) = tokio::join!(
+            tokio::task::spawn_blocking(move || materialize_artifact(&canonical)),
+            tokio::task::spawn_blocking(move || WorkspaceRevision::capture(&root)),
+        );
+        let (artifact, candidate_path) =
+            artifact.map_err(|error| CiGateError::SubprocessUnavailable {
+                reason: format!("候选物化任务失败: {error}"),
+            })??;
+        let workspace_revision =
+            workspace_revision.map_err(|error| CiGateError::SubprocessUnavailable {
+                reason: format!("工作树指纹任务失败: {error}"),
+            })??;
+        Ok(Self {
+            spec_digest,
+            _candidate_artifact: Arc::new(artifact),
+            candidate_path,
+            workspace_revision,
+            #[cfg(test)]
+            workspace_guard: None,
+        })
+    }
+
+    /// 测试证据持有工作树守卫，避免 set/promote 之间临时目录被提前删除。
+    #[cfg(test)]
+    pub(crate) async fn materialize_for_test(
+        spec: &HarnessSpec,
+        workspace: Arc<tempfile::TempDir>,
+    ) -> Result<Self, CiGateError> {
+        let mut binding = Self::materialize(spec, workspace.path()).await?;
+        binding.workspace_guard = Some(workspace);
+        Ok(binding)
+    }
+
+    /// 捕获绑定的兼容入口；与 materialize 一样不写入工作树。
+    pub async fn capture(spec: &HarnessSpec, workspace_root: &Path) -> Result<Self, CiGateError> {
+        Self::materialize(spec, workspace_root).await
+    }
+
+    /// 返回隔离候选产物路径，供审计与测试核验。
+    pub fn candidate_artifact(&self) -> &Path {
+        &self.candidate_path
+    }
+
+    /// 返回候选摘要。
+    pub fn spec_digest(&self) -> &SpecDigest {
+        &self.spec_digest
+    }
+
+    /// 返回物化工作树修订。
+    pub fn workspace_revision(&self) -> &WorkspaceRevision {
+        &self.workspace_revision
+    }
+
+    async fn validate(&self, spec: &HarnessSpec) -> Result<(), CiGateError> {
+        let bound = self.clone();
+        let spec = spec.clone();
+        tokio::task::spawn_blocking(move || bound.validate_bound_content(&spec))
+            .await
+            .map_err(|error| CiGateError::SubprocessUnavailable {
+                reason: format!("候选绑定复核任务失败: {error}"),
+            })??;
+        Ok(())
+    }
+
+    fn validate_bound_content(&self, spec: &HarnessSpec) -> Result<(), CiGateError> {
+        let canonical = canonical_spec(spec)?;
+        if SpecDigest::from_spec(spec)? != self.spec_digest {
+            return Err(CiGateError::CandidateBindingMismatch {
+                reason: "候选 spec 摘要与绑定不一致".to_string(),
+            });
+        }
+        let artifact = std::fs::read(self.candidate_artifact()).map_err(|error| {
+            CiGateError::CandidateBindingMismatch {
+                reason: format!("候选产物不可读取: {error}"),
+            }
+        })?;
+        if artifact != canonical.as_bytes() {
+            return Err(CiGateError::CandidateBindingMismatch {
+                reason: "隔离候选产物内容已偏离绑定".to_string(),
+            });
+        }
+        if WorkspaceRevision::capture(&self.workspace_revision.root)? != self.workspace_revision {
+            return Err(CiGateError::CandidateBindingMismatch {
+                reason: "工作树内容或 HEAD 已偏离绑定".to_string(),
+            });
+        }
+        Ok(())
+    }
+}
+
+fn canonical_spec(spec: &HarnessSpec) -> Result<String, CiGateError> {
+    let canonical = toml::to_string(spec).map_err(|error| CiGateError::InvalidCandidate {
+        reason: format!("候选 spec 无法规范化序列化: {error}"),
+    })?;
+    if canonical.len() > crate::spec_loader::MAX_SPEC_BYTES {
+        return Err(CiGateError::InvalidCandidate {
+            reason: format!(
+                "候选规范序列化超过 {} 字节预算: {}",
+                crate::spec_loader::MAX_SPEC_BYTES,
+                canonical.len()
+            ),
+        });
+    }
+    Ok(canonical)
+}
+
+fn materialize_artifact(canonical: &str) -> Result<(tempfile::TempDir, PathBuf), CiGateError> {
+    let directory = tempfile::Builder::new()
+        .prefix("chimera-candidate-")
+        .tempdir_in(std::env::temp_dir())
+        .map_err(|error| CiGateError::SubprocessUnavailable {
+            reason: format!("创建隔离候选目录失败: {error}"),
+        })?;
+    let candidate_path = directory.path().join("candidate.toml");
+    std::fs::write(&candidate_path, canonical.as_bytes()).map_err(|error| {
+        CiGateError::SubprocessUnavailable {
+            reason: format!("物化候选 spec 失败: {error}"),
+        }
+    })?;
+    Ok((directory, candidate_path))
+}
+
+fn hex_digest(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+impl WorkspaceRevision {
+    fn capture(root: &Path) -> Result<Self, CiGateError> {
+        let root =
+            std::fs::canonicalize(root).map_err(|error| CiGateError::SubprocessUnavailable {
+                reason: format!("解析工作树根目录 {} 失败: {error}", root.display()),
+            })?;
+        let head = std::process::Command::new("git")
+            .current_dir(&root)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+            .unwrap_or_else(|| "ungit".to_string());
+        let files = workspace_files(&root)?;
+        let mut hasher = Sha256::new();
+        for relative in files {
+            hasher.update(relative.as_os_str().to_string_lossy().as_bytes());
+            hasher.update([0]);
+            let mut file = std::fs::File::open(root.join(&relative)).map_err(|error| {
+                CiGateError::SubprocessUnavailable {
+                    reason: format!("读取工作树文件 {} 失败: {error}", relative.display()),
+                }
+            })?;
+            let mut buffer = [0_u8; 16 * 1024];
+            loop {
+                let count =
+                    file.read(&mut buffer)
+                        .map_err(|error| CiGateError::SubprocessUnavailable {
+                            reason: format!("读取工作树文件 {} 失败: {error}", relative.display()),
+                        })?;
+                if count == 0 {
+                    break;
+                }
+                hasher.update(&buffer[..count]);
+            }
+            hasher.update([0]);
+        }
+        Ok(Self {
+            root,
+            head,
+            tree_digest: SpecDigest(hex_digest(&hasher.finalize())),
+        })
+    }
+}
+
+fn workspace_files(root: &Path) -> Result<Vec<PathBuf>, CiGateError> {
+    // 临时目录可能位于某个 Git 仓库内部；git ls-files 会向上发现父仓库，
+    // 从而把调用方目录误判为已跟踪并静默丢弃其中的文件。
+    if !root.join(".git").exists() {
+        let mut files = Vec::new();
+        collect_workspace_files(root, root, &mut files)?;
+        files.sort();
+        return Ok(files);
+    }
+    if let Ok(output) = std::process::Command::new("git")
+        .current_dir(root)
+        .args([
+            "ls-files",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "-z",
+        ])
+        .output()
+    {
+        if output.status.success() {
+            let mut files: Vec<PathBuf> = output
+                .stdout
+                .split(|byte| *byte == 0)
+                .filter(|bytes| !bytes.is_empty())
+                .map(|bytes| {
+                    path_from_git_output(bytes)
+                        .map_err(|reason| CiGateError::SubprocessUnavailable { reason })
+                })
+                .collect::<Result<Vec<_>, _>>()?
+                .into_iter()
+                .filter(|relative| root.join(relative).is_file())
+                .collect();
+            files.sort();
+            files.dedup();
+            return Ok(files);
+        }
+    }
+    let mut files = Vec::new();
+    collect_workspace_files(root, root, &mut files)?;
+    files.sort();
+    Ok(files)
+}
+
+fn path_from_git_output(bytes: &[u8]) -> Result<PathBuf, String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        Ok(PathBuf::from(std::ffi::OsString::from_vec(bytes.to_vec())))
+    }
+    #[cfg(windows)]
+    {
+        let path = String::from_utf8(bytes.to_vec())
+            .map_err(|error| format!("Git 工作树路径不是合法 UTF-8: {error}"))?;
+        Ok(PathBuf::from(path))
+    }
+}
+
+fn collect_workspace_files(
+    root: &Path,
+    directory: &Path,
+    files: &mut Vec<PathBuf>,
+) -> Result<(), CiGateError> {
+    for entry in
+        std::fs::read_dir(directory).map_err(|error| CiGateError::SubprocessUnavailable {
+            reason: format!("枚举工作树 {} 失败: {error}", directory.display()),
+        })?
+    {
+        let entry = entry.map_err(|error| CiGateError::SubprocessUnavailable {
+            reason: format!("枚举工作树条目失败: {error}"),
+        })?;
+        let path = entry.path();
+        let name = entry.file_name();
+        if name == ".git" || name == "target" {
+            continue;
+        }
+        let kind = entry
+            .file_type()
+            .map_err(|error| CiGateError::SubprocessUnavailable {
+                reason: format!("读取工作树条目类型失败: {error}"),
+            })?;
+        if kind.is_dir() {
+            collect_workspace_files(root, &path, files)?;
+        } else if kind.is_file() {
+            files.push(
+                path.strip_prefix(root)
+                    .map_err(|error| CiGateError::SubprocessUnavailable {
+                        reason: format!("计算工作树相对路径失败: {error}"),
+                    })?
+                    .to_path_buf(),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// 从候选 auxiliary 显式解析委托边；缺失表示为空图，非法结构 fail-closed。
+pub(crate) fn candidate_delegation_edges(
+    spec: &HarnessSpec,
+) -> Result<Vec<DelegationEdge>, CiGateError> {
+    let Some(auxiliary) = &spec.auxiliary else {
+        return Ok(Vec::new());
+    };
+    let value: toml::Value =
+        toml::from_str(auxiliary).map_err(|error| CiGateError::InvalidCandidate {
+            reason: format!("候选 auxiliary 无法解析: {error}"),
+        })?;
+    let Some(value) = value.get("delegation_edges") else {
+        return Ok(Vec::new());
+    };
+    let entries = value
+        .as_array()
+        .ok_or_else(|| CiGateError::InvalidCandidate {
+            reason: "auxiliary.delegation_edges 必须是数组".to_string(),
+        })?;
+    entries
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| {
+            let table = entry
+                .as_table()
+                .ok_or_else(|| CiGateError::InvalidCandidate {
+                    reason: format!("auxiliary.delegation_edges[{index}] 必须是表"),
+                })?;
+            let from = table
+                .get("from")
+                .and_then(toml::Value::as_str)
+                .ok_or_else(|| CiGateError::InvalidCandidate {
+                    reason: format!("auxiliary.delegation_edges[{index}].from 必须是非空字符串"),
+                })?;
+            let to = table
+                .get("to")
+                .and_then(toml::Value::as_str)
+                .ok_or_else(|| CiGateError::InvalidCandidate {
+                    reason: format!("auxiliary.delegation_edges[{index}].to 必须是非空字符串"),
+                })?;
+            if from.is_empty() || to.is_empty() {
+                return Err(CiGateError::InvalidCandidate {
+                    reason: format!("auxiliary.delegation_edges[{index}] 端点不能为空"),
+                });
+            }
+            Ok(DelegationEdge::new(from, to))
+        })
+        .collect()
 }
 
 // ============================================================
@@ -378,6 +802,29 @@ pub enum CiGateError {
     SubprocessTimeout {
         /// 超时时间(秒)
         timeout_secs: u64,
+    },
+
+    /// 候选 spec 或委托图结构非法。
+    #[error("候选 spec 非法: {reason}")]
+    InvalidCandidate {
+        /// 失败原因。
+        reason: String,
+    },
+
+    /// 候选摘要或物化工作树与绑定不一致。
+    #[error("候选绑定不匹配: {reason}")]
+    CandidateBindingMismatch {
+        /// 不匹配的维度。
+        reason: String,
+    },
+
+    /// 子进程单个输出流超过固定内存预算，已终止并回收。
+    #[error("子进程 {stream} 输出超过 {limit} 字节上限")]
+    OutputLimitExceeded {
+        /// 超限输出流。
+        stream: &'static str,
+        /// 单流字节上限。
+        limit: usize,
     },
 
     /// 内部不变量检查异常(如 INV-9 检查 panic)
@@ -423,6 +870,7 @@ pub trait CiGate: Send + Sync {
     ///
     /// # 参数
     /// - `candidate_spec`: 候选 spec(v_i,被提议的新版本)
+    /// - `binding`: 候选 TOML 与接受检查的工作树内容绑定
     ///
     /// # 返回
     /// - `Ok(CiGateResult)`: CI 执行成功(无论通过/失败),携带量化指标
@@ -430,6 +878,7 @@ pub trait CiGate: Send + Sync {
     fn execute<'a>(
         &'a self,
         candidate_spec: &'a HarnessSpec,
+        binding: &'a CandidateBinding,
     ) -> Pin<Box<dyn Future<Output = Result<CiGateResult, CiGateError>> + Send + 'a>>;
 }
 
@@ -441,13 +890,14 @@ pub trait CiGate: Send + Sync {
 ///
 /// # 设计
 ///
-/// - **持有 `Vec<DelegationEdge>`**: 用于 INV-9 委托图无环检查
-/// - **`enable_subprocess` 开关**: 测试环境可关闭 cargo 子进程执行,仅做 INV-9
+/// - **候选委托图**: 每次 execute 从 candidate auxiliary 显式解析
+/// - **`enable_subprocess` 开关**: 测试环境可关闭 cargo 子进程执行,仅做 INV-9；
+///   禁用时不产生候选提升证据
 /// - **async execute**: 内部使用 `tokio::process::Command` 异步执行 cargo
 ///
 /// # 生产路径流程
 ///
-/// 1. 调用 `check_inv9_delegation_acyclic(&self.delegation_edges)` 检查委托图无环
+/// 1. 从候选显式解析委托图并调用 `check_inv9_delegation_acyclic`
 /// 2. 若 `enable_subprocess=true`,执行 `cargo test --workspace`(异步子进程)
 /// 3. 若 `enable_subprocess=true`,执行 `cargo clippy -- -D warnings`(异步子进程)
 /// 4. 聚合结果,返回 `CiGateResult`
@@ -457,20 +907,14 @@ pub trait CiGate: Send + Sync {
 /// `with_subprocess_enabled(false)` 跳过 cargo 子进程,仅做 INV-9 检查。
 /// 适用于单元测试与 E2E 测试的 INV-9 路径验证(避免 cargo 子进程开销)。
 pub struct CargoCiGate {
-    /// 委托边列表(用于 INV-9 检查)
-    delegation_edges: Vec<DelegationEdge>,
     /// 是否启用 cargo 子进程执行(默认 true,测试可关闭)
     enable_subprocess: bool,
 }
 
 impl CargoCiGate {
     /// 创建生产路径 CI 执行门(启用子进程)
-    ///
-    /// # 参数
-    /// - `delegation_edges`: 委托边列表,用于 INV-9 委托图无环检查
-    pub fn new(delegation_edges: Vec<DelegationEdge>) -> Self {
+    pub fn new() -> Self {
         Self {
-            delegation_edges,
             enable_subprocess: true,
         }
     }
@@ -478,15 +922,10 @@ impl CargoCiGate {
     /// 设置是否启用 cargo 子进程执行(测试用)
     ///
     /// WHY 链式 builder:便于测试快速切换子进程模式,
-    /// `CargoCiGate::new(edges).with_subprocess_enabled(false)`
+    /// `CargoCiGate::new().with_subprocess_enabled(false)`
     pub fn with_subprocess_enabled(mut self, enabled: bool) -> Self {
         self.enable_subprocess = enabled;
         self
-    }
-
-    /// 返回委托边列表引用(供测试与审计)
-    pub fn delegation_edges(&self) -> &[DelegationEdge] {
-        &self.delegation_edges
     }
 
     /// 返回是否启用子进程执行
@@ -495,16 +934,25 @@ impl CargoCiGate {
     }
 }
 
+impl Default for CargoCiGate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl CiGate for CargoCiGate {
     fn execute<'a>(
         &'a self,
-        _candidate_spec: &'a HarnessSpec,
+        candidate_spec: &'a HarnessSpec,
+        binding: &'a CandidateBinding,
     ) -> Pin<Box<dyn Future<Output = Result<CiGateResult, CiGateError>> + Send + 'a>> {
         Box::pin(async move {
+            binding.validate(candidate_spec).await?;
             let mut failures: Vec<CiFailure> = Vec::new();
+            let edges = candidate_delegation_edges(candidate_spec)?;
 
             // 步骤 1: INV-9 委托图无环检查(gsoe-evolution 内独立实现)
-            if let Err(cycle_path) = check_inv9_delegation_acyclic(&self.delegation_edges) {
+            if let Err(cycle_path) = check_inv9_delegation_acyclic(&edges) {
                 failures.push(CiFailure::new(
                     CiFailureKind::Inv9Violated,
                     format!("INV-9 委托图有环: cycle_path = {:?}", cycle_path),
@@ -522,26 +970,36 @@ impl CiGate for CargoCiGate {
                 // 变体生产不可达。
                 for (args, failure_kind, label) in [
                     (
-                        ["test", "--workspace", "--", "--quiet"].as_slice(),
+                        ["test", "--locked", "--workspace", "--", "--quiet"].as_slice(),
                         CiFailureKind::TestFailed,
                         "cargo test",
                     ),
                     (
-                        ["clippy", "--all-targets", "--", "-D", "warnings"].as_slice(),
+                        [
+                            "clippy",
+                            "--locked",
+                            "--all-targets",
+                            "--",
+                            "-D",
+                            "warnings",
+                        ]
+                        .as_slice(),
                         CiFailureKind::LintFailed,
                         "cargo clippy",
                     ),
                 ] {
-                    let output = run_cargo_subprocess(args).await?;
+                    let output =
+                        run_cargo_subprocess(args, binding.workspace_revision.root()).await?;
                     if !output.status.success() {
-                        let stderr = String::from_utf8_lossy(&output.stderr);
                         failures.push(CiFailure::new(
                             failure_kind,
-                            format!("{label} 失败: {}", stderr.trim()),
+                            format!("{label} 失败: {}", bounded_stderr(&output.stderr)),
                         ));
                     }
                 }
             }
+
+            binding.validate(candidate_spec).await?;
 
             // 步骤 4: 聚合结果
             // regression_streak 由调用方在多次 CI 执行间累积,
@@ -551,9 +1009,34 @@ impl CiGate for CargoCiGate {
                 passed,
                 failures,
                 regression_streak: 0,
+                // 禁用子进程只能用于 INV-9 测试，不能成为生产提升证据。
+                candidate_binding: (passed && self.enable_subprocess).then(|| binding.clone()),
             })
         })
     }
+}
+
+/// 单条子进程诊断最多保留的 UTF-8 字节数(含截断标记)。
+const MAX_STDERR_BYTES: usize = 4096;
+
+/// 将有界诊断限制在固定字节预算内,并保证截断点落在 UTF-8 字符边界。
+fn bounded_stderr(stderr: &[u8]) -> String {
+    const TRUNCATED: &str = "...[truncated]";
+
+    let decoded = String::from_utf8_lossy(stderr);
+    let trimmed = decoded.trim();
+    if trimmed.is_empty() {
+        return "(empty stderr)".to_string();
+    }
+    if trimmed.len() <= MAX_STDERR_BYTES {
+        return trimmed.to_string();
+    }
+
+    let mut end = MAX_STDERR_BYTES - TRUNCATED.len();
+    while !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{TRUNCATED}", &trimmed[..end])
 }
 
 /// cargo 子进程超时上限(秒)
@@ -574,37 +1057,220 @@ const CARGO_SUBPROCESS_TIMEOUT_SECS: u64 = 600;
 /// WHY tokio::process 而非 std::process:trait 的 Future 在 async 上下文被
 /// `.await`,std::process::output() 会阻塞 tokio worker 线程数分钟级
 /// (整个 workspace 的 test/clippy),在常驻进程内造成全局假死。
-async fn run_cargo_subprocess(args: &[&str]) -> Result<std::process::Output, CiGateError> {
-    run_cargo_with_timeout(args, std::time::Duration::from_secs(CARGO_SUBPROCESS_TIMEOUT_SECS))
-        .await
+async fn run_cargo_subprocess(
+    args: &[&str],
+    workspace_root: &Path,
+) -> Result<std::process::Output, CiGateError> {
+    run_cargo_with_timeout_in(
+        args,
+        workspace_root,
+        std::time::Duration::from_secs(CARGO_SUBPROCESS_TIMEOUT_SECS),
+    )
+    .await
 }
 
 /// 带可注入超时的 cargo 子进程执行(超时值独立参数以便测试)
+#[cfg(test)]
 async fn run_cargo_with_timeout(
     args: &[&str],
     timeout: std::time::Duration,
 ) -> Result<std::process::Output, CiGateError> {
-    let child = tokio::process::Command::new("cargo")
+    run_cargo_with_timeout_in(args, Path::new("."), timeout).await
+}
+
+async fn run_cargo_with_timeout_in(
+    args: &[&str],
+    workspace_root: &Path,
+    timeout: std::time::Duration,
+) -> Result<std::process::Output, CiGateError> {
+    let mut command = tokio::process::Command::new("cargo");
+    #[cfg(unix)]
+    command.process_group(0);
+    let child = command
         .args(args)
+        .current_dir(workspace_root)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
         .spawn()
         .map_err(|e| CiGateError::SubprocessUnavailable {
             reason: format!("{e}"),
         })?;
+    SupervisedChild::new(child).wait_with_timeout(timeout).await
+}
 
-    match tokio::time::timeout(timeout, child.wait_with_output()).await {
-        // 子进程正常退出(可能非零)
-        Ok(Ok(output)) => Ok(output),
-        // 等待子进程本身出错(如 OS 级异常)
-        Ok(Err(e)) => Err(CiGateError::SubprocessUnavailable {
-            reason: format!("等待子进程失败: {e}"),
-        }),
-        // 超时:kill 由 tokio 在 drop 时触发,返回超时错误
-        Err(_elapsed) => Err(CiGateError::SubprocessTimeout {
-            timeout_secs: timeout.as_secs(),
-        }),
+/// 持有子进程直至输出读取完成；drop 时启动进程树终止并等待回收。
+pub(crate) struct SupervisedChild {
+    child: Option<tokio::process::Child>,
+    completed: bool,
+}
+
+impl SupervisedChild {
+    pub(crate) fn new(child: tokio::process::Child) -> Self {
+        Self {
+            child: Some(child),
+            completed: false,
+        }
     }
+
+    pub(crate) async fn wait_with_output(&mut self) -> Result<std::process::Output, CiGateError> {
+        let child = self
+            .child
+            .as_mut()
+            .ok_or_else(|| CiGateError::SubprocessUnavailable {
+                reason: "子进程已被回收".to_string(),
+            })?;
+        let mut stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| CiGateError::SubprocessUnavailable {
+                reason: "子进程 stdout 未配置管道".to_string(),
+            })?;
+        let mut stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| CiGateError::SubprocessUnavailable {
+                reason: "子进程 stderr 未配置管道".to_string(),
+            })?;
+        let result = tokio::try_join!(
+            async {
+                child
+                    .wait()
+                    .await
+                    .map_err(|error| CiGateError::SubprocessUnavailable {
+                        reason: format!("回收子进程失败: {error}"),
+                    })
+            },
+            read_child_output(&mut stdout, "stdout"),
+            read_child_output(&mut stderr, "stderr"),
+        );
+        match result {
+            Ok((status, stdout, stderr)) => {
+                self.completed = true;
+                Ok(std::process::Output {
+                    status,
+                    stdout,
+                    stderr,
+                })
+            }
+            Err(error) => {
+                if let Err(cleanup_error) = self.terminate().await {
+                    tracing::warn!(error = %cleanup_error, "输出超限后子进程清理失败");
+                }
+                Err(error)
+            }
+        }
+    }
+
+    pub(crate) async fn wait_with_timeout(
+        &mut self,
+        timeout: std::time::Duration,
+    ) -> Result<std::process::Output, CiGateError> {
+        match tokio::time::timeout(timeout, self.wait_with_output()).await {
+            Ok(result) => result,
+            Err(_) => {
+                self.terminate().await?;
+                Err(CiGateError::SubprocessTimeout {
+                    timeout_secs: timeout.as_secs(),
+                })
+            }
+        }
+    }
+
+    async fn terminate(&mut self) -> Result<(), CiGateError> {
+        if self.completed {
+            return Ok(());
+        }
+        let child = self
+            .child
+            .take()
+            .ok_or_else(|| CiGateError::SubprocessUnavailable {
+                reason: "子进程已被回收".to_string(),
+            })?;
+        cleanup_child(child).await
+    }
+}
+
+impl Drop for SupervisedChild {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        if let Some(child) = self.child.take() {
+            // 先 taskkill /T 再杀父进程；若在此 start_kill，父进程先退出会使 /T 失去孙进程枚举能力。
+            // drop 不能 await；由独立任务完成树终止与 wait,kill_on_drop 是 runtime 退出时的最后防线。
+            tokio::spawn(async move {
+                if let Err(error) = cleanup_child(child).await {
+                    tracing::warn!(error = %error, "取消路径子进程清理失败");
+                }
+            });
+        }
+    }
+}
+
+const MAX_CHILD_OUTPUT_BYTES: usize = 1024 * 1024;
+
+async fn read_child_output(
+    output: &mut (impl AsyncReadExt + Unpin),
+    stream: &'static str,
+) -> Result<Vec<u8>, CiGateError> {
+    let mut bytes = Vec::new();
+    let mut buffer = [0_u8; 16 * 1024];
+    loop {
+        let count =
+            output
+                .read(&mut buffer)
+                .await
+                .map_err(|error| CiGateError::SubprocessUnavailable {
+                    reason: format!("读取子进程 {stream} 失败: {error}"),
+                })?;
+        if count == 0 {
+            return Ok(bytes);
+        }
+        if bytes.len().saturating_add(count) > MAX_CHILD_OUTPUT_BYTES {
+            return Err(CiGateError::OutputLimitExceeded {
+                stream,
+                limit: MAX_CHILD_OUTPUT_BYTES,
+            });
+        }
+        bytes.extend_from_slice(&buffer[..count]);
+    }
+}
+
+async fn cleanup_child(mut child: tokio::process::Child) -> Result<(), CiGateError> {
+    #[cfg(windows)]
+    if let Some(pid) = child.id() {
+        if let Ok(status) = tokio::process::Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .status()
+            .await
+        {
+            if !status.success() {
+                let _ = child.kill().await;
+            }
+        } else {
+            let _ = child.kill().await;
+        }
+    }
+    #[cfg(not(windows))]
+    if let Some(pid) = child.id() {
+        let group_kill = tokio::process::Command::new("kill")
+            .args(["-KILL", &format!("-{pid}")])
+            .status()
+            .await;
+        if !group_kill.is_ok_and(|status| status.success()) {
+            let _ = child.kill().await;
+        }
+    } else {
+        let _ = child.kill().await;
+    }
+    child
+        .wait()
+        .await
+        .map(|_| ())
+        .map_err(|error| CiGateError::SubprocessUnavailable {
+            reason: format!("回收子进程失败: {error}"),
+        })
 }
 
 // ============================================================
@@ -653,6 +1319,7 @@ impl MockCiGate {
                 passed: false,
                 failures,
                 regression_streak: 0,
+                candidate_binding: None,
             }),
             error: None,
         }
@@ -671,6 +1338,7 @@ impl MockCiGate {
                     format!("mock regression streak = {streak}"),
                 )],
                 regression_streak: streak,
+                candidate_binding: None,
             }),
             error: None,
         }
@@ -689,6 +1357,7 @@ impl CiGate for MockCiGate {
     fn execute<'a>(
         &'a self,
         _candidate_spec: &'a HarnessSpec,
+        _binding: &'a CandidateBinding,
     ) -> Pin<Box<dyn Future<Output = Result<CiGateResult, CiGateError>> + Send + 'a>> {
         Box::pin(async move {
             if let Some(err) = &self.error {
@@ -704,9 +1373,23 @@ impl CiGate for MockCiGate {
                             timeout_secs: *timeout_secs,
                         }
                     }
+                    CiGateError::InvalidCandidate { reason } => CiGateError::InvalidCandidate {
+                        reason: reason.clone(),
+                    },
+                    CiGateError::CandidateBindingMismatch { reason } => {
+                        CiGateError::CandidateBindingMismatch {
+                            reason: reason.clone(),
+                        }
+                    }
                     CiGateError::InvariantCheckFailed { reason } => {
                         CiGateError::InvariantCheckFailed {
                             reason: reason.clone(),
+                        }
+                    }
+                    CiGateError::OutputLimitExceeded { stream, limit } => {
+                        CiGateError::OutputLimitExceeded {
+                            stream,
+                            limit: *limit,
                         }
                     }
                 };
@@ -728,6 +1411,14 @@ mod tests {
     use super::*;
     use nexus_contracts::{HarnessMeta, RetryPolicy};
     use std::time::Duration;
+
+    async fn bind_materialized(spec: &HarnessSpec) -> (tempfile::TempDir, CandidateBinding) {
+        let workspace = tempfile::tempdir().unwrap();
+        let binding = CandidateBinding::materialize(spec, workspace.path())
+            .await
+            .unwrap();
+        (workspace, binding)
+    }
 
     /// 构造最小合法 spec 用于测试
     fn make_test_spec() -> HarnessSpec {
@@ -1018,7 +1709,8 @@ mod tests {
     async fn test_run_cargo_subprocess_timeout_fires() {
         // 1ms 超时对任何真实子进程都必然触发:验证 SubprocessTimeout 变体
         // 在生产路径首次可达(W0-F2 前该变体是死代码,std Command 无超时)。
-        let result = run_cargo_with_timeout(["--version"].as_slice(), Duration::from_millis(1)).await;
+        let result =
+            run_cargo_with_timeout(["--version"].as_slice(), Duration::from_millis(1)).await;
         match result {
             Err(CiGateError::SubprocessTimeout { .. }) => {}
             other => panic!("期望 SubprocessTimeout,实际: {other:?}"),
@@ -1031,24 +1723,28 @@ mod tests {
 
     #[test]
     fn test_cargo_ci_gate_new_defaults() {
-        let gate = CargoCiGate::new(vec![]);
+        let gate = CargoCiGate::new();
         assert!(gate.is_subprocess_enabled());
-        assert!(gate.delegation_edges().is_empty());
     }
 
     #[test]
     fn test_cargo_ci_gate_with_subprocess_disabled() {
-        let gate = CargoCiGate::new(vec![]).with_subprocess_enabled(false);
+        let gate = CargoCiGate::new().with_subprocess_enabled(false);
         assert!(!gate.is_subprocess_enabled());
     }
 
     #[tokio::test]
     async fn test_cargo_ci_gate_passes_with_empty_edges_no_subprocess() {
-        let gate = CargoCiGate::new(vec![]).with_subprocess_enabled(false);
+        let gate = CargoCiGate::new().with_subprocess_enabled(false);
         let spec = make_test_spec();
-        let result = gate.execute(&spec).await.expect("空边 + 无子进程应通过");
+        let (_workspace, binding) = bind_materialized(&spec).await;
+        let result = gate
+            .execute(&spec, &binding)
+            .await
+            .expect("空边 + 无子进程应通过");
         assert!(result.passed);
         assert!(result.failures.is_empty());
+        assert!(CandidateCiEvidence::from_ci_result(result).is_err());
     }
 
     #[tokio::test]
@@ -1057,9 +1753,13 @@ mod tests {
             DelegationEdge::new("root", "a"),
             DelegationEdge::new("a", "b"),
         ];
-        let gate = CargoCiGate::new(edges).with_subprocess_enabled(false);
-        let spec = make_test_spec();
-        let result = gate.execute(&spec).await.expect("DAG + 无子进程应通过");
+        let spec = make_candidate_with_edges(&edges);
+        let (_workspace, binding) = bind_materialized(&spec).await;
+        let gate = CargoCiGate::new().with_subprocess_enabled(false);
+        let result = gate
+            .execute(&spec, &binding)
+            .await
+            .expect("DAG + 无子进程应通过");
         assert!(result.passed);
         assert!(result.failures.is_empty());
     }
@@ -1067,10 +1767,11 @@ mod tests {
     #[tokio::test]
     async fn test_cargo_ci_gate_fails_with_cycle_no_subprocess() {
         let edges = vec![DelegationEdge::new("a", "b"), DelegationEdge::new("b", "a")];
-        let gate = CargoCiGate::new(edges).with_subprocess_enabled(false);
-        let spec = make_test_spec();
+        let spec = make_candidate_with_edges(&edges);
+        let (_workspace, binding) = bind_materialized(&spec).await;
+        let gate = CargoCiGate::new().with_subprocess_enabled(false);
         let result = gate
-            .execute(&spec)
+            .execute(&spec, &binding)
             .await
             .expect("CI 执行应成功(非子进程故障)");
         assert!(!result.passed);
@@ -1082,9 +1783,10 @@ mod tests {
     #[tokio::test]
     async fn test_cargo_ci_gate_self_loop_rejected() {
         let edges = vec![DelegationEdge::new("a", "a")];
-        let gate = CargoCiGate::new(edges).with_subprocess_enabled(false);
-        let spec = make_test_spec();
-        let result = gate.execute(&spec).await.unwrap();
+        let spec = make_candidate_with_edges(&edges);
+        let (_workspace, binding) = bind_materialized(&spec).await;
+        let gate = CargoCiGate::new().with_subprocess_enabled(false);
+        let result = gate.execute(&spec, &binding).await.unwrap();
         assert!(!result.passed);
         assert!(result.has_inv9_violation());
     }
@@ -1096,11 +1798,404 @@ mod tests {
             DelegationEdge::new("b", "c"),
             DelegationEdge::new("c", "a"),
         ];
-        let gate = CargoCiGate::new(edges).with_subprocess_enabled(false);
-        let spec = make_test_spec();
-        let result = gate.execute(&spec).await.unwrap();
+        let spec = make_candidate_with_edges(&edges);
+        let (_workspace, binding) = bind_materialized(&spec).await;
+        let gate = CargoCiGate::new().with_subprocess_enabled(false);
+        let result = gate.execute(&spec, &binding).await.unwrap();
         assert!(!result.passed);
         assert!(result.has_inv9_violation());
+    }
+
+    #[test]
+    fn test_bounded_stderr_truncates_without_splitting_utf8() {
+        let input = format!("{}界", "x".repeat(MAX_STDERR_BYTES));
+        let diagnostic = bounded_stderr(input.as_bytes());
+        assert!(diagnostic.len() <= MAX_STDERR_BYTES);
+        assert!(diagnostic.ends_with("[truncated]"));
+        assert!(diagnostic.starts_with('x'));
+    }
+
+    #[test]
+    fn test_bounded_stderr_preserves_short_and_reports_empty() {
+        assert_eq!(bounded_stderr(b"  failure\n"), "failure");
+        assert_eq!(bounded_stderr(b" \n"), "(empty stderr)");
+    }
+
+    // ============================================================
+    // A5: candidate binding 与子进程回收
+    // ============================================================
+
+    fn make_candidate_with_edges(edges: &[DelegationEdge]) -> HarnessSpec {
+        let mut spec = make_test_spec();
+        let edge_values: Vec<toml::Value> = edges
+            .iter()
+            .map(|edge| {
+                toml::Value::Table(toml::map::Map::from_iter([
+                    ("from".to_string(), toml::Value::String(edge.from.clone())),
+                    ("to".to_string(), toml::Value::String(edge.to.clone())),
+                ]))
+            })
+            .collect();
+        let mut auxiliary = toml::map::Map::new();
+        auxiliary.insert(
+            "acceptance_gates".to_string(),
+            toml::Value::Array(
+                nexus_contracts::REQUIRED_ACCEPTANCE_GATES
+                    .iter()
+                    .map(|gate| toml::Value::String((*gate).to_string()))
+                    .collect(),
+            ),
+        );
+        auxiliary.insert(
+            "delegation_edges".to_string(),
+            toml::Value::Array(edge_values),
+        );
+        spec.auxiliary = Some(toml::to_string(&toml::Value::Table(auxiliary)).unwrap());
+        spec
+    }
+
+    #[tokio::test]
+    async fn test_a5_different_candidates_produce_different_inv9_verdicts() {
+        let dag = make_candidate_with_edges(&[DelegationEdge::new("a", "b")]);
+        let cyclic = make_candidate_with_edges(&[
+            DelegationEdge::new("a", "b"),
+            DelegationEdge::new("b", "a"),
+        ]);
+        let dag_workspace = tempfile::tempdir().unwrap();
+        let cyclic_workspace = tempfile::tempdir().unwrap();
+        let dag_binding = CandidateBinding::materialize(&dag, dag_workspace.path())
+            .await
+            .unwrap();
+        let cyclic_binding = CandidateBinding::materialize(&cyclic, cyclic_workspace.path())
+            .await
+            .unwrap();
+        let gate = CargoCiGate::new().with_subprocess_enabled(false);
+
+        let dag_result = gate.execute(&dag, &dag_binding).await.unwrap();
+        let cyclic_result = gate.execute(&cyclic, &cyclic_binding).await.unwrap();
+        assert!(dag_result.passed);
+        assert!(!cyclic_result.passed);
+        assert!(cyclic_result.has_inv9_violation());
+    }
+
+    #[tokio::test]
+    async fn test_a5_rejects_candidate_digest_mismatch() {
+        let bound = make_candidate_with_edges(&[]);
+        let mut changed = bound.clone();
+        changed.meta.version = 2;
+        let workspace = tempfile::tempdir().unwrap();
+        let binding = CandidateBinding::materialize(&bound, workspace.path())
+            .await
+            .unwrap();
+        let gate = CargoCiGate::new().with_subprocess_enabled(false);
+
+        let error = gate.execute(&changed, &binding).await.unwrap_err();
+        assert!(matches!(
+            error,
+            CiGateError::CandidateBindingMismatch { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_a5_rejects_materialized_workspace_change() {
+        let workspace = tempfile::tempdir().unwrap();
+        let source = workspace.path().join("source.rs");
+        std::fs::write(&source, "fn source() {}").unwrap();
+        let spec = make_candidate_with_edges(&[]);
+        std::fs::write(
+            workspace.path().join("candidate.toml"),
+            toml::to_string(&spec).unwrap(),
+        )
+        .unwrap();
+        let binding = CandidateBinding::capture(&spec, workspace.path())
+            .await
+            .unwrap();
+        std::fs::write(&source, "fn source() { /* changed */ }").unwrap();
+        let gate = CargoCiGate::new().with_subprocess_enabled(false);
+
+        let error = gate.execute(&spec, &binding).await.unwrap_err();
+        assert!(matches!(
+            error,
+            CiGateError::CandidateBindingMismatch { .. }
+        ));
+    }
+
+    #[cfg(windows)]
+    fn pid_exists(pid: u32) -> bool {
+        let output = std::process::Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&output.stdout).lines().any(|line| {
+            line.split_whitespace()
+                .any(|field| field == pid.to_string())
+        })
+    }
+
+    #[cfg(windows)]
+    async fn wait_for_pid_exit(pid: u32) {
+        for _ in 0..100 {
+            if !pid_exists(pid) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("子进程 {pid} 在清理后仍存在");
+    }
+
+    #[cfg(windows)]
+    async fn spawn_long_running_child() -> (tokio::process::Child, u32, u32, tempfile::TempDir) {
+        let workspace = tempfile::tempdir().unwrap();
+        let pid_file = workspace.path().join("descendant.pid");
+        let script = r#"
+$psi = New-Object System.Diagnostics.ProcessStartInfo
+$psi.FileName = 'ping.exe'
+$psi.Arguments = '-n 30 127.0.0.1'
+$psi.UseShellExecute = $false
+$psi.CreateNoWindow = $true
+$child = [System.Diagnostics.Process]::Start($psi)
+Set-Content -LiteralPath $env:CHIMERA_TEST_PID_FILE -Value $child.Id
+Wait-Process -Id $child.Id
+"#;
+        let child = tokio::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .env("CHIMERA_TEST_PID_FILE", &pid_file)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap();
+        for _ in 0..100 {
+            if let Ok(value) = std::fs::read_to_string(&pid_file) {
+                if let Ok(descendant_pid) = value.trim().parse() {
+                    return (child, pid, descendant_pid, workspace);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("后代进程未在期限内报告 PID");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn test_a5_timeout_kills_and_reaps_process_tree() {
+        let (child, pid, descendant_pid, _workspace) = spawn_long_running_child().await;
+        let result = SupervisedChild::new(child)
+            .wait_with_timeout(Duration::from_millis(100))
+            .await;
+        assert!(matches!(result, Err(CiGateError::SubprocessTimeout { .. })));
+        wait_for_pid_exit(pid).await;
+        wait_for_pid_exit(descendant_pid).await;
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn test_a5_cancellation_kills_and_reaps_process_tree() {
+        let (child, pid, descendant_pid, _workspace) = spawn_long_running_child().await;
+        let mut supervised = SupervisedChild::new(child);
+        let task = tokio::spawn(async move { supervised.wait_with_output().await });
+        tokio::task::yield_now().await;
+        task.abort();
+        let _ = task.await;
+        wait_for_pid_exit(pid).await;
+        wait_for_pid_exit(descendant_pid).await;
+    }
+
+    #[test]
+    fn test_a8_workspace_revision_detects_content_drift() {
+        let workspace = tempfile::tempdir().unwrap();
+        let source = workspace.path().join("source.rs");
+        std::fs::write(&source, "fn source() {}").unwrap();
+        let before = WorkspaceRevision::capture(workspace.path()).unwrap();
+        std::fs::write(&source, "fn source() { /* changed */ }").unwrap();
+        let after = WorkspaceRevision::capture(workspace.path()).unwrap();
+        assert_ne!(before, after, "工作树内容漂移必须改变指纹");
+    }
+
+    #[tokio::test]
+    async fn test_a8_materialization_does_not_pollute_workspace() {
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::write(workspace.path().join("source.rs"), "fn source() {}").unwrap();
+        let before = workspace_entries(workspace.path());
+        let spec = make_candidate_with_edges(&[]);
+        let binding = CandidateBinding::materialize(&spec, workspace.path())
+            .await
+            .unwrap();
+
+        assert_eq!(workspace_entries(workspace.path()), before);
+        assert!(!binding.candidate_artifact().starts_with(workspace.path()));
+        assert_eq!(
+            std::fs::read(binding.candidate_artifact()).unwrap(),
+            toml::to_string(&spec).unwrap().as_bytes()
+        );
+    }
+
+    fn workspace_entries(root: &Path) -> Vec<String> {
+        let mut entries: Vec<String> = std::fs::read_dir(root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        entries.sort();
+        entries
+    }
+
+    #[tokio::test]
+    async fn test_a8_output_limit_terminates_child() {
+        let mut command = {
+            #[cfg(windows)]
+            {
+                let mut command = tokio::process::Command::new("powershell.exe");
+                command.args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "[Console]::Out.Write('x' * 1048577)",
+                ]);
+                command
+            }
+            #[cfg(not(windows))]
+            {
+                let mut command = tokio::process::Command::new("sh");
+                command.args(["-c", "head -c 1048577 /dev/zero | tr '\\0' x"]);
+                command
+            }
+        };
+        let child = command
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let result = tokio::time::timeout(
+            nexus_contracts::scaled_timeout!(10),
+            SupervisedChild::new(child).wait_with_output(),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            result,
+            Err(CiGateError::OutputLimitExceeded { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_a8_stderr_limit_terminates_child() {
+        let mut command = {
+            #[cfg(windows)]
+            {
+                let mut command = tokio::process::Command::new("powershell.exe");
+                command.args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "[Console]::Error.Write('x' * 1048577)",
+                ]);
+                command
+            }
+            #[cfg(not(windows))]
+            {
+                let mut command = tokio::process::Command::new("sh");
+                command.args(["-c", "head -c 1048577 /dev/zero | tr '\\0' x >&2"]);
+                command
+            }
+        };
+        let child = command
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let result = tokio::time::timeout(
+            nexus_contracts::scaled_timeout!(10),
+            SupervisedChild::new(child).wait_with_output(),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            result,
+            Err(CiGateError::OutputLimitExceeded {
+                stream: "stderr",
+                ..
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_a8_output_limit_exact_boundary() {
+        let exact = vec![b'x'; MAX_CHILD_OUTPUT_BYTES];
+        let mut exact_reader = exact.as_slice();
+        assert_eq!(
+            read_child_output(&mut exact_reader, "stdout")
+                .await
+                .unwrap()
+                .len(),
+            MAX_CHILD_OUTPUT_BYTES
+        );
+
+        let mut oversized = vec![b'x'; MAX_CHILD_OUTPUT_BYTES];
+        oversized.push(b'x');
+        let mut oversized_reader = oversized.as_slice();
+        assert!(matches!(
+            read_child_output(&mut oversized_reader, "stdout").await,
+            Err(CiGateError::OutputLimitExceeded {
+                stream: "stdout",
+                limit: MAX_CHILD_OUTPUT_BYTES,
+            })
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_a8_unix_timeout_reaps_process_group() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        let mut command = tokio::process::Command::new("sh");
+        command
+            .args(["-c", "sleep 30 & echo $!; wait"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .process_group(0);
+        let mut child = SupervisedChild::new(command.spawn().unwrap());
+        let mut stdout = child.child.as_mut().unwrap().stdout.take().unwrap();
+        {
+            let mut pid_line = String::new();
+            BufReader::new(&mut stdout)
+                .read_line(&mut pid_line)
+                .await
+                .unwrap();
+            let descendant_pid = pid_line.trim().parse::<u32>().unwrap();
+            child.child.as_mut().unwrap().stdout = Some(stdout);
+
+            assert!(matches!(
+                child.wait_with_timeout(Duration::from_millis(100)).await,
+                Err(CiGateError::SubprocessTimeout { .. })
+            ));
+
+            for _ in 0..20 {
+                let alive = tokio::process::Command::new("kill")
+                    .args(["-0", &descendant_pid.to_string()])
+                    .status()
+                    .await
+                    .is_ok_and(|status| status.success());
+                if !alive {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            panic!("Unix 孙进程在进程组回收后仍存活: {descendant_pid}");
+        }
+    }
+
+    #[test]
+    fn test_a8_inv9_deep_chain_and_cycle_are_iterative() {
+        let mut edges: Vec<DelegationEdge> = (0..100_000)
+            .map(|index| DelegationEdge::new(format!("n{index}"), format!("n{}", index + 1)))
+            .collect();
+        assert!(check_inv9_delegation_acyclic(&edges).is_ok());
+        edges.push(DelegationEdge::new("n100000", "n0"));
+        assert!(check_inv9_delegation_acyclic(&edges).is_err());
     }
 
     // ============================================================
@@ -1111,7 +2206,11 @@ mod tests {
     async fn test_mock_ci_gate_passing_result() {
         let gate = MockCiGate::with_passing_result();
         let spec = make_test_spec();
-        let result = gate.execute(&spec).await.expect("MockCiGate 应返回 Ok");
+        let (_workspace, binding) = bind_materialized(&spec).await;
+        let result = gate
+            .execute(&spec, &binding)
+            .await
+            .expect("MockCiGate 应返回 Ok");
         assert!(result.passed);
         assert!(result.failures.is_empty());
     }
@@ -1121,7 +2220,11 @@ mod tests {
         let failures = vec![CiFailure::new(CiFailureKind::TestFailed, "mock failure")];
         let gate = MockCiGate::with_failing_result(failures);
         let spec = make_test_spec();
-        let result = gate.execute(&spec).await.expect("MockCiGate 应返回 Ok");
+        let (_workspace, binding) = bind_materialized(&spec).await;
+        let result = gate
+            .execute(&spec, &binding)
+            .await
+            .expect("MockCiGate 应返回 Ok");
         assert!(!result.passed);
         assert_eq!(result.failures.len(), 1);
         assert_eq!(result.failures[0].kind, CiFailureKind::TestFailed);
@@ -1131,7 +2234,8 @@ mod tests {
     async fn test_mock_ci_gate_with_regression_streak() {
         let gate = MockCiGate::with_regression_streak(3);
         let spec = make_test_spec();
-        let result = gate.execute(&spec).await.unwrap();
+        let (_workspace, binding) = bind_materialized(&spec).await;
+        let result = gate.execute(&spec, &binding).await.unwrap();
         assert!(!result.passed);
         assert_eq!(result.regression_streak, 3);
         assert!(result.has_bench_regression());
@@ -1143,7 +2247,8 @@ mod tests {
             reason: "cargo missing".into(),
         });
         let spec = make_test_spec();
-        let result = gate.execute(&spec).await;
+        let (_workspace, binding) = bind_materialized(&spec).await;
+        let result = gate.execute(&spec, &binding).await;
         assert!(result.is_err());
         match result.unwrap_err() {
             CiGateError::SubprocessUnavailable { reason } => {
@@ -1157,7 +2262,8 @@ mod tests {
     async fn test_mock_ci_gate_with_timeout_error() {
         let gate = MockCiGate::with_error(CiGateError::SubprocessTimeout { timeout_secs: 60 });
         let spec = make_test_spec();
-        let result = gate.execute(&spec).await;
+        let (_workspace, binding) = bind_materialized(&spec).await;
+        let result = gate.execute(&spec, &binding).await;
         assert!(result.is_err());
         match result.unwrap_err() {
             CiGateError::SubprocessTimeout { timeout_secs } => {
@@ -1173,9 +2279,10 @@ mod tests {
         use std::sync::Arc;
         let gate: Arc<dyn CiGate> = Arc::new(MockCiGate::with_passing_result());
         let spec = make_test_spec();
+        let (_workspace, binding) = bind_materialized(&spec).await;
         // 克隆 Arc 后仍可调用
         let gate_clone = Arc::clone(&gate);
-        let result = gate_clone.execute(&spec).await.unwrap();
+        let result = gate_clone.execute(&spec, &binding).await.unwrap();
         assert!(result.passed);
     }
 }

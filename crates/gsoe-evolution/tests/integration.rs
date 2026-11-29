@@ -21,9 +21,11 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test/bench/example code idiom; E-5 targets production code
                                                     // Task 3.10: EventMetadata 已下沉至 L0 nexus-contracts(ADR-033 扩展)
 use event_bus::{EventBus, EventSeverity, NexusEvent};
+use gsoe_evolution::ci_gate::CandidateCiEvidence;
 use gsoe_evolution::{
-    CargoCiGate, CiFailure, CiFailureKind, CiGate, DelegationEdge, GsoeConfig, GsoeError,
-    GsoeEvolutionEngine, MockCiGate, SignificanceDetector, SpecRegistry, SpecRegistryError,
+    CandidateBinding, CargoCiGate, CiFailure, CiFailureKind, CiGate, DelegationEdge, GsoeConfig,
+    GsoeError, GsoeEvolutionEngine, MockCiGate, SignificanceDetector, SpecRegistry,
+    SpecRegistryError,
 };
 use nexus_contracts::{
     ContractSpec, EventMetadata, HarnessMeta, HarnessSpec, HopSpec, RetryPolicy,
@@ -320,6 +322,56 @@ fn make_candidate_spec(name: &str, version: u32, parent: Option<u32>) -> Harness
     }
 }
 
+async fn bind_candidate(spec: &HarnessSpec) -> (tempfile::TempDir, CandidateBinding) {
+    let workspace = tempfile::tempdir().expect("创建测试工作树失败");
+    std::fs::create_dir(workspace.path().join("src")).unwrap();
+    std::fs::write(workspace.path().join("src/lib.rs"), "pub fn candidate() {}").unwrap();
+    std::fs::write(
+        workspace.path().join("Cargo.toml"),
+        "[package]\nname = \"candidate-integration-fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
+    )
+    .unwrap();
+    // 夹具不执行 cargo：系统临时目录可能位于本 workspace 内，cargo 会向上
+    // 发现父 workspace。空 [workspace] 隔离发现，锁内容在此确定性地物化。
+    std::fs::write(
+        workspace.path().join("Cargo.lock"),
+        "version = 4\n\n[[package]]\nname = \"candidate-integration-fixture\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    let binding = CandidateBinding::materialize(spec, workspace.path())
+        .await
+        .expect("候选物化与绑定捕获应成功");
+    (workspace, binding)
+}
+
+fn candidate_with_edges(mut spec: HarnessSpec, edges: &[DelegationEdge]) -> HarnessSpec {
+    let edge_values: Vec<toml::Value> = edges
+        .iter()
+        .map(|edge| {
+            toml::Value::Table(toml::map::Map::from_iter([
+                ("from".to_string(), toml::Value::String(edge.from.clone())),
+                ("to".to_string(), toml::Value::String(edge.to.clone())),
+            ]))
+        })
+        .collect();
+    let mut auxiliary = toml::map::Map::new();
+    auxiliary.insert(
+        "acceptance_gates".to_string(),
+        toml::Value::Array(
+            nexus_contracts::REQUIRED_ACCEPTANCE_GATES
+                .iter()
+                .map(|gate| toml::Value::String((*gate).to_string()))
+                .collect(),
+        ),
+    );
+    auxiliary.insert(
+        "delegation_edges".to_string(),
+        toml::Value::Array(edge_values),
+    );
+    spec.auxiliary = Some(toml::to_string(&toml::Value::Table(auxiliary)).unwrap());
+    spec
+}
+
 /// P5.2.4 场景 1: happy path — CI 通过 + 无回归 → 注册 spec + 发布事件
 ///
 /// 验证通道 B 正常路径:
@@ -336,10 +388,11 @@ async fn p524_happy_path_ci_passes_registers_spec() {
     // 步骤 1: 模拟通道 B 的 CI 执行门(永远通过)
     let gate = MockCiGate::with_passing_result();
     let candidate = make_candidate_spec("quest-parse", 1, None);
+    let (_workspace, binding) = bind_candidate(&candidate).await;
 
     // 步骤 2: 执行 CI 检查
     let ci_result = gate
-        .execute(&candidate)
+        .execute(&candidate, &binding)
         .await
         .expect("MockCiGate 不应返回错误");
     assert!(ci_result.passed, "CI 应通过");
@@ -517,12 +570,14 @@ async fn p524_inv9_violation_triggers_veto() {
     ];
 
     // 步骤 2: 创建 CargoCiGate,禁用子进程(仅测 INV-9 路径)
-    let gate = CargoCiGate::new(cyclic_edges).with_subprocess_enabled(false);
-    let candidate = make_candidate_spec("quest-parse", 1, None);
+    let gate = CargoCiGate::new().with_subprocess_enabled(false);
+    let candidate =
+        candidate_with_edges(make_candidate_spec("quest-parse", 1, None), &cyclic_edges);
+    let (_workspace, binding) = bind_candidate(&candidate).await;
 
     // 步骤 3: 执行 CI 检查
     let ci_result = gate
-        .execute(&candidate)
+        .execute(&candidate, &binding)
         .await
         .expect("CI 执行应成功(非子进程故障)");
 
@@ -646,10 +701,19 @@ async fn p524_channel_a_to_b_end_to_end() {
     // 步骤 2: 通道 A 提议 v2(候选版本)
     let v2_candidate = make_candidate_spec("quest-parse", 2, Some(1));
 
-    // 步骤 3: 通道 B 执行 CiGate(使用 MockCiGate 模拟通过)
-    let ci_gate = MockCiGate::with_passing_result();
-    let ci_result = ci_gate.execute(&v2_candidate).await.expect("CI 执行应成功");
-    assert!(ci_result.passed, "CI 应通过");
+    // 步骤 3: 通道 B 在隔离 cargo 项目执行真实 test/clippy，并提取绑定证据。
+    let ci_gate = CargoCiGate::new();
+    let (_workspace, binding) = bind_candidate(&v2_candidate).await;
+    let ci_result = ci_gate
+        .execute(&v2_candidate, &binding)
+        .await
+        .expect("CI 执行应成功");
+    assert!(
+        ci_result.passed,
+        "CI 应通过，实际失败: {:#?}",
+        ci_result.failures
+    );
+    let evidence = CandidateCiEvidence::from_ci_result(ci_result).expect("真实 CI 应产生候选证据");
 
     // 步骤 4: 通道 B 显著性检测(无回归 → 无需否决)
     let detector = SignificanceDetector::new();
@@ -704,7 +768,7 @@ async fn p524_channel_a_to_b_end_to_end() {
     assert_eq!(versions, vec![1, 2], "specs 表应包含 v1 和 v2");
 
     // 步骤 10: 模拟通道 A 后续 promote v2 为 active(A/B 测试通过后)
-    registry.set_candidate("quest-parse", 2).unwrap();
+    registry.set_candidate("quest-parse", 2, evidence).unwrap();
     let promoted = registry.promote_candidate("quest-parse").unwrap();
     assert_eq!(promoted, 2);
     assert_eq!(
@@ -746,10 +810,11 @@ async fn p524_veto_path_ci_failure_skips_registration() {
     )];
     let ci_gate = MockCiGate::with_failing_result(failures);
     let candidate = make_candidate_spec("quest-parse", 1, None);
+    let (_workspace, binding) = bind_candidate(&candidate).await;
 
     // 步骤 2: 执行 CI 检查
     let ci_result = ci_gate
-        .execute(&candidate)
+        .execute(&candidate, &binding)
         .await
         .expect("MockCiGate 不应返回错误");
 

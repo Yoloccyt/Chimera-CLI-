@@ -36,7 +36,6 @@ chimera-cli|chimera-tui
 chimera-cli|cmt-tiering
 chimera-cli|efficiency-monitor
 chimera-cli|event-bus
-chimera-cli|faae-router
 chimera-cli|gsoe-evolution
 chimera-cli|hcw-window
 chimera-cli|kvbsr-router
@@ -58,16 +57,14 @@ chimera-cli|session-store      # L10->L3 down; C-63 composition.rs::build_app_se
                                      # and injects it via AppServer::with_session_store (ADR-224 D1 / ADR-225 D4)
 chimera-mas|decay-engine
 chimera-mas|event-bus
-chimera-mas|gsoe-evolution
 chimera-mas|hcw-window
+chimera-mas|nexus-compute      # A2 prerequisite: context/manager.rs uses nexus_compute::HnswStore::with_dim; L9->L0-B downward. A10 adds no MAS edge and removes the repo-wiki/nmc-encoder/gsoe-evolution rows below.
 chimera-mas|nexus-contracts
 chimera-mas|nexus-core
 chimera-mas|nexus-events         # ADR-322 (L1-E-2): direct import of the event catalogue (NexusEvent/payloads/EventTopic); v2.31 removes the compat-2x re-export. L(N)->L1 downward, allowed by s2.2.
-chimera-mas|nmc-encoder
 chimera-mas|osa-coordinator
 chimera-mas|parliament
 chimera-mas|pvl-layer
-chimera-mas|repo-wiki
 chimera-tui|event-bus
 chimera-tui|nexus-app-server
 chimera-tui|nexus-contracts
@@ -99,7 +96,6 @@ efficiency-monitor|nexus-events  # ADR-322 (L1-E-2): direct import of the event 
 event-bus|nexus-contracts
 event-bus|nexus-events          # ADR-322: event catalog (NexusEvent + payload + registry) extracted out of event-bus; L0-B -> L0-B same machine layer 1, runtime face depends on the pure catalog. Reverse edge would be a crate cycle (G-125 rejects it).
 faae-router|event-bus
-faae-router|gsoe-evolution
 faae-router|nexus-contracts
 faae-router|nexus-compute      # B1/ADR-311 (2026-11-15): shim-retirement direct connect (parallel.rs expert scoring)
 faae-router|nexus-core
@@ -155,6 +151,7 @@ nexus-app-server|nexus-events    # ADR-322 (L1-E-2): direct import of the event 
 nexus-app-server|nexus-subagent  # 2026-10-27 M62/C-82 实测注记：边存在且非 optional（G-09 仅能证明 crate 图可达），但**装配点为零** —— 全仓 `SubAgentQuestEngine` 的构造点只在本文件的 #[cfg(test)] 段与重导出，唯一组合根 `chimera-cli` 内 `subagent`/`SubAgent` 0 命中。语义：GATED-UNWIRED，不是 wired。接线 or 退役见 ADR-225 §5 T-19；行保留（退役权限不在 R2）。
 nexus-app-server|quest-engine
 nexus-app-server|session-store
+nexus-compute|nexus-contracts    # A2 prerequisite: vector/hnsw_store.rs consumes the L0 VectorStore contract and f32 Top-K types; L0-B->L0-A is always allowed. Explicitly registered, not an A10 edge.
 nexus-compute|nexus-events       # ADR-322 (L1-E-2): direct import of the event catalogue (NexusEvent/payloads/EventTopic); v2.31 removes the compat-2x re-export. L(N)->L1 downward, allowed by s2.2.
 nexus-core|event-bus
 nexus-core|nexus-contracts
@@ -231,7 +228,7 @@ chimera-cli|gqep-executor      # L10->L7 down; commands/doctor.rs:183 probes gqe
 chimera-cli|scc-cache          # L10->L3 down; commands/doctor.rs:576 check_scc_cache via scc_cache:: (probe, not new data path)
 chimera-mas|gea-activator      # L9->L9 same-layer allowed; delegation.rs:393 Option<Arc<gea_activator::..>> (5 files)
 efficiency-monitor|decb-governor # L9->L8 down; auditor.rs:47 use decb_governor::Dec.. (auditor reads governor state synchronously)
-gsoe-evolution|decay-engine    # L5->L4 DOWNWARD, lawful under agents.md 2.2 ten-layer law; registered per ADR-187 (alpha-prime: Check A retired, was a strict subset of Check B with zero unique detections). Engine reads ShadowModeCircuitBreaker synchronously (engine.rs:255 breaker.is_tripped()); event-ization rejected (would turn a fail-closed safety read fail-open). Ref docs/reports/Q3-adjudication-inner-ring-gate-2026-09-21.md
+gsoe-evolution|decay-engine    # L5->L4 DOWNWARD, lawful under agents.md 2.2 ten-layer law; registered per ADR-187 (alpha-prime: Check A retired, was a strict subset of Check B with zero unique detections). Engine reads ShadowModeCircuitBreaker synchronously (engine.rs:255 breaker.is_tripped()); event-ization rejected (would turn a fail-closed safety read fail-open). A6: formal/ and R2 governance old paths re-export this L4 implementation; no reverse dependency. Ref docs/reports/Q3-adjudication-inner-ring-gate-2026-09-21.md
 # --- registered 2026-10-06: composition-root GATED / island-repayment wiring edges already in HEAD manifests but never frozen ---
 chimera-cli|chtc-bridge       # L10->L10 same-layer; composition-root optional GATED edge (r2_island_repayment, ADR-177)
 chimera-cli|csn-substitutor   # L10->L10 same-layer; composition-root optional GATED edge (island repayment, ADR-177)

@@ -49,7 +49,8 @@ fn lazy_admission_is_structural() {
         "不得恢复「先全量包装再入流」的 eager 装载块"
     );
     assert_eq!(
-        src.matches("admit_future(qeep.clone(), raw)").count(),
+        src.matches("admit_future(qeep.clone(), arbiter.clone(), raw)")
+            .count(),
         2,
         "首波与补波必须走同一条惰性装载路径（admit_future）"
     );

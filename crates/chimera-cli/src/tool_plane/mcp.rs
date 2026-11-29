@@ -74,6 +74,10 @@ impl ToolProvider for McpToolProvider {
                     side_effect: side_effect_for(tool, server.trust_readonly_hints),
                     timeout_ms: 30_000,
                     max_concurrency: 4,
+                    max_rps: 0,
+                    max_burst: 0,
+                    tool_class: nexus_contracts::spec::tool_access::ToolClass::Io,
+                    access: nexus_contracts::spec::tool_access::AccessSet::unknown(),
                     input_schema: tool.input_schema.as_ref().map(|schema| schema.to_string()),
                 });
             }

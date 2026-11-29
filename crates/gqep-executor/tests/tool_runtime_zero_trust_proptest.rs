@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use gqep_executor::{ToolExecutor, SandBoxedDispatchChain};
+use gqep_executor::{SandBoxedDispatchChain, ToolExecutor};
 use proptest::prelude::*;
 use seccore::execpolicy::ExecPolicy;
 

@@ -71,8 +71,8 @@ pub use affinity::{
 pub use cache::SccCache;
 pub use config::SccConfig;
 pub use semantic_cache::{
-    verify_context_ledger, CachedResponse, SemanticCacheError, SemanticEntry, SemanticResponseCache,
-    CLV_DIMENSION,
+    verify_context_ledger, CachedResponse, SemanticCacheError, SemanticEntry,
+    SemanticResponseCache, CLV_DIMENSION,
 };
 pub use types::{CacheStats, ContextEntry, ContextId};
 pub use vendor_profiles::{

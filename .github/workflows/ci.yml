@@ -504,6 +504,9 @@ jobs:
       - name: Feature matrix check (cargo-hack)
         run: cargo hack check --workspace --each-feature --no-dev-deps --exclude chimera-e2e-tests
 
+      - name: Clippy (workspace, --features mca,hooks)
+        run: cargo clippy --workspace --all-targets --features mca,hooks -- -D warnings
+
       - name: Test (workspace, --features mca,hooks)
         # WHY nextest + 排除 stress(2026-08-19 修复):cargo test 串行跑全部 target
         # (含 35+ E2E + stress)在 2 核 runner 与其余 3 job 并行时资源竞争 flaky
@@ -512,6 +515,33 @@ jobs:
         # package 仍被编译运行(feature 门控保留)。W-H(ADR-327):hooks 5 测试
         # 随 mca,hooks 组合态在此执行(默认编译里不存在,消除 CI 回归盲区)。
         run: cargo nextest run --workspace --features mca,hooks -E 'not binary(/stress/)' --no-fail-fast
+
+  # ============================================================
+  # A14：r2_unfreeze 独立旁路。默认关闭不等于门控代码免验；
+  # 真实观测不足时 Strict 拒绝是预期行为，feature 编译/测试仍必须绿。
+  # ============================================================
+  r2-feature:
+    name: check · test (--features r2_unfreeze)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.97.1
+        with:
+          components: rustfmt clippy
+      - name: Cache cargo registry & target
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: '.'
+          key: r2-unfreeze-feature
+      - name: Type check (--features r2_unfreeze)
+        run: cargo check -p chimera-cli --all-targets --features r2_unfreeze
+      - name: Clippy (--features r2_unfreeze)
+        run: cargo clippy -p chimera-cli --all-targets --features r2_unfreeze -- -D warnings
+      - name: Test (--features r2_unfreeze)
+        run: cargo test -p chimera-cli --features r2_unfreeze --no-fail-fast
 
   # ============================================================
   # P1-7: repo-wiki CI benchmark 阈值断言(可选,不阻塞合并)

@@ -48,7 +48,8 @@
 use criterion::{black_box, criterion_group, criterion_main, Criterion};
 use event_bus::EventBus;
 use gsoe_evolution::{
-    CargoCiGate, CiGate, DelegationEdge, MockCiGate, SignificanceDetector, SpecRegistry,
+    CandidateBinding, CargoCiGate, CiGate, DelegationEdge, MockCiGate, SignificanceDetector,
+    SpecRegistry,
 };
 use nexus_contracts::{ContractSpec, HarnessMeta, HarnessSpec, HopSpec, RetryPolicy};
 use std::time::Duration;
@@ -96,6 +97,40 @@ fn make_bench_spec(name: &str, version: u32, parent: Option<u32>) -> HarnessSpec
     }
 }
 
+fn with_delegation_edges(mut spec: HarnessSpec, edges: &[DelegationEdge]) -> HarnessSpec {
+    let mut auxiliary: toml::Value =
+        toml::from_str(spec.auxiliary.as_deref().unwrap_or("{}")).expect("基准 auxiliary 应可解析");
+    let edge_values: Vec<toml::Value> = edges
+        .iter()
+        .map(|edge| {
+            toml::Value::Table(toml::map::Map::from_iter([
+                ("from".to_string(), toml::Value::String(edge.from.clone())),
+                ("to".to_string(), toml::Value::String(edge.to.clone())),
+            ]))
+        })
+        .collect();
+    auxiliary
+        .as_table_mut()
+        .expect("基准 auxiliary 必须是表")
+        .insert(
+            "delegation_edges".to_string(),
+            toml::Value::Array(edge_values),
+        );
+    spec.auxiliary = Some(toml::to_string(&auxiliary).expect("基准 auxiliary 应可序列化"));
+    spec
+}
+
+fn bind_bench_spec(
+    runtime: &tokio::runtime::Runtime,
+    spec: &HarnessSpec,
+) -> (tempfile::TempDir, CandidateBinding) {
+    let workspace = tempfile::tempdir().expect("创建基准工作树失败");
+    let binding = runtime
+        .block_on(CandidateBinding::materialize(spec, workspace.path()))
+        .expect("基准候选应可物化并绑定");
+    (workspace, binding)
+}
+
 // ============================================================
 // 基准 1: ci_gate_execute — CiGate 执行性能
 // ============================================================
@@ -108,11 +143,12 @@ fn bench_ci_gate_mock_execute(c: &mut Criterion) {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let gate = MockCiGate::with_passing_result();
     let spec = make_bench_spec("bench-spec", 1, None);
+    let (_workspace, binding) = bind_bench_spec(&rt, &spec);
 
     c.bench_function("ci_gate_mock_execute", |b| {
         b.iter(|| {
             let spec_ref = black_box(&spec);
-            rt.block_on(gate.execute(spec_ref))
+            rt.block_on(gate.execute(spec_ref, black_box(&binding)))
                 .expect("MockCiGate 不应失败")
         });
     });
@@ -130,13 +166,15 @@ fn bench_ci_gate_cargo_dag_no_subprocess(c: &mut Criterion) {
         DelegationEdge::new("agent-a", "agent-c"),
         DelegationEdge::new("agent-a", "agent-d"),
     ];
-    let gate = CargoCiGate::new(edges).with_subprocess_enabled(false);
-    let spec = make_bench_spec("bench-spec", 1, None);
+    let gate = CargoCiGate::new().with_subprocess_enabled(false);
+    let spec = with_delegation_edges(make_bench_spec("bench-spec", 1, None), &edges);
+    let (_workspace, binding) = bind_bench_spec(&rt, &spec);
 
     c.bench_function("ci_gate_cargo_dag_no_subprocess", |b| {
         b.iter(|| {
             let spec_ref = black_box(&spec);
-            rt.block_on(gate.execute(spec_ref)).expect("DAG 应通过")
+            rt.block_on(gate.execute(spec_ref, black_box(&binding)))
+                .expect("DAG 应通过")
         });
     });
 }
@@ -153,15 +191,16 @@ fn bench_ci_gate_cargo_cyclic_no_subprocess(c: &mut Criterion) {
         DelegationEdge::new("agent-c", "agent-a"), // 三节点环 A→B→C→A
         DelegationEdge::new("agent-d", "agent-e"), // 无环分量
     ];
-    let gate = CargoCiGate::new(edges).with_subprocess_enabled(false);
-    let spec = make_bench_spec("bench-spec", 1, None);
+    let gate = CargoCiGate::new().with_subprocess_enabled(false);
+    let spec = with_delegation_edges(make_bench_spec("bench-spec", 1, None), &edges);
+    let (_workspace, binding) = bind_bench_spec(&rt, &spec);
 
     c.bench_function("ci_gate_cargo_cyclic_no_subprocess", |b| {
         b.iter(|| {
             let spec_ref = black_box(&spec);
             // 注意:返回 Ok(CiGateResult { passed: false, ... }),非 Err
             let _result = rt
-                .block_on(gate.execute(spec_ref))
+                .block_on(gate.execute(spec_ref, black_box(&binding)))
                 .expect("CargoCiGate 执行本身不应失败(返回 passed=false)");
         });
     });

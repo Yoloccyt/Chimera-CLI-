@@ -91,10 +91,7 @@ pub mod sandbox;
 pub mod types;
 
 // === 公开 API 导出 ===
-pub use asa::{
-    AsaAuditor, AsaConfig, AuditResult, InterventionAction,
-    OperationAuditInput,
-};
+pub use asa::{AsaAuditor, AsaConfig, AuditResult, InterventionAction, OperationAuditInput};
 pub use asa_ppo::PpoCritic;
 pub use asa_score_fusion::ScoreFusion;
 pub use audit::{

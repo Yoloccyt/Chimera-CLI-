@@ -98,6 +98,11 @@ fn bench_sched_acquire_with_arbiter(c: &mut Criterion) {
         side_effect: SideEffectDecl::ReadOnly,
         timeout_ms: 5_000,
         max_concurrency: ARBITER_TOTAL,
+
+        max_rps: 0,
+        max_burst: 0,
+        tool_class: nexus_contracts::spec::tool_access::ToolClass::Io,
+        access: nexus_contracts::spec::tool_access::AccessSet::unknown(),
         input_schema: None,
     };
     let cancel = CancellationToken::new();

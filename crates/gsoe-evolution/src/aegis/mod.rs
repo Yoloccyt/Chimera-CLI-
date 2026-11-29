@@ -135,6 +135,7 @@ impl AegisPipeline {
     /// - `trajectories`:本轮观测的轨迹结局批次(空批次直接返回空裁决)
     /// - `base_spec`:当前活跃的基线 HarnessSpec(变体的变异起点)
     /// - `ci_gate`:CI 执行门(生产用 `CargoCiGate`,测试用 `MockCiGate`)
+    /// - `workspace_root`:候选物化并接受 CI 检查的工作树根目录
     ///
     /// # 错误
     /// - `GsoeError`:CI 门执行本身失败(如 cargo 不可达)时上抛
@@ -143,6 +144,7 @@ impl AegisPipeline {
         trajectories: &[TrajectoryOutcome],
         base_spec: &HarnessSpec,
         ci_gate: &dyn CiGate,
+        workspace_root: &std::path::Path,
     ) -> Result<CriticVerdict, GsoeError> {
         // 空批次快速返回:无观测数据不进化(证据纪律,与 RuntimeAuditor 中性评分同理)
         if trajectories.is_empty() {
@@ -159,7 +161,9 @@ impl AegisPipeline {
         let candidates = self.evolver.generate(&plan, base_spec);
 
         // Stage 4: 审查裁决(CiGate + 变异幅度守护)
-        self.critic.select(candidates, base_spec, ci_gate).await
+        self.critic
+            .select(candidates, base_spec, ci_gate, workspace_root)
+            .await
     }
 }
 
@@ -197,8 +201,9 @@ mod tests {
     async fn test_pipeline_empty_batch_returns_empty_verdict() {
         let mut pipeline = AegisPipeline::new();
         let gate = MockCiGate::with_passing_result();
+        let workspace = tempfile::tempdir().expect("创建测试工作树失败");
         let verdict = pipeline
-            .run_once(&[], &base_spec(), &gate)
+            .run_once(&[], &base_spec(), &gate, workspace.path())
             .await
             .expect("空批次不应报错");
         assert!(verdict.accepted.is_none());
@@ -209,6 +214,7 @@ mod tests {
     async fn test_pipeline_full_flow_produces_variant_on_timeout_failures() {
         let mut pipeline = AegisPipeline::new();
         let gate = MockCiGate::with_passing_result();
+        let workspace = tempfile::tempdir().expect("创建测试工作树失败");
         // 高失败率 + timeout 主导 → 应产出放宽重试的变体
         let trajectories: Vec<TrajectoryOutcome> = (0..10)
             .map(|i| {
@@ -221,7 +227,7 @@ mod tests {
             .collect();
 
         let verdict = pipeline
-            .run_once(&trajectories, &base_spec(), &gate)
+            .run_once(&trajectories, &base_spec(), &gate, workspace.path())
             .await
             .expect("流水线不应报错");
         let accepted = verdict.accepted.expect("timeout 主导失败应产出变体");
@@ -236,13 +242,14 @@ mod tests {
     async fn test_pipeline_healthy_trajectories_no_variant() {
         let mut pipeline = AegisPipeline::new();
         let gate = MockCiGate::with_passing_result();
+        let workspace = tempfile::tempdir().expect("创建测试工作树失败");
         // 全部成功 → NoChange,不产出变体
         let trajectories: Vec<TrajectoryOutcome> = (0..10)
             .map(|i| TrajectoryOutcome::succeeded(format!("t{i}"), 800))
             .collect();
 
         let verdict = pipeline
-            .run_once(&trajectories, &base_spec(), &gate)
+            .run_once(&trajectories, &base_spec(), &gate, workspace.path())
             .await
             .expect("流水线不应报错");
         assert!(verdict.accepted.is_none(), "健康轨迹不应触发进化");

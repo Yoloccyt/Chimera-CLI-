@@ -3,6 +3,9 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use nexus_contracts::spec::tool_access::{AccessSet, ResourceRef};
+use nexus_contracts::tool_plan::SideEffectDecl;
+
 use super::types::{ToolDescriptor, ToolError, ToolProvider};
 
 /// Immutable-ish registry populated at composition time.
@@ -81,6 +84,58 @@ impl ToolRegistry {
         self.tools.get(tool).cloned()
     }
 
+    /// Resolve the effective resources for one concrete invocation.
+    ///
+    /// Explicit descriptor declarations are authoritative. Unknown declarations may
+    /// be narrowed from well-known path arguments; malformed input stays Unknown.
+    #[must_use]
+    pub fn access_for(&self, tool: &str, args_json: &str) -> AccessSet {
+        let Some((_, descriptor)) = self.resolve(tool) else {
+            return AccessSet::unknown();
+        };
+        if !descriptor.access.has_unknown() {
+            return descriptor.access.clone();
+        }
+        let Ok(args) = serde_json::from_str::<serde_json::Value>(args_json) else {
+            return AccessSet::unknown();
+        };
+        let Some(args) = args.as_object() else {
+            return AccessSet::unknown();
+        };
+        let mut access = AccessSet::default();
+        let mut found_path = false;
+        for key in ["path", "source", "destination"] {
+            let Some(path) = args.get(key).and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            found_path = true;
+            let resource = ResourceRef::path(path);
+            let write = descriptor.side_effect == SideEffectDecl::Write
+                || (key == "destination"
+                    && ["copy", "move", "create", "append"].iter().any(|verb| {
+                        tool.rsplit('.')
+                            .next()
+                            .is_some_and(|leaf| leaf.contains(verb))
+                    }))
+                || (key == "source"
+                    && ["delete", "move"].iter().any(|verb| {
+                        tool.rsplit('.')
+                            .next()
+                            .is_some_and(|leaf| leaf.contains(verb))
+                    }));
+            if write {
+                access.insert_write(resource);
+            } else {
+                access.insert_read(resource);
+            }
+        }
+        if found_path {
+            access
+        } else {
+            AccessSet::unknown()
+        }
+    }
+
     /// All descriptors, sorted by name for deterministic listing/tests.
     ///
     /// Deliberately still owned: this is the cold listing path (`chimera tool
@@ -119,6 +174,23 @@ impl ToolRegistry {
             .map(|descriptor| descriptor.max_concurrency)
             .filter(|declared| *declared > 0)
             .min()
+    }
+
+    /// Provider-level RPS/burst aggregate. The most restrictive active
+    /// declaration wins; no active declaration means rate limiting is disabled.
+    #[must_use]
+    pub fn provider_rate_limit(&self, provider: &str) -> Option<(u32, u32)> {
+        let mut rates = self
+            .tools
+            .values()
+            .map(|(_, descriptor)| descriptor.as_ref())
+            .filter(|descriptor| descriptor.provider == provider)
+            .filter(|descriptor| descriptor.max_rps > 0 && descriptor.max_burst > 0)
+            .map(|descriptor| (descriptor.max_rps, descriptor.max_burst));
+        let first = rates.next()?;
+        Some(rates.fold(first, |(rps, burst), (next_rps, next_burst)| {
+            (rps.min(next_rps), burst.min(next_burst))
+        }))
     }
 
     /// Whether the registry is empty.

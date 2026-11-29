@@ -7,13 +7,14 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test code idiom; E-5 targets production code
 #![forbid(unsafe_code)]
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use gqep_executor::tool_plane::{
-    BoundedToolScheduler, ToolDescriptor, ToolError, ToolInvocation, ToolOrigin, ToolPriority,
-    ToolProvider, ToolRegistry, ToolRuntime, ToolRuntimeConfig,
+    BoundedToolScheduler, BudgetArbiter, ToolDescriptor, ToolError, ToolInvocation, ToolOrigin,
+    ToolPriority, ToolProvider, ToolRegistry, ToolRuntime, ToolRuntimeConfig,
 };
 use nexus_contracts::tool_plan::SideEffectDecl;
 use tokio_util::sync::CancellationToken;
@@ -26,6 +27,13 @@ fn descriptor(name: &str, provider: &str) -> ToolDescriptor {
         side_effect: SideEffectDecl::ReadOnly,
         timeout_ms: 30_000,
         max_concurrency: 0,
+
+        max_rps: 0,
+        max_burst: 0,
+        tool_class: nexus_contracts::spec::tool_access::ToolClass::Io,
+        access: nexus_contracts::spec::tool_access::AccessSet::write(
+            nexus_contracts::spec::tool_access::ResourceRef::path("shared"),
+        ),
         input_schema: None,
     }
 }
@@ -75,18 +83,21 @@ async fn slow_provider_records_permit_wait_histogram() {
     registry.register(Arc::new(SlowProvider)).unwrap();
     // max_provider_inflight=1：第 2 个调用只能在第 1 个的 permit 释放后通过，
     // 其等待 ≈ 第 1 个调用的完整执行时长（200ms）。
+    let registry = Arc::new(registry);
+    let arbiter = Arc::new(BudgetArbiter::new(NonZeroUsize::new(2).expect("2 > 0")));
     let runtime = Arc::new(ToolRuntime::new(
-        Arc::new(registry),
-        None,
-        Arc::new(BoundedToolScheduler::new(32, 32, 256, 1)),
+        Arc::clone(&registry),
+        Arc::new(seccore::execpolicy::ExecPolicy::with_default_action(
+            seccore::execpolicy::PolicyAction::Allow,
+        )),
+        Arc::new(
+            BoundedToolScheduler::new(32, 32, 256, 1).with_arbiter(Some(Arc::clone(&arbiter))),
+        ),
         ToolRuntimeConfig {
-            interactive_inflight: 32,
-            background_inflight: 32,
-            max_waiters: 256,
-            max_provider_inflight: 1,
             default_timeout_ms: 30_000,
             max_payload_bytes: 4_096,
             max_batch: 64,
+            cleanup_timeout_ms: 30_000,
         },
     ));
 
@@ -124,4 +135,33 @@ async fn slow_provider_records_permit_wait_histogram() {
         snap.permit_wait_hist[6], 0,
         "200ms 等待不可能落入 50–100ms 桶"
     );
+    assert_eq!(snap.resource_wait_hist.iter().sum::<u64>(), 2);
+    assert_eq!(snap.execution_duration_hist.iter().sum::<u64>(), 2);
+    assert!(snap.execution_p95_us().is_some());
+    assert_eq!(snap.cleanup_not_required, 2);
+    let budget = snap
+        .arbiter
+        .expect("runtime must expose its installed arbiter");
+    assert_eq!(budget.total, 2);
+    assert_eq!(budget.issued, 0);
+    assert_eq!(budget.attempts_total[1], 2);
+    assert_eq!(budget.acquired_total[1], 2);
+
+    let resource_runtime = Arc::new(ToolRuntime::new(
+        Arc::clone(&registry),
+        Arc::new(seccore::execpolicy::ExecPolicy::with_default_action(
+            seccore::execpolicy::PolicyAction::Allow,
+        )),
+        Arc::new(BoundedToolScheduler::new(32, 32, 256, 2)),
+        ToolRuntimeConfig::default(),
+    ));
+    let (r1, r2) = tokio::join!(
+        resource_runtime.invoke(invocation("r1", "p-slow.op"), &cancel),
+        resource_runtime.invoke(invocation("r2", "p-slow.op"), &cancel),
+    );
+    assert_eq!(r1.status, gqep_executor::tool_plane::ToolStatus::Ok);
+    assert_eq!(r2.status, gqep_executor::tool_plane::ToolStatus::Ok);
+    let resource_snap = resource_runtime.metrics();
+    assert!(resource_snap.resource_wait_us_total >= 100_000);
+    assert_eq!(resource_snap.resource_wait_hist.iter().sum::<u64>(), 2);
 }

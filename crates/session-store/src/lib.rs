@@ -152,6 +152,9 @@ pub mod segment;
 /// SQLite 树索引 — TreeIndex（segments/events + fork 零拷贝）
 pub mod tree;
 
+/// SQLite schema 迁移适配器与版本表。
+pub mod schema_migration;
+
 /// CBMR 微批写 — CbmrWriter（≤64/2ms 自适应窗口 + spawn_blocking）
 pub mod writer;
 

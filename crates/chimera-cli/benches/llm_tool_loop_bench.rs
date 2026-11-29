@@ -64,6 +64,11 @@ impl ToolProvider for BenchProvider {
                 side_effect: SideEffectDecl::ReadOnly,
                 timeout_ms: 30_000,
                 max_concurrency: 32,
+
+                max_rps: 0,
+                max_burst: 0,
+                tool_class: nexus_contracts::spec::tool_access::ToolClass::Io,
+                access: nexus_contracts::spec::tool_access::AccessSet::unknown(),
                 input_schema: Some(r#"{"type":"object"}"#.to_string()),
             })
             .collect()
@@ -157,16 +162,15 @@ impl Harness {
             .expect("register bench provider");
         let loop_runtime = Arc::new(ToolRuntime::new(
             Arc::new(registry),
-            None,
+            Arc::new(seccore::execpolicy::ExecPolicy::with_default_action(
+                seccore::execpolicy::PolicyAction::Allow,
+            )),
             Arc::new(BoundedToolScheduler::new(32, 32, 256, 32)),
             ToolRuntimeConfig {
-                interactive_inflight: 32,
-                background_inflight: 32,
-                max_waiters: 256,
-                max_provider_inflight: 32,
                 default_timeout_ms: 30_000,
                 max_payload_bytes: 4_096,
                 max_batch: 64,
+                cleanup_timeout_ms: 30_000,
             },
         ));
         let descriptors = loop_runtime.registry().descriptors();

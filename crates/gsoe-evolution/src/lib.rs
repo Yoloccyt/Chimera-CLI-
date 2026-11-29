@@ -3,15 +3,18 @@
 //! ROLE:     在线进化引擎 — GRPO 风格的引导式自组织在线进化
 //! BACKEND:  fs
 //! PRODUCERS: 5 EvolutionTriggered,FormalVerificationFailed,GsoePolicyUpdated,ShadowBreakerTripped,SpecRegistered
-//! CONSUMERS: 3 chimera-cli,chimera-mas,faae-router
+//! CONSUMERS: 1 chimera-cli
 //! MATURITY: TRUE
 //!
 //! # 模块面状态(W2 波次登记)
-//! - LIVE: engine / policy / four_operators / three_factor_selector /
-//!   formal_gate / formal / ci_gate / unfreeze_scope / unfreeze_governor
-//! - GATED(有设计基线+测试资产,零生产消费,接线窗口 v3.1.0):
-//!   aegis / spec_loader / spec_registry / significance(待 W2-G4 接线)/
-//!   rtl_shadow / epts / self_improvement / meta_adapter / checkpoint_preserver
+//! - LIVE: engine / policy / three_factor_selector / formal_gate / ci_gate /
+//!   operators::card_feedback / operators::variant_subscriber / operators::parent_context /
+//!   operators::router(选择、反馈与独立 execute) / four_operators /
+//!   CardQuery(L10 CmtCardQuery 注入)
+//! - LIVE(r2_unfreeze,经 chimera evolve 生产消费): aegis / spec_loader /
+//!   spec_registry / significance / rtl_shadow / epts / self_improvement /
+//!   meta_adapter / checkpoint_preserver
+//! - COMPAT(L4 owner,仅 re-export): formal / unfreeze_scope / unfreeze_governor
 //! - RETIRED(W2 已物理删除):SPEC_DAG 全局快照机器(spec_dag_snapshot/
 //!   reset_spec_dag/SpecNode/SpecEdge/SpecDagSnapshot,TUI 已事件流派生)
 //!
@@ -38,10 +41,8 @@
 //! - **变体隔离落点偏差**:文档 §10.3.2 规划 L5 `variant-pool` crate,
 //!   实际落地 L8 parliament(与文档 §13 L8 变体审议一致),L5 侧经
 //!   L0 VariantId 共享类型协作。
-//! - **formal/ 跨层职责**:`formal` 模块标注 L4 FormalVerifier 职责
-//!   (文档 §19 L5 防御 = AEGIS Critic 奖励欺骗检测),形式化验证器
-//!   按 ADR-047/052 裁决分布于本 crate 与 parliament/omega-learner/
-//!   decay-engine 四 crate,属历史裁决,记录而非重构。
+//! - **A6 formal/ 与治理落点**:三个图验证器及解冻范围/governor 已归 L4
+//!   `decay-engine` 唯一实现；本 crate 的旧模块路径仅 re-export，纯 DTO 归 L0。
 //! - **P1-3 增量**(2026-08 登记,2026-11 W2-G5 摘除):全局谱系 DAG 快照
 //!   机器(SPEC_DAG/spec_dag_snapshot)曾接入 SpecRegistry 真实谱系;
 //!   因生产消费为零(TUI 已事件流派生)整体退役,谱系事实经
@@ -88,14 +89,14 @@ pub mod error;
 /// ComputeBridge rayon 并行（GsoeEvaluate 阈值已登记）;串行回退 env 开关;
 /// R2 约束:仅加速评估计算,不改变策略写入路径（转正须议会审批 ADR-142）。
 pub mod fitness_parallel;
-/// 形式化验证模块 — AEGIS Critic 单调性等不变量的形式化保证
+/// 形式化验证兼容别名 — A6 起由 L4 `decay-engine::formal` 唯一实现。
 ///
-/// 对应架构层: L4 FormalVerifier
-pub mod formal;
+/// 保留旧路径但不再承载验证算法；图/裁决 DTO 的唯一定义归 L0。
+pub use decay_engine::formal;
 /// R2 解冻阶段③ 前置 2 — 形式化验证器 CI 门禁化(ADR-052 待办 2)
 ///
 /// 聚合 7 个验证器的 VerificationResult 为 CiGateResult,复用既有 CI 门禁基础设施。
-/// 消费切片(不持有验证器实例)以规避 L5→L6 向上依赖;不含 R2 扫描关键词。
+/// 消费候选绑定证据；验证器执行由组合根 collector 负责。
 pub mod formal_gate;
 /// Phase 5 §10.1: 四套原子算子（OpenMLE Draft/Improve/Debug/Crossover，ADR-049 内嵌）
 pub mod four_operators;
@@ -104,6 +105,8 @@ pub mod four_operators;
 /// 规则式规范化:外部描述 → HarnessSpec TOML → SpecLoader 全量校验(强制门自动注入)。
 /// R2 冻结声明(ADR-042):纯文本规范化,无学习/训练路径。
 pub mod meta_adapter;
+/// A9：进化算子路由、卡片反馈与父本/变体事件消费归位 L5。
+pub mod operators;
 pub mod policy;
 /// P2-T10: RTL 运行时策略复盘 Shadow（v4.0 WI-30,R2 限定）
 ///
@@ -126,16 +129,14 @@ pub mod spec_registry;
 /// Phase 5 §10.2: 三因子父本选择器（UCB + Softmax + 冷却，OpenMLE，ADR-049 内嵌）
 pub mod three_factor_selector;
 pub mod types;
-/// R2 解冻统一决策闸门 — 4 项前置的组合封套(capstone)
+/// R2 统一决策闸门兼容别名 — 实现归 L4 `decay-engine::r2_governance`。
 ///
-/// 组合范围(WHAT,UnfreezeScope)与验证(WHETHER,调用方传入)为单一 fail-closed
-/// 决策入口,Denied 指明失败维度;审计计数。决策闸门 ≠ 解冻,不含 R2 扫描关键词。
-pub mod unfreeze_governor;
-/// R2 解冻阶段③ 前置 4 — 解冻范围界定守卫(ADR-052 待办 4)
+/// 组合范围与调用方验证许可；旧路径仅 re-export 同一版本。
+pub use decay_engine::r2_governance::unfreeze_governor;
+/// R2 解冻范围兼容别名 — 实现归 L4 `decay-engine::r2_governance`。
 ///
-/// fail-closed 白名单:未显式纳入范围的 RL 更新目标一律拒绝(默认全冻结)。
-/// 把"解冻范围"从文档承诺升级为运行时可强制。纯策略判定,不含 R2 扫描关键词。
-pub mod unfreeze_scope;
+/// fail-closed 白名单语义不变；纯目标/裁决 DTO 归 L0。
+pub use decay_engine::r2_governance::unfreeze_scope;
 
 // === 关键类型重导出,简化外部导入 ===
 // polish-v2.7 Phase 2: AEGIS-lite 公开 API 重导出
@@ -150,15 +151,16 @@ pub use checkpoint_preserver::{
 };
 // P5.2.1: CiGate 公开 API 重导出
 pub use ci_gate::{
-    check_inv9_delegation_acyclic, CargoCiGate, CiFailure, CiFailureKind, CiGate, CiGateError,
-    CiGateResult, DelegationEdge, MockCiGate,
+    check_inv9_delegation_acyclic, CandidateBinding, CargoCiGate, CiFailure, CiFailureKind, CiGate,
+    CiGateError, CiGateResult, DelegationEdge, MockCiGate, SpecDigest, WorkspaceRevision,
 };
 // R2 解冻阶段③ 前置 2:FormalVerifierGate 公开 API 重导出
 pub use config::GsoeConfig;
-pub use engine::GsoeEvolutionEngine;
+pub use engine::{EvolutionProposal, GsoeEvolutionEngine};
 pub use error::GsoeError;
 pub use formal_gate::{
-    FormalGateSummary, FormalVerifierGate, NamedPropertyResult, DEFAULT_MIN_SATISFIED,
+    FormalEvidenceCollector, FormalGatePolicy, FormalGateSummary, FormalProperty,
+    FormalVerifierGate, DEFAULT_MIN_SATISFIED,
 };
 // R2 解冻阶段③ 前置 4:UnfreezeScope 公开 API 重导出
 pub use unfreeze_scope::{RlUpdateTarget, ScopeVerdict, UnfreezeScope};
@@ -174,6 +176,12 @@ pub use unfreeze_governor::{DenialDimension, UnfreezeDecision, UnfreezeGovernor}
 pub use meta_adapter::{
     ExternalHarnessDescriptor, ExternalStep, MetaAdapterError, MetaAgentAdapter,
 };
+pub use operators::{
+    spawn_card_feedback_loop, spawn_variant_event_subscriber, ApprovedVariant,
+    ApprovedVariantRegistry, EvolutionOperatorRouter, MemorySynthesizer, OperatorAggregate,
+    OperatorSelectionRecord, ParentContextProvider, ParentSelection, ParentSelectionHistory,
+    ParentSelectionRecord, SharedOperatorRouter, HISTORY_CAP,
+};
 pub use policy::fitness::{evaluate_fitness, evaluate_population};
 pub use policy::grpo::{compute_advantage, sample_rollouts};
 pub use policy::mutation::{apply_mutation, mutate};
@@ -188,8 +196,8 @@ pub use spec_loader::{SpecLoader, SpecLoaderError};
 pub use spec_registry::{SpecRegistry, SpecRegistryError};
 // Phase 5 §10.1: 四套原子算子公开 API 重导出
 pub use four_operators::{
-    AtomicOperatorTrait, CardQuery, CrossoverOperator, DebugOperator, DraftOperator,
-    ImproveOperator, OperatorContext, OperatorError, OperatorResult, ResourceCost,
+    AtomicOperatorTrait, CardQuery, CardQueryError, CrossoverOperator, DebugOperator,
+    DraftOperator, ImproveOperator, OperatorContext, OperatorError, OperatorResult, ResourceCost,
 };
 // Phase 5 §10.2: 三因子父本选择器公开 API 重导出
 pub use three_factor_selector::ThreeFactorSelector;
@@ -209,11 +217,13 @@ pub use types::{
 pub mod prelude {
     // P5.2.1: CiGate 加入 prelude
     pub use crate::ci_gate::{
-        CargoCiGate, CiGate, CiGateError, CiGateResult, DelegationEdge, MockCiGate,
+        CandidateBinding, CargoCiGate, CiGate, CiGateError, CiGateResult, DelegationEdge,
+        MockCiGate, SpecDigest, WorkspaceRevision,
     };
     pub use crate::config::GsoeConfig;
-    pub use crate::engine::GsoeEvolutionEngine;
+    pub use crate::engine::{EvolutionProposal, GsoeEvolutionEngine};
     pub use crate::error::GsoeError;
+    pub use crate::formal_gate::FormalEvidenceCollector;
     // P5.2.2: SignificanceDetector 加入 prelude
     pub use crate::significance::{
         check_veto_evidence, SignificanceDetector, SIGNIFICANCE_THRESHOLD, VETO_STREAK_THRESHOLD,

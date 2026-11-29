@@ -100,7 +100,10 @@ impl PreferenceConsistencyChecker {
         &self,
         pairs: &[PreferencePair],
     ) -> VerificationResult {
-        let valid: Vec<&PreferencePair> = pairs.iter().filter(|p| p.preferred != p.dispreferred).collect();
+        let valid: Vec<&PreferencePair> = pairs
+            .iter()
+            .filter(|p| p.preferred != p.dispreferred)
+            .collect();
         if valid.len() < 2 {
             return VerificationResult::Skipped {
                 reason: format!("有效偏好对 {} < 2,无法构成链", valid.len()),
@@ -191,10 +194,7 @@ mod tests {
     #[test]
     fn test_asymmetry_violated_on_bidirectional_pair() {
         let checker = PreferenceConsistencyChecker::new();
-        let pairs = [
-            PreferencePair::new("a", "b"),
-            PreferencePair::new("b", "a"),
-        ];
+        let pairs = [PreferencePair::new("a", "b"), PreferencePair::new("b", "a")];
         match checker.verify_preference_asymmetry(&pairs) {
             VerificationResult::Violated { counterexample, .. } => {
                 assert!(counterexample.contains("非对称违反"), "{counterexample}");

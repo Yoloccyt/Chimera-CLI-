@@ -203,13 +203,7 @@ pub fn spawn_quest_lifecycle_bridge(bus: EventBus, engine: Arc<QuestEngine>) -> 
                     let Some(mut state) = state else {
                         continue;
                     };
-                    // 终局状态映射为奖励(成功 1.0 / 失败 0.0)
-                    let terminal_reward = if matches!(status, nexus_events::QuestStatus::Completed)
-                    {
-                        1.0f32
-                    } else {
-                        0.0f32
-                    };
+                    let terminal_reward = terminal_reward(status);
                     // 搜索树扩展终局节点(评分 = 终局奖励)
                     let root_id = format!("root_{quest_id}");
 
@@ -271,6 +265,15 @@ pub fn spawn_quest_lifecycle_bridge(bus: EventBus, engine: Arc<QuestEngine>) -> 
 
     QuestLoopHandles {
         join_handles: vec![handle],
+    }
+}
+
+/// Quest 终局状态映射为奖励；成功 1.0，其余终局 0.0。
+fn terminal_reward(status: nexus_events::QuestStatus) -> f32 {
+    if matches!(status, nexus_events::QuestStatus::Completed) {
+        1.0
+    } else {
+        0.0
     }
 }
 

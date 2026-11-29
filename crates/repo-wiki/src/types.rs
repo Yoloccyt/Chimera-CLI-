@@ -7,167 +7,14 @@
 //! - `WikiEntry`:Wiki 条目,含标题、内容、标签、嵌入向量、时间戳
 //! - `WikiConfig`:Wiki 存储配置,含数据库路径、向量维度、WAL 开关
 
-use chrono::{DateTime, Utc};
-use nexus_contracts::{TemporalMeta, TransitionType};
 use serde::{Deserialize, Serialize};
+
+pub use nexus_contracts::knowledge::WikiEntry;
 
 use crate::search::HybridSearchConfig;
 
-/// Wiki 条目 — 知识沉淀的最小单元
-///
-/// `embedding` 支持两条生成路径(P1-1 接入 NMC):
-/// - **占位哈希路径**(默认):SHA-256 扩展为 512-dim,与 CLV 对齐
-/// - **NMC 语义路径**(`WikiGenerator::with_text_encoder`):ONNX 模型可用时
-///   384 维(all-MiniLM-L6-v2),无模型时字节频率降级(text_dim 维)
-///
-/// 维度契约:占位路径固定 512;NMC 路径维度由感知器决定。
-/// 使用 HNSW/混合检索时须保证 `WikiConfig.vector_dim` 与所选路径一致。
-///
-/// # P3-W11.2 D12 修复:时间有效性维度
-///
-/// `temporal_meta` 字段为 Wiki 条目附加时间有效性信息(`TemporalMeta`),
-/// 用于解决 D12"幽灵记忆"病理——矛盾检测时旧条目被标记为 `Historical`(归档),
-/// 而非删除,保留谱系完整性供时间感知召回。
-///
-/// - `None`(默认):视为 `Current` 状态(向后兼容,老条目无此字段)
-/// - `Some(TemporalMeta)`:按 `transition_type` 区分 Current/Historical/Transition
-///
-/// WHY(P3-W11.2):`#[serde(default)]` 确保老数据(无此字段)反序列化为 `None`,
-/// 不破坏现有持久化数据与测试。`None` 在矛盾检测时按 `Current` 处理(向后兼容)。
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct WikiEntry {
-    /// 条目唯一标识(通常为 UUIDv7 字符串)
-    pub entry_id: String,
-    /// 条目标题(人类可读,建议 ≤ 100 字符)
-    pub title: String,
-    /// 条目内容(自然语言全文)
-    pub content: String,
-    /// 标签列表(用于分类与过滤)
-    pub tags: Vec<String>,
-    /// 嵌入向量(默认 512 维占位哈希;NMC 路径为感知器输出维度,见 `WikiGenerator`)
-    pub embedding: Vec<f32>,
-    /// 创建时间(UTC,自动生成)
-    pub created_at: DateTime<Utc>,
-    /// 最后更新时间(UTC,插入/更新时自动刷新)
-    pub updated_at: DateTime<Utc>,
-    /// 时间元数据 — 记忆的时间有效性信息(P3-W11.2 D12 修复)
-    ///
-    /// WHY(P3-W11.2 D12):矛盾检测时旧条目被标记为 `Historical`(归档,不删除),
-    /// 新条目保持 `Current`。`None` 视为 `Current`(向后兼容)。
-    ///
-    /// WHY `#[serde(default)]`:确保老数据(无此字段)反序列化为 `None`,
-    /// 不破坏现有持久化数据与测试。
-    #[serde(default)]
-    pub temporal_meta: Option<TemporalMeta>,
-}
-
-impl WikiEntry {
-    /// 创建新条目,`created_at` 与 `updated_at` 自动设为当前 UTC 时间
-    ///
-    /// # P3-W11.2 D12 修复
-    ///
-    /// `temporal_meta` 默认为 `None`(向后兼容)。需要时间有效性时通过
-    /// `with_temporal_meta` 链式设置。`None` 在矛盾检测时按 `Current` 处理。
-    ///
-    /// # 示例
-    /// ```
-    /// use repo_wiki::WikiEntry;
-    /// let entry = WikiEntry::new("e-1", "标题", "内容", vec!["t".into()], vec![0.0; 512]);
-    /// assert_eq!(entry.entry_id, "e-1");
-    /// assert!(entry.is_current()); // 默认 Current(向后兼容)
-    /// ```
-    pub fn new(
-        entry_id: impl Into<String>,
-        title: impl Into<String>,
-        content: impl Into<String>,
-        tags: Vec<String>,
-        embedding: Vec<f32>,
-    ) -> Self {
-        let now = Utc::now();
-        Self {
-            entry_id: entry_id.into(),
-            title: title.into(),
-            content: content.into(),
-            tags,
-            embedding,
-            created_at: now,
-            updated_at: now,
-            temporal_meta: None, // P3-W11.2: 默认 None(向后兼容,视为 Current)
-        }
-    }
-
-    /// 附带时间元数据(用于 P3-W11.2 D12 修复 — 矛盾检测标记过渡期)
-    ///
-    /// WHY(P3-W11.2 D12):为 Wiki 条目附加时间有效性(valid_from/valid_until)、
-    /// 时间状态(transition_type)与置信度,使矛盾检测能标记旧条目为 Historical。
-    ///
-    /// # 示例
-    /// ```
-    /// use repo_wiki::WikiEntry;
-    /// use nexus_contracts::TemporalMeta;
-    ///
-    /// let meta = TemporalMeta::new(1700000000, 0.9);
-    /// let entry = WikiEntry::new("e-1", "标题", "内容", vec![], vec![0.0; 512])
-    ///     .with_temporal_meta(meta);
-    /// assert!(entry.is_current());
-    /// ```
-    pub fn with_temporal_meta(mut self, meta: TemporalMeta) -> Self {
-        self.temporal_meta = Some(meta);
-        self
-    }
-
-    /// 判断条目是否为 `Current` 状态(默认召回)
-    ///
-    /// WHY(P3-W11.2 D12):`temporal_meta` 为 `None` 时视为 `Current`(向后兼容),
-    /// 避免老条目(无此字段)被误过滤。
-    pub fn is_current(&self) -> bool {
-        match &self.temporal_meta {
-            None => true, // 向后兼容:无 temporal_meta 视为 Current
-            Some(meta) => meta.transition_type.is_current(),
-        }
-    }
-
-    /// 判断条目是否为 `Historical` 状态(已被矛盾检测归档)
-    ///
-    /// WHY(P3-W11.2 D12):矛盾检测标记旧条目为 Historical,默认召回跳过,
-    /// 保留谱系完整性但不影响当前决策。
-    pub fn is_historical(&self) -> bool {
-        match &self.temporal_meta {
-            None => false,
-            Some(meta) => matches!(meta.transition_type, TransitionType::Historical),
-        }
-    }
-
-    /// 标记条目为 `Historical` 状态(矛盾检测归档,INV-8 单调性)
-    ///
-    /// WHY(P3-W11.2 D12 + INV-8 单调性):`Current` → `Historical` 单向降级。
-    /// 矛盾检测发现旧条目与新条目矛盾时,调用此方法归档旧条目(不删除)。
-    /// 若已是 `Historical`,操作为 no-op(幂等)。
-    ///
-    /// # INV-8 约束
-    /// `Historical` → `Current` 禁止(逆向升级违反 INV-8)。
-    /// 本方法仅处理 `→ Historical` 方向。
-    pub fn mark_historical(&mut self) {
-        let now_ts = Utc::now().timestamp();
-        let meta = self
-            .temporal_meta
-            .take()
-            .unwrap_or_else(|| TemporalMeta::new(now_ts, 1.0));
-        if meta.transition_type != TransitionType::Historical {
-            self.temporal_meta = Some(TemporalMeta {
-                transition_type: TransitionType::Historical,
-                ..meta
-            });
-        } else {
-            self.temporal_meta = Some(meta); // 已是 Historical,no-op
-        }
-    }
-
-    /// 返回时间元数据的引用(若存在)
-    pub fn temporal_meta(&self) -> Option<&TemporalMeta> {
-        self.temporal_meta.as_ref()
-    }
-}
+#[cfg(test)]
+use chrono::Utc;
 
 /// Wiki 存储配置 — 控制数据库路径、向量维度、WAL 模式与读连接池
 ///
@@ -234,7 +81,7 @@ const fn default_fts_enabled() -> bool {
 
 /// HNSW 索引参数配置 — 控制 ANN 检索的精度/速度/内存权衡
 ///
-/// P2-5: 将原硬编码常量提升为可配置项,支持通过 WikiConfig 调优。
+/// P2-5: 将原硬编码常量提升为可配置项,支持通过 WikiConfig 调参。
 ///
 /// # 参数说明(参考 HNSW 论文 Malkov & Yashunin 2016)
 /// - `max_nb_connection`(M):每层最大连接数,控制图连通性。M↑ → 召回率↑ 内存↑。
@@ -246,7 +93,7 @@ const fn default_fts_enabled() -> bool {
 /// - `ef_search`:搜索时 ef 参数,控制搜索宽度,必须 > k。ef↑ → 召回率↑ 延迟↑。
 ///   **自适应模式**(`None`,默认):根据索引规模动态调整
 ///   (<10K → 50 / 10K-100K → 100 / >100K → 200),保证 >95% 召回率。
-///   **显式模式**(`Some(n)`):用户指定固定值,适用于已知规模的调优场景。
+///   **显式模式**(`Some(n)`):用户指定固定值,适用于已知规模的调优。
 ///
 /// # 向后兼容
 /// 所有字段使用 `#[serde(default)]`,旧配置文件(无 hnsw 段)反序列化为默认值。
@@ -356,6 +203,55 @@ mod tests {
         assert_eq!(config.vector_dim, 512);
         assert!(config.wal_enabled);
         assert_eq!(config.read_pool_size, 2);
+    }
+
+    #[test]
+    fn test_hnsw_config_default_ef_search_is_none() {
+        assert_eq!(HnswConfig::default().ef_search, None);
+    }
+
+    #[test]
+    fn test_hnsw_config_new_ef_search_is_some() {
+        let config = HnswConfig::new(16, 10_000, 16, 200, 150);
+        assert_eq!(config.ef_search, Some(150));
+    }
+
+    #[test]
+    fn test_ef_search_serde_roundtrip() {
+        let config_some = HnswConfig::new(16, 10_000, 16, 200, 120);
+        let json = serde_json::to_string(&config_some).unwrap();
+        let restored: HnswConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.ef_search, Some(120));
+
+        let config_none = HnswConfig::default();
+        let json = serde_json::to_string(&config_none).unwrap();
+        let restored: HnswConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.ef_search, None);
+    }
+
+    #[test]
+    fn test_ef_search_backward_compatibility_with_int() {
+        let old_json = r#"{
+            "max_nb_connection": 16,
+            "max_elements": 10000,
+            "max_layer": 16,
+            "ef_construction": 200,
+            "ef_search": 50
+        }"#;
+        let config: HnswConfig = serde_json::from_str(old_json).unwrap();
+        assert_eq!(config.ef_search, Some(50));
+    }
+
+    #[test]
+    fn test_ef_search_missing_field_defaults_to_none() {
+        let json = r#"{
+            "max_nb_connection": 16,
+            "max_elements": 10000,
+            "max_layer": 16,
+            "ef_construction": 200
+        }"#;
+        let config: HnswConfig = serde_json::from_str(json).unwrap();
+        assert_eq!(config.ef_search, None);
     }
 
     #[test]

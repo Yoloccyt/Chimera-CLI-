@@ -15,6 +15,7 @@
 use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use event_bus::EventBus;
@@ -26,6 +27,7 @@ use tracing::warn;
 
 use crate::config::GqepConfig;
 use crate::error::GqepError;
+use crate::tool_plane::budget::{BudgetArbiter, BudgetLayer, BudgetSaturated};
 use crate::types::{GatherCollected, GatherResult, GqepFuture};
 
 /// `collect_bounded` 的采集统计（crate 私有）
@@ -64,6 +66,8 @@ pub struct GqepExecutor {
     pub(crate) event_bus: EventBus,
     /// QEEP 协议实例,提供孤儿调用检测(entangle 包裹 + OrphanGuard)
     pub(crate) qeep: QeepProtocol,
+    /// 与其他执行面共享的非阻塞预算；None 保持原有独立并发行为。
+    arbiter: Option<Arc<BudgetArbiter>>,
 }
 
 /// 把一个源 future 包成 entangle 载体 —— **入波时**才调用（ADR-274 惰性装载）
@@ -71,8 +75,26 @@ pub struct GqepExecutor {
 /// WHY 独立函数：首波与补波必须走**同一条**装载路径。旧实现把装载内联在
 /// `futures.into_iter().map(...)` 里，补波却直接 `push` 已包装项 —— 两处一旦
 /// 分叉（例如补波忘了改），惰性与语义就会不一致而无测试察觉。
-fn admit_future<T: Send + 'static>(qeep: QeepProtocol, future: GqepFuture<T>) -> GqepFuture<T> {
+fn admit_future<T: Send + 'static>(
+    qeep: QeepProtocol,
+    arbiter: Option<Arc<BudgetArbiter>>,
+    future: GqepFuture<T>,
+) -> GqepFuture<T> {
     Box::pin(async move {
+        // 准入必须先于源 future 的首次 poll；拒绝项不创建 OrphanGuard，也不伪装成已启动。
+        let _permit = match &arbiter {
+            Some(arbiter) => match arbiter.acquire(BudgetLayer::Gather) {
+                Ok(permit) => permit,
+                Err(BudgetSaturated) => {
+                    let snapshot = arbiter.snapshot();
+                    return Err(GqepError::Overloaded {
+                        issued: snapshot.issued,
+                        total: snapshot.total,
+                    });
+                }
+            },
+            None => None,
+        };
         // 将 GqepFuture 转换为 entangle 要求的 Future<Output=Result<T, QeepError>>
         // 内部做 GqepError <-> QeepError 错误映射(entangle 要求 QeepError)
         let mapped: Pin<Box<dyn Future<Output = Result<T, QeepErr>> + Send>> =
@@ -105,7 +127,15 @@ impl GqepExecutor {
             config,
             event_bus,
             qeep,
+            arbiter: None,
         }
+    }
+
+    /// 注入 Gather / ToolPlane / PlanRunner 共享的预算仲裁面。
+    #[must_use]
+    pub fn with_arbiter(mut self, arbiter: Option<Arc<BudgetArbiter>>) -> Self {
+        self.arbiter = arbiter;
+        self
     }
 
     /// 聚集执行多个异步操作
@@ -250,6 +280,7 @@ impl GqepExecutor {
         // 源码自述），未入波的源 future 也从未被 poll ⇒ 无在飞额度、无孤儿标记，
         // 与旧实现逐位等价。
         let qeep = self.qeep.clone();
+        let arbiter = self.arbiter.clone();
 
         // 分批入流：首波至多 bound 个，其余留在 backlog 队尾等完成一个补一个。
         // WHY 载体始终是 `FuturesUnordered`（不换成 buffer_unordered）：
@@ -265,7 +296,7 @@ impl GqepExecutor {
             let Some(raw) = backlog.pop_front() else {
                 break;
             };
-            stream.push(admit_future(qeep.clone(), raw));
+            stream.push(admit_future(qeep.clone(), arbiter.clone(), raw));
         }
 
         // 流式收集结果,应用全局 gather deadline(双层超时的外层)
@@ -384,6 +415,7 @@ impl GqepExecutor {
         let mut errors: Vec<GqepError> = Vec::with_capacity(capacity);
         // 补波用的协议句柄（与首波同一个实例；QeepProtocol: Clone 为廉价句柄拷贝）
         let qeep = self.qeep.clone();
+        let arbiter = self.arbiter.clone();
 
         let deadline_ms = self.config.gather_deadline_ms;
 
@@ -406,7 +438,7 @@ impl GqepExecutor {
                 // 补波：固定 FIFO 波序，禁止按结果价值重排（否则引入不确定性 / R4 尾部饥饿）
                 // 入波时才装箱（ADR-274 惰性装载）—— 与首波同一条装载路径。
                 if let Some(raw) = backlog.pop_front() {
-                    stream.push(admit_future(qeep.clone(), raw));
+                    stream.push(admit_future(qeep.clone(), arbiter.clone(), raw));
                 }
             }
         };
@@ -595,6 +627,10 @@ pub(crate) fn map_gqep_to_qeep(e: GqepError) -> QeepErr {
         GqepError::GlobalTimedOut { deadline_ms, .. } => {
             QeepErr::SerializationError(format!("global gather timeout: deadline_ms={deadline_ms}"))
         }
+        // 准入拒绝在 entangle 之前直接返回，不经过 QEEP；此臂只覆盖源 future 自报的错误。
+        GqepError::Overloaded { issued, total } => QeepErr::SerializationError(format!(
+            "shared execution budget saturated: issued={issued}, total={total}"
+        )),
     }
 }
 

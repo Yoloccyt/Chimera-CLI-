@@ -191,6 +191,29 @@ impl SkillGraph {
         color.insert(skill_id.to_string(), 2);
     }
 
+    /// 注册目录中的既有技能,不伪造使用频次。
+    ///
+    /// `success_rate` 是调用方提供的先验/观测值;新节点 `reuse_count=0`,
+    /// 后续真实使用再由 [`Self::evolve_with_patterns`] 累积。
+    pub fn register_catalog_skill(
+        &mut self,
+        skill_id: impl Into<String>,
+        embedding: CLV,
+        success_rate: f32,
+        dependencies: Vec<String>,
+    ) {
+        let skill_id = skill_id.into();
+        self.nodes
+            .entry(skill_id.clone())
+            .or_insert_with(|| SkillNode {
+                skill_id,
+                embedding,
+                success_rate: success_rate.clamp(0.0, 1.0),
+                reuse_count: 0,
+                dependencies,
+            });
+    }
+
     /// 规则式联合演进(方案 §9.2 co_evolve 的降级实现,ADR-050 同款哲学)
     ///
     /// 1. 发现新技能:pattern 频次 ≥3 且未入图 → 新增节点

@@ -34,10 +34,24 @@ struct PipelineEvent {
 /// 调用方仅需构造事件并发送到 channel，后台消费任务负责实际 `bus.publish`。
 ///
 /// # 使用方法
-/// ```ignore
-/// let pipeline = EventPipeline::new(bus, 128);
+/// ```
+/// use event_bus::EventBus;
+/// use nexus_events::{EventMetadata, NexusEvent};
+/// use parliament::event_pipeline::EventPipeline;
+///
+/// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+/// let pipeline = EventPipeline::new(EventBus::new(), 128);
 /// pipeline.spawn()?;
-/// pipeline.publish(event).await;
+/// let event = NexusEvent::AgentTaskCompleted {
+///     metadata: EventMetadata::new("example"),
+///     from: "agent-a".into(),
+///     to: "agent-b".into(),
+///     task_id: "task-1".into(),
+///     result_summary: "done".into(),
+/// };
+/// pipeline.publish(event).await?;
+/// # Ok(())
+/// # }
 /// ```
 ///
 /// # 线程安全

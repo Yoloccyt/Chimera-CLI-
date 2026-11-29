@@ -15,8 +15,8 @@
 //!
 //! # 维度契约(WHY)
 //! 两条路径输出维度不同,调用方须保证 `WikiConfig.vector_dim` 与所选路径的
-//! 嵌入维度一致(详见 `types.rs` 注释)。占位路径保持历史 512 维零破坏,
-//! NMC 路径由感知器自身维度决定(不强制填充)。
+//! 嵌入维度一致(详见 `types.rs` 注释)。占位路径保持历史 512 维零破坏;
+//! `with_vector_dim` 显式指定输出维度,编码器维度不符时回退到该维度的占位向量。
 
 use chrono::Utc;
 use nexus_contracts::{Quest, TaskStatus};
@@ -32,6 +32,8 @@ pub struct WikiGenerator {
     /// `None` 时走占位哈希路径(默认,向后兼容);`Some` 时走 NMC 语义路径
     /// (ONNX 384 维 / 字节频率降级 text_dim 维)。
     text_encoder: Option<nmc_encoder::TextPerceptor>,
+    /// 显式输出维度;None 时占位路径用 512,编码器路径保留感知器自身维度
+    vector_dim: Option<usize>,
 }
 
 impl Default for WikiGenerator {
@@ -43,13 +45,26 @@ impl Default for WikiGenerator {
 impl WikiGenerator {
     /// 创建无编码器的生成器(占位哈希路径,行为与历史版本一致)
     pub fn new() -> Self {
-        Self { text_encoder: None }
+        Self {
+            text_encoder: None,
+            vector_dim: None,
+        }
+    }
+
+    /// 显式指定生成嵌入的输出维度(默认占位路径为 512)
+    ///
+    /// 编码器输出维度不符时使用同维度的确定性占位向量,避免静默破坏
+    /// `WikiConfig.vector_dim` 契约。
+    pub fn with_vector_dim(mut self, dim: usize) -> Self {
+        self.vector_dim = Some(dim);
+        self
     }
 
     /// 创建注入 NMC 文本编码器的生成器(语义嵌入路径,P1-1)
     pub fn with_text_encoder(encoder: nmc_encoder::TextPerceptor) -> Self {
         Self {
             text_encoder: Some(encoder),
+            vector_dim: None,
         }
     }
 
@@ -103,18 +118,29 @@ impl WikiGenerator {
     /// NMC 编码失败(如 ONNX 模型损坏)时回退占位哈希并记录 warning,
     /// 保证知识沉淀路径永不因编码器故障而中断(fail-open 于降级路径)。
     pub fn embed(&self, content: &str) -> Vec<f32> {
+        let dim = self.vector_dim.unwrap_or(512);
         match &self.text_encoder {
             Some(encoder) => {
                 let input = PerceptionInput::Text(content.to_string());
                 match encoder.perceive(&input) {
-                    Ok(element) => element.embedding,
+                    Ok(element) if self.vector_dim.is_none() || element.embedding.len() == dim => {
+                        element.embedding
+                    }
+                    Ok(element) => {
+                        tracing::warn!(
+                            expected = dim,
+                            actual = element.embedding.len(),
+                            "NMC 文本编码维度不符,回退同维度占位哈希嵌入"
+                        );
+                        Self::placeholder_embedding_with_dim(content, dim)
+                    }
                     Err(err) => {
                         tracing::warn!(error = %err, "NMC 文本编码失败,回退占位哈希嵌入");
-                        Self::placeholder_embedding(content)
+                        Self::placeholder_embedding_with_dim(content, dim)
                     }
                 }
             }
-            None => Self::placeholder_embedding(content),
+            None => Self::placeholder_embedding_with_dim(content, dim),
         }
     }
 
@@ -124,19 +150,20 @@ impl WikiGenerator {
     ///
     /// 算法:32 字节哈希 → 每字节重复 16 次 → 归一化到 [0, 1]
     /// 32 × 16 = 512,正好填满 CLV 维度。
+    #[cfg(test)]
     fn placeholder_embedding(content: &str) -> Vec<f32> {
+        Self::placeholder_embedding_with_dim(content, 512)
+    }
+
+    /// 按指定维度扩展 SHA-256;512 维时逐字节重复 16 次,与历史输出完全一致
+    fn placeholder_embedding_with_dim(content: &str, dim: usize) -> Vec<f32> {
         let mut hasher = Sha256::new();
         hasher.update(content.as_bytes());
         let hash = hasher.finalize();
 
-        let mut embedding = Vec::with_capacity(512);
-        for &byte in hash.iter() {
-            let val = byte as f32 / 255.0;
-            for _ in 0..16 {
-                embedding.push(val);
-            }
-        }
-        embedding
+        (0..dim)
+            .map(|index| f32::from(hash[index % hash.len()]) / 255.0)
+            .collect()
     }
 
     /// 截断标题到指定最大长度(按字符数,非字节数)
@@ -302,6 +329,31 @@ mod tests {
         let a = generator.embed("异步并发");
         let b = generator.embed("同步串行");
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn test_explicit_generator_dimension_applies_to_embed_and_quest() {
+        let quest =
+            make_quest_with_tasks(vec![make_task("t-1", "维度契约", TaskStatus::Completed)]);
+        let generator = WikiGenerator::new().with_vector_dim(256);
+
+        assert_eq!(generator.embed("维度契约").len(), 256);
+        let entries = generator.generate_from_quest(&quest);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].embedding.len(), 256);
+    }
+
+    #[test]
+    fn test_explicit_dimension_mismatch_uses_configured_placeholder() {
+        let encoder = nmc_encoder::TextPerceptor::new(nmc_encoder::NmcConfig::default());
+        let generator = WikiGenerator::with_text_encoder(encoder).with_vector_dim(128);
+
+        let embedding = generator.embed("显式维度优先");
+        assert_eq!(embedding.len(), 128);
+        assert_eq!(
+            embedding,
+            WikiGenerator::placeholder_embedding_with_dim("显式维度优先", 128)
+        );
     }
 
     /// 默认构造器(无编码器)保持占位哈希路径(512 维,向后兼容)

@@ -419,7 +419,12 @@ mod tests {
             (ArchiveTier::Ice, "\"Ice\""),
         ] {
             let json = serde_json::to_string(&tier).expect("序列化");
-            assert_eq!(json, expected, "{} 的规范 serde 形态必须是 PascalCase", tier.as_str());
+            assert_eq!(
+                json,
+                expected,
+                "{} 的规范 serde 形态必须是 PascalCase",
+                tier.as_str()
+            );
         }
     }
 
@@ -440,7 +445,12 @@ mod tests {
     /// `as_str` 与 `parse_tier` 互逆（事件载荷口径的唯一真值源）
     #[test]
     fn archive_tier_as_str_and_parse_tier_are_inverse() {
-        for tier in [ArchiveTier::Hot, ArchiveTier::Warm, ArchiveTier::Cold, ArchiveTier::Ice] {
+        for tier in [
+            ArchiveTier::Hot,
+            ArchiveTier::Warm,
+            ArchiveTier::Cold,
+            ArchiveTier::Ice,
+        ] {
             assert_eq!(ArchiveTier::parse_tier(tier.as_str()), Some(tier));
         }
         assert_eq!(ArchiveTier::parse_tier("nope"), None);

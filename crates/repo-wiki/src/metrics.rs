@@ -21,6 +21,9 @@
 //! `refresh_metrics` 刷新 gauge。外部通过 `store.metrics().entries_total.get()`
 //! 读取当前值,或通过 Prometheus Registry 采集(需上层注册)。
 
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
 use prometheus_client::metrics::gauge::Gauge;
 
 /// M1 触发条件中的条目数阈值(entries > 1000 时触发向量索引升级评估)
@@ -31,6 +34,120 @@ pub const M1_TRIGGER_THRESHOLD: u32 = 1000;
 /// WHY 80%:预留 20% 缓冲期(800 → 1000 = 200 条目增长空间),
 /// 让运维团队在触发前有时间规划升级,避免突发触发措手不及。
 pub const WARN_THRESHOLD: u32 = 800;
+
+/// 单阶段延迟的低开销累计观测。
+///
+/// 只保存调用数、总耗时与最大单次耗时；不保存样本、不计算百分位、不打印日志。
+/// 快路径为三次原子操作，采集端可自行计算均值，最大值用于发现毛刺。
+#[derive(Debug, Default)]
+pub struct LatencyMetrics {
+    calls: AtomicU64,
+    total_ns: AtomicU64,
+    max_ns: AtomicU64,
+}
+
+/// 延迟快照。并发采样时三个字段不构成同一时刻的事务快照。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LatencySnapshot {
+    /// 已完成调用的累计次数。
+    pub calls: u64,
+    /// 已完成调用的累计耗时，单位为纳秒。
+    pub total_ns: u64,
+    /// 已观测到的最大单次耗时，单位为纳秒。
+    pub max_ns: u64,
+}
+
+impl LatencyMetrics {
+    /// 记录一次已测得的阶段耗时。
+    pub fn record(&self, elapsed: Duration) {
+        let nanos = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        self.total_ns.fetch_add(nanos, Ordering::Relaxed);
+        let mut current = self.max_ns.load(Ordering::Relaxed);
+        while nanos > current {
+            match self.max_ns.compare_exchange_weak(
+                current,
+                nanos,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(observed) => current = observed,
+            }
+        }
+    }
+
+    /// 获取累计快照。
+    pub fn snapshot(&self) -> LatencySnapshot {
+        LatencySnapshot {
+            calls: self.calls.load(Ordering::Relaxed),
+            total_ns: self.total_ns.load(Ordering::Relaxed),
+            max_ns: self.max_ns.load(Ordering::Relaxed),
+        }
+    }
+
+    pub(crate) fn timer(&self) -> LatencyTimer<'_> {
+        LatencyTimer {
+            metrics: self,
+            started: Instant::now(),
+        }
+    }
+}
+
+/// RAII 计时器：正常返回与提前返回/失败都记录一次阶段耗时。
+pub(crate) struct LatencyTimer<'a> {
+    metrics: &'a LatencyMetrics,
+    started: Instant,
+}
+
+impl Drop for LatencyTimer<'_> {
+    fn drop(&mut self) {
+        self.metrics.record(self.started.elapsed());
+    }
+}
+
+/// dense 索引重建原因；与单飞闸内实际开始的重建一一对应。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexRebuildReason {
+    /// 索引从未构建，由首次 dense 查询触发。
+    InitialBuild,
+    /// 已有索引的数据版本落后于当前存储。
+    StaleIndex,
+}
+
+/// 索引重建计数；失败重试会作为下一次尝试重新计数。
+#[derive(Debug, Default)]
+pub struct RebuildMetrics {
+    total: AtomicU64,
+    initial_build: AtomicU64,
+    stale_index: AtomicU64,
+    failures: AtomicU64,
+}
+
+/// 重建计数快照。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RebuildSnapshot {
+    /// 实际开始的重建尝试总数。
+    pub total: u64,
+    /// 初始构建次数。
+    pub initial_build: u64,
+    /// 过期索引重建次数。
+    pub stale_index: u64,
+    /// 重建失败次数。
+    pub failures: u64,
+}
+
+impl RebuildMetrics {
+    /// 获取重建计数快照。
+    pub fn snapshot(&self) -> RebuildSnapshot {
+        RebuildSnapshot {
+            total: self.total.load(Ordering::Relaxed),
+            initial_build: self.initial_build.load(Ordering::Relaxed),
+            stale_index: self.stale_index.load(Ordering::Relaxed),
+            failures: self.failures.load(Ordering::Relaxed),
+        }
+    }
+}
 
 /// Wiki 监控指标集合
 ///
@@ -43,6 +160,18 @@ pub struct WikiMetrics {
     /// WHY Gauge 而非 Counter:Wiki entries 可因 delete 减少,
     /// Counter 只能单调递增,不适用于本场景。Gauge 支持任意 set/inc/dec。
     pub entries_total: Gauge,
+    /// sparse 检索端到端耗时（含连接池等待与 SQLite 读取）。
+    pub sparse_latency: LatencyMetrics,
+    /// dense 索引可用性检查与 Top-K 查询端到端耗时。
+    pub dense_latency: LatencyMetrics,
+    /// 纯 RRF 融合耗时。
+    pub rrf_latency: LatencyMetrics,
+    /// `get_many` 端到端耗时（含空 ID 列表）。
+    pub get_many_latency: LatencyMetrics,
+    /// dense 索引重建次数/原因/失败次数。
+    pub rebuilds: RebuildMetrics,
+    /// 读取时确认损坏的行事件数；同一行重复读取会重复计数。
+    pub corrupt_rows: AtomicU64,
 }
 
 impl WikiMetrics {
@@ -52,6 +181,27 @@ impl WikiMetrics {
     /// 无需额外初始化即可表示"空 store"状态。
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 记录一次实际开始的索引重建尝试。
+    pub fn record_rebuild(&self, reason: IndexRebuildReason, succeeded: bool) {
+        self.rebuilds.total.fetch_add(1, Ordering::Relaxed);
+        match reason {
+            IndexRebuildReason::InitialBuild => {
+                self.rebuilds.initial_build.fetch_add(1, Ordering::Relaxed);
+            }
+            IndexRebuildReason::StaleIndex => {
+                self.rebuilds.stale_index.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        if !succeeded {
+            self.rebuilds.failures.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// 记录一次读取发现的损坏行事件，不改变原有 fail-closed 错误。
+    pub fn record_corrupt_row(&self) {
+        self.corrupt_rows.fetch_add(1, Ordering::Relaxed);
     }
 
     /// 设置条目总数,并在接近 M1 触发阈值时发出 WARN 预警

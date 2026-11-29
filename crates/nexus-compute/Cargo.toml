@@ -7,6 +7,10 @@ license.workspace = true
 description = "NEXUS-OMEGA L0-B 核心基础面 — CPU 卸载计算面（ComputeBridge/HTS/DetReduce/利用率/遥测适配，ADR-309 自 nexus-core 迁出）"
 
 [dependencies]
+# L0 Contracts：通用 VectorStore/VectorStoreExt 契约与 Top-K 纯函数。
+nexus-contracts = { workspace = true }
+# A2：通用 HNSW 生产实现（纯 Rust，f32 + DistCosine）。
+hnsw_rs = { workspace = true }
 # L0-B 同层依赖：事件总线是遥测上报通道（同层互引允许，§2.2）。
 event-bus = { workspace = true }
 # ADR-322:L0-B 事件目录(NexusEvent + payloads + EventTopic);直连此处,不再经 event-bus 的 compat-2x re-export

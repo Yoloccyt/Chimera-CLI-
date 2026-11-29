@@ -62,7 +62,9 @@
 //! - rollback / promote_candidate / set_candidate 为 `&mut self`，仅修改
 //!   active/candidate 指针，不修改 spec 内容本身
 
+use crate::ci_gate::CandidateCiEvidence;
 use crate::error::GsoeError;
+use crate::spec_loader::SpecLoader;
 // Task 3.10: EventMetadata 已下沉至 L0 nexus-contracts(ADR-033 扩展)
 use event_bus::EventBus;
 use nexus_contracts::{EventMetadata, HarnessSpec, HarnessSpecError, ImmutableSurface};
@@ -97,6 +99,31 @@ pub enum SpecRegistryError {
         name: String,
         /// 冲突的版本号
         version: u32,
+    },
+
+    /// 同名 spec 只允许一个根版本。
+    #[error("spec 已存在根版本，禁止第二个根: name={name}")]
+    MultipleRoot {
+        /// spec 名称。
+        name: String,
+    },
+
+    /// 新版本必须大于同名 spec 已注册的最大版本。
+    #[error("spec 版本必须单调递增: name={name} version={version} max_existing={max_existing}")]
+    NonMonotonicVersion {
+        /// spec 名称。
+        name: String,
+        /// 尝试注册的版本。
+        version: u32,
+        /// 已注册的最大版本。
+        max_existing: u32,
+    },
+
+    /// registry 入口复用 loader 的严格 auxiliary 校验。
+    #[error("spec auxiliary 严格校验失败: {reason}")]
+    InvalidAuxiliary {
+        /// 严格校验失败原因。
+        reason: String,
     },
 
     /// spec 不存在 — 查询的 name/version 未注册
@@ -162,6 +189,41 @@ pub enum SpecRegistryError {
     #[error("spec 校验失败: {0}")]
     ValidationFailed(#[from] HarnessSpecError),
 
+    /// 直接注册入口的规范序列化超过统一字节预算。
+    #[error("spec 规范序列化超过 {max} 字节预算: {actual}")]
+    SerializedSpecTooLarge {
+        /// 实际序列化字节数。
+        actual: usize,
+        /// 允许的最大字节数。
+        max: usize,
+    },
+
+    /// 规范序列化失败。
+    #[error("spec 规范序列化失败: {0}")]
+    SerializationFailed(#[from] toml::ser::Error),
+
+    /// 候选必须严格新于 active 且位于 active 的后代链上。
+    #[error("候选不是 active 的后代: name={name} candidate={candidate} active={active}")]
+    CandidateNotDescendant {
+        /// spec 名称。
+        name: String,
+        /// 候选版本。
+        candidate: u32,
+        /// 当前 active 版本。
+        active: u32,
+    },
+
+    /// 候选 CI 证据与 spec、隔离产物或工作树不再匹配。
+    #[error("候选 CI 证据不匹配: name={name} version={version}: {reason}")]
+    CandidateEvidenceMismatch {
+        /// spec 名称。
+        name: String,
+        /// 候选版本。
+        version: u32,
+        /// 不匹配原因。
+        reason: String,
+    },
+
     /// 内部不变式违反 — 注册表内部数据结构不一致
     ///
     /// WHY 独立变体: 这些场景理论上不可能发生（由 register 的不变式保证），
@@ -182,6 +244,13 @@ pub enum SpecRegistryError {
 // SpecRegistry — 注册表主类型（P4-W15.2.1）
 // ============================================================
 
+#[derive(Clone)]
+struct CandidateState {
+    version: u32,
+    evidence: CandidateCiEvidence,
+    active_version: u32,
+}
+
 /// HarnessSpec 版本化注册表 — 维护 spec 的版本谱系与 A/B 测试状态
 ///
 /// # 设计
@@ -189,7 +258,7 @@ pub enum SpecRegistryError {
 /// - **三级索引**:
 ///   - `specs: HashMap<name, HashMap<version, HarnessSpec>>` — 按 (name, version) 存储
 ///   - `active: HashMap<name, version>` — 当前生产版本
-///   - `candidates: HashMap<name, version>` — A/B 测试候选版本
+///   - `candidates: HashMap<name, CandidateState>` — 候选版本、CI 证据与 active 基线
 ///
 /// - **谱系复用**: 直接使用 `HarnessMeta.version` + `HarnessMeta.parent`
 ///   字段作为谱系链，SpecRegistry 不重新发明版本号机制
@@ -240,8 +309,8 @@ pub struct SpecRegistry {
     specs: HashMap<String, HashMap<u32, HarnessSpec>>,
     /// 按 name 索引的当前激活版本号
     active: HashMap<String, u32>,
-    /// 按 name 索引的候选版本号（A/B 测试用）
-    candidates: HashMap<String, u32>,
+    /// 按 name 索引的候选版本、真实 CI 证据与设置时 active 基线。
+    candidates: HashMap<String, CandidateState>,
     /// P5.2.3: 可选的 EventBus 连接,用于在注册成功后发布 SpecRegistered 事件
     ///
     /// WHY Option<EventBus>:保持向后兼容(P4-W15.2.1 既有测试用 new() 创建
@@ -341,7 +410,23 @@ impl SpecRegistry {
         spec: HarnessSpec,
         source: &str,
     ) -> Result<u32, SpecRegistryError> {
-        // 1. 调用 validate() 确保不可进化面合规(P4-W15.2.3 不可进化面硬编码)
+        // 1. registry 与 loader 共用严格 auxiliary 校验，避免绕过统一输入边界。
+        SpecLoader::strict_check_auxiliary(&spec).map_err(|error| {
+            SpecRegistryError::InvalidAuxiliary {
+                reason: error.to_string(),
+            }
+        })?;
+
+        // 直接入口与 SpecLoader 使用同一序列化字节预算，防止绕过加载边界。
+        let canonical = toml::to_string(&spec)?;
+        if canonical.len() > crate::spec_loader::MAX_SPEC_BYTES {
+            return Err(SpecRegistryError::SerializedSpecTooLarge {
+                actual: canonical.len(),
+                max: crate::spec_loader::MAX_SPEC_BYTES,
+            });
+        }
+
+        // 2. 调用 validate() 确保不可进化面合规(P4-W15.2.3 不可进化面硬编码)
         spec.validate()?;
 
         // 2. 提取字段信息(在 move 之前完成,供后续事件发布使用)
@@ -358,7 +443,23 @@ impl SpecRegistry {
             return Err(SpecRegistryError::VersionConflict { name, version });
         }
 
-        // 4. 检查同名旧版本的 immutable 标记
+        // 4. 单根与版本单调性：active 只能经 promote/rollback 显式改变。
+        if let Some(versions) = self.specs.get(&name) {
+            if parent.is_none() {
+                return Err(SpecRegistryError::MultipleRoot { name });
+            }
+            if let Some(max_existing) = versions.keys().max().copied() {
+                if version <= max_existing {
+                    return Err(SpecRegistryError::NonMonotonicVersion {
+                        name,
+                        version,
+                        max_existing,
+                    });
+                }
+            }
+        }
+
+        // 5. 检查同名旧版本的 immutable 标记
         // WHY: 若任何已注册版本 immutable=true,禁止注册新版本
         //      这是不可进化面的运行时守护
         if let Some(versions) = self.specs.get(&name) {
@@ -452,8 +553,7 @@ impl SpecRegistry {
     /// - `Some(&HarnessSpec)`: 找到 candidate 版本
     /// - `None`: name 未设置 candidate
     pub fn get_candidate(&self, name: &str) -> Option<&HarnessSpec> {
-        let version = self.candidates.get(name)?;
-        self.get(name, *version)
+        self.get(name, self.candidates.get(name)?.version)
     }
 
     /// 设置候选版本（A/B 测试入口）
@@ -461,18 +561,47 @@ impl SpecRegistry {
     /// # 参数
     /// - `name`: spec 名称
     /// - `version`: 候选版本号（必须已注册）
+    /// - `evidence`: 真实 cargo CI 通过后提取的候选绑定证据
     ///
     /// # 返回
     /// - `Ok(())`: 设置成功
     /// - `Err(SpecNotFound)`: name/version 未注册
-    pub fn set_candidate(&mut self, name: &str, version: u32) -> Result<(), SpecRegistryError> {
-        if self.get(name, version).is_none() {
-            return Err(SpecRegistryError::SpecNotFound {
+    pub fn set_candidate(
+        &mut self,
+        name: &str,
+        version: u32,
+        evidence: CandidateCiEvidence,
+    ) -> Result<(), SpecRegistryError> {
+        let candidate =
+            self.get(name, version)
+                .cloned()
+                .ok_or_else(|| SpecRegistryError::SpecNotFound {
+                    name: name.to_string(),
+                    version,
+                })?;
+        let active_version =
+            self.active
+                .get(name)
+                .copied()
+                .ok_or_else(|| SpecRegistryError::NoActiveVersion {
+                    name: name.to_string(),
+                })?;
+        self.validate_candidate(name, &candidate, active_version)?;
+        evidence.validate_for_promote(&candidate).map_err(|error| {
+            SpecRegistryError::CandidateEvidenceMismatch {
                 name: name.to_string(),
                 version,
-            });
-        }
-        self.candidates.insert(name.to_string(), version);
+                reason: error.to_string(),
+            }
+        })?;
+        self.candidates.insert(
+            name.to_string(),
+            CandidateState {
+                version,
+                evidence,
+                active_version,
+            },
+        );
         Ok(())
     }
 
@@ -480,27 +609,99 @@ impl SpecRegistry {
     ///
     /// # 流程
     /// 1. 检查 candidate 是否存在 → NoCandidate
-    /// 2. 将 candidate 设为 active
-    /// 3. 清除 candidate 指针
+    /// 2. 复核 active 基线、后代关系、CI 证据、产物与工作树指纹
+    /// 3. 全部通过后才将 candidate 设为 active 并清除候选状态
     ///
     /// # 返回
     /// - `Ok(u32)`: 新的 active 版本号
     /// - `Err(NoCandidate)`: name 未设置 candidate
     pub fn promote_candidate(&mut self, name: &str) -> Result<u32, SpecRegistryError> {
-        let candidate_version =
+        let state =
             self.candidates
                 .get(name)
-                .copied()
+                .cloned()
                 .ok_or_else(|| SpecRegistryError::NoCandidate {
                     name: name.to_string(),
                 })?;
+        let active_version =
+            self.active
+                .get(name)
+                .copied()
+                .ok_or_else(|| SpecRegistryError::NoActiveVersion {
+                    name: name.to_string(),
+                })?;
+        if active_version != state.active_version {
+            return Err(SpecRegistryError::CandidateEvidenceMismatch {
+                name: name.to_string(),
+                version: state.version,
+                reason: format!(
+                    "设置候选后 active 已从 {} 变为 {active_version}",
+                    state.active_version
+                ),
+            });
+        }
+        let candidate = self.get(name, state.version).cloned().ok_or_else(|| {
+            SpecRegistryError::InternalInvariant {
+                invariant: "候选版本必须存在于 specs 表".to_string(),
+                name: name.to_string(),
+                version: state.version,
+            }
+        })?;
+        self.validate_candidate(name, &candidate, active_version)?;
+        state
+            .evidence
+            .validate_for_promote(&candidate)
+            .map_err(|error| SpecRegistryError::CandidateEvidenceMismatch {
+                name: name.to_string(),
+                version: state.version,
+                reason: error.to_string(),
+            })?;
 
-        // 提升为 active
-        self.active.insert(name.to_string(), candidate_version);
-        // 清除 candidate 指针
+        self.active.insert(name.to_string(), state.version);
         self.candidates.remove(name);
+        Ok(state.version)
+    }
 
-        Ok(candidate_version)
+    fn validate_candidate(
+        &self,
+        name: &str,
+        candidate: &HarnessSpec,
+        active_version: u32,
+    ) -> Result<(), SpecRegistryError> {
+        if candidate.meta.version <= active_version {
+            return Err(SpecRegistryError::CandidateNotDescendant {
+                name: name.to_string(),
+                candidate: candidate.meta.version,
+                active: active_version,
+            });
+        }
+        let mut current = candidate.meta.version;
+        let mut visited = std::collections::HashSet::new();
+        while current != active_version {
+            if !visited.insert(current) {
+                return Err(SpecRegistryError::CandidateNotDescendant {
+                    name: name.to_string(),
+                    candidate: candidate.meta.version,
+                    active: active_version,
+                });
+            }
+            let spec = self.get(name, current).ok_or_else(|| {
+                SpecRegistryError::CandidateNotDescendant {
+                    name: name.to_string(),
+                    candidate: candidate.meta.version,
+                    active: active_version,
+                }
+            })?;
+            current =
+                spec.meta
+                    .parent
+                    .ok_or_else(|| SpecRegistryError::CandidateNotDescendant {
+                        name: name.to_string(),
+                        candidate: candidate.meta.version,
+                        active: active_version,
+                    })?;
+        }
+        Ok(())
     }
 
     /// 一键回滚到父版本
@@ -697,9 +898,11 @@ impl Default for SpecRegistry {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::ci_gate::CandidateCiEvidence;
     use event_bus::EventBus;
     use nexus_contracts::{ContractSpec, HarnessMeta, HopSpec, RetryPolicy};
     use nexus_events::NexusEvent;
+    use std::sync::Arc;
 
     // ============================================================
     // 测试辅助函数
@@ -750,6 +953,113 @@ mod tests {
         let mut spec = make_spec(name, version, None);
         spec.meta.immutable = true;
         spec
+    }
+
+    async fn verified_candidate(
+        spec: &HarnessSpec,
+    ) -> (Arc<tempfile::TempDir>, CandidateCiEvidence) {
+        use crate::ci_gate::CandidateBinding;
+        let workspace = Arc::new(tempfile::tempdir().unwrap());
+        std::fs::write(workspace.path().join("source.rs"), "pub fn candidate() {}").unwrap();
+        let binding = CandidateBinding::materialize_for_test(spec, Arc::clone(&workspace))
+            .await
+            .unwrap();
+        let evidence = CandidateCiEvidence::from_test_binding(spec, binding)
+            .await
+            .unwrap();
+        (workspace, evidence)
+    }
+
+    async fn set_verified_candidate(
+        registry: &mut SpecRegistry,
+        name: &str,
+        version: u32,
+    ) -> Result<(), SpecRegistryError> {
+        let spec = registry.get(name, version).unwrap().clone();
+        let (_workspace, evidence) = verified_candidate(&spec).await;
+        registry.set_candidate(name, version, evidence)
+    }
+
+    #[test]
+    fn test_a8_registry_enforces_serialized_byte_budget() {
+        let mut exact = make_spec("exact-budget", 1, None);
+        exact.hops[0].description = Some(String::new());
+        let current = toml::to_string(&exact).unwrap().len();
+        exact.hops[0].description = Some("x".repeat(crate::spec_loader::MAX_SPEC_BYTES - current));
+        assert_eq!(
+            toml::to_string(&exact).unwrap().len(),
+            crate::spec_loader::MAX_SPEC_BYTES
+        );
+        assert!(SpecRegistry::new().register(exact).is_ok());
+
+        let mut oversized = make_spec("over-budget", 1, None);
+        oversized.hops[0].description = Some(String::new());
+        let current = toml::to_string(&oversized).unwrap().len();
+        oversized.hops[0].description =
+            Some("x".repeat(crate::spec_loader::MAX_SPEC_BYTES + 1 - current));
+        assert!(matches!(
+            SpecRegistry::new().register(oversized),
+            Err(SpecRegistryError::SerializedSpecTooLarge { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_a8_candidate_requires_newer_descendant_and_ci_evidence() {
+        use crate::ci_gate::CiGateResult;
+        let mut registry = SpecRegistry::new();
+        registry
+            .register(make_spec("quest-parse", 1, None))
+            .unwrap();
+        registry
+            .register(make_spec("quest-parse", 2, Some(1)))
+            .unwrap();
+        registry
+            .register(make_spec("quest-parse", 3, Some(1)))
+            .unwrap();
+        let v2 = make_spec("quest-parse", 2, Some(1));
+        let (_workspace, evidence) = verified_candidate(&v2).await;
+        registry.set_candidate("quest-parse", 2, evidence).unwrap();
+        registry.promote_candidate("quest-parse").unwrap();
+
+        assert_eq!(registry.get_active("quest-parse").unwrap().meta.version, 2);
+        let sibling = make_spec("quest-parse", 3, Some(1));
+        let (_workspace, evidence) = verified_candidate(&sibling).await;
+        assert!(matches!(
+            registry.set_candidate("quest-parse", 3, evidence),
+            Err(SpecRegistryError::CandidateNotDescendant { .. })
+        ));
+        let older = make_spec("quest-parse", 1, None);
+        let (_workspace, evidence) = verified_candidate(&older).await;
+        assert!(matches!(
+            registry.set_candidate("quest-parse", 1, evidence),
+            Err(SpecRegistryError::CandidateNotDescendant { .. })
+        ));
+        assert!(CandidateCiEvidence::from_ci_result(CiGateResult::passed()).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_a8_promote_rechecks_workspace_and_preserves_active_on_failure() {
+        let mut registry = SpecRegistry::new();
+        registry
+            .register(make_spec("quest-parse", 1, None))
+            .unwrap();
+        let candidate = make_spec("quest-parse", 2, Some(1));
+        registry.register(candidate.clone()).unwrap();
+        let (workspace, evidence) = verified_candidate(&candidate).await;
+        let source = workspace.path().join("source.rs");
+        registry.set_candidate("quest-parse", 2, evidence).unwrap();
+        // 证据捕获后新增文件也必须使 promote 复核失败。
+        std::fs::write(&source, "fn source() { /* changed */ }").unwrap();
+
+        let result = registry.promote_candidate("quest-parse");
+        assert!(
+            matches!(
+                result,
+                Err(SpecRegistryError::CandidateEvidenceMismatch { .. })
+            ),
+            "工作树漂移后 promote 必须拒绝: {result:?}"
+        );
+        assert_eq!(registry.get_active("quest-parse").unwrap().meta.version, 1);
     }
 
     // ============================================================
@@ -930,8 +1240,8 @@ mod tests {
     // A/B 测试: set_candidate / promote_candidate
     // ============================================================
 
-    #[test]
-    fn test_set_candidate_succeeds_for_registered_spec() {
+    #[tokio::test]
+    async fn test_set_candidate_succeeds_for_registered_spec() {
         let mut registry = SpecRegistry::new();
         registry
             .register(make_spec("quest-parse", 1, None))
@@ -940,7 +1250,7 @@ mod tests {
             .register(make_spec("quest-parse", 2, Some(1)))
             .unwrap();
 
-        let result = registry.set_candidate("quest-parse", 2);
+        let result = set_verified_candidate(&mut registry, "quest-parse", 2).await;
         assert!(result.is_ok());
         assert_eq!(
             registry.get_candidate("quest-parse").unwrap().meta.version,
@@ -948,14 +1258,16 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_set_candidate_rejects_unregistered_version() {
+    #[tokio::test]
+    async fn test_set_candidate_rejects_unregistered_version() {
         let mut registry = SpecRegistry::new();
         registry
             .register(make_spec("quest-parse", 1, None))
             .unwrap();
 
-        let result = registry.set_candidate("quest-parse", 99);
+        let missing = make_spec("quest-parse", 99, Some(1));
+        let (_workspace, evidence) = verified_candidate(&missing).await;
+        let result = registry.set_candidate("quest-parse", 99, evidence);
         match result {
             Err(SpecRegistryError::SpecNotFound { name, version }) => {
                 assert_eq!(name, "quest-parse");
@@ -965,8 +1277,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_promote_candidate_succeeds() {
+    #[tokio::test]
+    async fn test_promote_candidate_succeeds() {
         let mut registry = SpecRegistry::new();
         registry
             .register(make_spec("quest-parse", 1, None))
@@ -974,7 +1286,9 @@ mod tests {
         registry
             .register(make_spec("quest-parse", 2, Some(1)))
             .unwrap();
-        registry.set_candidate("quest-parse", 2).unwrap();
+        set_verified_candidate(&mut registry, "quest-parse", 2)
+            .await
+            .unwrap();
 
         let new_active = registry.promote_candidate("quest-parse").unwrap();
         assert_eq!(new_active, 2);
@@ -1001,8 +1315,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_ab_test_full_lifecycle() {
+    #[tokio::test]
+    async fn test_ab_test_full_lifecycle() {
         let mut registry = SpecRegistry::new();
         // 1. 注册 v1（自动设为 active）
         registry
@@ -1013,7 +1327,9 @@ mod tests {
             .register(make_spec("quest-parse", 2, Some(1)))
             .unwrap();
         // 3. 设置 v2 为 candidate
-        registry.set_candidate("quest-parse", 2).unwrap();
+        set_verified_candidate(&mut registry, "quest-parse", 2)
+            .await
+            .unwrap();
         // 4. active=1, candidate=2
         assert_eq!(registry.get_active("quest-parse").unwrap().meta.version, 1);
         assert_eq!(
@@ -1031,8 +1347,8 @@ mod tests {
     // rollback 测试
     // ============================================================
 
-    #[test]
-    fn test_rollback_succeeds_to_parent() {
+    #[tokio::test]
+    async fn test_rollback_succeeds_to_parent() {
         let mut registry = SpecRegistry::new();
         registry
             .register(make_spec("quest-parse", 1, None))
@@ -1040,7 +1356,9 @@ mod tests {
         registry
             .register(make_spec("quest-parse", 2, Some(1)))
             .unwrap();
-        registry.set_candidate("quest-parse", 2).unwrap();
+        set_verified_candidate(&mut registry, "quest-parse", 2)
+            .await
+            .unwrap();
         registry.promote_candidate("quest-parse").unwrap();
         // active = 2
 
@@ -1079,8 +1397,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_rollback_chain_three_versions() {
+    #[tokio::test]
+    async fn test_rollback_chain_three_versions() {
         let mut registry = SpecRegistry::new();
         registry
             .register(make_spec("quest-parse", 1, None))
@@ -1093,7 +1411,9 @@ mod tests {
             .unwrap();
 
         // active=1, 设置 v3 为 candidate
-        registry.set_candidate("quest-parse", 3).unwrap();
+        set_verified_candidate(&mut registry, "quest-parse", 3)
+            .await
+            .unwrap();
         registry.promote_candidate("quest-parse").unwrap();
         assert_eq!(registry.get_active("quest-parse").unwrap().meta.version, 3);
 
@@ -1121,15 +1441,70 @@ mod tests {
     fn test_list_versions_returns_sorted() {
         let mut registry = SpecRegistry::new();
         registry
-            .register(make_spec("quest-parse", 3, None))
-            .unwrap();
-        registry
             .register(make_spec("quest-parse", 1, None))
             .unwrap();
-        // 注意：version=1 与 version=3 是独立的初始版本（无 parent 关系）
+        registry
+            .register(make_spec("quest-parse", 3, Some(1)))
+            .unwrap();
 
         let versions = registry.list_versions("quest-parse");
         assert_eq!(versions, vec![1, 3]); // 升序
+    }
+
+    #[test]
+    fn test_a6_registry_rejects_second_root_without_changing_active() {
+        let mut registry = SpecRegistry::new();
+        registry
+            .register(make_spec("quest-parse", 1, None))
+            .unwrap();
+
+        let result = registry.register(make_spec("quest-parse", 3, None));
+        assert!(result.is_err(), "同名 spec 不允许第二个根版本");
+        assert_eq!(registry.get_active("quest-parse").unwrap().meta.version, 1);
+        assert_eq!(registry.list_versions("quest-parse"), vec![1]);
+    }
+
+    #[test]
+    fn test_a6_registry_rejects_non_monotonic_version() {
+        let mut registry = SpecRegistry::new();
+        registry
+            .register(make_spec("quest-parse", 1, None))
+            .unwrap();
+        registry
+            .register(make_spec("quest-parse", 3, Some(1)))
+            .unwrap();
+
+        let result = registry.register(make_spec("quest-parse", 2, Some(1)));
+        assert!(result.is_err(), "新版本必须大于已有最大版本");
+        assert_eq!(registry.list_versions("quest-parse"), vec![1, 3]);
+        assert_eq!(registry.get_active("quest-parse").unwrap().meta.version, 1);
+    }
+
+    #[test]
+    fn test_a6_registry_rejects_parent_not_older_than_version() {
+        let mut registry = SpecRegistry::new();
+        let result = registry.register(make_spec("quest-parse", 2, Some(2)));
+        assert!(matches!(
+            result,
+            Err(SpecRegistryError::ValidationFailed(
+                HarnessSpecError::InvalidVersion
+            ))
+        ));
+    }
+
+    #[test]
+    fn test_a6_registry_applies_loader_strict_auxiliary_validation() {
+        let mut registry = SpecRegistry::new();
+        let mut spec = make_spec("quest-parse", 1, None);
+        spec.auxiliary = Some(
+            "acceptance_gates = [\"tests_pass\", \"bench_no_regression\", \"invariants_clean\", \"redline_scan_clean\", 42]"
+                .to_string(),
+        );
+
+        let result = registry.register(spec);
+        assert!(result.is_err(), "Registry 不得绕过 Loader 严格校验");
+        assert_eq!(registry.total_specs(), 0);
+        assert!(registry.get_active("quest-parse").is_none());
     }
 
     #[test]
@@ -1138,8 +1513,8 @@ mod tests {
         assert!(registry.list_versions("unknown").is_empty());
     }
 
-    #[test]
-    fn test_lineage_returns_full_chain() {
+    #[tokio::test]
+    async fn test_lineage_returns_full_chain() {
         let mut registry = SpecRegistry::new();
         // v1 → v2 → v3 → v4
         registry
@@ -1156,7 +1531,9 @@ mod tests {
             .unwrap();
 
         // 设置 v4 为 active
-        registry.set_candidate("quest-parse", 4).unwrap();
+        set_verified_candidate(&mut registry, "quest-parse", 4)
+            .await
+            .unwrap();
         registry.promote_candidate("quest-parse").unwrap();
 
         let lineage = registry.lineage("quest-parse").unwrap();
@@ -1278,8 +1655,8 @@ mod tests {
     // 复杂场景测试
     // ============================================================
 
-    #[test]
-    fn test_complex_lineage_with_branches() {
+    #[tokio::test]
+    async fn test_complex_lineage_with_branches() {
         // 测试分叉谱系：v1 → v2 → v3a / v3b
         // SpecRegistry 允许同一 parent 有多个子版本（A/B 测试场景）
         let mut registry = SpecRegistry::new();
@@ -1299,7 +1676,9 @@ mod tests {
             .unwrap();
 
         // 设置 v4 为 candidate，promote 为 active
-        registry.set_candidate("quest-parse", 4).unwrap();
+        set_verified_candidate(&mut registry, "quest-parse", 4)
+            .await
+            .unwrap();
         registry.promote_candidate("quest-parse").unwrap();
 
         // lineage 应为 1 → 2 → 4（不含 v3，因 v3 不在 active 链上）
@@ -1320,8 +1699,8 @@ mod tests {
         assert_eq!(registry.version_count("spec-b"), 1);
     }
 
-    #[test]
-    fn test_promote_candidate_clears_candidate_pointer() {
+    #[tokio::test]
+    async fn test_promote_candidate_clears_candidate_pointer() {
         let mut registry = SpecRegistry::new();
         registry
             .register(make_spec("quest-parse", 1, None))
@@ -1329,7 +1708,9 @@ mod tests {
         registry
             .register(make_spec("quest-parse", 2, Some(1)))
             .unwrap();
-        registry.set_candidate("quest-parse", 2).unwrap();
+        set_verified_candidate(&mut registry, "quest-parse", 2)
+            .await
+            .unwrap();
         assert!(registry.get_candidate("quest-parse").is_some());
 
         registry.promote_candidate("quest-parse").unwrap();
@@ -1431,8 +1812,8 @@ mod tests {
     }
 
     /// 验证 rollback 不删除版本（仅修改 active 指针）
-    #[test]
-    fn test_rollback_does_not_delete_versions() {
+    #[tokio::test]
+    async fn test_rollback_does_not_delete_versions() {
         let mut registry = SpecRegistry::new();
         registry
             .register(make_spec("quest-parse", 1, None))
@@ -1440,7 +1821,9 @@ mod tests {
         registry
             .register(make_spec("quest-parse", 2, Some(1)))
             .unwrap();
-        registry.set_candidate("quest-parse", 2).unwrap();
+        set_verified_candidate(&mut registry, "quest-parse", 2)
+            .await
+            .unwrap();
         registry.promote_candidate("quest-parse").unwrap();
         // active=2
 

@@ -202,7 +202,6 @@ async fn test_e2e_full_flow_no_panic() {
     let recalled = engine.recall("e2e-mem-1").await.expect("MLC 召回不应失败");
     assert!(recalled.is_some(), "记忆条目应可召回");
     assert_eq!(recalled.unwrap().id.as_str(), "e2e-mem-1");
-
 }
 
 // ============================================================
@@ -352,7 +351,6 @@ async fn test_e2e_performance_benchmarks() {
     }
     let (mlc_p50, mlc_p99) = p50_p99(&mut latencies);
     assert_p50_p99("MLC", mlc_p50, mlc_p99, 5_000_000.0_f64); // 5ms / 10ms
-
 }
 
 // ============================================================

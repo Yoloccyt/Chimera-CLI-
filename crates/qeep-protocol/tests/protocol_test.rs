@@ -65,10 +65,7 @@ async fn test_full_call_lifecycle_register_acknowledge_complete() {
     let acknowledged_at = protocol
         .call_acknowledged_at(id)
         .expect("Acknowledged 状态的调用必须有确认时间戳");
-    assert!(
-        acknowledged_at <= Utc::now(),
-        "确认时间戳不应晚于当前时刻"
-    );
+    assert!(acknowledged_at <= Utc::now(), "确认时间戳不应晚于当前时刻");
 
     // 放行 future 完成,调用者收到结果
     barrier.wait().await;

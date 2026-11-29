@@ -33,6 +33,38 @@ use std::collections::HashMap;
 use nexus_contracts::ExperienceCard;
 use rand::Rng;
 
+/// 可注入随机源：评分与选择逻辑不依赖具体 RNG。
+pub trait RandomSource {
+    /// 生成 `[0, 1)` 浮点数。
+    fn next_unit(&mut self) -> f32;
+    /// 生成 `[0, len)` 索引；空范围返回 0。
+    fn random_index(&mut self, len: usize) -> usize;
+}
+
+impl<R: Rng + ?Sized> RandomSource for R {
+    fn next_unit(&mut self) -> f32 {
+        self.gen()
+    }
+
+    fn random_index(&mut self, len: usize) -> usize {
+        if len <= 1 {
+            0
+        } else {
+            self.gen_range(0..len)
+        }
+    }
+}
+
+/// 从显式随机源生成 `[0, 1)` 浮点数。
+pub fn random_unit<R: RandomSource + ?Sized>(rng: &mut R) -> f32 {
+    rng.next_unit()
+}
+
+/// 从显式随机源生成 `[0, len)` 索引。
+pub fn random_index<R: RandomSource + ?Sized>(rng: &mut R, len: usize) -> usize {
+    rng.random_index(len)
+}
+
 /// 三因子父本选择器 — UCB + Softmax + 冷却
 pub struct ThreeFactorSelector {
     /// UCB 探索权重
@@ -63,56 +95,62 @@ impl ThreeFactorSelector {
         }
     }
 
-    /// 选择父本 — 三因子归一化 + UCB + 冷却 → Softmax 采样
-    ///
-    /// 返回选中的卡片（更新 visit_counts 与 total_visits）。
+    /// 选择父本 — 三因子归一化 + UCB + 冷却 → Softmax 采样。
     pub fn select(&mut self, candidates: &[ExperienceCard]) -> Option<ExperienceCard> {
+        self.select_with_rng(candidates, &mut rand::thread_rng())
+    }
+
+    /// 使用显式随机源选择父本；相同候选、状态与种子得到相同选择。
+    pub fn select_with_rng<R: RandomSource + ?Sized>(
+        &mut self,
+        candidates: &[ExperienceCard],
+        rng: &mut R,
+    ) -> Option<ExperienceCard> {
         if candidates.is_empty() {
             return None;
         }
-        // 三因子归一化基准（各维度最大值，防除零 max(1e-8)）
+        let scored = self.score_candidates(candidates);
+        let selected = self.softmax_sample(&scored, rng)?;
+        self.register_visit(&selected.node_id);
+        Some(selected)
+    }
+
+    /// 纯评分：归一化三因子并叠加 UCB 与冷却，不修改任何状态。
+    pub fn score_candidates(&self, candidates: &[ExperienceCard]) -> Vec<(ExperienceCard, f32)> {
         let max_quality = candidates
             .iter()
-            .map(|c| c.three_factor.quality)
+            .map(|card| card.three_factor.quality)
             .fold(0.0f32, f32::max)
             .max(1e-8);
         let max_progress = candidates
             .iter()
-            .map(|c| c.three_factor.progress.abs())
+            .map(|card| card.three_factor.progress.abs())
             .fold(0.0f32, f32::max)
             .max(1e-8);
         let max_novelty = candidates
             .iter()
-            .map(|c| c.three_factor.novelty)
+            .map(|card| card.three_factor.novelty)
             .fold(0.0f32, f32::max)
             .max(1e-8);
 
-        // 计算各候选 utility（纯函数，铁律4）
-        let scored: Vec<(ExperienceCard, f32)> = candidates
+        candidates
             .iter()
-            .map(|c| {
-                let normalized = c
-                    .three_factor
-                    .normalize(max_quality, max_progress, max_novelty);
-                let ucb_bonus = self.ucb_bonus(&c.node_id);
-                // UCB 未访问节点优先（MAX）
+            .map(|card| {
+                let normalized =
+                    card.three_factor
+                        .normalize(max_quality, max_progress, max_novelty);
+                let ucb_bonus = self.ucb_bonus(&card.node_id);
                 if ucb_bonus == f32::MAX {
-                    return (c.clone(), f32::MAX);
+                    return (card.clone(), f32::MAX);
                 }
-                let cooling = self.cooling_factor();
                 let utility = normalized.quality
                     + normalized.progress
                     + normalized.novelty
                     + ucb_bonus * self.exploration_weight
-                    - cooling;
-                (c.clone(), utility)
+                    - self.cooling_factor();
+                (card.clone(), utility)
             })
-            .collect();
-
-        // Softmax 温度采样
-        let selected = self.softmax_sample(&scored)?;
-        self.register_visit(&selected.node_id);
-        Some(selected)
+            .collect()
     }
 
     /// 注册一次节点访问 — 计数同步入口(§16.4 ParentSelected 消费接线)
@@ -121,8 +159,9 @@ impl ThreeFactorSelector {
     /// 调用本方法,使 visit_counts/total_visits 与 select() 内部选择同步演化,
     /// 保持 UCB bonus 探索/利用平衡的一致性。
     pub fn register_visit(&mut self, node_id: &str) {
-        *self.visit_counts.entry(node_id.to_string()).or_insert(0) += 1;
-        self.total_visits += 1;
+        let count = self.visit_counts.entry(node_id.to_string()).or_insert(0);
+        *count = count.saturating_add(1);
+        self.total_visits = self.total_visits.saturating_add(1);
     }
 
     /// UCB 探索 bonus — 未访问节点返回 MAX，否则 √(2·ln(N)/n)
@@ -146,7 +185,11 @@ impl ThreeFactorSelector {
     }
 
     /// Softmax 温度采样 — 减最大值归一化 + NaN/非有限回退 argmax（数值稳定）
-    fn softmax_sample(&self, scored: &[(ExperienceCard, f32)]) -> Option<ExperienceCard> {
+    fn softmax_sample<R: RandomSource + ?Sized>(
+        &self,
+        scored: &[(ExperienceCard, f32)],
+        rng: &mut R,
+    ) -> Option<ExperienceCard> {
         if scored.is_empty() {
             return None;
         }
@@ -170,8 +213,7 @@ impl ThreeFactorSelector {
         }
         // 轮盘赌采样
         let probs: Vec<f32> = exp_scores.iter().map(|e| e / sum_exp).collect();
-        let mut rng = rand::thread_rng();
-        let sample: f32 = rng.gen();
+        let sample: f32 = random_unit(rng);
         let mut cumsum = 0.0;
         for (i, prob) in probs.iter().enumerate() {
             cumsum += prob;
@@ -226,6 +268,21 @@ mod tests {
             token_evidence_ids: Vec::new(),
             segment_id: None,
             metadata: CardMetadata::default(),
+        }
+    }
+
+    struct FixedRng {
+        unit: f32,
+        index: usize,
+    }
+
+    impl RandomSource for FixedRng {
+        fn next_unit(&mut self) -> f32 {
+            self.unit
+        }
+
+        fn random_index(&mut self, len: usize) -> usize {
+            self.index.min(len.saturating_sub(1))
         }
     }
 
@@ -356,6 +413,63 @@ mod tests {
         let c = card("a", 0.9, 0.1, 0.5);
         assert!(selector.select(std::slice::from_ref(&c)).is_some());
         assert_eq!(selector.total_visits(), 4);
+    }
+
+    #[test]
+    fn explicit_rng_replays_the_same_selection() {
+        let candidates = [card("first", 0.5, 0.0, 0.5), card("second", 0.5, 0.0, 0.5)];
+        let mut selector = ThreeFactorSelector::new(0.0, 0.0, 1.0);
+        selector.register_visit("first");
+        selector.register_visit("second");
+
+        let first = selector
+            .select_with_rng(
+                &candidates,
+                &mut FixedRng {
+                    unit: 0.1,
+                    index: 0,
+                },
+            )
+            .expect("固定随机源应选出父本");
+        let second = selector
+            .select_with_rng(
+                &candidates,
+                &mut FixedRng {
+                    unit: 0.9,
+                    index: 1,
+                },
+            )
+            .expect("固定随机源应选出父本");
+        assert_eq!(first.node_id.as_ref(), "first");
+        assert_eq!(second.node_id.as_ref(), "second");
+    }
+
+    #[test]
+    fn scoring_does_not_mutate_selection_state() {
+        let selector = ThreeFactorSelector::new(1.414, 0.1, 1.0);
+        let candidates = [card("first", 0.8, 0.1, 0.4), card("second", 0.3, 0.2, 0.9)];
+        let first = selector.score_candidates(&candidates);
+        let second = selector.score_candidates(&candidates);
+
+        assert_eq!(selector.total_visits(), 0);
+        assert_eq!(selector.visit_count("first"), 0);
+        assert_eq!(selector.visit_count("second"), 0);
+        for ((left_card, left_score), (right_card, right_score)) in first.iter().zip(&second) {
+            assert_eq!(left_card.node_id, right_card.node_id);
+            assert_eq!(left_score, right_score);
+        }
+    }
+
+    #[test]
+    fn visit_counters_saturate_instead_of_wrapping() {
+        let mut selector = ThreeFactorSelector::new(1.0, 0.1, 1.0);
+        selector.visit_counts.insert("node".into(), u32::MAX);
+        selector.total_visits = u32::MAX;
+
+        selector.register_visit("node");
+
+        assert_eq!(selector.visit_count("node"), u32::MAX);
+        assert_eq!(selector.total_visits(), u32::MAX);
     }
 
     #[test]

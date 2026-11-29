@@ -74,6 +74,10 @@ impl ToolProvider for RecordingProvider {
             },
             timeout_ms: 5_000,
             max_concurrency: 4,
+            max_rps: 0,
+            max_burst: 0,
+            tool_class: nexus_contracts::spec::tool_access::ToolClass::Io,
+            access: nexus_contracts::spec::tool_access::AccessSet::unknown(),
             input_schema: None,
         }]
     }
@@ -84,11 +88,9 @@ impl ToolProvider for RecordingProvider {
         cancel: CancellationToken,
     ) -> Result<String, ToolError> {
         // Mirrors what the real write providers do (`process.rs` / `mcp.rs` both
-        // start with `if !inv.approved { AskRequired }`). The runtime's own Ask
-        // branch sits behind an `ExecPolicy`, and production assembles the
-        // runtime with `policy: None` — so `inv.approved` is the only live
-        // approval signal today. This provider must enforce it for the test to
-        // be about that signal at all.
+        // start with `if !inv.approved { AskRequired }`). Runtime policy and the
+        // provider's own approval check are independent; this fixture isolates
+        // the latter under the test's explicit Allow policy.
         if self.write && !inv.approved {
             return Err(ToolError::AskRequired(format!(
                 "execpolicy needs approval (tool={})",
@@ -159,7 +161,9 @@ fn runtime_with(write: bool) -> (Arc<ToolRuntime>, Arc<Seen>) {
     (
         Arc::new(ToolRuntime::new(
             Arc::new(registry),
-            None,
+            Arc::new(seccore::execpolicy::ExecPolicy::with_default_action(
+                seccore::execpolicy::PolicyAction::Allow,
+            )),
             scheduler,
             ToolRuntimeConfig::default(),
         )),

@@ -44,9 +44,9 @@ impl EvolutionPolicy {
                 reason: format!("mutation_rate={mutation_rate} 超出 [0.0, 1.0]"),
             });
         }
-        if selection_pressure < 0.0 {
+        if !selection_pressure.is_finite() || selection_pressure < 0.0 {
             return Err(crate::error::GsoeError::InvalidPolicy {
-                reason: format!("selection_pressure={selection_pressure} 不能为负"),
+                reason: format!("selection_pressure={selection_pressure} 必须有限且非负"),
             });
         }
         if !(0.0..=1.0).contains(&elite_ratio) {
@@ -192,6 +192,17 @@ mod tests {
     fn test_evolution_policy_rollout_count_too_small() {
         let err = EvolutionPolicy::new(0.1, 1.5, 0.2, 1).unwrap_err();
         assert!(matches!(err, crate::error::GsoeError::InvalidPolicy { .. }));
+    }
+
+    #[test]
+    fn test_evolution_policy_rejects_non_finite_selection_pressure() {
+        for pressure in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let error = EvolutionPolicy::new(0.1, pressure, 0.2, 8).unwrap_err();
+            assert!(matches!(
+                error,
+                crate::error::GsoeError::InvalidPolicy { .. }
+            ));
+        }
     }
 
     #[test]

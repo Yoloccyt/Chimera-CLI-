@@ -3,16 +3,15 @@
 //! ROLE:     仓库知识沉淀 — 跨层共享索引的代码 Wiki 与知识图谱
 //! BACKEND:  sqlite
 //! PRODUCERS: 1 WikiUpdated
-//! CONSUMERS: 2 chimera-cli,chimera-mas
+//! CONSUMERS: 1 chimera-cli
 //! MATURITY: TRUE
 //!
 //! # 模块面状态(W1 波次登记,消除"可达≠被用"第三态)
 //!
-//! - LIVE: store / fts / search / vector::hnsw_store / agent_grep /
-//!   metrics / types / error
-//! - GATED(有设计基线+测试资产,零生产消费,接线窗口 v3.1.0):
-//!   skills(graph/lifecycle/loader) / iscm(锚点面) / contradiction +
-//!   relation(矛盾检测写路径) / generator(§5.2 Wiki 沉淀路径)
+//! - LIVE: store / fts / search / vector::hnsw_store / knowledge_ports /
+//!   agent_grep / metrics / types / error / generator / contradiction + relation /
+//!   iscm(经 chimera wiki --ingest/--anchors 生产消费) /
+//!   skills(graph/lifecycle/loader,经 chimera wiki --skills 生产消费)
 //! - RETIRED(W1 已物理删除):vector 内存 KNN 三面 / rules_layer /
 //!   procedural_blueprint / experience_bank / behavior_localization(BGPD 通道)
 //!
@@ -24,17 +23,18 @@
 //!
 //! # 核心职责
 //! - 使用 SQLite 持久化 Wiki 条目(标题、内容、标签、嵌入向量)
-//! - 提供向量相似度检索(KNN),支持语义召回
-//! - 从 `nexus_contracts::domain::Quest` 结果自动生成 Wiki 条目
+//! - 通过 L0-B `nexus_compute::HnswStore` 提供向量相似度检索；本 crate 拥有索引生命周期
+//! - 从任务结果生成 Wiki 条目的能力已由 `chimera wiki --ingest` 装配
 //! - 通过 `event_bus::EventBus` 发布 `WikiUpdated` 事件通知上层
 //!
 //! # 文档-代码偏差记录(《最新版》§10 对齐,P1-3 深度优化)
 //! - **P1-1 嵌入接入**(2026-08):`WikiGenerator::with_text_encoder` 接入 L2
 //!   nmc-encoder TextPerceptor,替换此前的 T8-3 Audit 延迟占位状态;
 //!   默认路径(无编码器)保持 SHA-256 占位 512 维,向后兼容。
-//! - **P1-2 检索收敛**(2026-08):`WikiStore::hybrid_query` 为 L5 唯一融合
-//!   入口(HNSW dense + FTS5 sparse + RRF),chimera-mas WikiRetriever 与
-//!   chimera-cli wiki 命令均已收敛到此入口(Ω₆-Reuse)。
+//! - **P1-2 检索收敛**(2026-08,A5 端口化):typed `WikiStore::search` 为融合
+//!   检索入口(HNSW dense + FTS5 sparse + RRF),CLI 经 L0 `KnowledgeSearchPort`
+//!   生产消费;MAS 端口已实现但当前无生产构造点,保持 GATED。旧 `hybrid_query`
+//!   仅保留为 deprecated wrapper。
 //! - **Task 5 双层经验库**(2026-08 登记,2026-11 W1-R3 退役):repo-wiki 版
 //!   `DualExperienceBank` 已物理删除(零生产构造点;唯一实现归属 L2
 //!   mlc-engine,见 ADR-L5-5);`distilled_insights` 表保留零写入。
@@ -55,7 +55,7 @@
 //! # 架构红线
 //! - 写操作通过专用写入线程(mpsc + oneshot)序列化,读操作通过只读连接池
 //!   在 `spawn_blocking` 中并发执行;从而利用 SQLite WAL 的读写并发能力
-//! - `#![forbid(unsafe_code)]` 禁止 unsafe,因此 sqlite-vec 集成降级为内存向量检索
+//! - `#![forbid(unsafe_code)]` 禁止 unsafe；通用 HNSW 为内存索引，SQLite 仅持久化条目与关系
 //! - 单函数 ≤ 200 行,所有可能失败的边界用 `?` 处理
 //!
 //! # 快速示例
@@ -97,8 +97,12 @@ pub mod error;
 pub mod fts;
 pub mod generator;
 pub mod iscm;
+pub mod knowledge_ports;
 pub mod metrics;
 pub mod relation;
+mod row;
+/// SQLite schema 迁移适配器与版本表。
+pub mod schema_migration;
 pub mod search;
 /// W1-R4 合并:Skills 能力面(graph/lifecycle/loader),GATED(见模块头)
 pub mod skills;
@@ -114,7 +118,11 @@ pub use error::WikiError;
 pub use fts::FtsCapability;
 pub use generator::WikiGenerator;
 pub use iscm::{IscmAnchor, Layer};
-pub use metrics::WikiMetrics;
+pub use knowledge_ports::WikiTextEmbedder;
+pub use metrics::{
+    IndexRebuildReason, LatencyMetrics, LatencySnapshot, RebuildMetrics, RebuildSnapshot,
+    WikiMetrics,
+};
 pub use relation::{EntryRelation, RelationKind};
 /// RAG 混合检索融合 — RRF 算法融合 HNSW dense 与 FTS5 sparse 结果(Task 3)
 pub use search::{hybrid_search, rrf_fuse, HybridSearchConfig, HybridSearchResult};
@@ -125,7 +133,7 @@ pub use skills::loader::{
     skill_metadata_from_graph, BodyProvider, LoadedSkill, LoaderStats, ProgressiveSkillLoader,
     SkillBody, SkillMetadata,
 };
-pub use store::WikiStore;
+pub use store::{ArchiveReason, WikiStore, WriteReceipt};
 pub use types::{HnswConfig, WikiConfig, WikiEntry};
 /// HNSW 向量存储生产路径实现(P2-W8.1;W1-R1 后为唯一向量索引实现)
 pub use vector::hnsw_store::HnswStore;
@@ -139,11 +147,12 @@ pub mod prelude {
     pub use crate::fts::FtsCapability;
     pub use crate::generator::WikiGenerator;
     pub use crate::iscm::{IscmAnchor, Layer};
+    pub use crate::knowledge_ports::WikiTextEmbedder;
     pub use crate::metrics::WikiMetrics;
     pub use crate::relation::{EntryRelation, RelationKind};
     /// RAG 混合检索融合 — RRF 算法融合 HNSW dense 与 FTS5 sparse 结果(Task 3)
     pub use crate::search::{hybrid_search, rrf_fuse, HybridSearchConfig, HybridSearchResult};
-    pub use crate::store::WikiStore;
+    pub use crate::store::{ArchiveReason, WikiStore, WriteReceipt};
     pub use crate::types::{HnswConfig, WikiConfig, WikiEntry};
     /// HNSW 向量存储生产路径实现(P2-W8.1;W1-R1 后为唯一向量索引实现)
     pub use crate::vector::hnsw_store::HnswStore;

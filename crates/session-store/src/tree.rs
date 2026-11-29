@@ -58,6 +58,12 @@ use crate::segment::{list_segment_files, segment_path, SegmentFileReader, Segmen
 use crate::types::{SegmentId, SessionEvent, SessionId};
 use nexus_core::PragmaCapable;
 
+fn sqlite_i64(value: u64, field: &str) -> Result<i64, StoreError> {
+    i64::try_from(value).map_err(|_| StoreError::InvalidInput {
+        reason: format!("{field} 超出 SQLite INTEGER 范围: {value}"),
+    })
+}
+
 /// PRAGMA 能力 wrapper — 本 crate 为 `rusqlite::Connection` 提供 `PragmaCapable` 实现
 ///
 /// # WHY 必须用 newtype（不可省）
@@ -76,19 +82,19 @@ struct PragmaConn<'a>(pub &'a rusqlite::Connection);
 
 impl PragmaCapable for PragmaConn<'_> {
     fn pragma_update_string(&self, key: &str, value: &str) -> Result<(), nexus_core::NexusError> {
-        self.0
-            .pragma_update(None, key, value)
-            .map_err(|e| nexus_core::NexusError::SerializationError(format!(
+        self.0.pragma_update(None, key, value).map_err(|e| {
+            nexus_core::NexusError::SerializationError(format!(
                 "SQLite PRAGMA {key}={value} 失败: {e}"
-            )))
+            ))
+        })
     }
 
     fn pragma_update_int(&self, key: &str, value: i64) -> Result<(), nexus_core::NexusError> {
-        self.0
-            .pragma_update(None, key, value)
-            .map_err(|e| nexus_core::NexusError::SerializationError(format!(
+        self.0.pragma_update(None, key, value).map_err(|e| {
+            nexus_core::NexusError::SerializationError(format!(
                 "SQLite PRAGMA {key}={value} 失败: {e}"
-            )))
+            ))
+        })
     }
 }
 
@@ -583,52 +589,23 @@ impl TreeIndex {
         // ——journal_mode=WAL 是本 crate 的红线（且必须经 pragma_update），
         // busy_timeout=5000 是并发读者写锁的等待语义（属本 crate 的并发策略，
         // 不是通用性能 pragma）。
-        nexus_core::apply_performance_pragmas(&PragmaConn(&conn)).map_err(|e| StoreError::Sqlite {
-            reason: format!("设置性能 PRAGMA 失败: {e}"),
+        nexus_core::apply_performance_pragmas(&PragmaConn(&conn)).map_err(|e| {
+            StoreError::Sqlite {
+                reason: format!("设置性能 PRAGMA 失败: {e}"),
+            }
         })?;
         // WHY busy_timeout:写锁被并发读者短暂持有时等待而非立即返回 SQLITE_BUSY
         conn.pragma_update(None, "busy_timeout", 5000)
             .map_err(|e| StoreError::Sqlite {
                 reason: format!("设置 busy_timeout 失败: {e}"),
             })?;
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS segments (
-                segment_id        TEXT    PRIMARY KEY,
-                session_id        TEXT    NOT NULL,
-                segment_index     INTEGER NOT NULL,
-                parent_segment_id TEXT,
-                start_offset      INTEGER NOT NULL,
-                end_offset        INTEGER NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS idx_segments_session
-                ON segments(session_id, segment_index);
-            CREATE TABLE IF NOT EXISTS events (
-                offset     INTEGER NOT NULL,
-                session_id TEXT    NOT NULL,
-                segment_id TEXT    NOT NULL,
-                payload    BLOB    NOT NULL,
-                PRIMARY KEY (session_id, offset)
-            );
-            -- 复合索引:按会话 + offset 的顺序扫描(P2-T3 回放路径)
-            CREATE INDEX IF NOT EXISTS idx_events_session_offset
-                ON events(session_id, offset);
-            -- schema 版本面(R11 W3b,ADR-213 Checkpoint F3 同款模式):
-            -- 未来迁移的分支判据。legacy 库(无此表)经 CREATE IF NOT EXISTS
-            -- 补建后首次打开即补记 v1——两表现状即 v1 形态,无需数据迁移。
-            CREATE TABLE IF NOT EXISTS index_meta (
-                key   TEXT PRIMARY KEY,
-                value TEXT NOT NULL
-            );",
+        let migration = crate::schema_migration::SqliteMigrationConnection::new(&conn);
+        nexus_core::run_migrations(
+            &migration,
+            crate::schema_migration::SESSION_STORE_MIGRATIONS,
         )
-        .map_err(|e| StoreError::Sqlite {
-            reason: format!("初始化树索引表结构失败: {e}"),
-        })?;
-        conn.execute(
-            "INSERT OR IGNORE INTO index_meta (key, value) VALUES ('schema_version', '1')",
-            [],
-        )
-        .map_err(|e| StoreError::Sqlite {
-            reason: format!("登记 schema 版本失败: {e}"),
+        .map_err(|error| StoreError::Sqlite {
+            reason: format!("树索引 schema 迁移失败: {error}"),
         })?;
         // 内容指纹（R12 W3-1）不建表、不加列:`index_meta` 已是 key/value 面,
         // 每会话一条 `content_hash:<session_id>`。WHY 不改 schema:R11 W3b 的
@@ -773,8 +750,8 @@ impl TreeIndex {
                 meta.session_id.as_str(),
                 meta.segment_index,
                 meta.parent_segment_id.as_ref().map(SegmentId::as_str),
-                meta.start_offset,
-                meta.end_offset,
+                sqlite_i64(meta.start_offset, "start_offset")?,
+                sqlite_i64(meta.end_offset, "end_offset")?,
             ],
         )
         .map_err(|e| StoreError::Sqlite {
@@ -807,7 +784,7 @@ impl TreeIndex {
                     reason: format!("SessionEvent rmp 序列化失败: {e}"),
                 })?;
             stmt.execute(params![
-                row.offset,
+                sqlite_i64(row.offset, "event offset")?,
                 row.session_id.as_str(),
                 row.segment_id.as_str(),
                 payload,
@@ -1081,11 +1058,9 @@ impl TreeIndex {
         from: Option<u64>,
     ) -> Result<Vec<StoredEvent>, StoreError> {
         let conn_arc = self.read_conn();
-        let conn = conn_arc
-            .lock()
-            .map_err(|p| StoreError::LockPoisoned {
-                reason: format!("读回锁中毒: {p}"),
-            })?;
+        let conn = conn_arc.lock().map_err(|p| StoreError::LockPoisoned {
+            reason: format!("读回锁中毒: {p}"),
+        })?;
         let from = from.unwrap_or(0);
 
         // 前缀引用段的 end 上限(= fork 点 - 1;无前缀段为 NULL)
@@ -1117,10 +1092,13 @@ impl TreeIndex {
                     .map_err(|e| StoreError::Sqlite {
                         reason: format!("预编译前缀事件查询失败: {e}"),
                     })?;
+                let from_sql = sqlite_i64(from, "from_offset")?;
+                let prefix_end_sql = sqlite_i64(pe as u64, "prefix_end")?;
                 let rows = stmt
-                    .query_map(params![session_id.as_str(), from, pe], |r| {
-                        Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
-                    })
+                    .query_map(
+                        params![session_id.as_str(), from_sql, prefix_end_sql],
+                        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)),
+                    )
                     .map_err(|e| StoreError::Sqlite {
                         reason: format!("查询前缀事件失败: {e}"),
                     })?;
@@ -1151,9 +1129,10 @@ impl TreeIndex {
                 reason: format!("预编译本段事件查询失败: {e}"),
             })?;
         let rows = stmt
-            .query_map(params![session_id.as_str(), from], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
-            })
+            .query_map(
+                params![session_id.as_str(), sqlite_i64(from, "from_offset")?],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)),
+            )
             .map_err(|e| StoreError::Sqlite {
                 reason: format!("查询本段事件失败: {e}"),
             })?;
@@ -1180,11 +1159,9 @@ impl TreeIndex {
     /// 会话树（WI-18）— 该会话全部段节点 + parent 指针
     pub fn tree(&self, session_id: &SessionId) -> Result<SessionTree, StoreError> {
         let conn_arc = self.read_conn();
-        let conn = conn_arc
-            .lock()
-            .map_err(|p| StoreError::LockPoisoned {
-                reason: format!("会话树锁中毒: {p}"),
-            })?;
+        let conn = conn_arc.lock().map_err(|p| StoreError::LockPoisoned {
+            reason: format!("会话树锁中毒: {p}"),
+        })?;
         let nodes = query_segment_nodes(&conn, session_id)?;
         Ok(SessionTree {
             session_id: session_id.clone(),
@@ -1195,11 +1172,9 @@ impl TreeIndex {
     /// 按段 ID 查段节点（fork_tree 跨会话收集祖先节点用）
     pub fn segment_node(&self, segment_id: &SegmentId) -> Result<SegmentNode, StoreError> {
         let conn_arc = self.read_conn();
-        let conn = conn_arc
-            .lock()
-            .map_err(|p| StoreError::LockPoisoned {
-                reason: format!("段节点查询锁中毒: {p}"),
-            })?;
+        let conn = conn_arc.lock().map_err(|p| StoreError::LockPoisoned {
+            reason: format!("段节点查询锁中毒: {p}"),
+        })?;
         let node: Option<SegmentNode> = conn
             .query_row(
                 "SELECT segment_id, session_id, segment_index, parent_segment_id, start_offset, end_offset
@@ -1224,11 +1199,9 @@ impl TreeIndex {
     /// fork_tree 沿指针把祖先节点也拉入 nodes,使树从根到叶完整可遍历。
     pub fn fork_tree(&self, session_id: &SessionId) -> Result<SessionTree, StoreError> {
         let conn_arc = self.read_conn();
-        let conn = conn_arc
-            .lock()
-            .map_err(|p| StoreError::LockPoisoned {
-                reason: format!("fork 树锁中毒: {p}"),
-            })?;
+        let conn = conn_arc.lock().map_err(|p| StoreError::LockPoisoned {
+            reason: format!("fork 树锁中毒: {p}"),
+        })?;
         let mut nodes = query_segment_nodes(&conn, session_id)?;
         // 沿 parent 链收集祖先节点（跨会话）;seen 防环（fork 链理论无环,
         // 防御性去重避免异常数据死循环）
@@ -1263,11 +1236,9 @@ impl TreeIndex {
     /// 链式 fork A → B → C:ancestors(C) = [B 的段, A 的段]
     pub fn ancestors(&self, session_id: &SessionId) -> Result<Vec<SegmentId>, StoreError> {
         let conn_arc = self.read_conn();
-        let conn = conn_arc
-            .lock()
-            .map_err(|p| StoreError::LockPoisoned {
-                reason: format!("祖先链锁中毒: {p}"),
-            })?;
+        let conn = conn_arc.lock().map_err(|p| StoreError::LockPoisoned {
+            reason: format!("祖先链锁中毒: {p}"),
+        })?;
         let nodes = query_segment_nodes(&conn, session_id)?;
         let mut out: Vec<SegmentId> = Vec::new();
         let mut seen: std::collections::HashSet<SegmentId> = std::collections::HashSet::new();
@@ -1304,11 +1275,9 @@ impl TreeIndex {
         session_id: &SessionId,
     ) -> Result<Vec<SegmentSource>, StoreError> {
         let conn_arc = self.read_conn();
-        let conn = conn_arc
-            .lock()
-            .map_err(|p| StoreError::LockPoisoned {
-                reason: format!("段来源解析锁中毒: {p}"),
-            })?;
+        let conn = conn_arc.lock().map_err(|p| StoreError::LockPoisoned {
+            reason: format!("段来源解析锁中毒: {p}"),
+        })?;
         let nodes = query_segment_nodes(&conn, session_id)?;
         let mut out = Vec::with_capacity(nodes.len());
         for node in nodes {
@@ -1428,13 +1397,15 @@ impl TreeIndex {
                                 reason: "rebuild 空段文件不可达(已在上层过滤)".into(),
                             })?;
                     let end = records.last().map(|r| r.seq).unwrap_or(start);
+                    let start_sql = sqlite_i64(start, "segment start_offset")?;
+                    let end_sql = sqlite_i64(end, "segment end_offset")?;
                     stmt_seg
                         .execute(params![
                             seg_id.as_str(),
                             session_id.as_str(),
                             idx,
-                            start,
-                            end,
+                            start_sql,
+                            end_sql,
                         ])
                         .map_err(|e| StoreError::Sqlite {
                             reason: format!("rebuild upsert 段 {} 失败: {e}", seg_id),
@@ -1449,7 +1420,7 @@ impl TreeIndex {
                         })?;
                         let inserted = stmt_ev
                             .execute(params![
-                                rec.seq,
+                                sqlite_i64(rec.seq, "event offset")?,
                                 session_id.as_str(),
                                 seg_id.as_str(),
                                 payload,
@@ -1505,11 +1476,9 @@ impl TreeIndex {
     /// 1 = 当前两表 + index_meta 形态。未来 schema 变更以此为迁移分支判据。
     pub fn schema_version(&self) -> Result<u16, StoreError> {
         let conn_arc = self.read_conn();
-        let conn = conn_arc
-            .lock()
-            .map_err(|p| StoreError::LockPoisoned {
-                reason: format!("index_meta 表锁中毒: {p}"),
-            })?;
+        let conn = conn_arc.lock().map_err(|p| StoreError::LockPoisoned {
+            reason: format!("index_meta 表锁中毒: {p}"),
+        })?;
         let raw: Option<String> = conn
             .query_row(
                 "SELECT value FROM index_meta WHERE key = 'schema_version'",
@@ -1526,11 +1495,9 @@ impl TreeIndex {
     /// 会话在索引中的最大 offset(尾部探针判据;None = 索引零行)
     pub fn max_offset(&self, session_id: &SessionId) -> Result<Option<u64>, StoreError> {
         let conn_arc = self.read_conn();
-        let conn = conn_arc
-            .lock()
-            .map_err(|p| StoreError::LockPoisoned {
-                reason: format!("events 表锁中毒: {p}"),
-            })?;
+        let conn = conn_arc.lock().map_err(|p| StoreError::LockPoisoned {
+            reason: format!("events 表锁中毒: {p}"),
+        })?;
         let raw: Option<i64> = conn
             .query_row(
                 "SELECT MAX(offset) FROM events WHERE session_id = ?1",

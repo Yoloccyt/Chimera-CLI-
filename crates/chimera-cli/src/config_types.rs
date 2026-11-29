@@ -625,6 +625,22 @@ pub struct ToolPolicyConfig {
     /// (ADR-034 灰度=能力场精神)。
     #[serde(default)]
     pub arbiter_total: Option<usize>,
+    /// 共享预算模式；缺省 Observe，保持旧 arbiter_total 配置 fail-open。
+    #[serde(default)]
+    pub arbiter_mode: ToolBudgetMode,
+}
+
+/// 共享执行预算的装配模式。
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolBudgetMode {
+    /// 不装配、不计数、不拒绝。
+    Off,
+    /// 装配并计数；饱和放行，保持旧行为。
+    #[default]
+    Observe,
+    /// 装配并计数；饱和显式 Overloaded，不无限排队。
+    Apply,
 }
 
 impl Default for ToolPolicyConfig {
@@ -633,6 +649,7 @@ impl Default for ToolPolicyConfig {
             default_action: ToolPolicyAction::Allow,
             rules: Vec::new(),
             arbiter_total: None,
+            arbiter_mode: ToolBudgetMode::Observe,
         }
     }
 }

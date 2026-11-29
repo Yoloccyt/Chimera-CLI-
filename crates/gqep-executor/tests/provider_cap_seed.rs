@@ -29,6 +29,11 @@ fn descriptor(name: &str, provider: &str, max_concurrency: usize) -> ToolDescrip
         side_effect: SideEffectDecl::ReadOnly,
         timeout_ms: 5_000,
         max_concurrency,
+        max_rps: 0,
+        max_burst: 0,
+        tool_class: nexus_contracts::spec::tool_access::ToolClass::Io,
+        // 容量测试夹具不访问业务资源；Unknown 会按契约全局串行并掩盖 provider 额度判据。
+        access: nexus_contracts::spec::tool_access::AccessSet::default(),
         input_schema: None,
     }
 }
@@ -223,16 +228,15 @@ async fn runtime_seed_clamps_peak_at_min_of_mixed_declarations() {
     let scheduler = Arc::new(BoundedToolScheduler::new(32, 32, 256, 8));
     let runtime = Arc::new(ToolRuntime::new(
         Arc::new(registry),
-        None,
+        Arc::new(seccore::execpolicy::ExecPolicy::with_default_action(
+            seccore::execpolicy::PolicyAction::Allow,
+        )),
         scheduler,
         ToolRuntimeConfig {
-            interactive_inflight: 32,
-            background_inflight: 32,
-            max_waiters: 256,
-            max_provider_inflight: 8,
             default_timeout_ms: 5_000,
             max_payload_bytes: 4_096,
             max_batch: 64,
+            cleanup_timeout_ms: 30_000,
         },
     ));
     // P-11：装配期（零流量）预设额度——注册期确定性化，与 acquire 到达顺序无关。

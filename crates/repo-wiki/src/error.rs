@@ -3,11 +3,20 @@
 //! 遵循 §4.1:库层用自定义 thiserror enum,应用层才用 anyhow
 //! 对应架构层:L5 Knowledge
 
+use nexus_compute::VectorError;
 use thiserror::Error;
 
 /// Repo Wiki 错误枚举 — 覆盖数据库、向量索引、条目生命周期、序列化与 IO
 #[derive(Debug, Error)]
 pub enum WikiError {
+    /// 调用方输入非法 — 空幂等键等边界错误。
+    #[error("invalid wiki input: {0}")]
+    InvalidInput(String),
+
+    /// 同一幂等键被用于不同条目或不同请求内容。
+    #[error("idempotency key conflict: {0}")]
+    IdempotencyConflict(String),
+
     /// SQLite 数据库错误 — 连接、查询、事务失败
     #[error("database error: {0}")]
     DatabaseError(#[from] rusqlite::Error),
@@ -33,6 +42,29 @@ pub enum WikiError {
         actual: usize,
     },
 
+    /// embedding 维度或数值不符合存储契约
+    #[error("invalid embedding for {entry_id}: {reason}")]
+    InvalidEmbedding {
+        /// 条目 ID,查询向量使用 query 标识
+        entry_id: String,
+        /// 具体违约原因
+        reason: String,
+    },
+
+    /// Historical/Transition 条目禁止离开归档态(INV-8 时间状态单调性)
+    #[error("temporal state regression: entry {entry_id} cannot leave archived state")]
+    TemporalStateRegression {
+        /// 触发回归的条目 ID
+        entry_id: String,
+    },
+
+    /// SQLite JSON1 不可用 — Current-only 过滤与时间状态触发器无法安全执行
+    #[error("SQLite JSON1 is required for repo-wiki Current-only semantics: {reason}")]
+    Json1Unavailable {
+        /// JSON1 能力探测失败或返回异常的原因
+        reason: String,
+    },
+
     /// 条目不存在 — 按 entry_id 查找时未找到
     #[error("entry not found: {0}")]
     EntryNotFound(String),
@@ -40,6 +72,15 @@ pub enum WikiError {
     /// 锚点悬空 — 引用了不存在的条目(预留,Week 2 暂不触发)
     #[error("anchor dangling: {0}")]
     AnchorDangling(String),
+
+    /// 持久化行损坏 — 字段无法按存储契约解码，查询必须显式失败。
+    #[error("corrupt wiki entry {entry_id}: {reason}")]
+    CorruptEntry {
+        /// 损坏条目的标识。
+        entry_id: String,
+        /// 无法解码的字段及原因。
+        reason: String,
+    },
 
     /// 序列化/反序列化失败 — tags JSON 或 embedding BLOB 编解码错误
     #[error("serialization error: {0}")]
@@ -63,9 +104,37 @@ pub enum WikiError {
     #[error("write channel closed")]
     WriteChannelClosed,
 
+    /// 检索输入超过 Unicode 字符上限。
+    #[error("search query too long: {actual} chars (max {max})")]
+    SearchInputTooLong {
+        /// 实际 Unicode 字符数。
+        actual: usize,
+        /// 允许的最大字符数。
+        max: usize,
+    },
+
+    /// 检索 LIMIT 超过单次上限。
+    #[error("search limit exceeded: {actual} (max {max})")]
+    SearchLimitExceeded {
+        /// 请求的 LIMIT。
+        actual: usize,
+        /// 允许的最大 LIMIT。
+        max: usize,
+    },
+
     /// 事件总线错误 — 发布 WikiUpdated 事件失败
     #[error("event bus error: {0}")]
     EventBusError(#[from] event_bus::EventBusError),
+}
+
+/// 从通用向量存储错误转换 — 保留 Wiki 边界既有错误变体。
+impl From<VectorError> for WikiError {
+    fn from(err: VectorError) -> Self {
+        match err {
+            VectorError::BlockingJoin(join) => Self::BlockingJoinError(join),
+            other => Self::VectorIndexError(other.to_string()),
+        }
+    }
 }
 
 /// 从 serde_json 错误转换 — tags 序列化/反序列化失败

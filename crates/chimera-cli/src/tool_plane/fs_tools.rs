@@ -38,7 +38,10 @@ fn fs_descriptor(name: &str, description: &str) -> ToolDescriptor {
         // 5s 与 echo 同档：本地文件操作，无需 30s 级网络/进程容忍
         timeout_ms: 5_000,
         max_concurrency: 8,
-        input_schema: Some(
+        max_rps: 0,
+        max_burst: 0,
+        tool_class: nexus_contracts::spec::tool_access::ToolClass::Io,
+        access: nexus_contracts::spec::tool_access::AccessSet::unknown(),input_schema: Some(
             r#"{"type":"object","properties":{"path":{"type":"string","description":"relative path under the working directory"}},"required":["path"],"additionalProperties":false}"#
                 .to_string(),
         ),

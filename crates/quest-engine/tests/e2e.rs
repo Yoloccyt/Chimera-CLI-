@@ -23,8 +23,8 @@ use std::time::{Duration, Instant};
 use event_bus::{EventBus, NexusEvent};
 // 架构减法批次(2026-09-20):model-router 已按 ADR-172 退役删除,
 // 原路由集成块随之移除;LLM 通道级 E2E 由 mca_quota_switch_e2e 承接。
-use nexus_contracts::{MultimodalInput, TaskStatus, ThinkingMode, UserIntent};
 use nexus_contracts::VectorStore;
+use nexus_contracts::{MultimodalInput, TaskStatus, ThinkingMode, UserIntent};
 use quest_engine::{QuestConfig, QuestEngine};
 use repo_wiki::{HnswStore, Layer, WikiGenerator, WikiStore};
 use tempfile::TempDir;
@@ -340,7 +340,10 @@ async fn test_e2e_wiki_generation_and_retrieval() {
     assert_eq!(results.len(), 3, "应返回 3 个结果");
     // Top-1 应是 entries[1](查询向量自身)
     assert_eq!(results[0].id, entries[1].entry_id, "Top-1 应是查询自身");
-    assert!((results[0].score - 1.0).abs() < 1e-5, "自身相似度应接近 1.0");
+    assert!(
+        (results[0].score - 1.0).abs() < 1e-5,
+        "自身相似度应接近 1.0"
+    );
 }
 
 /// 无孤儿事件测试 — 验证全流程发布的事件均被订阅者接收

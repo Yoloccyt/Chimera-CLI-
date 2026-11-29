@@ -308,6 +308,7 @@ fn map_plan_error(error: PlanRunError) -> anyhow::Error {
         PlanRunError::TimedOut { .. } => ChimeraCliError::Timeout(message).into(),
         PlanRunError::Cancelled { .. } => ChimeraCliError::UserCancelled.into(),
         PlanRunError::NodeFailed { .. } => ChimeraCliError::EngineError(message).into(),
+        PlanRunError::Overloaded { .. } => ChimeraCliError::EngineError(message).into(),
     }
 }
 

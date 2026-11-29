@@ -36,7 +36,11 @@ impl ToolProvider for EchoToolProvider {
             side_effect: SideEffectDecl::ReadOnly,
             timeout_ms: 5_000,
             max_concurrency: 8,
-            input_schema: Some(
+            max_rps: 0,
+        max_burst: 0,
+        tool_class: nexus_contracts::spec::tool_access::ToolClass::Io,
+        // echo 只回显内存参数，不访问文件、进程或远端资源。
+        access: nexus_contracts::spec::tool_access::AccessSet::default(),input_schema: Some(
                 r#"{"type":"object","properties":{"sleep_ms":{"type":"integer","minimum":0}},"additionalProperties":true}"#
                     .to_string(),
             ),

@@ -56,16 +56,16 @@ fn parallel_enabled() -> bool {
 fn merge_with_serial(
     results: Vec<Result<f32, nexus_compute::ComputeError>>,
     samples: &[FitnessSample],
-    serial: &[f32],
 ) -> Vec<f32> {
     results
         .into_iter()
-        .zip(serial.iter().copied())
-        .enumerate()
-        .map(|(idx, (r, fallback))| {
-            r.unwrap_or_else(|err| {
+        .zip(samples)
+        .map(|(result, sample)| {
+            result.unwrap_or_else(|err| {
+                // 只为失败项计算回退值，避免并行前再串行评分整个批次。
+                let fallback = score(sample);
                 tracing::warn!(
-                    variant_id = %samples[idx].variant_id,
+                    variant_id = %sample.variant_id,
                     error = %err,
                     fallback,
                     "并行适应度评分失败，回退串行同式值（不计 0 分）"
@@ -76,6 +76,10 @@ fn merge_with_serial(
         .collect()
 }
 
+fn score(sample: &FitnessSample) -> f32 {
+    0.6 * sample.success_rate + 0.4 * sample.confidence
+}
+
 /// 批量适应度评分 — 串/并行双路径，结果逐元素一致
 ///
 /// 综合分 = 0.6·成功率 + 0.4·置信度（纯计算，无 IO/await——rayon 契约）。
@@ -84,12 +88,8 @@ pub fn score_batch(samples: &[FitnessSample]) -> Vec<f32> {
     if samples.is_empty() {
         return Vec::new();
     }
-    let scores: Vec<f32> = samples
-        .iter()
-        .map(|s| 0.6 * s.success_rate + 0.4 * s.confidence)
-        .collect();
     if !parallel_enabled() {
-        return scores;
+        return samples.iter().map(score).collect();
     }
     // ComputeBridge 路由（GsoeEvaluate 阈值 500，Phase 1 已登记）→ 并行
     let kind = nexus_compute::TaskKind::GsoeEvaluate;
@@ -97,16 +97,13 @@ pub fn score_batch(samples: &[FitnessSample]) -> Vec<f32> {
         nexus_compute::DispatchPlan::Rayon => {
             // spawn_compute_batch 接受闭包迭代器（每 item 一闭包）
             // WHY cloned：闭包需 'static（rayon 池跨线程），样本为小值复制捕获
-            let closures = samples
-                .iter()
-                .cloned()
-                .map(|s| move || 0.6 * s.success_rate + 0.4 * s.confidence);
+            let closures = samples.iter().cloned().map(|s| move || score(&s));
             let results = bridge().spawn_compute_batch(kind, closures);
             // 与串行逐元素一致（确定性；并行仅加速，不改语义）；
             // 失败项回退串行同式值而不是 0.0（见 [`merge_with_serial`]）
-            merge_with_serial(results, samples, &scores)
+            merge_with_serial(results, samples)
         }
-        _ => scores,
+        _ => samples.iter().map(score).collect(),
     }
 }
 
@@ -189,7 +186,7 @@ mod tests {
             Err(ComputeError::Panicked),
             Err(ComputeError::Saturated),
         ];
-        let merged = merge_with_serial(results, &s, &serial);
+        let merged = merge_with_serial(results, &s);
 
         assert_eq!(merged.len(), 3, "长度必须与输入对齐（调用方按下标索引）");
         assert!((merged[0] - 0.9).abs() < 1e-6, "成功项保留并行值");

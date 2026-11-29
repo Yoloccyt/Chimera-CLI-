@@ -43,6 +43,8 @@
 //!   AuditFindingRaised / HarnessReportGenerated(EventBus)
 //! ```
 
+use std::collections::BTreeMap;
+
 use dashmap::DashMap;
 use decb_governor::DecbGovernor;
 use event_bus::EventBus;
@@ -138,6 +140,19 @@ pub struct Finding {
     pub evidence: EvidenceKind,
     /// 修复建议(无需动作时为描述性文本)
     pub fix_hint: String,
+}
+
+/// RuntimeAuditor 只读快照。
+///
+/// 计数为各 DashMap 分片的弱一致视图,不发布事件、不改变审计状态。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AuditorSnapshot {
+    /// 事件类型到累计次数的有序映射。
+    pub event_counts: BTreeMap<&'static str, u64>,
+    /// 能力到累计使用次数的有序映射。
+    pub capability_uses: BTreeMap<String, u64>,
+    /// 已登记能力数量。
+    pub registered_capabilities: usize,
 }
 
 /// 五维度 Harness 报告(Qoder Better Harness 评估体系)
@@ -335,6 +350,23 @@ impl RuntimeAuditor {
     /// 显式埋点保证证据的确定性(证据纪律要求零猜测)。
     pub fn record_capability_use(&self, name: impl Into<String>) {
         *self.capability_uses.entry(name.into()).or_insert(0) += 1;
+    }
+
+    /// 返回只读计数快照,不发布 Finding/Report 事件。
+    pub fn snapshot(&self) -> AuditorSnapshot {
+        AuditorSnapshot {
+            event_counts: self
+                .event_counts
+                .iter()
+                .map(|entry| (*entry.key(), *entry.value()))
+                .collect(),
+            capability_uses: self
+                .capability_uses
+                .iter()
+                .map(|entry| (entry.key().clone(), *entry.value()))
+                .collect(),
+            registered_capabilities: self.registered_capabilities.len(),
+        }
     }
 
     /// 审计单个能力:静态配置是否真正生效

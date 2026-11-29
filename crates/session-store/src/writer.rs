@@ -214,16 +214,11 @@ where
 /// 分组语义（ADR-328 W4-1 既有）：组内保持批内相对顺序（组内 = `Offset.seq`
 /// 严格单调,不变量 I1「同会话相对序不变」）;组间按首次出现序（组序即串行
 /// 路径的持久化边界）。返回 (有序分组, 批内事件总数)。
-fn take_pending_groups(
-    inner: &CbmrInner,
-) -> Result<(PendingGroups, usize), StoreError> {
+fn take_pending_groups(inner: &CbmrInner) -> Result<(PendingGroups, usize), StoreError> {
     let batch = {
-        let mut pending = inner
-            .pending
-            .lock()
-            .map_err(|p| StoreError::LockPoisoned {
-                reason: format!("pending 队列锁中毒: {p}"),
-            })?;
+        let mut pending = inner.pending.lock().map_err(|p| StoreError::LockPoisoned {
+            reason: format!("pending 队列锁中毒: {p}"),
+        })?;
         std::mem::take(&mut pending.events)
     };
     let batch_len = batch.len();
@@ -277,9 +272,7 @@ fn commit_flush_results(
         return Err(e);
     }
     // W6 O-1:批事件数推进（成功轮;失败轮不推进——失败不算确认）
-    inner
-        .last_batch_events
-        .store(batch_len, Ordering::Relaxed);
+    inner.last_batch_events.store(batch_len, Ordering::Relaxed);
     // flush 成功后更新 last_offset 追踪（失败不推进——未落盘不算已确认）
     if !last_offsets.is_empty() {
         let mut last_map =
@@ -317,28 +310,28 @@ fn nexus_io_err(context: &str, e: NexusError) -> StoreError {
     }
 }
 
-    /// flush 的同步核心 — 段文件追加 + SQLite 单事务写入（CbmrInner 形态）
-    ///
-    /// # WHY 是自由函数而非 CbmrWriter 方法
-    /// `Drop for CbmrInner` 需要在**没有 Arc** 的语境下做最后一次尽力刷写
-    /// （析构时只有 `&mut self`，拿不到 `Arc<CbmrInner>` 构造 `CbmrWriter`）。
-    /// ⇒ 把核心逻辑放在自由函数里，Drop 独占调用（ADR-329 W-A：pub 同步入口
-    /// `flush_sync` 已退役——零生产调用者，其「无 runtime 同步入口」契约由
-    /// `flush()` 的 run_blocking 降级路径完全覆盖，见本文件模块头）。
-    ///
-    /// # 调用约束
-    /// **仅供 Drop 路径**（析构尽力刷写,不能 await 的最后机会）。
-    /// **绝不在 async runtime worker 内直接调用**
-    /// （红线 3：SQLite 只经 spawn_blocking——async 路径走 `flush()` 的
-    /// 组级 `run_blocking`）。
-    ///
-    /// # 失败语义（ADR-328 W4-1）
-    /// - **段追加阶段失败** ⇒ **未持久化**的事件回填到 pending 队头，下一轮重试；
-    /// - **SQLite 索引写入失败** ⇒ 事件**已在段文件持久化**（段文件是权威源）⇒ **不回填**
-    ///   （回填会在段文件写出重复记录，回放流将出现重复事件——比丢失更糟）；该索引缺口
-    ///   由既有的「段 fsync 与索引 insert 非原子」约束承接，崩溃后索引重建/续写幂等
-    ///   由 P2-T3 k-way 归并回放承接。
-    fn flush_sync_inner(inner: &CbmrInner) -> Result<(), StoreError> {
+/// flush 的同步核心 — 段文件追加 + SQLite 单事务写入（CbmrInner 形态）
+///
+/// # WHY 是自由函数而非 CbmrWriter 方法
+/// `Drop for CbmrInner` 需要在**没有 Arc** 的语境下做最后一次尽力刷写
+/// （析构时只有 `&mut self`，拿不到 `Arc<CbmrInner>` 构造 `CbmrWriter`）。
+/// ⇒ 把核心逻辑放在自由函数里，Drop 独占调用（ADR-329 W-A：pub 同步入口
+/// `flush_sync` 已退役——零生产调用者，其「无 runtime 同步入口」契约由
+/// `flush()` 的 run_blocking 降级路径完全覆盖，见本文件模块头）。
+///
+/// # 调用约束
+/// **仅供 Drop 路径**（析构尽力刷写,不能 await 的最后机会）。
+/// **绝不在 async runtime worker 内直接调用**
+/// （红线 3：SQLite 只经 spawn_blocking——async 路径走 `flush()` 的
+/// 组级 `run_blocking`）。
+///
+/// # 失败语义（ADR-328 W4-1）
+/// - **段追加阶段失败** ⇒ **未持久化**的事件回填到 pending 队头，下一轮重试；
+/// - **SQLite 索引写入失败** ⇒ 事件**已在段文件持久化**（段文件是权威源）⇒ **不回填**
+///   （回填会在段文件写出重复记录，回放流将出现重复事件——比丢失更糟）；该索引缺口
+///   由既有的「段 fsync 与索引 insert 非原子」约束承接，崩溃后索引重建/续写幂等
+///   由 P2-T3 k-way 归并回放承接。
+fn flush_sync_inner(inner: &CbmrInner) -> Result<(), StoreError> {
     let (mut groups, batch_len) = take_pending_groups(inner)?;
     if groups.is_empty() {
         return Ok(());
@@ -361,10 +354,7 @@ fn nexus_io_err(context: &str, e: NexusError) -> StoreError {
         inner.flush_failures.fetch_add(1, Ordering::Relaxed);
         return Err(StoreError::Io {
             context: "注入微批刷写失败(测试):整批未落盘".into(),
-            source: std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "测试注入的刷写失败",
-            ),
+            source: std::io::Error::new(std::io::ErrorKind::PermissionDenied, "测试注入的刷写失败"),
         });
     }
 
@@ -452,8 +442,7 @@ struct GroupFailure {
 fn flush_group_sync(
     inner: &CbmrInner,
     // 分组序号（仅测试注入点使用 ⇒ 非测试构建下未使用，特此豁免未使用告警）
-    #[cfg_attr(not(test), allow(unused_variables))]
-    gid: usize,
+    #[cfg_attr(not(test), allow(unused_variables))] gid: usize,
     sid: SessionId,
     mut events_left: Vec<SessionEvent>,
 ) -> Result<GroupFlushOutcome, GroupFailure> {
@@ -1423,9 +1412,7 @@ mod tests {
         cfg.io_flush_concurrency = 2;
         cfg.batch_size = 1024; // 不满批——15 条由显式 flush 一次性并行处理
         let w = CbmrWriter::new(cfg).expect("new");
-        let sids: Vec<SessionId> = (0..5)
-            .map(|i| SessionId::new(format!("par-{i}")))
-            .collect();
+        let sids: Vec<SessionId> = (0..5).map(|i| SessionId::new(format!("par-{i}"))).collect();
         for _ in 0..3 {
             for sid in &sids {
                 w.append(sid, ev(0)).await.expect("append");
@@ -1433,11 +1420,7 @@ mod tests {
         }
         assert_eq!(w.pending_len(), 15, "5 会话 × 3 条全部在队");
         w.flush().await.expect("flush");
-        assert_eq!(
-            w.inner.inflight.load(Ordering::SeqCst),
-            0,
-            "全部许可已归还"
-        );
+        assert_eq!(w.inner.inflight.load(Ordering::SeqCst), 0, "全部许可已归还");
         let peak = w.inner.inflight_peak.load(Ordering::SeqCst);
         assert!(peak >= 1, "确有并行在飞(峰值 {peak})");
         assert!(peak <= 2, "峰值在飞 ≤ 额度 2(实测 {peak})");
@@ -1451,7 +1434,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn flush_groups_preserve_per_session_order_with_rolling() {        // ADR-328 W5-3/S5-4:并行 flush 下不变量 I1(同会话相对序不变)在
+    async fn flush_groups_preserve_per_session_order_with_rolling() {
+        // ADR-328 W5-3/S5-4:并行 flush 下不变量 I1(同会话相对序不变)在
         // **跨段滚动**场景仍成立——3 会话交错 append,10 条/会话超过
         // test_config 的 max_rows_per_segment=8 ⇒ 每会话必滚动,序仍单调
         let dir = tempfile::tempdir().expect("tempdir");
@@ -2089,7 +2073,8 @@ mod tests {
 
     /// ADR-328 W4-1：flush 失败计数可观测（诊断面，不只是日志一行）
     #[test]
-    fn flush_failure_counter_increments() {        let dir = tempfile::tempdir().expect("tempdir");
+    fn flush_failure_counter_increments() {
+        let dir = tempfile::tempdir().expect("tempdir");
         let config = StoreConfig {
             data_dir: dir.path().to_path_buf(),
             batch_size: 1024,

@@ -3,13 +3,12 @@
 # One row per (crate, label). Increase = RED. Row reaching 0 = delete the row.
 # An allowance must not outlive the debt it allowed.
 chimera-cli.NOT-IMPL-CN=7  # crates/chimera-cli/src/action_orchestrator.rs:15 (+1: exec_plan.rs:39「未实现」为 6475027/ADR-244 的 UnwiredToolExecutor fail-closed 文档声明——诚实失败注释而非未完成功能;基线 7b7e571 设于 10-26,晚于该提交 11-06,故计数滞后,2026-11-07 M0 补账)
-chimera-mas.NOT-IMPL-CN=7  # crates/chimera-mas/src/quadrant.rs:341
+chimera-mas.NOT-IMPL-CN=6  # crates/chimera-mas/src/quadrant.rs:341
 chimera-mas.PLACEHOLDER-CN=2  # crates/chimera-mas/src/delegation.rs:1
 chimera-mas.SIMPLIFIED-CN=1  # crates/chimera-mas/src/archive/compressor.rs:325
 chimera-tui.SIMPLIFIED-CN=1  # crates/chimera-tui/src/viz/line_chart.rs:79
 chtc-bridge.MOCK-ONLY=5  # crates/chtc-bridge/src/adapters/emacs.rs:3
 gqep-executor.SIMPLIFIED-CN=1  # crates/gqep-executor/src/toolplan_runner.rs:293
-gsoe-evolution.PLACEHOLDER-CN=1  # crates/gsoe-evolution/src/policy/grpo.rs:13
 mca-gateway.NOT-IMPL-CN=4  # crates/mca-gateway/src/adapters.rs:47 (+capability_probe.rs:176, coalescing.rs:64, cost_guard.rs:202 —— GATED crate(ADR-177)装配期注入未交付面的诚实「未实现」声明,ADR-300 R12 合流新增 3 处;W0 2026-11-15 补账)
 mcp-mesh.NOT-IMPL-CN=1  # crates/mcp-mesh/src/error.rs:157
 mcp-mesh.PLACEHOLDER-CN=7  # crates/mcp-mesh/src/mesh.rs:12

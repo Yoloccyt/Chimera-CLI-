@@ -18,6 +18,7 @@ event-bus::tokio
 event-bus::tracing
 event-bus::uuid
 nexus-compute::arc-swap
+nexus-compute::hnsw_rs  # A2/ADR-344: 通用 HNSW 实现迁入 L0-B
 nexus-compute::rand
 nexus-compute::rayon
 nexus-compute::thiserror

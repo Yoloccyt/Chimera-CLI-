@@ -213,7 +213,7 @@ nmc_parallel_encoding = 10000000
 nmc_encoding = 200000
 # gsoe 三因子选择 64 候选 10.7µs → x4.7 余量（ADR-170 收录条款配套热路）
 three_factor = 50000
-# gsoe 形式化闸门评估 256 命题 0.2µs → x10 余量（ns 级先例 x10）
+# gsoe 形式化闸门评估 7 属性 0.2µs → x10 余量（ns 级先例 x10）
 formal_gate = 2000
 # ADR-192（2026-09-26）：mlc L2 分层检索 10k 档 Top-10 召回。立项时现值 4.117ms
 # （已越 mlc_l2_knn 的 4ms redline），分层后目标 ≤ 2ms（≥2× 改善且退出警示带）。
@@ -389,7 +389,7 @@ osa_sequential_baseline = ["sequential_compute_5_masks"]
 nmc_parallel_encoding = ["nmc_parallel_encoding/parallel_1200"]
 nmc_encoding = ["text_encoding/long_10kb"]
 three_factor = ["three_factor_select_64_candidates"]
-formal_gate = ["formal_gate/evaluate/256"]
+formal_gate = ["formal_gate/evaluate/7"]
 # ADR-192：关键词按 benchmark_group + BenchmarkId 的真两级磁盘形态书写
 # （同 l2_knn_slo 先例；与既有键无子串冲突，I2 已核：含 "top10_recall" 而非 "l2_recall"）
 hnsw_tiered = ["l2_knn_tiered/top10_recall/10000_tiered"]

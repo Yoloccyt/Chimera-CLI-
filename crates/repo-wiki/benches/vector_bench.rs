@@ -3,11 +3,13 @@
 //! 对应 Task P2-W8.1.3:HnswStore 10K entry KNN p95 < 50ms 红线验证。
 //! 对应 Task P2-W8.3.1:HnswStore 100K entry KNN p95 < 50ms 红线验证(spec.md 索引 SLO)。
 //!
-//! W1-R1:原 VectorIndex(内存 KNN)基准组(`single_thread_knn_latency` /
-//! `concurrent_knn_search_throughput` / `search_under_write_load`)随
-//! VectorIndex 退役一并删除;HNSW 组为生产语义的唯一基准面。
+//! RL-04 恢复 1K HNSW 实体基准 `single_thread_knn_latency`，与
+//! `perf_redlines.toml` 的 filter 对拍；10K/100K 组继续守护生产规模。
 //!
 //! # 基准项
+//! ## HnswStore 1K(RL-04)
+//! - `single_thread_knn_latency`:1K entry 单线程 KNN 延迟
+//!
 //! ## HnswStore 10K(HNSW 生产路径,P2-W8.1.3)
 //! - `hnsw_10k_search_latency`:10K entry 单线程 KNN 延迟(均值/中位数基线)
 //! - `hnsw_10k_p95_search_latency`:10K entry p95 延迟(iter_custom 收集样本计算)
@@ -41,17 +43,20 @@
 
 use std::time::{Duration, Instant};
 
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
+use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion};
 // VectorStore trait 必须在 scope 内才能调用 HnswStore 的 top_k/upsert 方法
 // (Rust trait 方法解析要求 trait 在作用域内,即使 impl 已写明)
 use nexus_contracts::VectorStore;
-use repo_wiki::HnswStore;
+use repo_wiki::{HnswStore, WikiMetrics};
 
 /// 向量维度(与 CLV/NexusState 一致,512-dim 潜在语言向量)
 const VECTOR_DIM: usize = 512;
 
 /// KNN 返回的 Top-K 数量
 const TOP_K: usize = 5;
+
+/// RL-04 的 1K 规模哨兵；必须与 perf_redlines.toml 的 filter 对齐。
+const LARGE_SIZE: usize = 1_000;
 
 /// 生成确定性伪随机向量(避免引入 rand 依赖与 RNG 开销干扰测量)
 ///
@@ -91,6 +96,43 @@ fn prefill_hnsw(store: &HnswStore, count: usize) {
             .upsert(&format!("hnsw-vec-{i}"), &vec, ())
             .unwrap_or_else(|e| panic!("预填充 hnsw upsert 失败 @#{i}: {e}"));
     }
+}
+
+/// RL-04：1K entry 的 HnswStore 引用与查询向量。
+struct Hnsw1KFixture {
+    store: HnswStore,
+    query: Vec<f32>,
+}
+
+impl Hnsw1KFixture {
+    fn new() -> Self {
+        let store = HnswStore::with_dim(VECTOR_DIM);
+        prefill_hnsw(&store, LARGE_SIZE);
+        let query = make_vector(0, VECTOR_DIM);
+        Self { store, query }
+    }
+}
+
+/// RL-04：1K entry 单线程 KNN 延迟实体基准。
+fn single_thread_knn_latency(c: &mut Criterion) {
+    let fixture = Hnsw1KFixture::new();
+    let mut group = c.benchmark_group("single_thread_knn_latency");
+    group.sample_size(100);
+    group.bench_with_input(
+        BenchmarkId::from_parameter(LARGE_SIZE),
+        &fixture,
+        |b, fixture| {
+            b.iter(|| {
+                black_box(
+                    fixture
+                        .store
+                        .top_k(black_box(&fixture.query), black_box(TOP_K), "")
+                        .expect("hnsw search 失败"),
+                );
+            });
+        },
+    );
+    group.finish();
 }
 
 // ============================================================
@@ -314,8 +356,24 @@ fn hnsw_100k_p95_search_latency(c: &mut Criterion) {
     group.finish();
 }
 
+/// A13：低开销观测本身的原子记录成本基线（不设阈值，防回归时人工对比）。
+fn metrics_overhead(c: &mut Criterion) {
+    let metrics = WikiMetrics::new();
+    let mut group = c.benchmark_group("metrics_overhead");
+    group.bench_function("record_fixed_duration", |b| {
+        b.iter(|| {
+            metrics
+                .sparse_latency
+                .record(black_box(Duration::from_nanos(1)))
+        });
+    });
+    group.finish();
+}
+
 criterion_group!(
     benches,
+    single_thread_knn_latency,
+    metrics_overhead,
     hnsw_10k_search_latency,
     hnsw_10k_p95_search_latency,
     hnsw_100k_search_latency,

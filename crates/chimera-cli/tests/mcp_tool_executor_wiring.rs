@@ -11,12 +11,19 @@
 #![allow(deprecated)] // McpToolExecutor/CompositeToolExecutor 于 W2 退役；proptest 段仍直测其固有行为
 #![forbid(unsafe_code)]
 
-use chimera_cli::composition::build;
+use std::sync::Arc;
+
+use chimera_cli::composition::{build, tool_runtime_policy};
 use chimera_cli::config_types::{
     McpConfig, McpServerConfig, ToolPolicyAction, ToolPolicyConfig, ToolPolicyRuleDef,
 };
 use chimera_cli::ChimeraConfig;
+use gqep_executor::tool_plane::{
+    BoundedToolScheduler, ToolInvocation, ToolOrigin, ToolPriority, ToolRegistry, ToolRuntime,
+    ToolRuntimeConfig, ToolStatus,
+};
 use gqep_executor::tool_runtime::{DispatchError, DispatchRequest};
+use tokio_util::sync::CancellationToken;
 
 /// 带 mcp server 注册的配置（TEST-NET-1 文档段地址——SSRF 白名单放行，
 /// 且 InProcessClient 默认传输下全程零 socket）。
@@ -137,21 +144,37 @@ async fn unknown_builtin_still_fails() {
 #[tokio::test]
 async fn policy_rule_blocks_mcp_tool() {
     let cfg = config_with_deny_rule("mcp.gh.deploy");
-    let ctx = build(&cfg).expect("组合根装配应成功");
-    let req = DispatchRequest {
-        tool_name: "mcp.gh.deploy".to_string(),
-        args_json: "{}".to_string(),
-    };
-    let result = ctx.tool_runtime.dispatch(&req).await;
-    match &result {
-        Err(DispatchError::Policy(msg)) => {
-            assert!(
-                msg.contains("mcp.gh.deploy"),
-                "policy 拒绝文案须携带工具全名，实际: {msg}"
-            );
-        }
-        other => panic!("deny 规则应归因 Policy 环，实际: {other:?}"),
-    }
+    let (rules, action) = tool_runtime_policy(&cfg);
+    let policy = rules.into_iter().fold(
+        seccore::execpolicy::ExecPolicy::with_default_action(action),
+        |policy, rule| policy.add_rule(rule),
+    );
+    // 独立注册表避免进程级 SharedToolPlane 首装配置污染本用例；安全语义仍走
+    // 生产 ToolRuntime 的 policy-before-route 入口。
+    let runtime = ToolRuntime::new(
+        Arc::new(ToolRegistry::new()),
+        Arc::new(policy),
+        Arc::new(BoundedToolScheduler::new(1, 1, 8, 1)),
+        ToolRuntimeConfig::default(),
+    );
+    let outcome = runtime
+        .invoke(
+            ToolInvocation {
+                call_id: "policy-mcp".into(),
+                tool: "mcp.gh.deploy".into(),
+                args_json: "{}".into(),
+                timeout_ms: None,
+                priority: ToolPriority::Normal,
+                origin: ToolOrigin::Cli,
+                quest_id: None,
+                task_id: None,
+                approved: false,
+            },
+            &CancellationToken::new(),
+        )
+        .await;
+    assert_eq!(outcome.status, ToolStatus::Denied);
+    assert!(outcome.error.unwrap_or_default().contains("mcp.gh.deploy"));
 }
 
 /// 集成 5：沙箱层对 `mcp.*` 参数同样拦截（ADR-238 D4 对 mcp 生效）——注入形态
@@ -297,7 +320,6 @@ proptest! {
 // ② 声明只读的工具在计划层内真并行，未声明仍保守串行（fail-closed 不放宽）。
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;

@@ -106,25 +106,28 @@ async fn subagent_event_publishes_agent_task() {
     result.expect("Quest 创建成功");
     assert_eq!(task_id, handle.task_id);
 
-    // 排空订阅缓冲,断言 Delegated 与 Completed 均到达且 task_id 归属正确
+    // 分片总线可能在线程池中异步投递；join 返回不等于订阅端已排空，必须有界等待。
     let mut saw_delegated = false;
     let mut saw_completed = false;
-    for _ in 0..64 {
-        match rx.try_recv() {
-            Ok(Some(event)) => match event {
-                event_bus::NexusEvent::AgentTaskDelegated { task_id: tid, .. } => {
+    let collect = async {
+        while !saw_delegated || !saw_completed {
+            match rx.recv().await {
+                Ok(event_bus::NexusEvent::AgentTaskDelegated { task_id: tid, .. }) => {
                     assert_eq!(tid, task_id, "Delegated 归属正确");
                     saw_delegated = true;
                 }
-                event_bus::NexusEvent::AgentTaskCompleted { task_id: tid, .. } => {
+                Ok(event_bus::NexusEvent::AgentTaskCompleted { task_id: tid, .. }) => {
                     assert_eq!(tid, task_id, "Completed 归属正确");
                     saw_completed = true;
                 }
-                _ => {}
-            },
-            Ok(None) | Err(_) => break,
+                Ok(_) => {}
+                Err(_) => break,
+            }
         }
-    }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(2), collect)
+        .await
+        .expect("AgentTask 事件应在有界时间内到达");
     assert!(saw_delegated, "AgentTaskDelegated 应可订阅到");
     assert!(saw_completed, "AgentTaskCompleted 应可订阅到");
 }

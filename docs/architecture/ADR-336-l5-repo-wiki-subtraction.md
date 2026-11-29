@@ -17,6 +17,13 @@
 | knn_parallel / e2e_parallel bench | 2 文件 | 随 VectorIndex 死 |
 | tests/proptest.rs(精确 KNN 属性) | 125 行 | 无法映射 ANN;HNSW 语义由 hnsw_p95_test + hnsw_store 内嵌测试覆盖 |
 
+## 后续接线(2026-11-29)
+
+- `generator`、`contradiction`/`relation` 写路径与 `iscm` 已由
+  `chimera wiki --ingest/--anchors` 生产消费。
+- `skills` 三链路已由 `chimera wiki --skills` 生产消费。
+- 本节以下 GATED 描述保留为 2026-11-23 历史快照,现状以 crate contract 为准。
+
 ## GATED 保留(接线窗口 v3.1.0)
 
 - **skills/**(graph/lifecycle/loader 三合一,W1-R4):§10.5 MSCE 生命周期 +

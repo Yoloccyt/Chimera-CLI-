@@ -82,6 +82,8 @@ pub mod exec_plan;
 pub mod experience_loop;
 /// TUI ↔ 编排器协议握手服务端(Concord W10,ADR-082:TuiHello 应答 + SEC-4 一次性)
 pub mod handshake;
+/// L10 知识端口装配器(GATED;当前无生产消费者)
+pub mod knowledge_ports;
 /// LLM 工具循环(Phase 7,ADR-232:模型 → 工具多轮闭环,默认关闭)
 pub mod llm;
 /// McpToolExecutor — `mcp.<server>.<tool>` 接入四环传输环(ADR-256:复合执行器

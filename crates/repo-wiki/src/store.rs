@@ -33,10 +33,19 @@
 
 use chrono::{DateTime, Utc};
 use event_bus::EventBus;
-use nexus_contracts::{TemporalMeta, TransitionType, VectorStore};
+use nexus_compute::HnswStore;
+use nexus_contracts::{
+    knowledge::{
+        EmbeddingSpec, EncoderId, IdempotencyKey, KnowledgeHit, KnowledgeQuery, QueryEmbedding,
+        SearchLimit, WikiEntryId,
+    },
+    TemporalMeta, TransitionType, VectorStore,
+};
 use nexus_events::{EventMetadata, NexusEvent};
-use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::borrow::Borrow;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, RwLock};
@@ -48,11 +57,41 @@ use crate::contradiction::ContradictionDetector;
 use crate::error::WikiError;
 use crate::fts::{self, FtsCapability};
 use crate::iscm::{IscmAnchor, Layer};
-use crate::metrics::WikiMetrics;
+use crate::metrics::{IndexRebuildReason, WikiMetrics};
 use crate::relation::EntryRelation;
+use crate::row::{collect_entries, EntryRow};
 use crate::search::rrf_fuse;
 use crate::types::{WikiConfig, WikiEntry};
-use crate::vector::hnsw_store::HnswStore;
+
+/// 显式归档原因 — 仅描述本次操作意图，不改变 Historical 的存储语义。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ArchiveReason {
+    /// 调用方显式归档。
+    Explicit,
+    /// 条目被后续条目取代。
+    Superseded,
+    /// 矛盾检测判定条目不再有效。
+    Contradicted,
+    /// 条目有效期结束。
+    Expired,
+    /// Current 条目写入或更新。
+    Upsert,
+}
+
+/// 单次写入回执 — `changed=false` 表示幂等操作未改变存储状态。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WriteReceipt {
+    /// 被写入的条目 ID。
+    pub entry_id: String,
+    /// 是否实际改变存储状态。
+    pub changed: bool,
+    /// 是否新建条目；更新已有条目时为 false。
+    pub created: bool,
+    /// 是否命中同一幂等键的历史回执；命中时不再次发布事件。
+    pub replayed: bool,
+    /// 本次操作原因。
+    pub reason: ArchiveReason,
+}
 
 /// 写入线程接收的操作。
 ///
@@ -63,9 +102,21 @@ enum WriteOp {
     /// 插入或替换 Wiki 条目
     /// bool 表示是否真实新增(UPSERT 已存在条目时返回 false)
     Insert(WikiEntry, oneshot::Sender<Result<bool, WikiError>>),
+    /// 带幂等键的 Current UPSERT，条目与回执在同一事务提交。
+    UpsertCurrent(
+        WikiEntry,
+        IdempotencyKey,
+        oneshot::Sender<Result<WriteReceipt, WikiError>>,
+    ),
     /// 删除条目并联动标记悬空锚点
     /// bool 表示是否真实删除(幂等删除不存在条目时返回 false)
     Delete(String, oneshot::Sender<Result<bool, WikiError>>),
+    /// 显式归档条目，保留物理行并返回写入回执
+    Archive(
+        String,
+        ArchiveReason,
+        oneshot::Sender<Result<WriteReceipt, WikiError>>,
+    ),
     /// 批量插入或替换 Wiki 条目
     /// usize 表示本次真实新增的条目数
     InsertBatch(Vec<WikiEntry>, oneshot::Sender<Result<usize, WikiError>>),
@@ -124,8 +175,8 @@ pub struct WikiStore {
     ///
     /// WHY:open 时检测一次,后续查询据此选择 MATCH 或 LIKE 路径。
     /// `Copy` 语义,clone 时复制;运行时不变。检测一次避免每次查询重复
-    /// 探测虚拟表开销。若运行中 FTS5 表被外部删除,`search_fulltext` 的
-    /// FTS5 路径会失败并降级 LIKE(运行时容错)。
+    /// 探测虚拟表开销。若运行中 FTS5 表被外部删除,查询会显式返回数据库错误;
+    /// 仅 tokenizer 能力缺失与 MATCH 语法不兼容才降级 LIKE。
     fts_capability: FtsCapability,
     /// Prometheus 监控指标(通过 Arc 在所有 clone 间共享)
     ///
@@ -140,10 +191,10 @@ pub struct WikiStore {
     entry_count: Arc<AtomicUsize>,
     /// 惰性 HNSW dense 索引(P1-2 hybrid_query dense 通道)
     ///
-    /// WHY RwLock<Option<...>>:索引首次 dense 检索时才构建(惰性),
+    /// WHY RwLock<Option<Arc<...>>>:索引首次 dense 检索时才构建(惰性),
     /// 避免 open 时全量加载 embedding 的开销;`None` 表示尚未构建。
-    /// 构建在 spawn_blocking 内从 DB 全量读取,构建完成后只读共享。
-    hnsw: Arc<RwLock<Option<HnswStore>>>,
+    /// 构建在 spawn_blocking 内从 DB 全量读取,完成后发布 Arc 快照供 Top-K 使用。
+    hnsw: Arc<RwLock<Option<Arc<HnswStore>>>>,
     /// HNSW 索引数据版本 — 写操作(insert/delete)后 `fetch_add(1)`
     ///
     /// WHY epoch 版本计数替代布尔脏标记(W0-F3,修复 lost-update):
@@ -204,6 +255,37 @@ impl Drop for WikiStore {
     }
 }
 
+/// 单次稀疏检索的默认物化上限；与 L0 知识契约共享同一常量。
+pub use nexus_contracts::knowledge::MAX_SEARCH_LIMIT;
+/// 稀疏查询输入上限(Unicode 标量值)。
+pub const MAX_SEARCH_QUERY_CHARS: usize = 1024;
+
+fn observe_corrupt_read(metrics: &WikiMetrics, error: WikiError) -> WikiError {
+    if matches!(
+        error,
+        WikiError::CorruptEntry { .. } | WikiError::InvalidEmbedding { .. }
+    ) {
+        metrics.record_corrupt_row();
+    }
+    error
+}
+
+pub(crate) fn validate_search_input(query: &str, limit: usize) -> Result<(), WikiError> {
+    if query.chars().count() > MAX_SEARCH_QUERY_CHARS {
+        return Err(WikiError::SearchInputTooLong {
+            actual: query.chars().count(),
+            max: MAX_SEARCH_QUERY_CHARS,
+        });
+    }
+    if limit > MAX_SEARCH_LIMIT {
+        return Err(WikiError::SearchLimitExceeded {
+            actual: limit,
+            max: MAX_SEARCH_LIMIT,
+        });
+    }
+    Ok(())
+}
+
 // v2.3 §(b.5) 写入敏感扫描策略(单点定义)。
 //
 // WHY 抽取：本文件 pub 写入口(insert / insert_batch /
@@ -217,6 +299,28 @@ fn wiki_scan_policy() -> nexus_contracts::sensitive::ScanPolicy {
         on_secret_kv: nexus_contracts::sensitive::SensitiveDisposition::Pass,
         ..Default::default()
     }
+}
+
+fn validate_entry_for_write(entry: &WikiEntry, expected_dim: usize) -> Result<(), WikiError> {
+    validate_embedding(entry, expected_dim)?;
+    if nexus_contracts::sensitive::scan(
+        &format!("{}\n{}", entry.title, entry.content),
+        &wiki_scan_policy(),
+    )
+    .is_blocked()
+    {
+        return Err(WikiError::SensitiveContent(entry.entry_id.clone()));
+    }
+    Ok(())
+}
+
+fn validate_idempotency_key(key: &IdempotencyKey) -> Result<(), WikiError> {
+    if key.as_str().trim().is_empty() || key.as_str().len() > 256 {
+        return Err(WikiError::InvalidInput(
+            "idempotency key must contain 1..=256 bytes".into(),
+        ));
+    }
+    Ok(())
 }
 
 impl WikiStore {
@@ -252,7 +356,7 @@ impl WikiStore {
             ));
         }
 
-        let writer_conn = Connection::open(&config.db_path)?;
+        let mut writer_conn = Connection::open(&config.db_path)?;
 
         // 启用 WAL 模式(若配置允许)并应用一致的并发调优 PRAGMA。
         // WHY:WAL(Write-Ahead Logging)模式允许读写并发;
@@ -271,7 +375,7 @@ impl WikiStore {
         // 在 bundled SQLite 编译时启用。此处运行时检测保证跨平台/非 bundled
         // 场景降级到 LIKE 而非硬失败。config.fts_enabled = false 可强制禁用。
         let fts_capability = if config.fts_enabled {
-            fts::init_fts_table(&writer_conn)
+            fts::init_fts_table(&mut writer_conn)?
         } else {
             FtsCapability::Unavailable
         };
@@ -287,7 +391,7 @@ impl WikiStore {
         };
 
         let (tx, rx) = mpsc::channel();
-        let handle = std::thread::spawn(move || run_writer(writer_conn, rx, fts_capability));
+        let handle = std::thread::spawn(move || run_writer(writer_conn, rx));
 
         // 读连接池大小至少为 1,避免除零;默认 2 以体现并发优势。
         let pool_size = config.read_pool_size.max(1);
@@ -346,7 +450,7 @@ impl WikiStore {
     /// - `Unavailable` 走 LIKE(O(n) 全表扫描)
     ///
     /// 通常无需调用方关心,`search_fulltext` 已内部处理三级降级链;
-    /// 此方法仅供监控/测试/上层决策感知(如选择是否启用 FTS5 索引同步)。
+    /// 此方法仅供监控/测试/上层决策感知(如选择是否启用 FTS5 MATCH 查询)。
     pub fn fts_capability(&self) -> FtsCapability {
         self.fts_capability
     }
@@ -370,17 +474,11 @@ impl WikiStore {
     /// 写入线程返回是否真实新增,调用方据此原子更新计数缓存与 gauge,
     /// 既保证指标准确,又避免额外查询。
     pub async fn insert(&self, entry: WikiEntry) -> Result<(), WikiError> {
-        // v2.3 §(b.5) 写入敏感扫描门:知识条目落库前拦截私钥/凭证/令牌类硬载荷(Block)。
-        // 高熵/键名启发式设 Pass 以降误报;命中即拒绝入库(不阻断正常知识沉淀)。
-        let scan_policy = wiki_scan_policy();
-        if nexus_contracts::sensitive::scan(
-            &format!("{}\n{}", entry.title, entry.content),
-            &scan_policy,
-        )
-        .is_blocked()
-        {
-            return Err(WikiError::SensitiveContent(entry.entry_id.clone()));
-        }
+        self.insert_inner(entry).await.map(|_| ())
+    }
+
+    async fn insert_inner(&self, entry: WikiEntry) -> Result<bool, WikiError> {
+        validate_entry_for_write(&entry, self.config.vector_dim)?;
         let (tx, rx) = oneshot::channel();
         // WHY 在 `entry` 移入写线程前取指纹:此处借用 entry_id(零克隆),过了 send 就再也拿不到
         let wiki_hash = Self::wiki_update_hash(std::iter::once(entry.entry_id.as_str()));
@@ -401,7 +499,43 @@ impl WikiStore {
         // P1-2/W0-F3:写操作后 HNSW 索引数据版本前移,下次 dense 检索前重建
         self.hnsw_epoch.fetch_add(1, Ordering::Relaxed);
         self.publish_wiki_updated(&wiki_hash, u32::from(is_new));
-        Ok(())
+        Ok(is_new)
+    }
+
+    /// 只接受 Current 条目的幂等 UPSERT；归档态及其复活意图显式拒绝。
+    ///
+    /// 同一键与同一规范请求重复提交返回历史回执并标记 `replayed=true`；
+    /// 同键不同内容返回 `IdempotencyConflict`，不会覆盖已提交条目。
+    pub async fn upsert_current(
+        &self,
+        entry: WikiEntry,
+        idempotency_key: IdempotencyKey,
+    ) -> Result<WriteReceipt, WikiError> {
+        if !entry.is_current() {
+            return Err(WikiError::TemporalStateRegression {
+                entry_id: entry.entry_id,
+            });
+        }
+        validate_entry_for_write(&entry, self.config.vector_dim)?;
+        validate_idempotency_key(&idempotency_key)?;
+        let wiki_hash = Self::wiki_update_hash(std::iter::once(entry.entry_id.as_str()));
+        let (tx, rx) = oneshot::channel();
+        self.write_tx
+            .send(WriteOp::UpsertCurrent(entry, idempotency_key, tx))
+            .map_err(|_| WikiError::WriteChannelClosed)?;
+        let receipt = rx.await.map_err(|_| WikiError::WriteChannelClosed)??;
+        if !receipt.replayed {
+            if receipt.created {
+                self.entry_count.fetch_add(1, Ordering::Relaxed);
+            }
+            if receipt.changed {
+                self.hnsw_epoch.fetch_add(1, Ordering::Relaxed);
+            }
+            let count = self.entry_count.load(Ordering::Relaxed) as u32;
+            self.metrics.set_entries(count);
+            self.publish_wiki_updated(&wiki_hash, u32::from(receipt.created));
+        }
+        Ok(receipt)
     }
 
     /// 异步批量插入或更新 Wiki 条目(UPSERT 语义)
@@ -410,11 +544,14 @@ impl WikiStore {
     /// 只刷新一次 Prometheus 指标。适用于需要一次性沉淀多条 Wiki 条目的场景,
     /// 可显著降低每次 insert 的事务提交与指标刷新开销。
     ///
-    /// 注意:FTS5 索引同步失败按 warning 处理,不会导致事务回滚
-    /// (与单条 insert 行为一致)。
+    /// 注意:FTS5 同步由数据库触发器在同一写事务内完成,触发器失败会
+    /// 导致整个批次回滚,不会以 warning 方式继续提交不完整索引。
     pub async fn insert_batch(&self, entries: Vec<WikiEntry>) -> Result<(), WikiError> {
         if entries.is_empty() {
             return Ok(());
+        }
+        for entry in &entries {
+            validate_embedding(entry, self.config.vector_dim)?;
         }
         // v2.3 §(b.5): 批量插入同走敏感扫描(否则绕过单条 insert 的守卫)。
         // Block-only;高熵/键名设 Pass 防误报;任一条目命中硬敏感载荷则整批拒绝(与事务原子性一致)。
@@ -468,6 +605,7 @@ impl WikiStore {
         &self,
         entry: WikiEntry,
     ) -> Result<crate::contradiction::ContradictionResult, WikiError> {
+        validate_embedding(&entry, self.config.vector_dim)?;
         // v2.3 §(b.5) 入口级补齐:本入口与 `insert` 写同一 `WikiEntry`
         // (title + content 为自由文本),缺扫描则形成“同文件已插桩但本入口可无声
         // 绕过”的盲区(G-84 现为文件级存在性判定,拦不住)。口径与 `insert` 一致。
@@ -531,17 +669,17 @@ impl WikiStore {
     /// 只查询 Current 状态条目(temporal_meta 为 NULL 或 transition_type = Current),
     /// 跳过已归档(Historical)的条目,避免对已归档条目重复标记矛盾。
     async fn find_contradiction_candidates(&self) -> Result<Vec<WikiEntry>, WikiError> {
-        self.with_read_conn(|conn| {
+        let dim = self.config.vector_dim;
+        let metrics = Arc::clone(&self.metrics);
+        self.with_read_conn(move |conn| {
             let mut stmt = conn.prepare(
-                "SELECT entry_id, title, content, tags, embedding, created_at, updated_at, temporal_meta
-                 FROM entries;",
+                "SELECT e.entry_id, e.title, e.content, e.tags, e.embedding, e.created_at, e.updated_at, e.temporal_meta
+                 FROM entries e WHERE (e.temporal_meta IS NULL
+                     OR (json_valid(e.temporal_meta)
+                         AND json_extract(e.temporal_meta, '$.transition_type') = 'Current'));",
             )?;
-            let rows = stmt.query_map([], row_to_entry)?;
-            // 过滤:只保留 Current 状态条目(含 None 向后兼容)
-            let entries: Vec<WikiEntry> = rows
-                .filter_map(|r| r.ok())
-                .filter(|e| e.is_current())
-                .collect();
+            let entries = collect_entries(stmt.query_map([], EntryRow::from_row)?, Some(dim))
+                .map_err(|error| observe_corrupt_read(&metrics, error))?;
             Ok(entries)
         })
         .await
@@ -551,16 +689,53 @@ impl WikiStore {
     ///
     /// 返回 `None` 表示条目不存在。
     pub async fn get(&self, entry_id: String) -> Result<Option<WikiEntry>, WikiError> {
+        let dim = self.config.vector_dim;
+        let metrics = Arc::clone(&self.metrics);
         self.with_read_conn(move |conn| {
-            let result = conn
+            let row = conn
                 .query_row(
                     "SELECT entry_id, title, content, tags, embedding, created_at, updated_at, temporal_meta
                      FROM entries WHERE entry_id = ?1;",
                     params![entry_id],
-                    row_to_entry,
+                    EntryRow::from_row,
                 )
                 .optional()?;
-            Ok(result)
+            row.map(|row| row.into_entry(Some(dim)))
+                .transpose()
+                .map_err(|error| observe_corrupt_read(&metrics, error))
+        })
+        .await
+    }
+
+    /// 一次 SQL 查询按给定 ID 顺序回取条目,保留重复 ID,跳过不存在的行。
+    ///
+    /// JSON 表值函数同时提供顺序与重复语义,避免动态 IN 列表的 SQLite 参数上限。
+    pub async fn get_many<I>(&self, ids: I) -> Result<Vec<WikiEntry>, WikiError>
+    where
+        I: IntoIterator,
+        I::Item: std::borrow::Borrow<WikiEntryId>,
+    {
+        let _timer = self.metrics.get_many_latency.timer();
+        let ids: Vec<String> = ids.into_iter().map(|id| id.borrow().to_string()).collect();
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let dim = self.config.vector_dim;
+        let metrics = Arc::clone(&self.metrics);
+        self.with_read_conn(move |conn| {
+            let requested = serde_json::to_string(&ids)?;
+            let mut stmt = conn.prepare(
+                "SELECT e.entry_id, e.title, e.content, e.tags, e.embedding, e.created_at, e.updated_at, e.temporal_meta
+                 FROM json_each(?1) requested
+                 JOIN entries e ON e.entry_id = requested.value
+                 ORDER BY requested.key;",
+            )?;
+            let entries = collect_entries(
+                stmt.query_map(params![requested], EntryRow::from_row)?,
+                Some(dim),
+            )
+            .map_err(|error| observe_corrupt_read(&metrics, error))?;
+            Ok(entries)
         })
         .await
     }
@@ -593,22 +768,48 @@ impl WikiStore {
         Ok(())
     }
 
+    /// 显式归档条目 — 保留物理行，将 Current/Transition 转为 Historical。
+    ///
+    /// 已归档条目返回 `changed=false`；不存在条目返回 `EntryNotFound`。
+    /// 旧库 `temporal_meta=NULL` 视为 Current，可归档并写入 Historical 元数据。
+    /// 归档不改变条目总数，但会使 dense 索引失效，下次检索仅从 Current 重建。
+    pub async fn archive(
+        &self,
+        entry_id: WikiEntryId,
+        reason: ArchiveReason,
+    ) -> Result<WriteReceipt, WikiError> {
+        let entry_id = entry_id.to_string();
+        let wiki_hash = Self::wiki_update_hash(std::iter::once(entry_id.as_str()));
+        let (tx, rx) = oneshot::channel();
+        self.write_tx
+            .send(WriteOp::Archive(entry_id, reason.clone(), tx))
+            .map_err(|_| WikiError::WriteChannelClosed)?;
+        let receipt = rx.await.map_err(|_| WikiError::WriteChannelClosed)??;
+        if receipt.changed {
+            self.hnsw_epoch.fetch_add(1, Ordering::Relaxed);
+        }
+        self.publish_wiki_updated(&wiki_hash, 0);
+        Ok(receipt)
+    }
+
     /// 异步按 tag 过滤(精确匹配 tags JSON 数组中的某个元素)
     ///
     /// WHY:tags 存储为 JSON 数组字符串(如 `["a","b"]`),
     /// 用 `"%"tag"%"` 匹配 JSON 元素边界,避免误匹配子串。
     pub async fn list_by_tag(&self, tag: String) -> Result<Vec<WikiEntry>, WikiError> {
+        let dim = self.config.vector_dim;
+        let metrics = Arc::clone(&self.metrics);
         self.with_read_conn(move |conn| {
             let pattern = format!("%\"{tag}\"%");
             let mut stmt = conn.prepare(
                 "SELECT entry_id, title, content, tags, embedding, created_at, updated_at, temporal_meta
                  FROM entries WHERE tags LIKE ?1;",
             )?;
-            let rows = stmt.query_map(params![pattern], row_to_entry)?;
-            let mut entries = Vec::new();
-            for row in rows {
-                entries.push(row?);
-            }
+            let entries = collect_entries(
+                stmt.query_map(params![pattern], EntryRow::from_row)?,
+                Some(dim),
+            )
+            .map_err(|error| observe_corrupt_read(&metrics, error))?;
             Ok(entries)
         })
         .await
@@ -643,58 +844,55 @@ impl WikiStore {
     /// 暴露底层引擎细节给调用方。降级到 LIKE 保证:即使 query 无法用 FTS5 表达,
     /// 仍能通过子串匹配召回结果(语义降级,功能不丢失)。
     pub async fn search_fulltext(&self, query: String) -> Result<Vec<WikiEntry>, WikiError> {
+        let ids = self.search_fulltext_ids(query, MAX_SEARCH_LIMIT).await?;
+        let ids: Vec<WikiEntryId> = ids.into_iter().map(WikiEntryId::new).collect();
+        self.get_many(ids).await
+    }
+
+    /// 返回按相关度排序的稀疏 ID,并在 SQL 层应用 LIMIT,不物化正文与向量。
+    ///
+    /// 输入上限为 1024 个 Unicode 标量值,单次结果上限为 1000,防止超长
+    /// tokenizer 输入与无界 LIKE/FTS 物化。trigram 短查询和 MATCH 语法失败
+    /// 保持既有 LIKE 降级语义。
+    pub async fn search_fulltext_ids(
+        &self,
+        query: String,
+        limit: usize,
+    ) -> Result<Vec<String>, WikiError> {
+        let _timer = self.metrics.sparse_latency.timer();
+        validate_search_input(&query, limit)?;
+        if limit == 0 || query.trim().is_empty() {
+            return Ok(Vec::new());
+        }
         let capability = self.fts_capability;
+        let metrics = Arc::clone(&self.metrics);
         self.with_read_conn(move |conn| {
-            match capability {
-                FtsCapability::AvailableTrigram => {
-                    // WHY 短查询降级:trigram 按 3 字符滑窗分词,1-2 字符无法生成
-                    // 有效 trigram token,MATCH 会空结果(误判无匹配)。LIKE 对短
-                    // 查询性能足够,且子串匹配语义更宽松。chars().count() 按 Unicode
-                    // 标量值计数,正确处理 CJK(每个汉字算 1 字符)。
-                    if query.chars().count() >= 3 {
-                        match fts::search_fts(conn, &query) {
-                            // trigram 应直接命中(空或非空都是正确语义,不降级 LIKE)
-                            Ok(entries) => return Ok(entries),
-                            Err(e) => {
-                                // FTS5 查询失败(常见于 query 含 FTS5 非法语法,如不平衡引号),
-                                // 降级到 LIKE,记录 warning 便于排查降级频率。
-                                tracing::warn!(
-                                    error = %e,
-                                    query = %query,
-                                    "trigram MATCH failed, falling back to LIKE"
-                                );
-                            }
-                        }
-                    }
-                    // 短查询(< 3 字符)或 MATCH 失败:fall through 到 LIKE
-                }
-                FtsCapability::AvailableUnicode61 => {
-                    // v1.2.0 行为:unicode61 MATCH + 空结果降级 LIKE
-                    match fts::search_fts(conn, &query) {
-                        Ok(entries) if !entries.is_empty() => return Ok(entries),
-                        Ok(_) => {
-                            // WHY 空结果降级:FTS5 unicode61 tokenizer 将连续 CJK 字符
-                            // 视为单个 token,导致中文子串检索无法 MATCH 命中
-                            // (如 "分析" 不匹配 "性能分析报告" 这一整体 token)。
-                            // LIKE 的 %query% 子串匹配能正确召回此类结果。
-                            // 降级不影响 FTS5 在英文/分词文本上的性能优势。
-                        }
-                        Err(e) => {
-                            // FTS5 查询失败(常见于 query 含 FTS5 非法语法,如不平衡引号),
-                            // 降级到 LIKE,记录 warning 便于排查降级频率。
-                            tracing::warn!(
-                                error = %e,
-                                query = %query,
-                                "unicode61 MATCH failed, falling back to LIKE"
-                            );
-                        }
-                    }
-                }
-                FtsCapability::Unavailable => {
-                    // v1.2.0 行为:LIKE 全表扫描(无 FTS5 可用)
-                }
+            // 非法 temporal JSON 不能被 Current 谓词静默过滤成「无命中」。
+            if let Some(entry_id) = invalid_temporal_entry(conn)? {
+                metrics.record_corrupt_row();
+                return Err(WikiError::CorruptEntry {
+                    entry_id,
+                    reason: "temporal_meta JSON is invalid".into(),
+                });
             }
-            fts::search_like(conn, &query)
+            let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+            match capability {
+                FtsCapability::AvailableTrigram if query.chars().count() >= 3 => {
+                    match fts::search_fts_ids(conn, &query, limit) {
+                        Ok(ids) => return Ok(ids),
+                        Err(e) if fts::is_compatible_fts_error(&e) => tracing::warn!(error = %e, query = %query, "trigram MATCH failed, falling back to LIKE"),
+                        Err(e) => return Err(e),
+                    }
+                }
+                FtsCapability::AvailableUnicode61 => match fts::search_fts_ids(conn, &query, limit) {
+                    Ok(ids) if !ids.is_empty() => return Ok(ids),
+                    Ok(_) => {}
+                    Err(e) if fts::is_compatible_fts_error(&e) => tracing::warn!(error = %e, query = %query, "unicode61 MATCH failed, falling back to LIKE"),
+                    Err(e) => return Err(e),
+                },
+                _ => {}
+            }
+            fts::search_like_ids(conn, &query, limit)
         })
         .await
     }
@@ -717,39 +915,125 @@ impl WikiStore {
     /// # 惰性索引(WHY)
     /// dense 索引首次检索时从 DB 全量构建;写操作置脏后下次检索前重建。
     /// 避免 open 时全量加载与写热路径上的索引同步开销。
+    #[deprecated(note = "use typed search(KnowledgeQuery, Option<QueryEmbedding>) instead")]
     pub async fn hybrid_query(
         &self,
         query: &str,
         query_embedding: Option<&[f32]>,
         top_k: usize,
     ) -> Result<Vec<crate::search::HybridSearchResult>, WikiError> {
+        let limit = SearchLimit::new(top_k).map_err(|_| WikiError::SearchLimitExceeded {
+            actual: top_k,
+            max: MAX_SEARCH_LIMIT,
+        })?;
+        let query_embedding = query_embedding
+            .map(|values| {
+                if values.len() != self.config.vector_dim {
+                    return Err(WikiError::EmbeddingDimensionMismatch {
+                        expected: self.config.vector_dim,
+                        actual: values.len(),
+                    });
+                }
+                Ok(QueryEmbedding {
+                    spec: EmbeddingSpec {
+                        dim: values.len(),
+                        encoder: EncoderId::new("legacy-hybrid-query"),
+                    },
+                    values: values.to_vec(),
+                })
+            })
+            .transpose()?;
+        let hits = self
+            .search(
+                KnowledgeQuery {
+                    text: query.to_string(),
+                    limit,
+                },
+                query_embedding,
+            )
+            .await?;
+        Ok(hits
+            .into_iter()
+            .map(|hit| crate::search::HybridSearchResult {
+                doc_id: hit.entry_id.to_string(),
+                rrf_score: hit.rrf_score,
+                dense_rank: hit.dense_rank.map(|rank| rank as usize),
+                sparse_rank: hit.sparse_rank.map(|rank| rank as usize),
+            })
+            .collect())
+    }
+
+    /// 执行强类型混合检索;空查询或零上限明确返回空结果。
+    pub async fn search(
+        &self,
+        query: KnowledgeQuery,
+        query_embedding: Option<QueryEmbedding>,
+    ) -> Result<Vec<KnowledgeHit>, WikiError> {
+        let limit = query.limit.get();
+        validate_search_input(&query.text, limit)?;
+        let values = query_embedding
+            .as_ref()
+            .map(|embedding| embedding.values.as_slice());
+        if let Some(embedding) = &query_embedding {
+            if embedding.spec.dim != self.config.vector_dim {
+                return Err(WikiError::InvalidEmbedding {
+                    entry_id: "query".into(),
+                    reason: format!(
+                        "dimension mismatch: expected {}, got {}",
+                        self.config.vector_dim, embedding.spec.dim
+                    ),
+                });
+            }
+            validate_embedding_values("query", &embedding.values, self.config.vector_dim)?;
+        }
+        if limit == 0 || query.text.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        self.hybrid_query_core(&query.text, values, limit)
+            .await
+            .map(|results| {
+                results
+                    .into_iter()
+                    .map(|result| KnowledgeHit {
+                        entry_id: WikiEntryId::new(result.doc_id),
+                        rrf_score: result.rrf_score,
+                        sparse_rank: result.sparse_rank.map(|rank| rank as u32),
+                        dense_rank: result.dense_rank.map(|rank| rank as u32),
+                    })
+                    .collect()
+            })
+    }
+
+    async fn hybrid_query_core(
+        &self,
+        query: &str,
+        query_embedding: Option<&[f32]>,
+        top_k: usize,
+    ) -> Result<Vec<crate::search::HybridSearchResult>, WikiError> {
+        if top_k == 0 || query.trim().is_empty() {
+            return Ok(Vec::new());
+        }
         // 1. sparse 通道:FTS5 三级降级链(与 search_fulltext 一致)
-        let sparse_entries = self.search_fulltext(query.to_string()).await?;
-        let sparse_ids: Vec<String> = sparse_entries.iter().map(|e| e.entry_id.clone()).collect();
+        let sparse_ids = self.search_fulltext_ids(query.to_string(), top_k).await?;
 
         // 2. dense 通道(可选):惰性 HNSW 索引 + Top-K 近邻
         let dense_ids: Vec<String> = match query_embedding {
             Some(qe) => {
-                if qe.len() != self.config.vector_dim {
-                    return Err(WikiError::EmbeddingDimensionMismatch {
-                        expected: self.config.vector_dim,
-                        actual: qe.len(),
-                    });
-                }
+                let _timer = self.metrics.dense_latency.timer();
                 // 惰性构建:版本过期(写入后)或从未构建时,经单飞闸重建
                 self.ensure_hnsw_index().await?;
-                // WHY 同步 top_k:索引在内存,HNSW 检索 SLO < 10ms,短暂阻塞
-                // 可接受;锁在无 await 区间持有,不违反"禁止持锁 await"红线。
-                let guard = self
-                    .hnsw
-                    .read()
-                    .map_err(|e| WikiError::VectorIndexError(format!("hnsw lock poisoned: {e}")))?;
-                let index = guard.as_ref().ok_or_else(|| {
-                    WikiError::VectorIndexError("hnsw index not built".to_string())
-                })?;
+                let index = {
+                    let guard = self.hnsw.read().map_err(|e| {
+                        WikiError::VectorIndexError(format!("hnsw lock poisoned: {e}"))
+                    })?;
+                    let index = guard.as_ref().ok_or_else(|| {
+                        WikiError::VectorIndexError("hnsw index not built".to_string())
+                    })?;
+                    Arc::clone(index)
+                };
                 index
-                    .top_k(qe, top_k, "")
-                    .map_err(|e| WikiError::VectorIndexError(format!("hnsw top_k failed: {e}")))?
+                    .top_k_blocking(qe.to_vec(), top_k)
+                    .await?
                     .iter()
                     .map(|h| h.id.clone())
                     .collect()
@@ -758,6 +1042,7 @@ impl WikiStore {
         };
 
         // 3. RRF 融合两路排名
+        let _timer = self.metrics.rrf_latency.timer();
         let results = rrf_fuse(&dense_ids, &sparse_ids, &self.config.hybrid_search, top_k);
 
         Ok(results)
@@ -839,13 +1124,25 @@ impl WikiStore {
         // 单飞:重建全程只允许一个执行者;tokio::sync::Mutex 允许跨 await 持有
         let _guard = self.hnsw_rebuild_lock.lock().await;
         let observed_epoch = self.hnsw_epoch.load(Ordering::Relaxed);
-        let is_fresh_after_lock = self.hnsw_built_epoch.load(Ordering::Acquire)
-            == observed_epoch
+        let is_fresh_after_lock = self.hnsw_built_epoch.load(Ordering::Acquire) == observed_epoch
             && self.hnsw.read().map(|g| g.is_some()).unwrap_or(false);
         if is_fresh_after_lock {
             return Ok(());
         }
-        self.rebuild_hnsw_index(observed_epoch).await
+        let index_missing = self
+            .hnsw
+            .read()
+            .map(|guard| guard.is_none())
+            .unwrap_or(true);
+        let reason = if self.hnsw_built_epoch.load(Ordering::Acquire) == usize::MAX || index_missing
+        {
+            IndexRebuildReason::InitialBuild
+        } else {
+            IndexRebuildReason::StaleIndex
+        };
+        let result = self.rebuild_hnsw_index(observed_epoch).await;
+        self.metrics.record_rebuild(reason, result.is_ok());
+        result
     }
 
     /// 重建惰性 HNSW 索引 — 从 DB 全量加载 embedding 并在阻塞线程池构建
@@ -862,13 +1159,28 @@ impl WikiStore {
         let read_conns = Arc::clone(&self.read_conns);
         let hnsw = Arc::clone(&self.hnsw);
         let built = Arc::clone(&self.hnsw_built_epoch);
+        let metrics = Arc::clone(&self.metrics);
+        let metrics_for_read = Arc::clone(&metrics);
+        let hnsw_config = self.config.hnsw.clone();
 
         spawn_blocking(move || -> Result<(), WikiError> {
-            // 全量读取 entry_id + embedding(只读连接池中任取一个)
             let conn = read_conns[0]
                 .lock()
                 .map_err(|e| WikiError::VectorIndexError(format!("conn poisoned: {e}")))?;
-            let mut stmt = conn.prepare("SELECT entry_id, embedding FROM entries;")?;
+            // 先显式拒绝损坏时间状态，再由 SQL 只读取 Current；归档行不得进入重建输入。
+            if let Some(entry_id) = invalid_temporal_entry(&conn)? {
+                metrics_for_read.record_corrupt_row();
+                return Err(WikiError::CorruptEntry {
+                    entry_id,
+                    reason: "temporal_meta JSON is invalid".into(),
+                });
+            }
+            let mut stmt = conn.prepare(
+                "SELECT entry_id, embedding FROM entries
+                 WHERE temporal_meta IS NULL
+                    OR (json_valid(temporal_meta)
+                        AND json_extract(temporal_meta, '$.transition_type') = 'Current');",
+            )?;
             let rows = stmt.query_map([], |row| {
                 let id: String = row.get(0)?;
                 let blob: Vec<u8> = row.get(1)?;
@@ -877,16 +1189,12 @@ impl WikiStore {
             let mut entries: Vec<(String, Vec<f32>)> = Vec::new();
             for row in rows {
                 let (id, blob) = row?;
-                // BLOB 小端序 f32 解码(与写入路径编码对称)
-                let vec = blob
-                    .chunks_exact(4)
-                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                    .collect::<Vec<f32>>();
+                let vec = decode_embedding_blob(&id, &blob, dim)?;
                 entries.push((id, vec));
             }
 
             // 构建新索引(独立实例,构建完成后原子替换)
-            let index = HnswStore::with_config(dim, &crate::types::HnswConfig::default());
+            let index = HnswStore::with_config(dim, &hnsw_config);
             for (id, embedding) in &entries {
                 index
                     .upsert(id, embedding, ())
@@ -895,28 +1203,29 @@ impl WikiStore {
             *hnsw
                 .write()
                 .map_err(|e| WikiError::VectorIndexError(format!("hnsw lock poisoned: {e}")))? =
-                Some(index);
+                Some(Arc::new(index));
             // Release 序:保证索引替换先于版本推进对读者可见
             built.store(build_epoch, Ordering::Release);
             Ok(())
         })
         .await
-        .map_err(WikiError::BlockingJoinError)??;
+        .map_err(WikiError::BlockingJoinError)
+        .and_then(|result| result)
+        .map_err(|error| observe_corrupt_read(&metrics, error))?;
         Ok(())
     }
 
     /// 异步列出所有条目(按 created_at 升序)
     pub async fn list_all(&self) -> Result<Vec<WikiEntry>, WikiError> {
-        self.with_read_conn(|conn| {
+        let dim = self.config.vector_dim;
+        let metrics = Arc::clone(&self.metrics);
+        self.with_read_conn(move |conn| {
             let mut stmt = conn.prepare(
                 "SELECT entry_id, title, content, tags, embedding, created_at, updated_at, temporal_meta
                  FROM entries ORDER BY created_at ASC;",
             )?;
-            let rows = stmt.query_map([], row_to_entry)?;
-            let mut entries = Vec::new();
-            for row in rows {
-                entries.push(row?);
-            }
+            let entries = collect_entries(stmt.query_map([], EntryRow::from_row)?, Some(dim))
+                .map_err(|error| observe_corrupt_read(&metrics, error))?;
             Ok(entries)
         })
         .await
@@ -1083,142 +1392,101 @@ impl WikiStore {
     /// 包裹本方法本身（CLI grep 命令即如此）。
     pub fn with_read_conn_sync<F, R>(&self, f: F) -> Result<R, WikiError>
     where
-        F: FnOnce(&Connection) -> Result<R, WikiError>,
+        F: FnOnce(&mut Connection) -> Result<R, WikiError>,
     {
         let pool = Arc::clone(&self.read_conns);
         let len = pool.len();
         let idx = self.next_reader.fetch_add(1, Ordering::Relaxed) % len;
-        let conn = pool[idx]
+        let mut conn = pool[idx]
             .lock()
             .map_err(|e| WikiError::VectorIndexError(format!("mutex poisoned: {e}")))?;
-        f(&conn)
+        f(&mut conn)
     }
 }
 
-/// 初始化 schema — 创建 entries 表、tags 索引与 anchors 表/索引
-///
-/// P3-W11.2:扩展 entries 表添加 `temporal_meta` 列(向后兼容 migration),
-/// 新增 `entry_relations` 表存储矛盾关系
+/// 初始化 schema — 由 L1 迁移框架执行连续版本迁移。
 fn init_schema(conn: &Connection) -> Result<(), WikiError> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS entries (
-            entry_id      TEXT PRIMARY KEY,
-            title         TEXT NOT NULL,
-            content       TEXT NOT NULL,
-            tags          TEXT NOT NULL,
-            embedding     BLOB NOT NULL,
-            created_at    TEXT NOT NULL,
-            updated_at    TEXT NOT NULL,
-            temporal_meta TEXT
-        );",
+    ensure_json1_available(conn)?;
+    let migration = crate::schema_migration::WikiMigrationConnection::new(conn);
+    nexus_core::run_migrations(&migration, crate::schema_migration::REPO_WIKI_MIGRATIONS).map_err(
+        |error| WikiError::DatabaseError(rusqlite::Error::InvalidParameterName(error.to_string())),
     )?;
-
-    // P3-W11.2: 已有数据库 migration — 添加 temporal_meta 列(若不存在)
-    // WHY:`CREATE TABLE IF NOT EXISTS` 不会修改已有表结构,需 ALTER TABLE 补列
-    migrate_add_temporal_meta_column(conn)?;
-
-    // 创建 tags 索引(加速 list_by_tag 的 LIKE 查询)
-    conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_entries_tags ON entries(tags);")?;
-
-    // 创建 anchors 表(ISCM 跨层共享锚点)
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS anchors (
-            anchor_id   TEXT PRIMARY KEY,
-            layer       TEXT NOT NULL,
-            crate_name  TEXT NOT NULL,
-            entity_id   TEXT NOT NULL,
-            created_at  TEXT NOT NULL,
-            updated_at  TEXT NOT NULL,
-            is_dangling INTEGER NOT NULL DEFAULT 0
-        );",
-    )?;
-
-    // 创建 anchors 索引
-    conn.execute_batch(
-        "CREATE INDEX IF NOT EXISTS idx_anchors_entity ON anchors(entity_id);
-         CREATE INDEX IF NOT EXISTS idx_anchors_layer ON anchors(layer);",
-    )?;
-
-    // P3-W11.2: 创建 entry_relations 表(矛盾关系图谱)
-    // WHY(P3-W11.2 D12):spec.md:298 "写入路径检测 Contradicts 关系 → 标记过渡期不删旧记录"
-    // 关系记录保留谱系完整性,旧条目被标记 Historical 后仍可通过关系追溯
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS entry_relations (
-            relation_id TEXT PRIMARY KEY,
-            source_id   TEXT NOT NULL,
-            target_id   TEXT NOT NULL,
-            kind        TEXT NOT NULL,
-            evidence    TEXT NOT NULL,
-            confidence  REAL NOT NULL,
-            created_at  TEXT NOT NULL,
-            FOREIGN KEY (source_id) REFERENCES entries(entry_id),
-            FOREIGN KEY (target_id) REFERENCES entries(entry_id)
-        );",
-    )?;
-
-    // 创建关系索引(加速按 source/target 查询矛盾关系)
-    conn.execute_batch(
-        "CREATE INDEX IF NOT EXISTS idx_relations_source ON entry_relations(source_id);
-         CREATE INDEX IF NOT EXISTS idx_relations_target ON entry_relations(target_id);",
-    )?;
-
-    // P1-3 计划 Task 5: 创建 distilled_insights 表(双层经验库的全局蒸馏层)
-    // WHY IF NOT EXISTS 增量迁移:老库无此表时自动补建,非破坏。
-    // W1-R3:DualExperienceBank(repo-wiki 版)已退役(ADR-L5-3),写路径
-    // 删除;表保留(零写入)以维持 schema 零破坏承诺——历史库中已有
-    // 数据仍可被外部工具读取。
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS distilled_insights (
-            insight_id   TEXT PRIMARY KEY,
-            content      TEXT NOT NULL,
-            tags         TEXT NOT NULL,
-            embedding    BLOB NOT NULL,
-            confidence   REAL NOT NULL,
-            source_count INTEGER NOT NULL,
-            created_at   TEXT NOT NULL
-        );",
-    )?;
-
     Ok(())
 }
 
-/// Migration:为已有 entries 表添加 `temporal_meta` 列(P3-W11.2 向后兼容)
+/// JSON1 是 Current 谓词、回归触发器与有序批量读取的共同前提。
 ///
-/// WHY:已有数据库的 entries 表无 temporal_meta 列,需 ALTER TABLE 补列。
-/// 用 `PRAGMA table_info` 检查列是否存在,避免重复 ADD COLUMN 报错。
-/// 新列默认 NULL,老条目反序列化为 `temporal_meta = None`(视为 Current)。
-fn migrate_add_temporal_meta_column(conn: &Connection) -> Result<(), WikiError> {
-    let has_temporal_meta: bool = {
-        let mut stmt = conn.prepare("PRAGMA table_info(entries);")?;
-        let column_names: Vec<String> = stmt
-            .query_map([], |row| row.get::<_, String>(1))?
-            .filter_map(|r| r.ok())
-            .collect();
-        column_names.iter().any(|c| c == "temporal_meta")
-    };
+/// WHY fail-closed:降级为不过滤状态会把 Historical/Transition 重新召回，
+/// 属于静默破坏 Current-only 语义，因此打开数据库时显式拒绝。
+pub(crate) const CURRENT_ONLY_PREDICATE: &str =
+    "temporal_meta IS NULL OR (json_valid(temporal_meta) AND json_extract(temporal_meta, '$.transition_type') = 'Current')";
 
-    if !has_temporal_meta {
-        conn.execute_batch("ALTER TABLE entries ADD COLUMN temporal_meta TEXT;")?;
+/// 非法 temporal JSON 显式失败；部分索引使正常库只需探测损坏行集合。
+fn invalid_temporal_entry(conn: &Connection) -> rusqlite::Result<Option<String>> {
+    conn.query_row(
+        "SELECT entry_id FROM entries
+         WHERE temporal_meta IS NOT NULL AND NOT json_valid(temporal_meta)
+         LIMIT 1;",
+        [],
+        |row| row.get(0),
+    )
+    .optional()
+}
+
+pub(crate) fn ensure_json1_available(conn: &Connection) -> Result<(), WikiError> {
+    let value: String = conn
+        .query_row(
+            "SELECT json_extract('{\"transition_type\":\"Current\"}', '$.transition_type');",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|err| WikiError::Json1Unavailable {
+            reason: err.to_string(),
+        })?;
+    if value != "Current" {
+        return Err(WikiError::Json1Unavailable {
+            reason: format!("unexpected json_extract result: {value}"),
+        });
     }
-
     Ok(())
 }
+
+/// archived→Current/NULL 回归保护 trigger 的唯一 SQL 真值源。
+pub(crate) const TEMPORAL_TRIGGER_SQL: &str = "CREATE TRIGGER entries_temporal_no_regression
+         BEFORE UPDATE OF temporal_meta ON entries
+         WHEN OLD.temporal_meta IS NOT NULL
+          AND json_valid(OLD.temporal_meta)
+          AND COALESCE(json_extract(OLD.temporal_meta, '$.transition_type'), '')
+              IN ('Historical', 'Transition')
+          AND (NEW.temporal_meta IS NULL OR
+               NOT json_valid(NEW.temporal_meta) OR
+               COALESCE(json_extract(NEW.temporal_meta, '$.transition_type'), '')
+                   NOT IN ('Historical', 'Transition'))
+         BEGIN
+             SELECT RAISE(ABORT, 'temporal state regression: archived entry cannot become Current');
+         END";
 
 /// 写入线程主循环 — 持有单一 `Connection` 串行执行写操作
 ///
 /// `fts` 为 FTS5 可用性状态,用于决定 insert/delete 时是否同步 FTS5 索引。
 /// `Copy` 语义,每次循环复制无需担心所有权。
-fn run_writer(mut conn: Connection, rx: mpsc::Receiver<WriteOp>, fts: FtsCapability) {
+fn run_writer(mut conn: Connection, rx: mpsc::Receiver<WriteOp>) {
     while let Ok(op) = rx.recv() {
         match op {
             WriteOp::Insert(entry, respond) => {
-                let _ = respond.send(writer_insert(&conn, entry, fts));
+                let _ = respond.send(writer_insert(&mut conn, entry));
+            }
+            WriteOp::UpsertCurrent(entry, key, respond) => {
+                let _ = respond.send(writer_upsert_current(&mut conn, entry, key));
             }
             WriteOp::Delete(entry_id, respond) => {
-                let _ = respond.send(writer_delete(&conn, entry_id, fts));
+                let _ = respond.send(writer_delete(&mut conn, entry_id));
+            }
+            WriteOp::Archive(entry_id, reason, respond) => {
+                let _ = respond.send(writer_archive(&mut conn, entry_id, reason));
             }
             WriteOp::InsertBatch(entries, respond) => {
-                let _ = respond.send(writer_insert_batch(&mut conn, entries, fts));
+                let _ = respond.send(writer_insert_batch(&mut conn, entries));
             }
             WriteOp::CreateAnchor { anchor, respond } => {
                 let _ = respond.send(writer_create_anchor(&conn, anchor));
@@ -1237,7 +1505,7 @@ fn run_writer(mut conn: Connection, rx: mpsc::Receiver<WriteOp>, fts: FtsCapabil
                 respond,
             } => {
                 let _ = respond.send(writer_insert_with_contradiction_check(
-                    &mut conn, entry, target_ids, relations, fts,
+                    &mut conn, entry, target_ids, relations,
                 ));
             }
         }
@@ -1246,24 +1514,26 @@ fn run_writer(mut conn: Connection, rx: mpsc::Receiver<WriteOp>, fts: FtsCapabil
 
 /// 写入线程:执行 entries 表写入(INSERT OR IGNORE + UPDATE),返回是否真实新增。
 ///
-/// 不处理 FTS5 索引同步,由调用方根据场景选择 `sync_fts_insert` 或
-/// `sync_fts_insert_new`。这样批量写入可对已知新条目跳过 DELETE 步骤。
+/// entries 的 INSERT/UPDATE/DELETE 由数据库触发器在同一写事务内维护 FTS5;
+/// 触发器失败会使整个写入事务回滚。
 ///
 /// 实现采用 `INSERT OR IGNORE` + `UPDATE` 而非 `INSERT OR REPLACE`:
 /// - 新条目:一次 INSERT 完成,避免 REPLACE 的"先删后插"带来的索引抖动;
 /// - 已存在条目:INSERT 被忽略,再执行 UPDATE 覆盖字段,仍保持 UPSERT 语义。
 ///
 /// 这显著降低高频唯一写入场景下的累积性能退化。
-fn writer_insert_core(conn: &Connection, entry: &WikiEntry) -> Result<bool, WikiError> {
-    let tags_json = serde_json::to_string(&entry.tags)?;
-    let embedding_blob = embedding_to_blob(&entry.embedding);
-    let created_iso = entry.created_at.to_rfc3339();
-    let updated_iso = entry.updated_at.to_rfc3339();
-    // P3-W11.2: temporal_meta 序列化为 JSON(Some → JSON 字符串,None → NULL)
-    let temporal_meta_json: Option<String> = match &entry.temporal_meta {
-        Some(meta) => Some(serde_json::to_string(meta)?),
-        None => None,
-    };
+fn writer_insert_core(conn: &Connection, entry: WikiEntry) -> Result<bool, WikiError> {
+    ensure_no_temporal_regression(conn, &entry)?;
+    let EntryRow {
+        entry_id,
+        title,
+        content,
+        tags_json,
+        embedding_blob,
+        created_at: created_iso,
+        updated_at: updated_iso,
+        temporal_meta_json,
+    } = EntryRow::try_from(entry)?;
 
     // 第一步:尝试插入;若 entry_id 已存在则静默忽略。
     conn.execute(
@@ -1271,9 +1541,9 @@ fn writer_insert_core(conn: &Connection, entry: &WikiEntry) -> Result<bool, Wiki
             (entry_id, title, content, tags, embedding, created_at, updated_at, temporal_meta)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8);",
         params![
-            &entry.entry_id,
-            &entry.title,
-            &entry.content,
+            &entry_id,
+            &title,
+            &content,
             &tags_json,
             &embedding_blob,
             &created_iso,
@@ -1295,9 +1565,9 @@ fn writer_insert_core(conn: &Connection, entry: &WikiEntry) -> Result<bool, Wiki
                  temporal_meta = ?7
              WHERE entry_id = ?1;",
             params![
-                &entry.entry_id,
-                &entry.title,
-                &entry.content,
+                &entry_id,
+                &title,
+                &content,
                 &tags_json,
                 &embedding_blob,
                 &updated_iso,
@@ -1309,33 +1579,164 @@ fn writer_insert_core(conn: &Connection, entry: &WikiEntry) -> Result<bool, Wiki
     Ok(is_new)
 }
 
-/// 写入线程:执行 insert
-///
-/// `fts` 决定是否同步 FTS5 索引。FTS5 可用时,entries 写入成功后调用
-/// `sync_fts_insert` 同步索引(先删后插,保证 UPSERT 不产生重复行)。
+/// 幂等 Current UPSERT：请求摘要、条目与回执在同一 IMMEDIATE 事务内提交。
+fn writer_upsert_current(
+    conn: &mut Connection,
+    entry: WikiEntry,
+    idempotency_key: IdempotencyKey,
+) -> Result<WriteReceipt, WikiError> {
+    validate_idempotency_key(&idempotency_key)?;
+    let request_digest = hex_digest(&serde_json::to_vec(&entry)?);
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if let Some(mut receipt) = read_write_receipt(&tx, &idempotency_key)? {
+        if receipt.entry_id != entry.entry_id {
+            return Err(WikiError::IdempotencyConflict(format!(
+                "key '{}' 已用于条目 '{}'",
+                idempotency_key.as_str(),
+                receipt.entry_id
+            )));
+        }
+        if receipt_request_digest(&tx, &idempotency_key)? != request_digest {
+            return Err(WikiError::IdempotencyConflict(format!(
+                "key '{}' 的请求内容已变化",
+                idempotency_key.as_str()
+            )));
+        }
+        receipt.replayed = true;
+        tx.commit()?;
+        return Ok(receipt);
+    }
+
+    ensure_no_temporal_regression(&tx, &entry)?;
+    let existing = tx
+        .query_row(
+            "SELECT entry_id, title, content, tags, embedding, created_at, updated_at, temporal_meta
+             FROM entries WHERE entry_id = ?1;",
+            [&entry.entry_id],
+            EntryRow::from_row,
+        )
+        .optional()?;
+    let created = existing.is_none();
+    let changed = match existing {
+        Some(row) => row.into_entry(None)? != entry,
+        None => true,
+    };
+    if changed {
+        writer_insert_core(&tx, entry.clone())?;
+    }
+    let receipt = WriteReceipt {
+        entry_id: entry.entry_id,
+        changed,
+        created,
+        replayed: false,
+        reason: ArchiveReason::Upsert,
+    };
+    tx.execute(
+        "INSERT INTO wiki_write_receipts
+         (idempotency_key, entry_id, request_digest, created, changed, reason)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            idempotency_key.as_str(),
+            receipt.entry_id,
+            request_digest,
+            i64::from(receipt.created),
+            i64::from(receipt.changed),
+            serde_json::to_string(&receipt.reason)?,
+        ],
+    )?;
+    tx.commit()?;
+    Ok(receipt)
+}
+
+fn read_write_receipt(
+    conn: &Connection,
+    key: &IdempotencyKey,
+) -> Result<Option<WriteReceipt>, WikiError> {
+    conn.query_row(
+        "SELECT entry_id, created, changed, reason FROM wiki_write_receipts
+         WHERE idempotency_key = ?1;",
+        [key.as_str()],
+        |row| {
+            Ok(WriteReceipt {
+                entry_id: row.get(0)?,
+                created: row.get::<_, i64>(1)? != 0,
+                changed: row.get::<_, i64>(2)? != 0,
+                replayed: false,
+                reason: serde_json::from_str(&row.get::<_, String>(3)?).map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        3,
+                        rusqlite::types::Type::Text,
+                        Box::new(error),
+                    )
+                })?,
+            })
+        },
+    )
+    .optional()
+    .map_err(WikiError::from)
+}
+
+fn receipt_request_digest(conn: &Connection, key: &IdempotencyKey) -> Result<String, WikiError> {
+    conn.query_row(
+        "SELECT request_digest FROM wiki_write_receipts WHERE idempotency_key = ?1;",
+        [key.as_str()],
+        |row| row.get(0),
+    )
+    .map_err(WikiError::from)
+}
+
+fn hex_digest(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// 写入线程:在单事务中执行 entries 与 FTS5 写入
 ///
 /// 返回 `true` 表示真实新增条目,`false` 表示仅为 UPSERT 替换。
-fn writer_insert(
-    conn: &Connection,
-    entry: WikiEntry,
-    fts: FtsCapability,
-) -> Result<bool, WikiError> {
-    let is_new = writer_insert_core(conn, &entry)?;
-
-    // FTS5 可用时同步索引(先删后插,保证 UPSERT 不产生重复行)
-    if fts.is_available() {
-        fts::sync_fts_insert(conn, &entry)?;
-    }
+fn writer_insert(conn: &mut Connection, entry: WikiEntry) -> Result<bool, WikiError> {
+    let tx = conn.transaction()?;
+    let is_new = writer_insert_core(&tx, entry)?;
+    tx.commit()?;
     Ok(is_new)
+}
+
+/// 在写入前检查时间状态单调性,检查与 UPSERT 共用同一事务
+fn ensure_no_temporal_regression(conn: &Connection, entry: &WikiEntry) -> Result<(), WikiError> {
+    let stored_meta: Option<String> = conn
+        .query_row(
+            "SELECT temporal_meta FROM entries WHERE entry_id = ?1;",
+            params![entry.entry_id],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten();
+    let Some(stored_meta) = stored_meta else {
+        return Ok(());
+    };
+    let meta: TemporalMeta =
+        serde_json::from_str(&stored_meta).map_err(|error| WikiError::CorruptEntry {
+            entry_id: entry.entry_id.clone(),
+            reason: format!("temporal_meta JSON is invalid: {error}"),
+        })?;
+    if meta.transition_type.is_archived() && !entry.is_archived() {
+        return Err(WikiError::TemporalStateRegression {
+            entry_id: entry.entry_id.clone(),
+        });
+    }
+    Ok(())
 }
 
 /// 写入线程:带矛盾检测的插入(P3-W11.2)— 事务内原子执行
 ///
 /// 操作序列(单事务,保证原子性):
-/// 1. 标记旧条目(target_ids)为 Historical(更新 temporal_meta,INV-8 单调性)
-/// 2. 写入矛盾关系(relations)到 `entry_relations` 表
-/// 3. 写入新条目(entry,保持 Current,复用 `writer_insert_core`)
-/// 4. FTS5 索引同步(若可用)
+/// 1. 写入新条目(entry,保持 Current,复用 `writer_insert_core`)
+/// 2. 标记旧条目(target_ids)为 Historical(更新 temporal_meta,INV-8 单调性)
+/// 3. 写入矛盾关系(relations)到 `entry_relations` 表
+///
+/// entries 写入及随后对旧条目的 UPDATE 均由 AFTER INSERT/UPDATE 触发器
+/// 在本事务内同步 FTS5;任一步失败都会回滚主表与索引。
 ///
 /// WHY 事务:避免 TOCTOU + 保证原子性(部分失败回滚,谱系完整性)
 ///
@@ -1350,10 +1751,10 @@ fn writer_insert_with_contradiction_check(
     entry: WikiEntry,
     target_ids: Vec<String>,
     relations: Vec<EntryRelation>,
-    fts: FtsCapability,
 ) -> Result<bool, WikiError> {
-    // 开启事务 — 所有操作原子执行(部分失败自动回滚)
-    let tx = conn.transaction()?;
+    // 先取得 SQLite 写锁,再复验读池快照中的目标,消除候选检测到提交之间的 TOCTOU。
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    verify_contradiction_targets(&tx, &target_ids)?;
 
     // 1. 写入新条目(保持 Current,复用 writer_insert_core)
     //
@@ -1364,7 +1765,7 @@ fn writer_insert_with_contradiction_check(
     // 触发 "FOREIGN KEY constraint failed"(SQLite extended_code 787)。
     // 调整为:先写新条目 → 标记旧条目 Historical → 写矛盾关系,确保 FK 完整性。
     // Transaction: Deref<Target=Connection>,&tx 自动解引用为 &Connection
-    let is_new = writer_insert_core(&tx, &entry)?;
+    let is_new = writer_insert_core(&tx, entry)?;
 
     // 2. 标记旧条目为 Historical(P3-W11.2 INV-8 单调性)
     for target_id in &target_ids {
@@ -1392,13 +1793,37 @@ fn writer_insert_with_contradiction_check(
         )?;
     }
 
-    // 4. FTS5 索引同步(若可用,保证全文检索与数据一致)
-    if fts.is_available() {
-        fts::sync_fts_insert(&tx, &entry)?;
-    }
-
     tx.commit()?;
     Ok(is_new)
+}
+
+/// 写锁内复验候选仍存在且为 Current;状态变化或损坏均使整批回滚。
+fn verify_contradiction_targets(tx: &Transaction, target_ids: &[String]) -> Result<(), WikiError> {
+    for target_id in target_ids {
+        let stored: Option<Option<String>> = tx
+            .query_row(
+                "SELECT temporal_meta FROM entries WHERE entry_id = ?1;",
+                params![target_id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?;
+        let Some(stored) = stored else {
+            return Err(WikiError::EntryNotFound(target_id.clone()));
+        };
+        if let Some(json) = stored {
+            let meta: TemporalMeta =
+                serde_json::from_str(&json).map_err(|error| WikiError::CorruptEntry {
+                    entry_id: target_id.clone(),
+                    reason: format!("temporal_meta JSON is invalid: {error}"),
+                })?;
+            if !meta.transition_type.is_current() {
+                return Err(WikiError::TemporalStateRegression {
+                    entry_id: target_id.clone(),
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 /// 在事务内标记条目为 Historical(P3-W11.2 INV-8 单调性)
@@ -1438,10 +1863,11 @@ fn mark_entry_historical(tx: &Transaction, entry_id: &str) -> Result<(), WikiErr
     let now_ts = Utc::now().timestamp();
     let new_meta = match current_meta_json {
         Some(json) => {
-            // 解析现有 meta,更新 transition_type(保留 valid_from/confidence)
-            // WHY unwrap_or_else:JSON 损坏时降级为新 meta,不阻断写入(防御性边界)
             let mut meta: TemporalMeta =
-                serde_json::from_str(&json).unwrap_or_else(|_| TemporalMeta::new(now_ts, 1.0));
+                serde_json::from_str(&json).map_err(|error| WikiError::CorruptEntry {
+                    entry_id: entry_id.to_string(),
+                    reason: format!("temporal_meta JSON is invalid: {error}"),
+                })?;
             // INV-8 单调性:已是 Historical 则 no-op;否则改 transition_type
             if meta.transition_type != TransitionType::Historical {
                 meta.transition_type = TransitionType::Historical;
@@ -1461,48 +1887,82 @@ fn mark_entry_historical(tx: &Transaction, entry_id: &str) -> Result<(), WikiErr
     };
     let new_meta_json = serde_json::to_string(&new_meta)?;
 
-    // UPDATE 写回(若条目不存在,updated=0,仅 warning 不阻断)
-    // WHY 不返回错误:矛盾检测基于读连接池快照,写入时可能已被其他操作删除
     let updated = tx.execute(
         "UPDATE entries SET temporal_meta = ?2 WHERE entry_id = ?1;",
         params![entry_id, &new_meta_json],
     )?;
     if updated == 0 {
-        tracing::warn!(
-            entry_id,
-            "mark_entry_historical: target entry not found, skipping"
-        );
+        return Err(WikiError::EntryNotFound(entry_id.to_string()));
     }
     Ok(())
 }
 
+/// 写入线程:显式归档并返回是否实际改变状态。
+fn writer_archive(
+    conn: &mut Connection,
+    entry_id: String,
+    reason: ArchiveReason,
+) -> Result<WriteReceipt, WikiError> {
+    let tx = conn.transaction()?;
+    let stored_meta: Option<Option<String>> = tx
+        .query_row(
+            "SELECT temporal_meta FROM entries WHERE entry_id = ?1;",
+            params![entry_id],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()?;
+    let Some(stored_meta) = stored_meta else {
+        return Err(WikiError::EntryNotFound(entry_id));
+    };
+    let changed = match stored_meta {
+        Some(json) => {
+            let meta: TemporalMeta =
+                serde_json::from_str(&json).map_err(|error| WikiError::CorruptEntry {
+                    entry_id: entry_id.clone(),
+                    reason: format!("temporal_meta JSON is invalid: {error}"),
+                })?;
+            meta.transition_type != TransitionType::Historical
+        }
+        None => true,
+    };
+    if changed {
+        mark_entry_historical(&tx, &entry_id)?;
+        tx.execute(
+            "UPDATE entries SET updated_at = ?1 WHERE entry_id = ?2;",
+            params![Utc::now().to_rfc3339(), entry_id],
+        )?;
+    }
+    tx.commit()?;
+    tracing::info!(entry_id, reason = ?reason, changed, "wiki entry archive completed");
+    Ok(WriteReceipt {
+        entry_id,
+        changed,
+        created: false,
+        replayed: false,
+        reason,
+    })
+}
+
 /// 写入线程:执行 delete 并联动标记悬空锚点
 ///
-/// `fts` 决定是否同步删除 FTS5 索引。FTS5 可用时,entries 删除后调用
-/// `sync_fts_delete` 同步清除索引,保持索引与数据一致。
+/// entries 的 DELETE 触发器在同一事务内清除 FTS5 索引,随后再联动标记悬空锚点。
 ///
 /// 返回 `true` 表示真实删除条目,`false` 表示条目不存在(幂等删除)。
-fn writer_delete(
-    conn: &Connection,
-    entry_id: String,
-    fts: FtsCapability,
-) -> Result<bool, WikiError> {
-    conn.execute(
+fn writer_delete(conn: &mut Connection, entry_id: String) -> Result<bool, WikiError> {
+    let tx = conn.transaction()?;
+    tx.execute(
         "DELETE FROM entries WHERE entry_id = ?1;",
         params![&entry_id],
     )?;
-    let deleted = conn.changes() > 0;
+    let deleted = tx.changes() > 0;
 
     let now_iso = Utc::now().to_rfc3339();
-    conn.execute(
+    tx.execute(
         "UPDATE anchors SET is_dangling = 1, updated_at = ?1 WHERE entity_id = ?2;",
         params![now_iso, entry_id],
     )?;
 
-    // FTS5 可用时同步删除索引(仅真实删除时才有必要)
-    if deleted && fts.is_available() {
-        fts::sync_fts_delete(conn, &entry_id)?;
-    }
+    tx.commit()?;
     Ok(deleted)
 }
 
@@ -1511,31 +1971,15 @@ fn writer_delete(
 /// 在单一 SQLite 事务中执行所有条目写入,只提交一次,降低事务开销。
 /// 返回本次真实新增的条目数(UPSERT 已存在的条目不计入)。
 ///
-/// # FTS5 索引同步优化
-/// 调用 `writer_insert_core` 获取 `is_new`,对真实新增条目使用
-/// `sync_fts_insert_new`(跳过 DELETE),对已存在条目使用 `sync_fts_insert`
-/// (先删后插保持 UPSERT 幂等)。在批量写入新条目场景下,可将 FTS5 索引
-/// 维护开销再降低约 50%,进一步缓解累积性能退化。
-fn writer_insert_batch(
-    conn: &mut Connection,
-    entries: Vec<WikiEntry>,
-    fts: FtsCapability,
-) -> Result<usize, WikiError> {
+/// 所有 entries 写入通过数据库触发器在本事务内同步 FTS5,无需按新增或
+/// UPSERT 选择不同的应用层索引策略。
+fn writer_insert_batch(conn: &mut Connection, entries: Vec<WikiEntry>) -> Result<usize, WikiError> {
     let tx = conn.transaction()?;
     let mut newly_inserted: usize = 0;
     for entry in entries {
-        let is_new = writer_insert_core(&tx, &entry)?;
+        let is_new = writer_insert_core(&tx, entry)?;
         if is_new {
             newly_inserted += 1;
-            // 真实新增:FTS5 索引直接 INSERT,跳过幂等 DELETE
-            if fts.is_available() {
-                fts::sync_fts_insert_new(&tx, &entry)?;
-            }
-        } else {
-            // UPSERT 替换:必须 DELETE + INSERT 保持 FTS5 无重复行
-            if fts.is_available() {
-                fts::sync_fts_insert(&tx, &entry)?;
-            }
         }
     }
     tx.commit()?;
@@ -1591,9 +2035,10 @@ fn writer_resolve_anchor(conn: &Connection, anchor_id: Uuid) -> Result<WikiEntry
             "SELECT entry_id, title, content, tags, embedding, created_at, updated_at, temporal_meta
              FROM entries WHERE entry_id = ?1;",
             params![entity_id],
-            row_to_entry,
+            EntryRow::from_row,
         )
         .optional()?;
+    let entry_result = entry_result.map(|row| row.into_entry(None)).transpose()?;
 
     match entry_result {
         Some(entry) => Ok(entry),
@@ -1624,8 +2069,37 @@ fn writer_mark_dangling(conn: &Connection, anchor_id: Uuid) -> Result<(), WikiEr
     Ok(())
 }
 
+/// 校验条目 embedding 与配置维度一致且每个值均为有限数
+fn validate_embedding(entry: &WikiEntry, expected_dim: usize) -> Result<(), WikiError> {
+    validate_embedding_values(&entry.entry_id, &entry.embedding, expected_dim)
+}
+
+/// 校验 embedding 的维度与有限性,写入口和查询入口共用
+fn validate_embedding_values(
+    entry_id: &str,
+    embedding: &[f32],
+    expected_dim: usize,
+) -> Result<(), WikiError> {
+    if embedding.len() != expected_dim {
+        return Err(WikiError::InvalidEmbedding {
+            entry_id: entry_id.to_string(),
+            reason: format!(
+                "dimension mismatch: expected {expected_dim}, got {}",
+                embedding.len()
+            ),
+        });
+    }
+    if embedding.iter().any(|value| !value.is_finite()) {
+        return Err(WikiError::InvalidEmbedding {
+            entry_id: entry_id.to_string(),
+            reason: "contains NaN or infinity".to_string(),
+        });
+    }
+    Ok(())
+}
+
 /// 将 f32 向量序列化为小端序 BLOB
-fn embedding_to_blob(embedding: &[f32]) -> Vec<u8> {
+pub(crate) fn embedding_to_blob(embedding: &[f32]) -> Vec<u8> {
     let mut blob = Vec::with_capacity(embedding.len() * 4);
     for &v in embedding {
         blob.extend_from_slice(&v.to_le_bytes());
@@ -1634,59 +2108,41 @@ fn embedding_to_blob(embedding: &[f32]) -> Vec<u8> {
 }
 
 /// 将小端序 BLOB 反序列化为 f32 向量
-fn blob_to_embedding(blob: &[u8]) -> Vec<f32> {
+pub(crate) fn blob_to_embedding(blob: &[u8]) -> Vec<f32> {
     if !blob.len().is_multiple_of(4) {
         return Vec::new();
     }
-    blob.chunks_exact(4)
-        .map(|chunk| {
-            let bytes: [u8; 4] = chunk.try_into().unwrap_or([0; 4]);
-            f32::from_le_bytes(bytes)
-        })
+    let (chunks, _) = blob.as_chunks::<4>();
+    chunks
+        .iter()
+        .map(|bytes| f32::from_le_bytes(*bytes))
         .collect()
 }
 
-/// 将 SQLite 行映射为 WikiEntry
-///
-/// `pub(crate)` 暴露给 `fts` 模块复用(FTS5 JOIN 查询与 LIKE 查询的列顺序一致),
-/// 避免在 fts.rs 重复行映射逻辑。
-pub(crate) fn row_to_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<WikiEntry> {
-    let entry_id: String = row.get(0)?;
-    let title: String = row.get(1)?;
-    let content: String = row.get(2)?;
-    let tags_json: String = row.get(3)?;
-    let embedding_blob: Vec<u8> = row.get(4)?;
-    let created_iso: String = row.get(5)?;
-    let updated_iso: String = row.get(6)?;
-    // P3-W11.2: temporal_meta 可空(老条目为 NULL,向后兼容视为 None→Current)
-    let temporal_meta_json: Option<String> = row.get(7).ok();
-
-    // tags JSON 反序列化,失败时降级为空数组(不阻断查询)
-    let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
-
-    // 时间戳解析,失败时降级为当前时间(不阻断查询)
-    let created_at = DateTime::parse_from_rfc3339(&created_iso)
-        .map(|dt| dt.with_timezone(&Utc))
-        .unwrap_or_else(|_| Utc::now());
-    let updated_at = DateTime::parse_from_rfc3339(&updated_iso)
-        .map(|dt| dt.with_timezone(&Utc))
-        .unwrap_or_else(|_| Utc::now());
-
-    // P3-W11.2: temporal_meta JSON 反序列化,失败或为空时降级为 None(向后兼容)
-    let temporal_meta = temporal_meta_json
-        .as_deref()
-        .and_then(|s| serde_json::from_str::<TemporalMeta>(s).ok());
-
-    Ok(WikiEntry {
-        entry_id,
-        title,
-        content,
-        tags,
-        embedding: blob_to_embedding(&embedding_blob),
-        created_at,
-        updated_at,
-        temporal_meta,
-    })
+/// 严格解码持久化 embedding,拒绝坏长度、错维度及非有限数值
+pub(crate) fn decode_embedding_blob(
+    entry_id: &str,
+    blob: &[u8],
+    expected_dim: usize,
+) -> Result<Vec<f32>, WikiError> {
+    let Some(expected_bytes) = expected_dim.checked_mul(4) else {
+        return Err(WikiError::InvalidEmbedding {
+            entry_id: entry_id.to_string(),
+            reason: "configured dimension overflows BLOB byte length".to_string(),
+        });
+    };
+    if blob.len() != expected_bytes {
+        return Err(WikiError::InvalidEmbedding {
+            entry_id: entry_id.to_string(),
+            reason: format!(
+                "BLOB length mismatch: expected {expected_bytes} bytes for {expected_dim} dimensions, got {}",
+                blob.len()
+            ),
+        });
+    }
+    let embedding = blob_to_embedding(blob);
+    validate_embedding_values(entry_id, &embedding, expected_dim)?;
+    Ok(embedding)
 }
 
 /// 将 SQLite 行映射为 IscmAnchor
@@ -1730,9 +2186,97 @@ fn row_to_anchor(row: &rusqlite::Row<'_>) -> rusqlite::Result<IscmAnchor> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[allow(clippy::unwrap_used, clippy::expect_used, deprecated)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a3_json1_unavailable_is_an_explicit_error() {
+        use rusqlite::hooks::{AuthAction, Authorization};
+
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.authorizer(Some(
+            |context: rusqlite::hooks::AuthContext<'_>| match context.action {
+                AuthAction::Function { function_name }
+                    if function_name.eq_ignore_ascii_case("json_extract") =>
+                {
+                    Authorization::Deny
+                }
+                _ => Authorization::Allow,
+            },
+        ))
+        .unwrap();
+
+        let err = ensure_json1_available(&conn).unwrap_err();
+        assert!(
+            matches!(err, WikiError::Json1Unavailable { ref reason } if reason.contains("not authorized")),
+            "JSON1 缺失必须返回显式错误: {err:?}"
+        );
+    }
+
+    #[test]
+    fn a5_write_lock_revalidation_rejects_changed_or_corrupt_targets() {
+        fn verify(entry_id: &str, temporal_meta: Option<&str>) -> Result<(), WikiError> {
+            let mut conn = Connection::open_in_memory().unwrap();
+            conn.execute_batch(
+                "CREATE TABLE entries(entry_id TEXT PRIMARY KEY, temporal_meta TEXT);",
+            )
+            .unwrap();
+            if temporal_meta.is_some() || entry_id != "missing" {
+                conn.execute(
+                    "INSERT INTO entries(entry_id, temporal_meta) VALUES (?1, ?2)",
+                    params![entry_id, temporal_meta],
+                )
+                .unwrap();
+            }
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            verify_contradiction_targets(&tx, &[entry_id.to_string()])
+        }
+
+        verify("current", None).unwrap();
+        let current = TemporalMeta::new(1, 0.75);
+        verify("current", Some(&serde_json::to_string(&current).unwrap())).unwrap();
+        assert!(matches!(
+            verify("missing", None),
+            Err(WikiError::EntryNotFound(id)) if id == "missing"
+        ));
+
+        let archived = TemporalMeta {
+            transition_type: TransitionType::Historical,
+            ..current
+        };
+        assert!(matches!(
+            verify("archived", Some(&serde_json::to_string(&archived).unwrap())),
+            Err(WikiError::TemporalStateRegression { entry_id }) if entry_id == "archived"
+        ));
+        assert!(matches!(
+            verify("corrupt", Some("not-json")),
+            Err(WikiError::CorruptEntry { entry_id, .. }) if entry_id == "corrupt"
+        ));
+    }
+
+    #[tokio::test]
+    async fn a7_rebuild_preserves_configured_hnsw_parameters() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = WikiConfig::with_path(dir.path().join("config.db"));
+        config.hnsw = crate::types::HnswConfig::new(32, 500, 12, 150, 80);
+        let store = WikiStore::open_with_config(config).unwrap();
+        store.insert(wiki_entry("configured")).await.unwrap();
+        store
+            .hybrid_query("missing", Some(&[0.5; 512]), 1)
+            .await
+            .unwrap();
+        let index = store.hnsw.read().unwrap();
+        let index = index.as_ref().unwrap();
+        let index_config = index.config_snapshot();
+        assert_eq!(index_config.max_nb_connection, 32);
+        assert_eq!(index_config.max_elements, 500);
+        assert_eq!(index_config.max_layer, 12);
+        assert_eq!(index_config.ef_construction, 150);
+        assert_eq!(index_config.ef_search, Some(80));
+    }
 
     #[test]
     fn test_embedding_blob_roundtrip() {

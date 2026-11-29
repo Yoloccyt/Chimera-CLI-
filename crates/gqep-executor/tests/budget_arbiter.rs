@@ -172,6 +172,42 @@ fn snapshot_attempt_based_waiting_semantics() {
     );
 }
 
+#[test]
+fn concurrent_snapshots_preserve_layer_totals() {
+    let arbiter = Arc::new(BudgetArbiter::new(NonZeroUsize::new(4).expect("4 > 0")));
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut workers = Vec::new();
+    for i in 0..8 {
+        let arbiter = Arc::clone(&arbiter);
+        let stop = Arc::clone(&stop);
+        workers.push(thread::spawn(move || {
+            let layer = [
+                BudgetLayer::Gather,
+                BudgetLayer::ToolPlane,
+                BudgetLayer::PlanRunner,
+            ][i % 3];
+            while !stop.load(Ordering::Acquire) {
+                drop(arbiter.try_acquire(layer));
+            }
+        }));
+    }
+    for _ in 0..2_000 {
+        let snap = arbiter.snapshot();
+        assert!(snap.issued <= snap.total);
+        for layer in 0..3 {
+            assert!(snap.acquired_total[layer] <= snap.attempts_total[layer]);
+            assert_eq!(
+                snap.unmet_acquires_total[layer],
+                snap.attempts_total[layer] - snap.acquired_total[layer]
+            );
+        }
+    }
+    stop.store(true, Ordering::Release);
+    for worker in workers {
+        worker.join().expect("worker");
+    }
+}
+
 /// M4：经 scheduler 注入的仲裁面——8 个 acquire 全部放行（fail-open），
 /// 但在飞仲裁预算被精确钳到 total（3 < 8）。
 ///
@@ -209,6 +245,13 @@ async fn injected_arbiter_bounds_in_flight_exactly() {
         side_effect: SideEffectDecl::ReadOnly,
         timeout_ms: 5_000,
         max_concurrency: 8,
+
+        max_rps: 0,
+        max_burst: 0,
+        tool_class: nexus_contracts::spec::tool_access::ToolClass::Io,
+        access: nexus_contracts::spec::tool_access::AccessSet::read(
+            nexus_contracts::spec::tool_access::ResourceRef::path("probe"),
+        ),
         input_schema: None,
     };
     let cancel = CancellationToken::new();
@@ -274,6 +317,13 @@ async fn none_injection_bit_identical_under_slow_provider() {
                 side_effect: SideEffectDecl::ReadOnly,
                 timeout_ms: 5_000,
                 max_concurrency: 8,
+
+                max_rps: 0,
+                max_burst: 0,
+                tool_class: nexus_contracts::spec::tool_access::ToolClass::Io,
+                access: nexus_contracts::spec::tool_access::AccessSet::read(
+                    nexus_contracts::spec::tool_access::ResourceRef::path("probe"),
+                ),
                 input_schema: None,
             }
         }
@@ -343,13 +393,16 @@ async fn none_injection_bit_identical_under_slow_provider() {
             Arc::new(base)
         };
         let cfg = ToolRuntimeConfig {
-            interactive_inflight: 4,
-            background_inflight: 4,
-            max_waiters: 64,
-            max_provider_inflight: 2,
             ..ToolRuntimeConfig::default()
         };
-        let rt = Arc::new(ToolRuntime::new(Arc::new(registry), None, scheduler, cfg));
+        let rt = Arc::new(ToolRuntime::new(
+            Arc::new(registry),
+            Arc::new(seccore::execpolicy::ExecPolicy::with_default_action(
+                seccore::execpolicy::PolicyAction::Allow,
+            )),
+            scheduler,
+            cfg,
+        ));
 
         let mut batch: Vec<ToolInvocation> = (0..4)
             .map(|i| invocation("p-slow.t", &format!("s{i}")))

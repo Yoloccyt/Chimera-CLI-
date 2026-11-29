@@ -126,11 +126,20 @@ pub enum GsoeError {
         cause: String,
     },
 
-    /// 形式化验证器未配置 — 缺少必要的 FormalVerifier 实例
-    ///
-    /// 触发场景：调用 evolve_with_formal_verification 但未注入验证器依赖。
-    #[error("形式化验证器未配置")]
-    FormalVerifierNotConfigured,
+    /// 提议已过期、被替换或与证据绑定不一致。
+    #[error("过期或伪造的进化提议: {reason}")]
+    StaleProposal {
+        /// 绑定校验失败原因。
+        reason: String,
+    },
+
+    /// 证据采集器无法生成结构化证据。
+    #[error("形式化证据采集失败: {source}")]
+    FormalEvidenceRejected {
+        /// L0 证据错误。
+        #[from]
+        source: nexus_contracts::spec::formal_props::FormalEvidenceError,
+    },
 }
 
 #[cfg(test)]

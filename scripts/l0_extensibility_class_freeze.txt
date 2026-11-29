@@ -25,7 +25,7 @@
 #   NEW public types with no row are red, and a row whose type moved/disappeared is STALE
 #   red -- so a W3-style physical move must re-key rows in the same commit.
 #
-# CLAIM types=249 listed=249 open=67 closed=182
+# CLAIM types=280 listed=280 open=67 closed=213
 #
 # CURRENT STATE (machine-verified: G-115 recomputes the CLAIM line above from the live tree
 # plus these rows on every run, so this paragraph can no longer rot in silence -- ADR-218):
@@ -310,3 +310,35 @@ ENUM | type=spec/tool_name::ToolNameError | class=closed | reason=W1: 双格式�
 STRUCT | type=spec/tool_effects::SideEffectIndex | class=open | reason=W3: 数据容器随 W3b LLM 面演进（descriptor 源/来源标注字段），下游构造必经 from_declarations/empty
 ENUM | type=spec/tool_result::ToolExecStatus | class=open | reason=W4: 归因变体随覆盖实现方演进（route 细分/Overloaded 精确形态，下游须保留 catch-all 臂）；#[non_exhaustive] 已标
 STRUCT | type=spec/tool_result::ToolExecResult | class=open | reason=W4: 结果载体随审计字段（耗时/重试计数）演进，下游构造必经 ok/failed/with_truncated；#[non_exhaustive] 已标
+# A14/L5：正式证据、知识契约与工具访问类型均为封闭契约。
+ENUM | type=spec/formal_dtos::DenialDimension | class=closed
+ENUM | type=spec/formal_dtos::RlUpdateTarget | class=closed
+ENUM | type=spec/formal_dtos::ScopeVerdict | class=closed
+ENUM | type=spec/formal_dtos::UnfreezeDecision | class=closed
+ENUM | type=spec/formal_props::FormalEvidenceError | class=closed
+ENUM | type=spec/formal_props::FormalPropertyId | class=closed
+ENUM | type=spec/knowledge::EmbeddingError | class=closed
+ENUM | type=spec/knowledge::KnowledgeError | class=closed
+ENUM | type=spec/tool_access::ResourceRef | class=closed
+ENUM | type=spec/tool_access::ToolClass | class=closed
+STRUCT | type=spec/formal_dtos::InvariantEdge | class=closed
+STRUCT | type=spec/formal_dtos::InvariantNode | class=closed
+STRUCT | type=spec/formal_dtos::LineageEdge | class=closed
+STRUCT | type=spec/formal_dtos::LineageGraph | class=closed
+STRUCT | type=spec/formal_dtos::LineageNode | class=closed
+STRUCT | type=spec/formal_dtos::MutationSpec | class=closed
+STRUCT | type=spec/formal_props::CandidateDigest | class=closed
+STRUCT | type=spec/formal_props::EvidenceBinding | class=closed
+STRUCT | type=spec/formal_props::FormalEvidence | class=closed
+STRUCT | type=spec/formal_props::ProposalId | class=closed
+STRUCT | type=spec/formal_props::SignalCounts | class=closed
+STRUCT | type=spec/knowledge::EmbeddingSpec | class=closed
+STRUCT | type=spec/knowledge::EncoderId | class=closed
+STRUCT | type=spec/knowledge::IdempotencyKey | class=closed
+STRUCT | type=spec/knowledge::KnowledgeHit | class=closed
+STRUCT | type=spec/knowledge::KnowledgeQuery | class=closed
+STRUCT | type=spec/knowledge::QueryEmbedding | class=closed
+STRUCT | type=spec/knowledge::SearchLimit | class=closed
+STRUCT | type=spec/knowledge::WikiEntry | class=closed
+STRUCT | type=spec/knowledge::WikiEntryId | class=closed
+STRUCT | type=spec/tool_access::AccessSet | class=closed

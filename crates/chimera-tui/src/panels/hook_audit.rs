@@ -92,8 +92,10 @@ mod tests {
     #[test]
     fn trait_object_dispatch_via_arc() {
         // trait object 经 Arc 注入形态（与状态栏消费形态一致）分派正确
-        let provider: Arc<dyn HookAuditStatsProvider> =
-            Arc::new(MockProvider { pre_denied: 7, post_total: 3 });
+        let provider: Arc<dyn HookAuditStatsProvider> = Arc::new(MockProvider {
+            pre_denied: 7,
+            post_total: 3,
+        });
         let stats = provider.hook_audit_stats();
         assert_eq!(stats.pre_denied, 7);
         assert_eq!(stats.post_total, 3);

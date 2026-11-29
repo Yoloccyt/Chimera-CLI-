@@ -1539,6 +1539,27 @@ impl ParliamentSync {
                     threshold: *threshold,
                 });
             }
+            NexusEvent::EfficiencyAlertTriggered {
+                metric_name,
+                triggered_value,
+                threshold,
+                ..
+            } => {
+                let severity = match metric_name.as_str() {
+                    "paradox_risk_cleared" => crate::types::ParliamentAlertSeverity::Clear,
+                    "paradox_risk_warning" => crate::types::ParliamentAlertSeverity::Warning,
+                    "paradox_risk_critical" => crate::types::ParliamentAlertSeverity::Critical,
+                    _ => return,
+                };
+                if !triggered_value.is_finite() || !threshold.is_finite() {
+                    return;
+                }
+                self.state.immune = Some(crate::types::ImmuneProbeSnapshot {
+                    risk_ratio: *triggered_value,
+                    threshold: *threshold,
+                    severity,
+                });
+            }
             _ => {}
         }
     }

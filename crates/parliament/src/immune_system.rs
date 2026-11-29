@@ -613,54 +613,6 @@ pub fn compute_cascade_risk(
     cascade.clamp(0.0, 1.0)
 }
 
-// ============================================================
-// ImmuneSystemStatus — 免疫系统状态静态快照（Task 3.8:L10 → L8 向下依赖）
-// ============================================================
-
-/// 免疫系统状态静态快照（Task 3.8:L10 → L8 向下依赖）
-///
-/// 为 TUI ParliamentPanel 提供无需异步上下文的静态快照，
-/// 展示三探针（MemoryParadox/ReasoningTrap/EvolutionHack）状态、
-/// 级联风险评分与膜厚控制状态。
-///
-/// 真实免疫状态由 `ImmuneSystem::assess_paradox_risk` 运行时动态更新，
-/// 本函数为 TUI 面板提供占位快照，避免面板渲染阻塞。
-///
-/// TODO: v3.x 接入 RuntimeAuditor 实时采集后替换为真实 ImmuneSystem 状态。
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ImmuneSystemStatus {
-    /// 记忆悖论探针状态（paradox_rate 0.0-1.0）
-    pub memory_paradox_rate: f32,
-    /// 推理陷阱探针状态（paradox_rate 0.0-1.0）
-    pub reasoning_trap_rate: f32,
-    /// 进化黑客探针状态（paradox_rate 0.0-1.0）
-    pub evolution_hack_rate: f32,
-    /// 级联风险评分 [0.0, 1.0]
-    pub cascade_risk: f32,
-    /// 膜厚控制状态（0-7）
-    pub membrane_thickness: u8,
-    /// 断路器开放比例 [0.0, 1.0]
-    pub circuit_open_ratio: f32,
-}
-
-/// 返回免疫系统状态的静态快照（占位实现）
-pub fn immune_system_status() -> ImmuneSystemStatus {
-    // 占位:返回默认健康状态（真实状态由 ImmuneSystem::assess_paradox_risk 运行时产生）
-    ImmuneSystemStatus {
-        memory_paradox_rate: 0.0,
-        reasoning_trap_rate: 0.0,
-        evolution_hack_rate: 0.0,
-        cascade_risk: 0.0,
-        membrane_thickness: 0,
-        circuit_open_ratio: 0.0,
-    }
-}
-
-// ============================================================
-// 单元测试(ImmuneSystemStatus)
-// ============================================================
-// ============================================================
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {

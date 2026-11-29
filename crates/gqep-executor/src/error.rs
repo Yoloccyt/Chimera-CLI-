@@ -69,6 +69,15 @@ pub enum GqepError {
         spawn_location: String,
     },
 
+    /// 共享执行预算饱和：Apply 模式下调用尚未入队即被拒绝。
+    #[error("共享执行预算饱和: issued={issued}, total={total}")]
+    Overloaded {
+        /// 拒绝时共享预算的在飞数。
+        issued: usize,
+        /// 共享预算总容量。
+        total: usize,
+    },
+
     /// 全局 gather 超时:整个聚集流程超过 deadline 未完成。
     ///
     /// 区别于 `OperationTimeout`(单操作超时):此变体表示整个 gather 流程

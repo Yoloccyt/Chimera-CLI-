@@ -63,8 +63,13 @@ use nexus_contracts::{
     ContractSpec, HarnessMeta, HarnessSpec, HarnessSpecError, HopSpec, ImmutableSurface,
     REQUIRED_ACCEPTANCE_GATES,
 };
+use std::fs::File;
+use std::io::Read;
 use std::path::Path;
 use thiserror::Error;
+
+/// HarnessSpec 输入的最大字节数（含文件与内存字符串入口）。
+pub const MAX_SPEC_BYTES: usize = 1024 * 1024;
 
 // ============================================================
 // SpecLoaderError — spec 加载器错误类型（P4-W15.1.2）
@@ -92,6 +97,15 @@ pub enum SpecLoaderError {
     /// TOML 解析失败（语法错误或字段类型不匹配）
     #[error("TOML 解析失败: {0}")]
     TomlParseError(#[from] toml::de::Error),
+
+    /// spec 输入超过固定字节预算。
+    #[error("spec 输入过大: {actual} 字节，上限 {max} 字节（1 MiB）")]
+    SpecTooLarge {
+        /// 实际输入字节数。
+        actual: usize,
+        /// 允许的最大字节数。
+        max: usize,
+    },
 
     /// auxiliary 序列化失败（toml::Value → String 转换异常）
     #[error("auxiliary 序列化为 TOML 字符串失败: {0}")]
@@ -276,6 +290,13 @@ impl SpecLoader {
     /// 此方法仅读取 `toml_str`，不写文件，不修改 spec。
     /// 返回的 HarnessSpec 所有方法均为 `&self`，无法通过 spec API 注入路径
     pub fn load_from_str(toml_str: &str) -> Result<HarnessSpec, SpecLoaderError> {
+        if toml_str.len() > MAX_SPEC_BYTES {
+            return Err(SpecLoaderError::SpecTooLarge {
+                actual: toml_str.len(),
+                max: MAX_SPEC_BYTES,
+            });
+        }
+
         // 1. TOML 反序列化为中间结构
         let raw: HarnessSpecToml = toml::from_str(toml_str)?;
 
@@ -302,6 +323,13 @@ impl SpecLoader {
     /// - `Ok(HarnessSpec)`: 加载并校验成功
     /// - `Err(SpecLoaderError)`: 解析或校验失败
     pub fn load_from_bytes(bytes: &[u8]) -> Result<HarnessSpec, SpecLoaderError> {
+        if bytes.len() > MAX_SPEC_BYTES {
+            return Err(SpecLoaderError::SpecTooLarge {
+                actual: bytes.len(),
+                max: MAX_SPEC_BYTES,
+            });
+        }
+
         // 1. 字节切片转字符串（TOML 要求 UTF-8 编码）
         let toml_str =
             std::str::from_utf8(bytes).map_err(|e| SpecLoaderError::AuxiliaryParseError {
@@ -327,9 +355,12 @@ impl SpecLoader {
     ///
     /// # 安全性
     /// - 文件路径由调用方提供（SpecLoader 不构造路径，防注入）
-    /// - 文件大小无限制（生产环境应由调用方限制）
+    /// - 文件读取限制为 1 MiB，超限在完整分配前返回错误。
     pub fn load_from_path<P: AsRef<Path>>(path: P) -> Result<HarnessSpec, SpecLoaderError> {
-        let bytes = std::fs::read(path)?;
+        let file = File::open(path)?;
+        let mut bytes = Vec::new();
+        file.take(MAX_SPEC_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)?;
         Self::load_from_bytes(&bytes)
     }
 
@@ -350,7 +381,7 @@ impl SpecLoader {
     /// - L0 ADR-033 禁止依赖 serde_json/toml
     /// - L5 gsoe-evolution 已依赖 toml，可解析 TOML 子表
     /// - 严格校验防止攻击者构造"tests_pass_anything"绕过子串匹配
-    fn strict_check_auxiliary(spec: &HarnessSpec) -> Result<(), SpecLoaderError> {
+    pub(crate) fn strict_check_auxiliary(spec: &HarnessSpec) -> Result<(), SpecLoaderError> {
         let auxiliary_str = spec
             .auxiliary
             .as_ref()
@@ -384,11 +415,16 @@ impl SpecLoader {
                 reason: "auxiliary.acceptance_gates 必须是字符串数组".to_string(),
             })?;
 
-        // 收集所有 gate 字符串
-        let gates: Vec<String> = gates_array
-            .iter()
-            .filter_map(|v| v.as_str().map(|s| s.to_string()))
-            .collect();
+        // 逐元素校验，避免非法值被静默丢弃后只剩四项强制门。
+        let mut gates = Vec::with_capacity(gates_array.len());
+        for (index, value) in gates_array.iter().enumerate() {
+            let gate = value
+                .as_str()
+                .ok_or_else(|| SpecLoaderError::AuxiliaryParseError {
+                    reason: format!("acceptance_gates[{index}] 必须是字符串"),
+                })?;
+            gates.push(gate.to_string());
+        }
 
         // 检查全部 4 个强制门存在（精确匹配，非子串）
         let missing: Vec<String> = REQUIRED_ACCEPTANCE_GATES
@@ -521,6 +557,55 @@ custom_field = "allowed"
 
         let spec = result.unwrap();
         assert_eq!(spec.meta.name, "test-spec");
+    }
+
+    const ONE_MIB: usize = 1024 * 1024;
+
+    fn valid_spec_padded_to(size: usize) -> Vec<u8> {
+        let mut bytes = make_valid_spec_toml().into_bytes();
+        bytes.extend_from_slice(b"\n#");
+        let padding = size - bytes.len() - 1;
+        bytes.extend(std::iter::repeat_n(b'x', padding));
+        bytes.push(b'\n');
+        assert_eq!(bytes.len(), size);
+        bytes
+    }
+
+    #[test]
+    fn test_a6_load_from_path_accepts_exactly_one_mib() {
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        tmp.write_all(&valid_spec_padded_to(ONE_MIB)).unwrap();
+        tmp.flush().unwrap();
+
+        let spec = SpecLoader::load_from_path(tmp.path()).expect("恰好 1 MiB 应接受");
+        assert_eq!(spec.meta.name, "test-spec");
+    }
+
+    #[test]
+    fn test_a6_load_from_path_rejects_more_than_one_mib() {
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        tmp.write_all(&valid_spec_padded_to(ONE_MIB + 1)).unwrap();
+        tmp.flush().unwrap();
+
+        let error = SpecLoader::load_from_path(tmp.path()).unwrap_err();
+        assert!(
+            error.to_string().contains("1 MiB"),
+            " unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn test_a6_rejects_non_string_acceptance_gate_with_index() {
+        let toml_str = make_valid_spec_toml().replace(
+            "acceptance_gates = [\"tests_pass\", \"bench_no_regression\", \"invariants_clean\", \"redline_scan_clean\"]",
+            "acceptance_gates = [\"tests_pass\", \"bench_no_regression\", \"invariants_clean\", \"redline_scan_clean\", 42]",
+        );
+
+        let error = SpecLoader::load_from_str(&toml_str).unwrap_err();
+        assert!(
+            error.to_string().contains("acceptance_gates[4]"),
+            " unexpected error: {error}"
+        );
     }
 
     #[test]

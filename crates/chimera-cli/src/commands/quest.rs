@@ -294,7 +294,7 @@ async fn execute_quest(
             return Err(ChimeraCliError::ConfigError(
                 "必须提供 --prompt <文本> 或 --id <quest-id>".to_string(),
             )
-            .into())
+            .into());
         }
     };
 
@@ -329,9 +329,8 @@ async fn execute_quest(
         );
     }
 
-    // 6. 执行（限额与开关按 env 装配；组合根侧 build_tool_runtime 不收总线，ADR-229 D5）
-    let runtime = crate::composition::build_tool_runtime(&ChimeraConfig::default())
-        .map_err(|error| ChimeraCliError::EngineError(format!("工具执行面装配失败: {error}")))?;
+    // 6. 复用组合根按真实配置装配的共享 ToolPlane，不以默认策略抢先固化进程单例。
+    let runtime = Arc::clone(&ctx.tool_plane);
     let executor = QuestExecutor::new(
         Arc::clone(&engine),
         runtime,

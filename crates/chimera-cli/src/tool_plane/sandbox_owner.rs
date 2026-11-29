@@ -20,7 +20,7 @@
 //! `SandboxViolation` 发布路径是死面）；实例①本就不挂总线。统一后不挂 =
 //! 生产事件流零变化（R-07 安全），仅统计观测面收敛为单一真源。
 
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use seccore::InterceptorStats;
 
@@ -32,10 +32,10 @@ pub struct SandboxOwner {
     /// 「持锁跨 await」红线（§4.4-1）；在其保护下 take/put-back 的
     /// 不变量不会竞争失败（保留错误仅为纵深防御）。
     lease_gate: Arc<tokio::sync::Semaphore>,
-    /// 唯一沙箱实例。`audit_and_execute` 需 `&mut self` 且跨 await ⇒
-    /// tokio Mutex + `Option` take/put-back（await_guard 红线合规：
-    /// guard 不跨 await；串行闸门保证 take 竞争不会失败）。
-    sandbox: tokio::sync::Mutex<Option<seccore::Sandbox>>,
+    /// 唯一沙箱实例。同步互斥锁只保护瞬时 take/put-back，guard 不跨 await。
+    sandbox: Arc<Mutex<Option<seccore::Sandbox>>>,
+    /// 执行期间无需租赁即可读取的在飞进程登记。
+    active_processes: seccore::sandbox::ActiveProcesses,
     /// 拦截统计句柄 —— `new` 时从 Sandbox 抓取（`interception_stats_handle`
     /// 返回实例内 Arc 的克隆），与实例内计数器严格同一对象。
     /// WHY 独立存一份：观测链（周期报告器）是 sync 起点，不应为读统计
@@ -47,9 +47,11 @@ impl SandboxOwner {
     /// 构造所有者，抓取拦截统计句柄。
     pub fn new(sandbox: seccore::Sandbox) -> Self {
         let stats = sandbox.interception_stats_handle();
+        let active_processes = sandbox.active_processes();
         Self {
             lease_gate: Arc::new(tokio::sync::Semaphore::new(1)),
-            sandbox: tokio::sync::Mutex::new(Some(sandbox)),
+            sandbox: Arc::new(Mutex::new(Some(sandbox))),
+            active_processes,
             stats,
         }
     }
@@ -60,13 +62,12 @@ impl SandboxOwner {
     /// （无论成功失败——Sandbox 状态可复用）。持锁禁跨 await 红线由
     /// 「许可（非锁）排队 + guard 不跨 await」组合合规满足。
     ///
-    /// # 取消语义（与 ADR-330 D2 同口径）
-    /// `f` 在 await 中被取消时沙箱随 future 一并 drop，后续租赁报不变量
-    /// 错误（fail-closed）。调用方须在租赁前完成取消预检
-    /// （ProcessToolProvider 入口 pre-check 即此约定）。
+    /// # 取消语义
+    /// 租赁所有权由 RAII guard 持有；即使 `f` 被 abort/drop，guard 也会同步
+    /// 归还沙箱，使后续 cleanup barrier 能回收在飞进程。
     ///
     /// # 错误
-    /// - 租赁不变量破坏（前一次租赁被取消等）→ `SecCoreError::SandboxError`
+    /// - 租赁不变量破坏 → `SecCoreError::SandboxError`
     /// - `f` 自身错误原样上抛
     pub async fn with_lease<R, F>(&self, f: F) -> Result<R, seccore::SecCoreError>
     where
@@ -79,25 +80,56 @@ impl SandboxOwner {
             )
         })?;
 
-        let mut guard = self.sandbox.lock().await;
-        let mut sandbox = guard.take().ok_or_else(|| {
-            seccore::SecCoreError::SandboxError(
-                "sandbox owner 租赁不变量破坏:实例已被租出（闸门串行语义被破坏）".to_string(),
-            )
+        let sandbox = {
+            let mut guard = self
+                .sandbox
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.take().ok_or_else(|| {
+                seccore::SecCoreError::SandboxError(
+                    "sandbox owner 租赁不变量破坏:实例已被租出（闸门串行语义被破坏）".to_string(),
+                )
+            })?
+        };
+
+        let mut lease = SandboxLease {
+            sandbox: Some(sandbox),
+            storage: Arc::clone(&self.sandbox),
+        };
+        let sandbox = lease.sandbox.as_mut().ok_or_else(|| {
+            seccore::SecCoreError::SandboxError("sandbox owner 租赁不变量破坏:实例缺失".to_string())
         })?;
-        drop(guard); // ← guard 在 await 之前释放（await_guard 红线合规）
+        f(sandbox).await
+    }
 
-        let result = f(&mut sandbox).await;
-
-        // put-back 归还（无论成功失败——Sandbox 审计链状态可复用）
-        drop(self.sandbox.lock().await.replace(sandbox));
-        result
+    /// 当前仍待回收的本地进程 PID 快照。
+    #[must_use]
+    pub fn active_process_ids(&self) -> Vec<u32> {
+        self.active_processes.ids()
     }
 
     /// 拦截统计句柄 —— 与沙箱实例内计数器同一 Arc（观测链采样口，P-4 核心）。
     #[must_use]
     pub fn interception_stats(&self) -> Arc<InterceptorStats> {
         Arc::clone(&self.stats)
+    }
+}
+
+/// 取消安全的沙箱租赁；Drop 在 provider future 被 abort 时同步归还实例。
+struct SandboxLease {
+    sandbox: Option<seccore::Sandbox>,
+    storage: Arc<Mutex<Option<seccore::Sandbox>>>,
+}
+
+impl Drop for SandboxLease {
+    fn drop(&mut self) {
+        let mut guard = self
+            .storage
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(sandbox) = self.sandbox.take() {
+            guard.replace(sandbox);
+        }
     }
 }
 
@@ -194,13 +226,13 @@ mod tests {
             .await
             .expect_err("注入型命令应被拦截");
 
-        // 1 次放行：安全命令真实执行（echo 跨平台可用）
+        // 1 次放行：安全命令真实执行（whoami 在 Windows/Unix 均为独立可执行文件）
         owner
             .with_lease(async |sandbox: &mut seccore::Sandbox| {
                 sandbox
                     .audit_and_execute(seccore::Command {
-                        program: "echo".to_string(),
-                        args: vec!["hello".to_string()],
+                        program: "whoami".to_string(),
+                        args: Vec::new(),
                         env: std::collections::HashMap::new(),
                     })
                     .await

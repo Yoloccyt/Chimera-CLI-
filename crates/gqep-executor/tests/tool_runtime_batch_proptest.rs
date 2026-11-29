@@ -15,7 +15,9 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use gqep_executor::tool_runtime::{BatchLimits, DispatchOutcome, DispatchRequest, SandBoxedDispatchChain};
+use gqep_executor::tool_runtime::{
+    BatchLimits, DispatchOutcome, DispatchRequest, SandBoxedDispatchChain,
+};
 use gqep_executor::ToolExecutor;
 use proptest::prelude::*;
 use seccore::execpolicy::{ExecPolicy, ExecPolicyRule, PolicyAction, RulePattern};
@@ -39,7 +41,8 @@ fn echo_only_policy() -> Arc<ExecPolicy> {
 }
 
 fn runtime() -> SandBoxedDispatchChain {
-    SandBoxedDispatchChain::new(Arc::new(EchoExecutor), echo_only_policy()).expect("仅进程内回显的装配应成功")
+    SandBoxedDispatchChain::new(Arc::new(EchoExecutor), echo_only_policy())
+        .expect("仅进程内回显的装配应成功")
 }
 
 /// 逐条串行派发（对照金标准）

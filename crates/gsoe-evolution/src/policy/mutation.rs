@@ -13,7 +13,7 @@ use crate::types::{EvolutionPolicy, MutationCandidate, MutationType};
 
 /// 基于 mutation_type 生成变异候选
 ///
-/// 本周占位:用线性同余 PRNG 生成伪随机数(不引入 rand crate)
+/// 确定性回退:用线性同余 PRNG 生成伪随机数(不引入 rand crate)
 /// // TODO(Week 7): 接入 MCP Mesh 真实模型,用 logits 引导变异方向
 /// // Milestone C-2: 已闭合 —— 经 `mutate_with_direction` 注入模型方向引导;
 /// // 本函数保持 None 回退语义（Lcg 现行为）。

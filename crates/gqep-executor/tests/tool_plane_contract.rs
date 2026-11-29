@@ -132,6 +132,12 @@ fn descriptor(name: &str, provider: &str) -> ToolDescriptor {
         side_effect: SideEffectDecl::ReadOnly,
         timeout_ms: 5_000,
         max_concurrency: 4,
+
+        max_rps: 0,
+        max_burst: 0,
+        tool_class: nexus_contracts::spec::tool_access::ToolClass::Io,
+        // 通用执行面夹具不访问资源，批量并发由 lane/provider 额度单独验证。
+        access: nexus_contracts::spec::tool_access::AccessSet::default(),
         input_schema: None,
     }
 }
@@ -150,21 +156,20 @@ fn inv(tool: &str) -> ToolInvocation {
     }
 }
 
+fn allow_policy() -> Arc<ExecPolicy> {
+    Arc::new(ExecPolicy::with_default_action(PolicyAction::Allow))
+}
+
 fn runtime_with(
     providers: Vec<Arc<dyn ToolProvider>>,
-    policy: Option<Arc<ExecPolicy>>,
+    policy: Arc<ExecPolicy>,
     cfg: ToolRuntimeConfig,
 ) -> (Arc<ToolRuntime>, Arc<BoundedToolScheduler>) {
     let mut registry = ToolRegistry::new();
     for provider in providers {
         registry.register(provider).expect("register provider");
     }
-    let scheduler = Arc::new(BoundedToolScheduler::new(
-        cfg.interactive_inflight,
-        cfg.background_inflight,
-        cfg.max_waiters,
-        cfg.max_provider_inflight,
-    ));
+    let scheduler = Arc::new(BoundedToolScheduler::new(2, 2, 32, 8));
     let runtime = Arc::new(ToolRuntime::new(
         Arc::new(registry),
         policy,
@@ -248,7 +253,7 @@ fn duplicate_registration_rejected() {
 
 #[tokio::test]
 async fn runtime_invoke_unknown_tool_is_not_found() {
-    let (runtime, _) = runtime_with(vec![], None, ToolRuntimeConfig::default());
+    let (runtime, _) = runtime_with(vec![], allow_policy(), ToolRuntimeConfig::default());
     let outcome = runtime
         .invoke(inv("missing.tool"), &CancellationToken::new())
         .await;
@@ -259,16 +264,18 @@ async fn runtime_invoke_unknown_tool_is_not_found() {
 
 #[tokio::test]
 async fn policy_deny_is_outcome_not_panic() {
-    let echo: Arc<dyn ToolProvider> = Arc::new(EchoProvider::new("echo.echo", "echo", 0));
+    let echo = Arc::new(EchoProvider::new("echo.echo", "echo", 0));
+    let provider: Arc<dyn ToolProvider> = echo.clone();
     let (runtime, _) = runtime_with(
-        vec![echo],
-        Some(Arc::new(ExecPolicy::new())), // zero-trust: deny by default
+        vec![provider],
+        Arc::new(ExecPolicy::new()), // zero-trust: deny by default
         ToolRuntimeConfig::default(),
     );
     let outcome = runtime
         .invoke(inv("echo.echo"), &CancellationToken::new())
         .await;
     assert_eq!(outcome.status, ToolStatus::Denied);
+    assert_eq!(echo.calls(), 0, "Deny 必须在 provider 之前短路");
     assert!(outcome.error.unwrap().contains("denied"));
 }
 
@@ -279,11 +286,7 @@ async fn ask_without_approval_is_ask_required_and_approved_executes() {
         action: PolicyAction::Ask,
     }));
     let echo = Arc::new(EchoProvider::new("echo.echo", "echo", 0));
-    let (runtime, _) = runtime_with(
-        vec![echo.clone()],
-        Some(policy),
-        ToolRuntimeConfig::default(),
-    );
+    let (runtime, _) = runtime_with(vec![echo.clone()], policy, ToolRuntimeConfig::default());
 
     let denied = runtime
         .invoke(inv("echo.echo"), &CancellationToken::new())
@@ -302,7 +305,7 @@ async fn ask_without_approval_is_ask_required_and_approved_executes() {
 async fn payload_truncated_on_utf8_boundary() {
     let (runtime, _) = runtime_with(
         vec![Arc::new(BigProvider)],
-        None,
+        allow_policy(),
         ToolRuntimeConfig {
             max_payload_bytes: 5,
             ..Default::default()
@@ -325,12 +328,8 @@ async fn scheduler_bounds_inflight_per_lane() {
     let echo = Arc::new(EchoProvider::new("echo.echo", "echo", 25));
     let (runtime, _) = runtime_with(
         vec![echo.clone()],
-        None,
+        allow_policy(),
         ToolRuntimeConfig {
-            interactive_inflight: 2,
-            background_inflight: 2,
-            max_waiters: 32,
-            max_provider_inflight: 8,
             ..Default::default()
         },
     );
@@ -399,7 +398,7 @@ async fn cancel_before_permit_returns_cancelled() {
 #[tokio::test]
 async fn batch_preserves_input_order() {
     let echo: Arc<dyn ToolProvider> = Arc::new(EchoProvider::new("echo.echo", "echo", 0));
-    let (runtime, _) = runtime_with(vec![echo], None, ToolRuntimeConfig::default());
+    let (runtime, _) = runtime_with(vec![echo], allow_policy(), ToolRuntimeConfig::default());
     let invocations = (0..8)
         .map(|i| {
             let mut invocation = inv("echo.echo");
@@ -425,10 +424,8 @@ async fn batch_bounds_inflight_and_keeps_failures_isolated() {
     let fail = Arc::new(FailProvider);
     let (runtime, _) = runtime_with(
         vec![echo.clone(), fail],
-        None,
+        allow_policy(),
         ToolRuntimeConfig {
-            background_inflight: 2,
-            max_waiters: 32,
             ..Default::default()
         },
     );
@@ -462,7 +459,7 @@ async fn batch_bounds_inflight_and_keeps_failures_isolated() {
 
 #[tokio::test]
 async fn metrics_counts_statuses() {
-    let (runtime, _) = runtime_with(vec![], None, ToolRuntimeConfig::default());
+    let (runtime, _) = runtime_with(vec![], allow_policy(), ToolRuntimeConfig::default());
     let _ = runtime
         .invoke(inv("missing.tool"), &CancellationToken::new())
         .await;
@@ -484,7 +481,7 @@ async fn legacy_tool_executor_error_is_plain_text() {
     let echo: Arc<dyn ToolProvider> = Arc::new(EchoProvider::new("echo.echo", "echo", 0));
     let (runtime, _) = runtime_with(
         vec![echo],
-        Some(Arc::new(ExecPolicy::new())),
+        Arc::new(ExecPolicy::new()),
         ToolRuntimeConfig::default(),
     );
     let err = runtime

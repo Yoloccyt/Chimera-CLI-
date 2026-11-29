@@ -204,13 +204,10 @@ impl SegmentWriter {
         // 回滚必须把文件截回此处**并复位游标**，否则同进程重试会把新记录写在残缺记录
         // **之后**（段文件从此损坏）。游标位置 = 上一条完整记录末尾（`recover_tail`
         // 在打开时已把游标定位到该点）。
-        let start_len = self
-            .file
-            .stream_position()
-            .map_err(|e| StoreError::Io {
-                context: format!("读取段文件 {} 当前写入位置失败", self.path.display()),
-                source: e,
-            })?;
+        let start_len = self.file.stream_position().map_err(|e| StoreError::Io {
+            context: format!("读取段文件 {} 当前写入位置失败", self.path.display()),
+            source: e,
+        })?;
         let mut buf = Vec::with_capacity(events.len() * 64);
         let mut offsets = Vec::with_capacity(events.len());
         // v2.3 §(b.5): 会话段落盘前拦截私钥/凭证/令牌类硬载荷(Block)。

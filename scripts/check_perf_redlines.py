@@ -1299,14 +1299,15 @@ def mode_slo(redlines):
     """实跑 criterion bench, 解析 'time: [lo est up unit]' 并对 80% 红线断言。
 
     与退役中的 .ps1 Part 2 语义一致, 但单位解析改走 UNIT_TO_SEC 表
-    (消除 .sh 侧只认 'us' 的 1000 倍误判)。
+    (消除 .sh 侧只认 'us' 的 1000 倍误判)。Criterion 的 time 点估计是 median；SLO 条目可用 statistic 字段显式登记口径，输出必须原样展示，禁止把 median 称为 p95。
     """
     import subprocess
 
     print("=== Part 2: SLO bench assertions (80% of SLO as CI redline) ===")
     fails = skipped = 0
     for slo in redlines.get("slo", []):
-        print(f"\n  [SLO] {slo['name']} (target < {slo['slo_display']}, "
+        statistic = slo.get("statistic", "criterion point estimate")
+        print(f"\n  [SLO] {slo['name']} (statistic={statistic}, target < {slo['slo_display']}, "
               f"redline {slo['redline_display']})")
         cmd = ["cargo", "bench", "--package", slo["crate"], "--bench",
                slo["bench_file"], "--", "--noplot", "--quick", slo["filter"]]
@@ -1326,7 +1327,7 @@ def mode_slo(redlines):
             print(f"    [SKIP] unknown unit {unit!r} - extend UNIT_TO_SEC deliberately")
             continue
         est_sec = estimate * UNIT_TO_SEC[unit]
-        print(f"    measured: {estimate:g} {unit} = {est_sec:.9f} s")
+        print(f"    measured ({statistic}): {estimate:g} {unit} = {est_sec:.9f} s")
         # 80% 红线是**门**，不是标签：文件头部与 mode_slo docstring 都如此声明。
         # 旧实现把「redline < measured <= SLO」也打印 PASS，等于把 80% 线降级成注释；
         # 若某条在 80% 处不稳定，正确做法是登记 [[excluded]]（owner+expiry），
@@ -1707,6 +1708,39 @@ def mode_selftest():
                ("ps" in UNIT_TO_SEC,
                 parse_criterion_time("500.0 ps 600.0 ps 700.0 ps")),
                (True, (600.0, "ps")))
+
+        # 断言 25：A13 性能门契约（真实文件对拍，失败即 RED）
+        formal_bench = _read_text(os.path.join(ROOT, "crates/gsoe-evolution/benches/formal_gate_eval.rs"))
+        formal_kws = real_td["path_keywords"]["formal_gate"]
+        expect("selftest-26a formal gate keyword tracks /7 bench",
+               ("formal_gate/evaluate/7" in formal_kws and "/256" not in formal_kws
+                and "formal_gate/evaluate/7" in formal_bench), True)
+
+        rl04 = next(e for e in real_rl["redline"] if e["id"] == "RL-04")
+        rl04_text = _read_text(os.path.join(ROOT, rl04["file"]))
+        expect("selftest-26b RL-04 has a real 1K bench",
+               ("const LARGE_SIZE: usize = 1_000;" in rl04_text
+                and "fn single_thread_knn_latency" in rl04_text), True)
+
+        wiki_slo = next(e for e in real_rl["slo"] if e["bench_file"] == "wiki_knn_slo")
+        wiki_bench = _read_text(os.path.join(ROOT, "crates/repo-wiki/benches/wiki_knn_slo.rs"))
+        expect("selftest-26c wiki KNN outer gate is explicitly median",
+               (wiki_slo["name"], wiki_slo.get("statistic"), wiki_slo["filter"],
+                "median_latency" in wiki_bench),
+               ("wiki_knn_100k_median", "median", "wiki_knn_100k_slo/median_latency", True))
+
+        bench_wf = _read_text(BENCH_WORKFLOW_PATH)
+        expect("selftest-26d CI threshold gate uses strict",
+               "thresholds --strict" in bench_wf, True)
+        expect("selftest-26e bench PR paths cover repo-wiki and gsoe src",
+               all(path in bench_wf for path in (
+                   "crates/repo-wiki/src/**", "crates/gsoe-evolution/src/**")), True)
+
+        build_script = os.path.join(ROOT, "scripts/measure_build_time.py")
+        build_text = _read_text(build_script) if os.path.exists(build_script) else ""
+        expect("selftest-26f build-time baseline script is executable and records provenance",
+               all(token in build_text for token in (
+                   "wall_seconds", "cargo", "check", "--output", "commit", "dirty")), True)
 
         # 断言 9：真实表必绿（防止自测只测红路径而把真表测挂）
         rc = _capture(lambda: mode_lint(real_rl),)

@@ -33,10 +33,14 @@ use crate::policy::fitness::evaluate_population;
 use crate::policy::grpo::{compute_advantage, sample_rollouts};
 use crate::policy::mutation::{apply_mutation, mutate};
 use crate::types::{EvolutionPolicy, EvolutionResult, FitnessReport, GrpoRollout};
+use nexus_contracts::spec::formal_props::{
+    CandidateDigest, EvidenceBinding, FormalEvidence, ProposalId, SignalCounts,
+};
 // Task 3.10: EventMetadata 已下沉至 L0 nexus-contracts(ADR-033 扩展)
 use event_bus::EventBus;
 use nexus_contracts::EventMetadata;
 use nexus_events::NexusEvent;
+use sha2::Digest;
 use tracing::debug;
 
 /// GSOE 进化引擎 — GRPO 风格的在线强化学习驱动器
@@ -56,16 +60,43 @@ pub struct GsoeEvolutionEngine {
     pending_consensus_count: u32,
     /// 待处理的红队审计信号数(提升 mutation_rate)
     pending_red_team_count: u32,
+    /// 唯一待提交提议；新提议替换旧提议并立即使旧 token 失效。
+    pending_proposal: Option<EvolutionProposal>,
+    /// 进程内提议序号，确保相同策略内容也拥有不同 proposal token。
+    proposal_sequence: u64,
 }
 
-/// 进化候选(未提交):propose 阶段的纯计算产物
-///
-/// WHY 拆分 propose/commit(ADR-L5-1,W0-F1):`evolve_with_formal_verification`
-/// 必须在形式化门禁裁决通过前保持引擎状态零污染,兑现 INV-042 单调性
-/// ("旧策略始终保留")。候选只携带提交所需数据,不含任何已变更状态。
 struct EvolutionCandidate {
     new_policy: EvolutionPolicy,
     improvement: f32,
+}
+
+/// 可审计、可序列化的进化候选 token；字段私有以防止绕过绑定校验。
+#[derive(Debug, Clone, PartialEq)]
+pub struct EvolutionProposal {
+    binding: EvidenceBinding,
+    new_policy: EvolutionPolicy,
+    improvement: f32,
+}
+
+impl EvolutionProposal {
+    /// 读取候选与引擎状态的证据绑定。
+    #[must_use]
+    pub const fn binding(&self) -> &EvidenceBinding {
+        &self.binding
+    }
+
+    /// 读取候选策略。
+    #[must_use]
+    pub const fn new_policy(&self) -> &EvolutionPolicy {
+        &self.new_policy
+    }
+
+    /// 读取候选改进幅度。
+    #[must_use]
+    pub const fn improvement(&self) -> f32 {
+        self.improvement
+    }
 }
 
 impl GsoeEvolutionEngine {
@@ -82,6 +113,8 @@ impl GsoeEvolutionEngine {
             event_bus: None,
             pending_consensus_count: 0,
             pending_red_team_count: 0,
+            pending_proposal: None,
+            proposal_sequence: 0,
         }
     }
 
@@ -102,12 +135,142 @@ impl GsoeEvolutionEngine {
         self.generation
     }
 
+    /// 获取当前信号快照。
+    #[must_use]
+    pub const fn signal_counts(&self) -> SignalCounts {
+        SignalCounts {
+            consensus: self.pending_consensus_count,
+            red_team: self.pending_red_team_count,
+        }
+    }
+
+    /// 生成并保存唯一 pending proposal，不修改策略、世代或信号。
+    pub fn propose(&mut self) -> Result<EvolutionProposal, GsoeError> {
+        let EvolutionCandidate {
+            new_policy,
+            improvement,
+        } = self.propose_evolution()?;
+        let bytes = toml::to_string(&new_policy).map_err(|error| GsoeError::InvalidPolicy {
+            reason: format!("候选策略无法规范化序列化: {error}"),
+        })?;
+        let digest = CandidateDigest::new(sha2::Sha256::digest(bytes.as_bytes()).into());
+        self.proposal_sequence = self.proposal_sequence.saturating_add(1);
+        let proposal = EvolutionProposal {
+            binding: EvidenceBinding::new(
+                ProposalId::new(format!(
+                    "gsoe-{}-{}",
+                    self.generation, self.proposal_sequence
+                )),
+                digest,
+                self.generation,
+                self.signal_counts(),
+            ),
+            new_policy,
+            improvement,
+        };
+        self.pending_proposal = Some(proposal.clone());
+        Ok(proposal)
+    }
+
+    /// 校验 token 与证据绑定后，先观察 breaker 再执行 gate，许可才提交。
+    pub async fn commit(
+        &mut self,
+        proposal: EvolutionProposal,
+        evidence: FormalEvidence,
+        breaker: &mut decay_engine::ShadowModeCircuitBreaker,
+        event_bus: Option<&EventBus>,
+    ) -> Result<EvolutionResult, GsoeError> {
+        self.validate_proposal(&proposal, &evidence)?;
+        let observed: Vec<_> = evidence.iter().map(|(_, result)| result.clone()).collect();
+        let breaker_verdict = breaker.observe(&observed);
+        let gate = crate::formal_gate::FormalVerifierGate::default();
+        let gate_verdict = gate.evaluate(&evidence);
+        if !gate_verdict.passed {
+            self.publish_formal_failures(&gate_verdict.failures, event_bus)
+                .await;
+            return Err(GsoeError::FormalVerificationRejected {
+                failures: gate_verdict.failures,
+            });
+        }
+        if let decay_engine::RlGateVerdict::Denied { reason } = breaker_verdict {
+            self.publish_breaker_trip(&reason, event_bus).await;
+            return Err(GsoeError::ShadowModeCircuitBroken { cause: reason });
+        }
+        let result = self.commit_evolution(proposal).await;
+        self.pending_proposal = None;
+        Ok(result)
+    }
+
+    fn validate_proposal(
+        &self,
+        proposal: &EvolutionProposal,
+        evidence: &FormalEvidence,
+    ) -> Result<(), GsoeError> {
+        let pending = self
+            .pending_proposal
+            .as_ref()
+            .ok_or(GsoeError::StaleProposal {
+                reason: "没有 pending proposal".into(),
+            })?;
+        let bytes =
+            toml::to_string(&proposal.new_policy).map_err(|error| GsoeError::InvalidPolicy {
+                reason: format!("候选策略无法规范化序列化: {error}"),
+            })?;
+        let digest = CandidateDigest::new(sha2::Sha256::digest(bytes.as_bytes()).into());
+        if pending.binding.proposal_id != proposal.binding.proposal_id
+            || pending.binding.candidate_digest != proposal.binding.candidate_digest
+            || digest != proposal.binding.candidate_digest
+            || evidence.binding() != &proposal.binding
+            || proposal.binding.base_generation != self.generation
+            || proposal.binding.signal_counts != self.signal_counts()
+        {
+            return Err(GsoeError::StaleProposal {
+                reason: "proposal ID、候选摘要、generation、信号或证据绑定不匹配".into(),
+            });
+        }
+        Ok(())
+    }
+
+    async fn publish_formal_failures(
+        &self,
+        failures: &[crate::ci_gate::CiFailure],
+        event_bus: Option<&EventBus>,
+    ) {
+        let Some(bus) = event_bus else { return };
+        for failure in failures {
+            if let Err(error) = bus
+                .publish_critical(NexusEvent::FormalVerificationFailed {
+                    metadata: EventMetadata::new("gsoe-evolution"),
+                    property: failure.kind.to_string(),
+                    counterexample: failure.message.clone(),
+                    generation: self.generation,
+                })
+                .await
+            {
+                tracing::warn!("FormalVerificationFailed Critical 投递失败: {error}");
+            }
+        }
+    }
+
+    async fn publish_breaker_trip(&self, reason: &str, event_bus: Option<&EventBus>) {
+        let Some(bus) = event_bus else { return };
+        if let Err(error) = bus
+            .publish_critical(NexusEvent::ShadowBreakerTripped {
+                metadata: EventMetadata::new("gsoe-evolution"),
+                reason: reason.to_string(),
+            })
+            .await
+        {
+            tracing::warn!("ShadowBreakerTripped Critical 投递失败: {error}");
+        }
+    }
+
     /// 处理议会共识信号 — 作为进化奖励加成
     ///
     /// 收到 ConsensusReached 事件时调用,记录信号数量,
     /// 下次 evolve_once 时将 consensus_count * 0.1 加到 reward 基线。
     pub fn handle_consensus_reached(&mut self) {
-        self.pending_consensus_count += 1;
+        self.pending_consensus_count = self.pending_consensus_count.saturating_add(1);
         debug!(
             consensus_count = self.pending_consensus_count,
             "收到议会共识信号,作为进化奖励加成"
@@ -119,7 +282,7 @@ impl GsoeEvolutionEngine {
     /// 收到 RedTeamAudit 事件时调用,记录信号数量,
     /// 下次 evolve_once 时临时提升 mutation_rate(对抗进化)。
     pub fn handle_red_team_audit(&mut self) {
-        self.pending_red_team_count += 1;
+        self.pending_red_team_count = self.pending_red_team_count.saturating_add(1);
         debug!(
             red_team_count = self.pending_red_team_count,
             "收到红队审计信号,触发对抗进化(提升 mutation_rate)"
@@ -185,12 +348,12 @@ impl GsoeEvolutionEngine {
     /// 后才执行。此处消费待处理信号:信号在 propose 的采样阶段已被使用,
     /// 提交即消费;若候选在门禁处被否决,信号不被清除、留给下一轮进化
     /// (未被成功消费的信号不应丢失——W0-F1 修复附带的语义收紧)。
-    async fn commit_evolution(&mut self, candidate: EvolutionCandidate) -> EvolutionResult {
+    async fn commit_evolution(&mut self, candidate: EvolutionProposal) -> EvolutionResult {
         let new_policy = candidate.new_policy;
         let improvement = candidate.improvement;
 
         // 步骤 6:更新状态
-        self.generation += 1;
+        self.generation = self.generation.saturating_add(1);
         let old_policy = self.current_policy.clone();
         self.current_policy = new_policy.clone();
 
@@ -225,90 +388,10 @@ impl GsoeEvolutionEngine {
     ///
     /// 完整流程:propose_evolution(纯计算)→ commit_evolution(提交+事件)
     pub async fn evolve_once(&mut self) -> Result<EvolutionResult, GsoeError> {
-        let candidate = self.propose_evolution()?;
-        Ok(self.commit_evolution(candidate).await)
-    }
-
-    /// 带形式化验证的进化主路径(先裁决后提交,gate → commit 排序)
-    ///
-    /// # 流程
-    /// 1. propose_evolution() 完成 L3 进化的纯计算(采样→评估→选择→变异),零状态变更
-    /// 2. FormalVerifierGate::evaluate 聚合 7 属性裁决
-    /// 3. ShadowModeCircuitBreaker::observe 观察后悔率趋势
-    /// 4. 许可才 commit_evolution() 提交状态并发布事件;否决则直接返回 Err,
-    ///    引擎状态保持进化前原样(无需回滚——污染根本不会发生)
-    ///
-    /// # 不变量(INV-042)
-    /// - fail-closed:任一违规或证据不足即否决
-    /// - 单调性:旧策略始终保留(不会因进化失败而丢失)——否决路径不触碰
-    ///   generation/current_policy/事件流,信号计数也保留给下一轮
-    /// - 零 R2 路径:不含梯度更新/策略网络等 RL 训练关键词
-    ///
-    /// # 参数
-    /// - `formal_results`: 7 个形式化属性的验证结果(来自 omega-learner 或其他验证器)
-    /// - `breaker`: 影子模式熔断器引用(L4 Security fail-closed 门)
-    /// - `event_bus`: 可选的事件总线(用于发布 Critical 事件)
-    ///
-    /// # 返回
-    /// - `Ok(EvolutionResult)`: 门禁通过,进化成功
-    /// - `Err(GsoeError::FormalVerificationRejected)`: 门禁失败,进化否决(状态未变)
-    /// - `Err(GsoeError::ShadowModeCircuitBroken)`: 熔断器跳闸,进化否决(状态未变)
-    pub async fn evolve_with_formal_verification(
-        &mut self,
-        formal_results: &[crate::formal_gate::NamedPropertyResult],
-        breaker: &mut decay_engine::ShadowModeCircuitBreaker,
-        event_bus: Option<&event_bus::EventBus>,
-    ) -> Result<EvolutionResult, GsoeError> {
-        // 步骤 1: L3 进化(仅提议,零状态变更——门禁否决时无回滚义务)
-        let candidate = self.propose_evolution()?;
-
-        // 步骤 2: L4 门禁裁决
-        let gate = crate::formal_gate::FormalVerifierGate::default();
-        let gate_verdict = gate.evaluate(formal_results);
-        if !gate_verdict.passed {
-            // 门禁失败:发布 Critical 事件(如果 EventBus 已连接)
-            if let Some(bus) = event_bus {
-                for failure in &gate_verdict.failures {
-                    // Critical 送达失败不改变否决语义(fail-closed:裁决优先),
-                    // 但必须留痕告警(旁路保底 sink 已在总线内部处理无订阅场景)
-                    if let Err(e) = bus
-                        .publish_critical(NexusEvent::FormalVerificationFailed {
-                            metadata: EventMetadata::new("gsoe-evolution"),
-                            property: failure.kind.to_string(),
-                            counterexample: failure.message.clone(),
-                            generation: self.generation,
-                        })
-                        .await
-                    {
-                        tracing::warn!("FormalVerificationFailed Critical 投递失败: {e}");
-                    }
-                }
-            }
-            return Err(GsoeError::FormalVerificationRejected {
-                failures: gate_verdict.failures.clone(),
-            });
-        }
-
-        // 步骤 3: 熔断器观察
-        if breaker.is_tripped() {
-            if let Some(bus) = event_bus {
-                if let Err(e) = bus
-                    .publish_critical(NexusEvent::ShadowBreakerTripped {
-                        metadata: EventMetadata::new("gsoe-evolution"),
-                        reason: breaker.trip_cause().unwrap_or("unknown").to_string(),
-                    })
-                    .await
-                {
-                    tracing::warn!("ShadowBreakerTripped Critical 投递失败: {e}");
-                }
-            }
-            return Err(GsoeError::ShadowModeCircuitBroken {
-                cause: breaker.trip_cause().unwrap_or("unknown").to_string(),
-            });
-        }
-
-        // 步骤 4: 许可提交(唯一的状态变更点)
-        Ok(self.commit_evolution(candidate).await)
+        let proposal = self.propose()?;
+        let result = self.commit_evolution(proposal).await;
+        self.pending_proposal = None;
+        Ok(result)
     }
 
     /// 带信号加成的采样
@@ -390,7 +473,7 @@ impl GsoeEvolutionEngine {
         if let Some(bus) = &self.event_bus {
             let event = NexusEvent::EvolutionTriggered {
                 metadata: EventMetadata::new("gsoe-evolution"),
-                generation: self.generation + 1,
+                generation: self.generation.saturating_add(1),
                 fitness: 0.0,
             };
             if let Err(e) = bus.publish(event).await {
@@ -453,6 +536,26 @@ impl GsoeEvolutionEngine {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use nexus_contracts::spec::formal_props::{FormalPropertyId, VerificationResult};
+
+    fn formal_evidence(proposal: &EvolutionProposal, violated: bool) -> FormalEvidence {
+        FormalEvidence::from_results(
+            proposal.binding().clone(),
+            FormalPropertyId::ALL.into_iter().map(|property| {
+                let result = if violated && property == FormalPropertyId::DecayConsistency {
+                    VerificationResult::Violated {
+                        counterexample: "检测到有向环".into(),
+                        samples_tested: 10,
+                    }
+                } else {
+                    VerificationResult::Satisfied {
+                        samples_tested: 100,
+                    }
+                };
+                (property, result)
+            }),
+        )
+    }
 
     #[test]
     fn test_engine_new_initializes_correctly() {
@@ -484,6 +587,30 @@ mod tests {
         assert_eq!(engine.pending_red_team_count, 0);
         engine.handle_red_team_audit();
         assert_eq!(engine.pending_red_team_count, 1);
+    }
+
+    #[test]
+    fn test_signal_counters_saturate() {
+        let mut engine = GsoeEvolutionEngine::new(GsoeConfig::default());
+        engine.pending_consensus_count = u32::MAX;
+        engine.pending_red_team_count = u32::MAX;
+        engine.handle_consensus_reached();
+        engine.handle_red_team_audit();
+        assert_eq!(engine.pending_consensus_count, u32::MAX);
+        assert_eq!(engine.pending_red_team_count, u32::MAX);
+    }
+
+    #[tokio::test]
+    async fn test_generation_counter_saturates() {
+        let config = GsoeConfig {
+            max_generation: u64::MAX,
+            ..Default::default()
+        };
+        let mut engine = GsoeEvolutionEngine::new(config);
+        engine.generation = u64::MAX - 1;
+        let result = engine.evolve_once().await.unwrap();
+        assert_eq!(result.generation, u64::MAX);
+        assert_eq!(engine.generation(), u64::MAX);
     }
 
     #[test]
@@ -632,150 +759,78 @@ mod tests {
         assert_eq!(engine.pending_consensus_count, 0);
     }
 
-    // ============================================================
-    // R2 解冻阶段③ 前置：evolve_with_formal_verification 测试
-    // ============================================================
-
     #[tokio::test]
-    async fn test_evolve_with_formal_verification_rejects_violation() {
-        use crate::formal_gate::NamedPropertyResult;
-        use nexus_contracts::VerificationResult;
-
+    async fn test_commit_rejects_violation_after_observing_breaker() {
         let mut engine = GsoeEvolutionEngine::new(GsoeConfig::default());
         let mut breaker = decay_engine::ShadowModeCircuitBreaker::new();
-
-        // 构造一个违规属性（decay-consistency）
-        let results = vec![
-            NamedPropertyResult::new(
-                "decay-consistency",
-                VerificationResult::Violated {
-                    counterexample: "检测到有向环".into(),
-                    samples_tested: 10,
-                },
-            ),
-            // 其他 6 个 Satisfied
-            NamedPropertyResult::new(
-                "lineage-dag",
-                VerificationResult::Satisfied {
-                    samples_tested: 100,
-                },
-            ),
-            NamedPropertyResult::new(
-                "critic-monotonicity",
-                VerificationResult::Satisfied {
-                    samples_tested: 100,
-                },
-            ),
-            NamedPropertyResult::new(
-                "preference-consistency",
-                VerificationResult::Satisfied {
-                    samples_tested: 100,
-                },
-            ),
-            NamedPropertyResult::new(
-                "causal-consistency",
-                VerificationResult::Satisfied {
-                    samples_tested: 100,
-                },
-            ),
-            NamedPropertyResult::new(
-                "learning-monotonicity",
-                VerificationResult::Satisfied {
-                    samples_tested: 100,
-                },
-            ),
-            NamedPropertyResult::new(
-                "invariant-closure",
-                VerificationResult::Satisfied {
-                    samples_tested: 100,
-                },
-            ),
-        ];
+        let proposal = engine.propose().expect("proposal");
 
         let result = engine
-            .evolve_with_formal_verification(&results, &mut breaker, None)
+            .commit(
+                proposal.clone(),
+                formal_evidence(&proposal, true),
+                &mut breaker,
+                None,
+            )
             .await;
 
         assert!(matches!(
             result,
-            Err(crate::error::GsoeError::FormalVerificationRejected { .. })
+            Err(GsoeError::FormalVerificationRejected { .. })
         ));
+        assert_eq!(breaker.state(), decay_engine::BreakerState::Tripped);
+        assert_eq!(engine.generation(), 0);
     }
 
     #[tokio::test]
-    async fn test_evolve_with_formal_verification_passes_all_satisfied() {
-        use crate::formal_gate::NamedPropertyResult;
-        use nexus_contracts::VerificationResult;
-
+    async fn test_commit_passes_all_satisfied() {
         let mut engine = GsoeEvolutionEngine::new(GsoeConfig::default());
         let mut breaker = decay_engine::ShadowModeCircuitBreaker::new();
-
-        // 7 个全 Satisfied
-        let results: Vec<_> = [
-            "lineage-dag",
-            "critic-monotonicity",
-            "preference-consistency",
-            "causal-consistency",
-            "learning-monotonicity",
-            "decay-consistency",
-            "invariant-closure",
-        ]
-        .iter()
-        .map(|p| {
-            NamedPropertyResult::new(
-                *p,
-                VerificationResult::Satisfied {
-                    samples_tested: 100,
-                },
-            )
-        })
-        .collect();
+        let proposal = engine.propose().expect("proposal");
 
         let result = engine
-            .evolve_with_formal_verification(&results, &mut breaker, None)
+            .commit(
+                proposal.clone(),
+                formal_evidence(&proposal, false),
+                &mut breaker,
+                None,
+            )
             .await;
 
         assert!(result.is_ok(), "全 Satisfied 应通过门禁");
         assert_eq!(engine.generation(), 1);
+        assert_eq!(
+            breaker.observations(),
+            1,
+            "通过门禁的结果必须进入 breaker.observe"
+        );
     }
 
     #[tokio::test]
-    async fn test_evolve_with_formal_verification_tripped_breaker() {
-        use crate::formal_gate::NamedPropertyResult;
-        use nexus_contracts::VerificationResult;
-
+    async fn test_commit_honors_pre_tripped_breaker() {
         let mut engine = GsoeEvolutionEngine::new(GsoeConfig::default());
-        // 注意：ShadowModeCircuitBreaker 无公开 trip 方法，此测试仅验证编译通过
-        // 实际熔断器跳闸由 decay-engine 内部逻辑控制（后悔率发散时自动跳闸）
         let mut breaker = decay_engine::ShadowModeCircuitBreaker::new();
+        let tripped = breaker.observe(&[VerificationResult::Violated {
+            counterexample: "预先跳闸".into(),
+            samples_tested: 1,
+        }]);
+        assert!(!tripped.is_permitted());
+        let proposal = engine.propose().expect("proposal");
 
-        // 7 个全 Satisfied，但假设熔断器已跳闸（需 mock 或集成测试验证）
-        let results: Vec<_> = [
-            "lineage-dag",
-            "critic-monotonicity",
-            "preference-consistency",
-            "causal-consistency",
-            "learning-monotonicity",
-            "decay-consistency",
-            "invariant-closure",
-        ]
-        .iter()
-        .map(|p| {
-            NamedPropertyResult::new(
-                *p,
-                VerificationResult::Satisfied {
-                    samples_tested: 100,
-                },
-            )
-        })
-        .collect();
-
-        // 门禁通过，熔断器未跳闸 → 进化成功
         let result = engine
-            .evolve_with_formal_verification(&results, &mut breaker, None)
+            .commit(
+                proposal.clone(),
+                formal_evidence(&proposal, false),
+                &mut breaker,
+                None,
+            )
             .await;
 
-        assert!(result.is_ok(), "门禁通过且熔断器未跳闸应成功");
+        assert!(matches!(
+            result,
+            Err(GsoeError::ShadowModeCircuitBroken { .. })
+        ));
+        assert_eq!(engine.generation(), 0, "已跳闸熔断器必须阻止提交");
     }
 
     #[tokio::test]

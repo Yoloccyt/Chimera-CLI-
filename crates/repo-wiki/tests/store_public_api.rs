@@ -6,10 +6,52 @@
 //!
 //! 私有依赖测试(embedding blob 编解码)保留在 src/store.rs(依赖私有函数)。
 
-#![allow(clippy::unwrap_used, clippy::expect_used)] // test/bench code idiom; E-5 targets production code
+#![allow(clippy::unwrap_used, clippy::expect_used, deprecated)] // test/bench code idiom; E-5 targets production code
 use std::time::Duration;
 
-use repo_wiki::{WikiConfig, WikiEntry, WikiStore};
+use nexus_contracts::{TemporalMeta, TransitionType};
+use repo_wiki::{WikiConfig, WikiEntry, WikiError, WikiStore};
+use rusqlite::params;
+
+fn entry_with_embedding(id: &str, embedding: Vec<f32>) -> WikiEntry {
+    WikiEntry::new(
+        id,
+        format!("title-{id}"),
+        format!("content-{id}"),
+        vec![],
+        embedding,
+    )
+}
+
+fn historical_entry(id: &str) -> WikiEntry {
+    entry_with_embedding(id, vec![0.5; 512]).with_temporal_meta(TemporalMeta {
+        valid_from: 1,
+        valid_until: Some(2),
+        transition_type: TransitionType::Historical,
+        confidence: 0.5,
+    })
+}
+
+async fn seed_historical(store: &WikiStore, id: &str) {
+    store
+        .insert(entry_with_embedding(id, vec![0.5; 512]))
+        .await
+        .unwrap();
+    store.insert(historical_entry(id)).await.unwrap();
+    assert!(store
+        .get(id.to_string())
+        .await
+        .unwrap()
+        .unwrap()
+        .is_historical());
+}
+
+fn assert_temporal_regression(err: WikiError, id: &str) {
+    assert!(
+        err.to_string().contains("temporal state regression") && err.to_string().contains(id),
+        "应返回携带条目 ID 的 TemporalStateRegression,实测 {err:?}"
+    );
+}
 
 #[tokio::test]
 async fn test_open_and_journal_mode() {
@@ -380,4 +422,263 @@ async fn test_concurrent_operations_correctness() {
     assert_eq!(tag0.len(), 4, "tag-0 应有 4 条");
     assert_eq!(tag1.len(), 3, "tag-1 应有 3 条");
     assert_eq!(tag2.len(), 3, "tag-2 应有 3 条");
+}
+
+// === L5 A1:Historical 单调性与单条写事务 ===
+
+#[tokio::test]
+async fn insert_rejects_historical_resurrection_in_write_transaction() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = WikiStore::open(&tmp.path().join("temporal-insert.db")).unwrap();
+    seed_historical(&store, "archived").await;
+
+    let err = store
+        .insert(entry_with_embedding("archived", vec![0.25; 512]))
+        .await
+        .unwrap_err();
+    assert_temporal_regression(err, "archived");
+    let stored = store.get("archived".to_string()).await.unwrap().unwrap();
+    assert!(stored.is_historical());
+    assert_eq!(stored.embedding, vec![0.5; 512]);
+}
+
+#[tokio::test]
+async fn insert_batch_rejects_historical_resurrection_and_rolls_back_whole_batch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = WikiStore::open(&tmp.path().join("temporal-batch.db")).unwrap();
+    seed_historical(&store, "archived").await;
+
+    let err = store
+        .insert_batch(vec![
+            entry_with_embedding("batch-new", vec![0.25; 512]),
+            entry_with_embedding("archived", vec![0.25; 512]),
+        ])
+        .await
+        .unwrap_err();
+    assert_temporal_regression(err, "archived");
+    assert!(store.get("batch-new".to_string()).await.unwrap().is_none());
+    assert!(store
+        .get("archived".to_string())
+        .await
+        .unwrap()
+        .unwrap()
+        .is_historical());
+    assert_eq!(store.count().await.unwrap(), 1);
+}
+
+#[tokio::test]
+async fn contradiction_insert_rejects_resurrection_without_archiving_candidates() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = WikiStore::open(&tmp.path().join("temporal-contradiction.db")).unwrap();
+    seed_historical(&store, "archived").await;
+    store
+        .insert(entry_with_embedding("candidate", vec![0.5; 512]))
+        .await
+        .unwrap();
+
+    let err = store
+        .insert_with_contradiction_check(entry_with_embedding("archived", vec![0.5; 512]))
+        .await
+        .unwrap_err();
+    assert_temporal_regression(err, "archived");
+    assert!(store
+        .get("archived".to_string())
+        .await
+        .unwrap()
+        .unwrap()
+        .is_historical());
+    assert!(store
+        .get("candidate".to_string())
+        .await
+        .unwrap()
+        .unwrap()
+        .is_current());
+}
+
+#[tokio::test]
+async fn insert_fts_failure_rolls_back_main_table() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("fts-insert.db");
+    let store = WikiStore::open(&path).unwrap();
+    assert!(store.fts_capability().is_available());
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch("DROP TABLE entries_fts;")
+        .unwrap();
+
+    let err = store
+        .insert(entry_with_embedding("fts-failure", vec![0.5; 512]))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, WikiError::DatabaseError(_)), "实测 {err:?}");
+    assert!(store
+        .get("fts-failure".to_string())
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(store.count().await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn delete_fts_failure_rolls_back_main_table_and_anchors() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("fts-delete.db");
+    let store = WikiStore::open(&path).unwrap();
+    assert!(store.fts_capability().is_available());
+    store
+        .insert(entry_with_embedding("anchored", vec![0.5; 512]))
+        .await
+        .unwrap();
+    let anchor = store
+        .create_anchor(
+            repo_wiki::Layer::L5_Knowledge,
+            "repo-wiki".into(),
+            "anchored".into(),
+        )
+        .await
+        .unwrap();
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch("DROP TABLE entries_fts;")
+        .unwrap();
+
+    let err = store.delete("anchored".to_string()).await.unwrap_err();
+    assert!(matches!(err, WikiError::DatabaseError(_)), "实测 {err:?}");
+    assert!(store.get("anchored".to_string()).await.unwrap().is_some());
+    let anchors = store
+        .list_anchors_by_entity("anchored".to_string())
+        .await
+        .unwrap();
+    assert_eq!(anchors.len(), 1);
+    assert_eq!(anchors[0].anchor_id, anchor.anchor_id);
+    assert!(!anchors[0].is_dangling);
+}
+
+// === L5 A2:写入口与 BLOB 重建的向量契约 ===
+
+fn invalid_embeddings() -> [Vec<f32>; 3] {
+    let mut nan = vec![0.0; 512];
+    nan[7] = f32::NAN;
+    let mut inf = vec![0.0; 512];
+    inf[9] = f32::INFINITY;
+    [vec![0.0; 256], nan, inf]
+}
+
+#[tokio::test]
+async fn insert_rejects_wrong_dimension_nan_and_inf() {
+    for embedding in invalid_embeddings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = WikiStore::open(&tmp.path().join("invalid-insert.db")).unwrap();
+        let err = store
+            .insert(entry_with_embedding("invalid", embedding))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("embedding"), "实测 {err:?}");
+        assert_eq!(store.count().await.unwrap(), 0);
+    }
+}
+
+#[tokio::test]
+async fn insert_batch_rejects_mixed_invalid_embeddings_atomically() {
+    for embedding in invalid_embeddings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = WikiStore::open(&tmp.path().join("invalid-batch.db")).unwrap();
+        let err = store
+            .insert_batch(vec![
+                entry_with_embedding("valid", vec![0.0; 512]),
+                entry_with_embedding("invalid", embedding),
+            ])
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("embedding"), "实测 {err:?}");
+        assert_eq!(store.count().await.unwrap(), 0);
+        assert!(store.get("valid".to_string()).await.unwrap().is_none());
+    }
+}
+
+#[tokio::test]
+async fn contradiction_insert_rejects_wrong_dimension_nan_and_inf() {
+    for embedding in invalid_embeddings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = WikiStore::open(&tmp.path().join("invalid-contradiction.db")).unwrap();
+        let err = store
+            .insert_with_contradiction_check(entry_with_embedding("invalid", embedding))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("embedding"), "实测 {err:?}");
+        assert_eq!(store.count().await.unwrap(), 0);
+    }
+}
+
+#[tokio::test]
+async fn writes_accept_configured_non_default_dimension() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = WikiStore::open_with_config(
+        WikiConfig::with_path(tmp.path().join("dim-256.db")).vector_dim(256),
+    )
+    .unwrap();
+    store
+        .insert_batch(vec![entry_with_embedding("dim-256", vec![0.25; 256])])
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .get("dim-256".to_string())
+            .await
+            .unwrap()
+            .unwrap()
+            .embedding
+            .len(),
+        256
+    );
+}
+
+#[tokio::test]
+async fn hnsw_rebuild_rejects_malformed_wrong_dimension_and_non_finite_blobs() {
+    let nan_blob: Vec<u8> = {
+        let mut values = vec![0.0f32; 512];
+        values[3] = f32::NAN;
+        values.iter().flat_map(|v| v.to_le_bytes()).collect()
+    };
+    let inf_blob: Vec<u8> = {
+        let mut values = vec![0.0f32; 512];
+        values[5] = f32::NEG_INFINITY;
+        values.iter().flat_map(|v| v.to_le_bytes()).collect()
+    };
+    let wrong_dim_blob: Vec<u8> = vec![0.0f32; 256]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let cases = [
+        ("malformed", vec![0u8; 3]),
+        ("wrong-dimension", wrong_dim_blob),
+        ("nan", nan_blob),
+        ("inf", inf_blob),
+    ];
+
+    for (label, blob) in cases {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join(format!("blob-{label}.db"));
+        let store = WikiStore::open(&path).unwrap();
+        store
+            .insert(entry_with_embedding("blob", vec![0.5; 512]))
+            .await
+            .unwrap();
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute(
+                "UPDATE entries SET embedding = ?1 WHERE entry_id = 'blob'",
+                params![blob],
+            )
+            .unwrap();
+
+        let err = store
+            .hybrid_query("no-sparse-match", Some(&[0.5; 512]), 1)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("embedding"),
+            "{label}: 实测 {err:?}"
+        );
+    }
 }

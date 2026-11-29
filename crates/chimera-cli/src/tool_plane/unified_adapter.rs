@@ -39,6 +39,7 @@ use gqep_executor::tool_plane::{
 };
 use gqep_executor::toolplan_runner::NodeExecCtx;
 use gqep_executor::ToolExecutor;
+use nexus_contracts::spec::tool_access::AccessSet;
 use nexus_contracts::tool_name::{canonical_name, parse_tool_name, ParsedToolName};
 use nexus_contracts::tool_plan::SideEffectDecl;
 use nexus_contracts::tool_result::ToolExecResult;
@@ -52,6 +53,46 @@ use crate::config::ChimeraConfig;
 /// 一份实现，别名是「旧计划文件兼容」而非「双实现并存」——计划面既有 `text.echo`
 /// 输入继续可用，canonical 输出恒为 `echo.echo`。
 const PLAIN_TOOL_ALIASES: &[(&str, &str)] = &[("text.echo", "echo.echo")];
+
+/// 将执行面发布名归一到共享 ToolPlane 的 registry 命名。
+///
+/// 策略装配与执行入口必须复用此事实，否则历史配置名会被 canonical 调用绕过。
+pub(crate) fn canonical_tool_name(tool_name: &str) -> String {
+    match parse_tool_name(tool_name) {
+        Ok(parsed @ ParsedToolName::Mcp { .. }) => canonical_name(&parsed),
+        Ok(ParsedToolName::Plain { name }) => PLAIN_TOOL_ALIASES
+            .iter()
+            .find(|(from, _)| from.eq_ignore_ascii_case(&name))
+            .map_or(name, |(_, to)| (*to).to_string()),
+        Err(_) => tool_name.to_string(),
+    }
+}
+
+/// 派生一条配置策略规则覆盖的全部等价 program 名。
+///
+/// WHY 同时保留历史名与 canonical 名：四环链接受历史输入，LLM/ToolPlane 只发布
+/// canonical 名；两条路径共享同一 `ExecPolicy` 后必须得到同判决。返回顺序保持
+/// 「配置名 → canonical 名 → 另一历史格式」，调用方按配置规则顺序逐组展开。
+pub(crate) fn policy_program_names(tool_name: &str) -> Vec<String> {
+    let canonical = canonical_tool_name(tool_name);
+    let mut names = vec![tool_name.to_string()];
+    if !names.iter().any(|name| name == &canonical) {
+        names.push(canonical.clone());
+    }
+
+    let alternate = match parse_tool_name(&canonical) {
+        Ok(ParsedToolName::Mcp { server_id, tool }) => format!("mcp.{server_id}.{tool}"),
+        Ok(ParsedToolName::Plain { .. }) => PLAIN_TOOL_ALIASES
+            .iter()
+            .find(|(_, to)| to.eq_ignore_ascii_case(&canonical))
+            .map_or_else(String::new, |(from, _)| (*from).to_string()),
+        Err(_) => String::new(),
+    };
+    if !alternate.is_empty() && !names.iter().any(|name| name == &alternate) {
+        names.push(alternate);
+    }
+    names
+}
 
 /// 四环链 delegate → tool_plane 共享执行面的适配器（组合根唯一装配点）。
 pub struct UnifiedExecutorAdapter {
@@ -81,14 +122,7 @@ impl UnifiedExecutorAdapter {
 
     /// 命名归一（职责 1）：MCP 双格式 → canonical 斜杠；builtin 别名映射；其余原样。
     fn resolve_canonical(tool_name: &str) -> String {
-        match parse_tool_name(tool_name) {
-            Ok(parsed @ ParsedToolName::Mcp { .. }) => canonical_name(&parsed),
-            Ok(ParsedToolName::Plain { name }) => PLAIN_TOOL_ALIASES
-                .iter()
-                .find(|(from, _)| from == &name)
-                .map_or(name, |(_, to)| (*to).to_string()),
-            Err(_) => tool_name.to_string(),
-        }
+        canonical_tool_name(tool_name)
     }
 
     /// MCP 形态的审批判定（职责 2）——readonly 证据链 + 显式写放行位。
@@ -281,7 +315,35 @@ impl ToolExecutor for UnifiedExecutorAdapter {
         tool_outcome_to_exec_result(outcome, &call_id)
     }
 
+    /// 从 descriptor、工具语义与本次参数生成资源访问集合。
+    ///
+    /// 非 Unknown 的 descriptor 声明是装配期真值；只有声明为 Unknown 时才从
+    /// path/source/destination 参数推断。非法 JSON、缺路径或未知工具一律 Unknown。
+    fn declared_access_for(&self, tool_name: &str, args_json: &str) -> AccessSet {
+        let canonical = Self::resolve_canonical(tool_name);
+        self.plane.registry().access_for(&canonical, args_json)
+    }
+
     /// 能力视图：tool_plane 注册表 descriptor 声明（LLM 面同源，单真值）。
+    fn manages_shared_budget(
+        &self,
+        arbiter: &Arc<gqep_executor::tool_plane::BudgetArbiter>,
+    ) -> bool {
+        self.plane
+            .shared_arbiter()
+            .is_some_and(|shared| Arc::ptr_eq(shared, arbiter))
+    }
+
+    fn declared_access(&self, tool_name: &str) -> AccessSet {
+        let canonical = Self::resolve_canonical(tool_name);
+        self.plane
+            .registry()
+            .resolve(&canonical)
+            .map_or_else(AccessSet::unknown, |(_, descriptor)| {
+                descriptor.access.clone()
+            })
+    }
+
     fn capability_of(&self, tool_name: &str) -> Option<SideEffectDecl> {
         let canonical = Self::resolve_canonical(tool_name);
         self.plane
@@ -336,6 +398,7 @@ mod tests {
     use std::sync::Arc as StdArc;
 
     use crate::tool_plane::EchoToolProvider;
+    use gqep_executor::tool_plane::{ToolError, ToolProvider};
 
     /// 测试专用 plane：只注册 echo（不触共享 OnceLock 单例与真实 MCP 发现）。
     fn test_plane() -> Arc<ToolRuntime> {
@@ -348,16 +411,15 @@ mod tests {
         ));
         Arc::new(ToolRuntime::new(
             Arc::new(registry),
-            None,
+            Arc::new(seccore::execpolicy::ExecPolicy::with_default_action(
+                seccore::execpolicy::PolicyAction::Allow,
+            )),
             scheduler,
             gqep_executor::tool_plane::ToolRuntimeConfig {
-                interactive_inflight: 4,
-                background_inflight: 4,
-                max_waiters: 16,
-                max_provider_inflight: 4,
                 default_timeout_ms: 5_000,
                 max_payload_bytes: 64 * 1024,
                 max_batch: 16,
+                cleanup_timeout_ms: 30_000,
             },
         ))
     }
@@ -505,5 +567,90 @@ mod tests {
             .await
             .expect("execute_node 透传");
         assert_eq!(payload, r#"{"ok":1}"#);
+    }
+
+    struct AccessProvider;
+
+    #[async_trait]
+    impl ToolProvider for AccessProvider {
+        fn provider_id(&self) -> &str {
+            "access"
+        }
+
+        fn descriptors(&self) -> Vec<ToolDescriptor> {
+            vec![
+                ToolDescriptor {
+                    name: "access.read".into(),
+                    provider: "access".into(),
+                    description: "read".into(),
+                    side_effect: SideEffectDecl::ReadOnly,
+                    timeout_ms: 1000,
+                    max_concurrency: 4,
+                    max_rps: 0,
+                    max_burst: 0,
+                    tool_class: gqep_executor::tool_plane::ToolClass::Io,
+                    access: nexus_contracts::spec::tool_access::AccessSet::read(
+                        nexus_contracts::spec::tool_access::ResourceRef::path("repo/declared"),
+                    ),
+                    input_schema: None,
+                },
+                ToolDescriptor {
+                    name: "access.write".into(),
+                    provider: "access".into(),
+                    description: "write".into(),
+                    side_effect: SideEffectDecl::Write,
+                    timeout_ms: 1000,
+                    max_concurrency: 4,
+                    max_rps: 0,
+                    max_burst: 0,
+                    tool_class: gqep_executor::tool_plane::ToolClass::Io,
+                    access: AccessSet::unknown(),
+                    input_schema: None,
+                },
+            ]
+        }
+
+        async fn invoke(
+            &self,
+            _inv: &ToolInvocation,
+            _cancel: CancellationToken,
+        ) -> Result<String, ToolError> {
+            Ok("ok".into())
+        }
+    }
+
+    fn access_adapter() -> UnifiedExecutorAdapter {
+        let mut registry = gqep_executor::tool_plane::ToolRegistry::new();
+        registry.register(StdArc::new(AccessProvider)).unwrap();
+        let plane = Arc::new(ToolRuntime::new(
+            Arc::new(registry),
+            Arc::new(seccore::execpolicy::ExecPolicy::with_default_action(
+                seccore::execpolicy::PolicyAction::Allow,
+            )),
+            Arc::new(gqep_executor::tool_plane::BoundedToolScheduler::new(
+                4, 4, 16, 4,
+            )),
+            gqep_executor::tool_plane::ToolRuntimeConfig::default(),
+        ));
+        UnifiedExecutorAdapter {
+            plane,
+            declared_side_effects: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn declared_access_prefers_descriptor_and_infers_args_when_unknown() {
+        let adapter = access_adapter();
+        let declared = adapter.declared_access("access.read");
+        assert_eq!(declared.reads().count(), 1);
+        assert_eq!(declared.writes().count(), 0);
+
+        let inferred = adapter.declared_access_for("access.write", r#"{"path":"repo/generated"}"#);
+        assert_eq!(inferred.reads().count(), 0);
+        assert_eq!(inferred.writes().count(), 1);
+        assert!(adapter
+            .declared_access_for("access.write", "{")
+            .has_unknown());
+        assert!(adapter.declared_access("missing.tool").has_unknown());
     }
 }

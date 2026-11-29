@@ -1,6 +1,6 @@
 //! CRATE-CONTRACT BEGIN
 //! LAYER:    L4
-//! ROLE:     能力衰减引擎 — 连续 [0.0, 1.0] 权限流体衰减模型
+//! ROLE:     能力衰减与 L4 正式验证/R2 治理引擎 — 连续权限流体衰减、形式化验证与解冻决策
 //! BACKEND:  memory
 //! PRODUCERS: 2 DecayMetricsReported,ShadowBreakerTripped
 //! CONSUMERS: 2 chimera-mas,gsoe-evolution
@@ -24,7 +24,9 @@
 //! - P4-W14.5 能力场令牌注册表(capability_registry.rs,C4 灰度授权)
 //! - R2 解冻阶段③ 影子模式熔断开关(shadow_breaker.rs,fail-closed 护栏;
 //!   L4 深度优化 P1-1:跳闸经 ShadowBreakerTripped 事件发布,事件驱动化)
-//! - FormalVerifier M2 衰减一致性验证(formal.rs)
+//! - FormalVerifier M2 衰减一致性验证与 A6 迁入的 Critic/谱系/不变量闭包验证器
+//!   (`formal/`,L4 FormalVerifier hub)
+//! - R2 解冻范围与统一决策闸门(`r2_governance/`,A6 从 L5 迁入;纯 DTO 归 L0)
 //!
 //! # P4-W14.4 S6 接缝扩展
 //!
@@ -56,10 +58,9 @@
 pub mod capability_registry;
 pub mod engine;
 pub mod error;
-/// FormalVerifier M2 — 能力衰减一致性形式化验证（Phase 8.1,ADR-047 Property #6）
+/// FormalVerifier M2 — 衰减一致性及 A6 迁入的 Critic/谱系/不变量闭包验证器。
 ///
-/// 验证衰减观测轨迹（衰减单调性/有界性/Freeze 归零不可逆）而非引擎内部状态,
-/// 类型复用 `nexus_contracts::formal_props`（L0 契约层）。是 R2 解冻阶段① 前置。
+/// 验证器实现归 L4;跨 crate 图 DTO 复用 `nexus_contracts::spec::formal_dtos`(L0)。
 pub mod formal;
 /// P4-W14.4: DecayEngine 学习器持有器（S6 接缝策略异步下发 + 本地 fallback）
 pub mod learner_holder;
@@ -69,6 +70,8 @@ pub mod learner_holder;
 /// 逐能力独立衰减 → 主线程快照 → rayon 闭包纯计算 → 串行提交;
 /// `CHIMERA_NO_PARALLEL_DECAY` env + [`DecayEngine::parallel_batch`] 双重回退。
 pub mod parallel;
+/// R2 解冻范围白名单与统一决策闸门（A6 迁入 L4，纯 DTO 归 L0）。
+pub mod r2_governance;
 /// R2 解冻阶段③ 前置 3 — 影子模式熔断开关（fail-closed 安全护栏，ADR-052 待办 3）
 ///
 /// 消费 FormalVerifier 验证结果流，任一属性 Violated 即永久跳闸拒绝 RL 更新，
@@ -82,6 +85,10 @@ pub use error::DecayError;
 // FormalVerifier M2:衰减一致性验证器重导出（Phase 8.1）
 pub use formal::{DecayConsistencyChecker, DecayEventKind, LevelTransition};
 pub use learner_holder::DecayLearnerHolder;
+pub use r2_governance::{
+    DenialDimension, RlUpdateTarget, ScopeVerdict, UnfreezeDecision, UnfreezeGovernor,
+    UnfreezeScope,
+};
 // R2 解冻阶段③ 前置 3:影子模式熔断开关重导出
 pub use shadow_breaker::{BreakerState, RlGateVerdict, ShadowModeCircuitBreaker};
 // 评审 S-2.1:复位授权凭证重导出

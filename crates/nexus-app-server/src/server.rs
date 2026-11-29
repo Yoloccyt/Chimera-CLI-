@@ -522,7 +522,11 @@ impl AppServer {
     /// （`ItemAppendPayload`）。批量 append 后单次 flush（微批写收益;
     /// 与 persist_turn 的 flush 分离——不动其既有路径与 Offset 返回语义）。
     /// N-4 best-effort 姿态由调用方维持（失败仅 warn,内存语义保留）。
-    pub async fn persist_items(&self, thread_id: &ThreadId, items: &[Item]) -> Result<(), ServerError> {
+    pub async fn persist_items(
+        &self,
+        thread_id: &ThreadId,
+        items: &[Item],
+    ) -> Result<(), ServerError> {
         let store = self.store.as_ref().ok_or(ServerError::StoreNotConfigured)?;
         let session_id = SessionId::new(thread_id.as_str());
         for item in items {
@@ -966,10 +970,7 @@ mod tests {
         // 模拟断线: 客户端持 last_item_id = 首 Item
         let snap = server.snapshot(&tid).expect("快照存在");
         let last_id = &snap.items[0].item_id;
-        let replay = server
-            .replay_since(&tid, last_id)
-            .await
-            .expect("回放成功");
+        let replay = server.replay_since(&tid, last_id).await.expect("回放成功");
         assert_eq!(replay.len(), 1, "回放 last_item_id 之后的增量");
         assert_eq!(replay[0].item_id.as_str(), snap.items[1].item_id.as_str());
     }
@@ -1107,7 +1108,10 @@ mod tests {
             .persist_turn(&tid, &TurnId::new("turn-1"))
             .await
             .expect("落盘");
-        assert_eq!(off.seq, 4, "流 = thread.started(0)+turn.submit(1)+item.append(2,3),显式 persist seq=4");
+        assert_eq!(
+            off.seq, 4,
+            "流 = thread.started(0)+turn.submit(1)+item.append(2,3),显式 persist seq=4"
+        );
 
         // 经 replay 重建会话（纯段文件回放,不依赖内存 DashMap）
         // ADR-292 D1 schema 后流构成:thread.started + turn.submit + item.append×2
@@ -1123,7 +1127,11 @@ mod tests {
         )
         .expect("replay");
         let items = stream.collect().expect("collect");
-        assert_eq!(items.len(), 5, "thread.started(1) + turn.submit(2) + item.append(2)");
+        assert_eq!(
+            items.len(),
+            5,
+            "thread.started(1) + turn.submit(2) + item.append(2)"
+        );
         let expected_types = [
             session_store::EVENT_TYPE_THREAD_STARTED,
             "turn.submit",

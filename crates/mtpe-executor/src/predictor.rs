@@ -34,7 +34,8 @@ use crate::types::{PredictionContext, PredictionResult, PredictionStats, Token};
 // DEFERRED(T8-3 Audit): SIMULATED_INFERENCE_DELAY 与 generate_pseudo_predictions 为伪实现,
 // 替换为真实模型推理延迟与多步预测需要 NMC ONNX 模型文件(外部依赖)。
 // 当前伪实现已验证架构正确性(确定性输出、置信度递减、事件发布)。
-const SIMULATED_INFERENCE_DELAY: Duration = Duration::from_micros(50);
+// Windows 定时器粒度约 15.6ms；fixture 必须 ≥20ms，否则加速比测的是时钟粒度。
+const SIMULATED_INFERENCE_DELAY: Duration = Duration::from_millis(20);
 
 /// MTPE 执行器 — 多步预测执行的核心组件
 ///

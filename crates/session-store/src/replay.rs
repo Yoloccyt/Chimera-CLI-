@@ -134,9 +134,19 @@ impl SegCursor {
 /// k-way 归并回放流 — 输出全局单调序列（seq 主序 + row 次序）
 ///
 /// # 用法
-/// ```ignore
-/// let stream = replay(&tree, data_dir, &sid, Offset::new(0, 0))?;
-/// while let Some(item) = stream.next_item()? { ... }
+/// ```
+/// use session_store::{replay, Offset, SessionId, TreeIndex};
+///
+/// # fn example() -> Result<(), Box<dyn std::error::Error>> {
+/// let dir = tempfile::tempdir()?;
+/// let tree = TreeIndex::open(&dir.path().join("sessions.sqlite3"), 0)?;
+/// let sid = SessionId::new("demo");
+/// let mut stream = replay(&tree, dir.path(), &sid, Offset::new(0, 0))?;
+/// while let Some(item) = stream.next_item()? {
+///     let _ = item;
+/// }
+/// # Ok(())
+/// # }
 /// ```
 ///
 /// # 非迭代器设计（WHY）
@@ -275,9 +285,9 @@ pub fn replay(
 #[allow(clippy::unwrap_used, clippy::expect_used)] // test-module unwrap is the Rust idiom; E-5 targets production code
 mod tests {
     use super::*;
+    use crate::segment::SegmentWriter;
     use crate::tree::EventRow;
     use crate::types::SegmentId;
-    use crate::segment::SegmentWriter;
     use crate::TreeIndex;
     use proptest::prelude::*;
 

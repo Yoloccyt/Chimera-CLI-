@@ -30,12 +30,11 @@
 //!    且每对相邻节点确实是输入里的一条边（防止把"路径形状"编出来）
 //! 3. **双向可复核**：同一输入在两处得到的环路径可以不同，但都必须是该图里的环
 //!
-//! ## 依赖方向（零新增边）
+//! ## 依赖方向
 //!
-//! 本测试在 **L9** crate 内直接引用 `gsoe_evolution`——它是本 crate 的**现有生产依赖**
-//! （`Cargo.toml:63`，L9 → L5 为**向下**边，依 §2.2 铁律合法，已册
-//! `scripts/dep_edge_freeze.txt` 的 `chimera-mas|gsoe-evolution`）⇒
-//! **不需也不应再加一条 dev-dependencies 同名录项**（本轮初稿就错加了这么一条，已删）。
+//! 本测试在 **L9** crate 内直接引用 `gsoe_evolution`——它是本 crate 的 **dev 依赖**
+//! （A6 后生产 formal/governance 消费已迁至 L4 decay-engine；此处仅为 INV-9 双实现对账，
+//! L9→L5 测试边依 §2.2 铁律合法）。
 //! 反向的 L5 → L9 才是被 ADR-045 决策 8 否掉的那条违规边。
 
 use chimera_mas::error::MasError;

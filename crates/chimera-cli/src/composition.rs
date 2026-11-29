@@ -19,7 +19,7 @@
 //! 生产代码命令级自建总线装配点已清零；doctor 的 `check_event_bus` 消费
 //! 组合根共享 bus 并统计订阅者数（健康探针，非命令装配，有意保留）。
 
-use crate::config::{ChimeraConfig, ToolPolicyAction};
+use crate::config::{ChimeraConfig, ToolBudgetMode, ToolPolicyAction};
 use anyhow::{Context, Result};
 use event_bus::{logging::BusLogger, EventBus};
 use gqep_executor::tool_plane::ToolProvider as _;
@@ -29,70 +29,266 @@ use std::sync::{Arc, OnceLock};
 
 // R2 解冻阶段③ 前置：进化编排器（T3.1,feature-gated）
 #[cfg(feature = "r2_unfreeze")]
+use decay_engine::formal::{
+    CriticMonotonicityChecker, DecayConsistencyChecker, InvariantClosureChecker, LineageChecker,
+    LineageGraph,
+};
+#[cfg(feature = "r2_unfreeze")]
 use decay_engine::ShadowModeCircuitBreaker;
 #[cfg(feature = "r2_unfreeze")]
+use gsoe_evolution::formal_gate::FormalEvidenceCollector;
+#[cfg(feature = "r2_unfreeze")]
+use gsoe_evolution::types::EvolutionPolicy;
+#[cfg(feature = "r2_unfreeze")]
 use gsoe_evolution::{GsoeConfig, GsoeEvolutionEngine};
+#[cfg(feature = "r2_unfreeze")]
+use nexus_contracts::formal_props::{
+    EvidenceBinding, FormalEvidence, FormalPropertyId, VerificationResult,
+};
 
-/// 进化编排器 — 封装 evolve_with_formal_verification 主路径（R2 解冻阶段③ 前置）
+/// 生产候选证据采集器：校验候选本身，并调用 L4 验证器处理当前真实观测快照。
 ///
-/// WHY 独立结构体：将 GSOE 引擎 + 熔断器封装为单一抽象，
-/// 供 CLI/TUI 调用方通过 `step()` 方法执行完整进化循环（含 L4 门）。
+/// 偏好、因果和学习轨迹尚无生产观测源，因此对应属性保持 `Skipped`；已有 L4
+/// 验证器在空快照上同样返回 `Skipped`。Strict 门会 fail-closed，绝不合成
+/// `Satisfied`。后续接入真实快照时扩展本实现，不改变编排器的 propose/collect/commit 协议。
+#[cfg(feature = "r2_unfreeze")]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct RuntimeFormalEvidenceCollector;
+
+#[cfg(feature = "r2_unfreeze")]
+impl RuntimeFormalEvidenceCollector {
+    /// 创建无内部状态的生产采集器。
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+#[cfg(feature = "r2_unfreeze")]
+impl FormalEvidenceCollector for RuntimeFormalEvidenceCollector {
+    fn collect(
+        &self,
+        binding: &EvidenceBinding,
+        candidate: &EvolutionPolicy,
+    ) -> Result<FormalEvidence, gsoe_evolution::error::GsoeError> {
+        // 策略字段公开可写，不能只依赖构造器；采集边界再次拒绝非有限/越界候选。
+        EvolutionPolicy::new(
+            candidate.mutation_rate,
+            candidate.selection_pressure,
+            candidate.elite_ratio,
+            candidate.rollout_count,
+        )?;
+        let results = [
+            (
+                FormalPropertyId::LineageDag,
+                LineageChecker::verify_dag_property(&LineageGraph::new()),
+            ),
+            (
+                FormalPropertyId::CriticMonotonicity,
+                CriticMonotonicityChecker::new().verify_monotonicity(&[], &[]),
+            ),
+            (
+                FormalPropertyId::PreferenceConsistency,
+                skipped("偏好观测管道尚未接入生产"),
+            ),
+            (
+                FormalPropertyId::CausalConsistency,
+                skipped("因果观测管道尚未接入生产"),
+            ),
+            (
+                FormalPropertyId::LearningMonotonicity,
+                skipped("学习轨迹观测管道尚未接入生产"),
+            ),
+            (
+                FormalPropertyId::DecayConsistency,
+                DecayConsistencyChecker::new().verify_decay_monotonic(&[]),
+            ),
+            (
+                FormalPropertyId::InvariantClosure,
+                InvariantClosureChecker::new().verify_satisfaction_propagation(&[], &[]),
+            ),
+        ];
+        Ok(FormalEvidence::from_results(binding.clone(), results))
+    }
+}
+
+#[cfg(feature = "r2_unfreeze")]
+fn skipped(reason: &str) -> VerificationResult {
+    VerificationResult::Skipped {
+        reason: reason.to_string(),
+    }
+}
+
+/// 进化编排器 — 封装 propose → collect → commit 主路径（R2 解冻阶段③ 前置）
+///
+/// WHY 独立结构体：将 GSOE 引擎、候选证据采集器、熔断器与事件总线封装为
+/// 单一抽象，供 CLI/TUI 调用方通过 `step()` 执行完整进化循环（含 L4 门）。
 #[cfg(feature = "r2_unfreeze")]
 pub struct EvolutionOrchestrator {
     /// GSOE 进化引擎（L5 Knowledge）
     engine: GsoeEvolutionEngine,
+    /// 候选形式化证据采集器（L10 组合根注入）
+    collector: Arc<dyn FormalEvidenceCollector>,
     /// 影子模式熔断器（L4 Security, fail-closed 门）
     breaker: ShadowModeCircuitBreaker,
     /// 事件总线（用于发布 Critical 事件）
     event_bus: EventBus,
+    /// 候选 spec 谱系注册表（r2_unfreeze 显式接线）。
+    spec_registry: gsoe_evolution::SpecRegistry,
+    /// CI 连续回归显著性检测器。
+    significance: gsoe_evolution::SignificanceDetector,
+    /// 历史最佳 checkpoint 保留器。
+    checkpoint_preserver: gsoe_evolution::CheckpointPreserver,
+    /// AEGIS 四阶段辅助进化流水线。
+    aegis: gsoe_evolution::AegisPipeline,
+    /// 自我改进四步流水线。
+    self_improvement: gsoe_evolution::SelfImprovementPipeline,
+    /// EPTS 周度任务合成与门禁。
+    epts: gsoe_evolution::EptsPipeline,
+    /// RTL Shadow 只读反馈收集器。
+    rtl_shadow: gsoe_evolution::rtl_shadow::AsyncFeedbackCollector,
+    /// 独立算子执行面;不接入 LLM 生产链。
+    operator_router: tokio::sync::Mutex<gsoe_evolution::EvolutionOperatorRouter>,
 }
 
 #[cfg(feature = "r2_unfreeze")]
 impl EvolutionOrchestrator {
-    /// 构造进化编排器
+    /// 构造进化编排器，显式注入候选感知的证据采集器。
     pub fn new(
         engine: GsoeEvolutionEngine,
         breaker: ShadowModeCircuitBreaker,
         event_bus: EventBus,
+        collector: Arc<dyn FormalEvidenceCollector>,
     ) -> Self {
         Self {
             engine,
+            collector,
             breaker,
+            spec_registry: gsoe_evolution::SpecRegistry::with_event_bus(event_bus.clone()),
+            significance: gsoe_evolution::SignificanceDetector::new(),
+            checkpoint_preserver: gsoe_evolution::CheckpointPreserver::new(),
+            aegis: gsoe_evolution::AegisPipeline::new(),
+            self_improvement: gsoe_evolution::SelfImprovementPipeline::new(),
+            epts: gsoe_evolution::EptsPipeline::new(),
+            rtl_shadow: gsoe_evolution::rtl_shadow::AsyncFeedbackCollector::new(),
+            operator_router: tokio::sync::Mutex::new(gsoe_evolution::EvolutionOperatorRouter::new(
+                nexus_contracts::OperatorSelectionStrategy::ThreeFactor,
+            )),
             event_bus,
         }
     }
 
-    /// 单次进化迭代（含 L4 形式化验证门）— ADR-330 W-C1 实装
+    /// 单次进化迭代：候选生成、证据采集、breaker 观测与严格门禁、受控提交。
     ///
-    /// # 流程
-    /// 1. 从 `EmptyFormalProvider` 获取 7 个形式化属性结果（全 Skipped——
-    ///    诚实登记:真实验证器数据管道未建成,门禁 fail-closed 拒绝=设计行为）
-    /// 2. 调用 `engine.evolve_with_formal_verification` 执行进化 + 门禁裁决
-    /// 3. 门禁拒绝 ⇒ 发布 FormalVerificationFailed Critical 事件（engine 内部）
-    /// 4. 熔断器跳闸 ⇒ 返回 `ShadowModeCircuitBroken`
-    ///
-    /// # 行为变化（ADR-330 W-C,⚖ 运行时零变化——r2_unfreeze feature off/CI off）
-    /// placeholder 返回 Ok 掩盖了「门禁会拒绝」的事实 ⇒ 实装后 step() 正确
-    /// 返回 Err(门禁 fail-closed)——这是 designed fail-closed 语义,不是 bug。
+    /// 当前生产采集器对缺少真实观测的属性返回 `Skipped`，因此严格门禁拒绝是
+    /// 预期的 fail-closed 行为；拒绝不会修改策略、世代或待处理信号。
     pub async fn step(&mut self) -> Result<(), gsoe_evolution::error::GsoeError> {
-        use gsoe_evolution::formal_gate::NamedPropertyResult;
-        use nexus_contracts::spec::formal_props::{EmptyFormalProvider, FormalResultProvider};
-
-        // 1. 收集 7 属性验证结果（EmptyFormalProvider → 全 Skipped 诚实登记;
-        //    真实验证器数据管道为后续批次遗留）
-        let provider = EmptyFormalProvider;
-        let raw = provider.collect_results();
-        let formal_results: Vec<NamedPropertyResult> = raw
-            .into_iter()
-            .map(|(property, result)| NamedPropertyResult::new(property, result))
-            .collect();
-
-        // 2. 进化 + 门禁裁决（fail-closed:全 Skipped ⇒ 门禁拒绝 = designed）
+        let proposal = self.engine.propose()?;
+        let evidence = self
+            .collector
+            .collect(proposal.binding(), proposal.new_policy())?;
         self.engine
-            .evolve_with_formal_verification(&formal_results, &mut self.breaker, Some(&self.event_bus))
+            .commit(proposal, evidence, &mut self.breaker, Some(&self.event_bus))
             .await?;
-
         Ok(())
+    }
+
+    /// 适配外部 Harness 描述并登记到候选谱系。
+    pub fn register_descriptor(
+        &mut self,
+        descriptor: gsoe_evolution::ExternalHarnessDescriptor,
+    ) -> Result<u32> {
+        let spec = gsoe_evolution::MetaAgentAdapter::adapt(&descriptor)?;
+        Ok(self.spec_registry.register(spec)?)
+    }
+
+    /// 登记已验证的候选 spec,供 AEGIS 等阶段写回谱系。
+    pub fn register_spec(&mut self, spec: nexus_contracts::HarnessSpec) -> Result<u32> {
+        Ok(self.spec_registry.register(spec)?)
+    }
+
+    /// 记录一次 CI 回归,返回是否达到通道 B 否决证据阈值。
+    pub fn record_ci_regression(&mut self) -> bool {
+        self.significance.record_regression();
+        self.significance.is_veto_justified()
+    }
+
+    /// 记录一次 CI 通过,重置连续回归 streak。
+    pub fn record_ci_pass(&mut self) {
+        self.significance.record_pass();
+    }
+
+    /// 评估并保留历史最佳 checkpoint。
+    pub fn preserve_checkpoint(
+        &mut self,
+        checkpoint: gsoe_evolution::Checkpoint,
+    ) -> gsoe_evolution::PreserveDecision {
+        self.checkpoint_preserver.evaluate(&checkpoint)
+    }
+
+    /// 运行 EPTS 周度合成;不修改生产策略。
+    pub fn run_epts(
+        &self,
+        trajectories: &[(&str, &str, &str)],
+        per_template: usize,
+    ) -> (
+        Vec<gsoe_evolution::SynthesizedTask>,
+        gsoe_evolution::EptsStatus,
+    ) {
+        self.epts.run_week(trajectories, per_template)
+    }
+
+    /// 记录一条 RTL Shadow 反馈,仅更新影子统计。
+    pub fn record_rtl_feedback(
+        &mut self,
+        signature: gsoe_evolution::rtl_shadow::ContextSignature,
+        kind: gsoe_evolution::rtl_shadow::CandidateKind,
+        signal: gsoe_evolution::rtl_shadow::FeedbackSignal,
+    ) {
+        self.rtl_shadow.record(signature, kind, signal);
+    }
+
+    /// 返回 RTL Shadow 只读报告。
+    pub fn rtl_shadow_rows(&self) -> Vec<gsoe_evolution::rtl_shadow::ShadowRow> {
+        self.rtl_shadow.shadow_report()
+    }
+
+    /// 执行独立算子;未注入历史查询时 Debug/Crossover 明确失败。
+    pub async fn run_operator(
+        &self,
+        context: gsoe_evolution::OperatorContext,
+    ) -> Result<gsoe_evolution::OperatorResult, gsoe_evolution::OperatorError> {
+        self.operator_router
+            .lock()
+            .await
+            .execute(&context.task_type, &context)
+            .await
+    }
+
+    /// 运行 AEGIS 四阶段辅助进化。
+    pub async fn run_aegis(
+        &mut self,
+        trajectories: &[gsoe_evolution::TrajectoryOutcome],
+        base_spec: nexus_contracts::HarnessSpec,
+        ci_gate: &dyn gsoe_evolution::CiGate,
+        workspace_root: &std::path::Path,
+    ) -> Result<gsoe_evolution::CriticVerdict> {
+        Ok(self
+            .aegis
+            .run_once(trajectories, &base_spec, ci_gate, workspace_root)
+            .await?)
+    }
+
+    /// 运行自我改进四步流水线。
+    pub async fn run_self_improvement(
+        &mut self,
+        requirements: &gsoe_evolution::ImprovementRequirements,
+        ci_gate: &dyn gsoe_evolution::CiGate,
+        workspace_root: &std::path::Path,
+    ) -> gsoe_evolution::ImprovementResult {
+        self.self_improvement
+            .run(requirements, ci_gate, workspace_root)
+            .await
     }
 }
 
@@ -131,6 +327,8 @@ pub struct AppContext {
     /// （ADR-244 D1）。此前 `exec` 路径局部再装配一份，导致同进程内两种传输语义
     /// （同名工具两种归因）；收敛后 `exec` 复用本字段，策略规则与默认动作单源。
     pub tool_runtime: Arc<gqep_executor::tool_runtime::SandBoxedDispatchChain>,
+    /// 与四环链传输环共享的 ToolPlane；计划面复用其预算仲裁实例。
+    pub tool_plane: Arc<gqep_executor::tool_plane::ToolRuntime>,
     /// SubAgent Quest 执行引擎（ADR-257 D1/D2：与 [`Self::engine`] 浅共享同一
     /// Quest 注册表；tokio 异步锁允许跨 await 持有——join_next 收 `&mut`
     /// （JoinSet 所有权语义），同一实例 spawn/join 串行化代价已登记 ADR-257）。
@@ -150,7 +348,7 @@ pub struct AppContext {
     /// W2-A（P-1）：SandboxViolation 打标计数面 —— L9 订阅载体
     /// （`SecurityViolationSink`）的共享观测表，供下游（TUI 等）读取。
     pub security_flags: Arc<quest_engine::SecurityViolationFlags>,
-    /// R2 解冻阶段③ 前置：进化编排器（封装 evolve_with_formal_verification 主路径）
+    /// R2 解冻阶段③ 前置：进化编排器（封装 propose→collect→commit 主路径）
     #[cfg(feature = "r2_unfreeze")]
     pub evolution_orchestrator: Option<EvolutionOrchestrator>,
     /// 非 r2_unfreeze 构建下的字段占位(保持元组尺寸一致,无运行时足迹)
@@ -225,12 +423,27 @@ pub fn tool_runtime_policy(
             ToolPolicyAction::Ask => seccore::execpolicy::PolicyAction::Ask,
             ToolPolicyAction::Deny => seccore::execpolicy::PolicyAction::Deny,
         };
-        rules.push(seccore::execpolicy::ExecPolicyRule {
-            pattern: seccore::execpolicy::RulePattern::new(program, args_glob),
-            action,
-        });
+        // 每条配置规则连续展开等价名，保持全局首次命中语义；拆成全局两轮会改变优先级。
+        for equivalent_program in crate::tool_plane::unified_adapter::policy_program_names(program)
+        {
+            rules.push(seccore::execpolicy::ExecPolicyRule {
+                pattern: seccore::execpolicy::RulePattern::new(equivalent_program, args_glob),
+                action,
+            });
+        }
     }
     (rules, default_action)
+}
+
+/// 从声明式配置构造唯一的共享执行策略实例。
+#[must_use]
+pub fn tool_exec_policy(config: &ChimeraConfig) -> Arc<seccore::execpolicy::ExecPolicy> {
+    let (rules, default_action) = tool_runtime_policy(config);
+    let mut policy = seccore::execpolicy::ExecPolicy::with_default_action(default_action);
+    for rule in rules {
+        policy = policy.add_rule(rule);
+    }
+    Arc::new(policy)
 }
 
 /// 装配 AppContext（唯一组合根入口，C12）
@@ -350,9 +563,7 @@ pub fn build_with_sharding(
     chimera_mas::gea_bridge::register_mas_experts(&gea);
     let gea_ms = phase_t.elapsed().as_secs_f64() * 1000.0;
 
-    let phase_t = std::time::Instant::now();
-    let gqep = gqep_executor::GqepExecutor::new(gqep_executor::GqepConfig::default(), bus.clone());
-    let gqep_ms = phase_t.elapsed().as_secs_f64() * 1000.0;
+    // GQEP 在共享 ToolPlane 装配后构造，以获取同一个仲裁实例（见下方四环链）。
     // P1 候选③（ADR-211 Accepted 2026-10-12）:mas-sched claim 准入调度器。
     // WHY with_rate_limit: broker 护栏（防轮询风暴）随批携带；ephemeral 进程内
     // 单次 claim 不触发阈值，跨进程防护留待常驻宿主（serve/tui）复用同一实例。
@@ -369,7 +580,6 @@ pub fn build_with_sharding(
     let scc = scc_cache::SccCache::new(scc_cache::SccConfig::default(), bus.clone());
     let scc_ms = phase_t.elapsed().as_secs_f64() * 1000.0;
 
-    let phase_t = std::time::Instant::now();
     // ADR-240 W2-T1 + ADR-244 D1：装配工具运行时四环链（policy → sandbox → route → transport）。
     //
     // WHY 在组合根：沙箱层是全局安全前置，命令层装配必然漏路径。
@@ -382,21 +592,23 @@ pub fn build_with_sharding(
     // 语义伪造（方案病灶 P2；行为变化 = url 型假成功 → 显式失败 fail-loud，
     // 批路径写类/未知 MCP 无放行位 → AskRequired fail-closed，见 ADR-32X）。
     // SharedToolPlane 预装配：四环链装配点在此提前触发共享单例（OnceLock 首调
-    // 决定缓存），LLM 面 `shared_tool_plane()` 后续取同一实例——MCP 会话池、
+    // 决定缓存），LLM 面 `ensure_tool_plane_from_config` 后续取同一实例——MCP 会话池、
     // 调度器、注册表全进程唯一。
-    let (tool_rules, tool_default_action) = tool_runtime_policy(config);
-    let shared_plane = shared_tool_plane_with(config)
+    let shared_plane = ensure_tool_plane_from_config(config)
         .map_err(|e| anyhow::anyhow!("共享工具执行面装配失败（四环链前置）: {e:#}"))?;
+    let phase_t = std::time::Instant::now();
+    let gqep = gqep_executor::GqepExecutor::new(gqep_executor::GqepConfig::default(), bus.clone())
+        .with_arbiter(shared_plane.runtime().shared_arbiter().cloned());
+    let gqep_ms = phase_t.elapsed().as_secs_f64() * 1000.0;
     let tool_delegate: Arc<dyn gqep_executor::ToolExecutor> = Arc::new(
         crate::tool_plane::UnifiedExecutorAdapter::from_shared_plane(
             shared_plane.runtime().clone(),
             config,
         ),
     );
-    let tool_runtime = gqep_executor::tool_runtime::SandBoxedDispatchChain::with_optional_delegate(
+    let tool_runtime = gqep_executor::tool_runtime::SandBoxedDispatchChain::with_policy(
         Some(tool_delegate),
-        tool_rules,
-        tool_default_action,
+        Arc::clone(shared_plane.runtime().exec_policy()),
     )
     .map_err(|e| anyhow::anyhow!("工具运行时四环链装配失败: {e}"))?
     // W3(ADR-248):批量归因出口——execute_batch 的 BatchAttribution 经
@@ -438,13 +650,10 @@ pub fn build_with_sharding(
     let evolution_orchestrator = Some(EvolutionOrchestrator::new(
         // WHY 显式 `GsoeConfig::default()` 而非 `GsoeEvolutionEngine::default()`:
         // 引擎未实现 Default(仅 new(GsoeConfig)),此前写法使 r2_unfreeze 分支从未编译通过。
-        GsoeEvolutionEngine::new(GsoeConfig::default()),
-        // W2-B（P-9 断链修复）：熔断器接共享总线 —— 跳闸经 publish_blocking
-        // 发布 ShadowBreakerTripped（TUI DecayPanel 消费面自此可达）。
-        // 事件发布仅在 r2_unfreeze feature 档路径内，默认构建零行为变化
-        // （ADR-330 D3：GATED 代码完成 ≠ 运行时解冻）。
+        GsoeEvolutionEngine::with_event_bus(GsoeConfig::default(), bus.clone()),
         ShadowModeCircuitBreaker::with_event_bus(bus.clone()),
         bus.clone(),
+        Arc::new(RuntimeFormalEvidenceCollector::new()),
     ));
     #[cfg(not(feature = "r2_unfreeze"))]
     let _evolution_orchestrator: Option<()> = None;
@@ -495,6 +704,7 @@ pub fn build_with_sharding(
         #[cfg(feature = "r2_island_repayment")]
         hook_registry,
         tool_runtime: Arc::new(tool_runtime),
+        tool_plane: Arc::clone(shared_plane.runtime()),
         cross_vendor_providers,
         security_flags,
         #[cfg(feature = "r2_unfreeze")]
@@ -507,7 +717,7 @@ pub fn build_with_sharding(
 /// 取工具执行面（Phase 3 / ADR-229）— 仅供 `chimera tool` 与 LLM/Quest 入口使用。
 ///
 /// ADR-234 S4 起它是一条**取用**而非一次装配：进程内只装配一次，后续返回同一实例
-/// （见 [`shared_tool_plane`]）。
+/// （见 [`ensure_tool_plane_from_config`]）。
 ///
 /// WHY 不塞进 [`AppContext`]：one-shot 命令不应为工具执行面付装配税。
 /// WHY 不收 `EventBus` 参数：执行面的可观测承诺是 `ToolMetrics` 快照 + tracing
@@ -519,7 +729,7 @@ pub fn build_with_sharding(
 pub fn build_tool_runtime(
     config: &ChimeraConfig,
 ) -> Result<Arc<gqep_executor::tool_plane::ToolRuntime>> {
-    Ok(Arc::clone(shared_tool_plane_with(config)?.runtime()))
+    Ok(Arc::clone(ensure_tool_plane_from_config(config)?.runtime()))
 }
 
 /// 进程内共享的工具执行面（ADR-234 S4）。
@@ -532,26 +742,48 @@ pub fn build_tool_runtime(
 /// WHY 这份快照不会与真注册集漂移：`ToolRuntime::new` 收走 `Arc<ToolRegistry>` 之后，
 /// 对外只暴露 `&Arc<ToolRegistry>`，而 `ToolRegistry::register` 需要 `&mut self`
 /// ⇒ 装配之后不存在晚注册通道，工具集合按构造即冻结。
-pub(crate) struct SharedToolPlane {
+pub struct SharedToolPlane {
     runtime: Arc<gqep_executor::tool_plane::ToolRuntime>,
     descriptors: Vec<gqep_executor::tool_plane::ToolDescriptor>,
     /// MCP 会话保活：客户端任务跑在它自己的 runtime 上（ADR-235 S6）。
     /// 无 `enabled` server 时是空装配、不建 runtime；**字段存在即会话存活**。
     _mcp: crate::tool_plane::McpPlane,
+    /// Hooks 审计队列保活；退出前由统一命令边界显式 shutdown/drain。
+    #[cfg(feature = "hooks")]
+    hook_chain: Option<Arc<crate::tool_plane::hooked_provider::HookChain>>,
 }
 
 impl SharedToolPlane {
-    pub(crate) fn runtime(&self) -> &Arc<gqep_executor::tool_plane::ToolRuntime> {
+    /// 返回进程内共享的工具运行时。
+    pub fn runtime(&self) -> &Arc<gqep_executor::tool_plane::ToolRuntime> {
         &self.runtime
     }
 
-    pub(crate) fn descriptors(&self) -> &[gqep_executor::tool_plane::ToolDescriptor] {
+    /// 返回装配时冻结的工具描述符快照。
+    pub fn descriptors(&self) -> &[gqep_executor::tool_plane::ToolDescriptor] {
         &self.descriptors
+    }
+
+    /// Stop PostToolUse admission and drain every accepted audit before exit.
+    ///
+    /// Repeated calls are safe. Without the `hooks` feature this is a zero-cost no-op.
+    pub async fn shutdown(&self) {
+        #[cfg(feature = "hooks")]
+        if let Some(chain) = &self.hook_chain {
+            chain.shutdown().await;
+        }
+    }
+}
+
+/// Drain the process-wide tool plane, if it was assembled.
+pub async fn shutdown_shared_tool_plane() {
+    if let Some(plane) = SHARED_TOOL_PLANE.get() {
+        plane.shutdown().await;
     }
 }
 
 /// 唯一实例槽。`OnceLock` 而非 `Mutex<Option<..>>`：装配是一次性的，读多写零，
-/// 且失败时**不写入**（见 [`shared_tool_plane`]），所以不存在"缓存了错误"的形态。
+/// 且失败时**不写入**（见 [`ensure_tool_plane_from_config`]），所以不存在"缓存了错误"的形态。
 static SHARED_TOOL_PLANE: OnceLock<SharedToolPlane> = OnceLock::new();
 
 /// 取共享执行面；首次调用时装配，之后返回同一份。
@@ -565,19 +797,30 @@ static SHARED_TOOL_PLANE: OnceLock<SharedToolPlane> = OnceLock::new();
 /// 语义变更（如实登记）：执行面限额读的是**首次装配时**的 `CHIMERA_TOOL_*`。
 /// 全仓无任何进程内 `set_var("CHIMERA_TOOL…")` 调用点（现取 0 命中），而 `chimera`
 /// 的进程生命周期就是命令生命周期，故实际行为不变。
-pub(crate) fn shared_tool_plane() -> Result<&'static SharedToolPlane> {
-    // LLM 路径（run.rs）不持有配置对象，用默认配置 —— 与 `llm_answer_with` 里
-    // `ChimeraConfig::default()` 的口径一致；配置驱动装配见 `build_tool_runtime`。
-    shared_tool_plane_with(&ChimeraConfig::default())
-}
-
-/// 带配置的取用入口：**首次调用决定缓存**（进程内 config/env 视为不变）。
-fn shared_tool_plane_with(config: &ChimeraConfig) -> Result<&'static SharedToolPlane> {
+pub fn ensure_tool_plane_from_config(config: &ChimeraConfig) -> Result<&'static SharedToolPlane> {
     if let Some(existing) = SHARED_TOOL_PLANE.get() {
         return Ok(existing);
     }
     let built = assemble_tool_plane(config).context("assemble tool execution plane")?;
     Ok(SHARED_TOOL_PLANE.get_or_init(|| built))
+}
+
+/// 从配置构造共享预算；Off/None/0 均不装配，旧配置缺省 Observe。
+fn shared_budget_arbiter(
+    config: &ChimeraConfig,
+) -> Option<Arc<gqep_executor::tool_plane::BudgetArbiter>> {
+    if config.tool_policy.arbiter_mode == ToolBudgetMode::Off {
+        return None;
+    }
+    let total = std::num::NonZeroUsize::new(config.tool_policy.arbiter_total?)?;
+    let mode = match config.tool_policy.arbiter_mode {
+        ToolBudgetMode::Off => return None,
+        ToolBudgetMode::Observe => gqep_executor::tool_plane::BudgetMode::Observe,
+        ToolBudgetMode::Apply => gqep_executor::tool_plane::BudgetMode::Apply,
+    };
+    Some(Arc::new(
+        gqep_executor::tool_plane::BudgetArbiter::new_with_mode(total, mode),
+    ))
 }
 
 /// 真正的装配体（原 `build_tool_runtime` 的函数体，逐语句搬移，语义未改）。
@@ -591,7 +834,7 @@ fn assemble_tool_plane(config: &ChimeraConfig) -> Result<SharedToolPlane> {
     let hook_chain = crate::tool_plane::hooked_provider::HookChain::from_config(config);
     #[cfg(not(feature = "hooks"))]
     let hook_chain: Option<std::marker::PhantomData<u8>> = None;
-    let wrap_hooks = move |provider: Arc<dyn gqep_executor::tool_plane::ToolProvider>|
+    let wrap_hooks = |provider: Arc<dyn gqep_executor::tool_plane::ToolProvider>|
         -> Arc<dyn gqep_executor::tool_plane::ToolProvider> {
         #[cfg(feature = "hooks")]
         if let Some(chain) = &hook_chain {
@@ -603,13 +846,15 @@ fn assemble_tool_plane(config: &ChimeraConfig) -> Result<SharedToolPlane> {
     registry.register(wrap_hooks(Arc::new(
         crate::tool_plane::EchoToolProvider::new(),
     )))?;
-    registry.register(wrap_hooks(Arc::new(crate::tool_plane::ProcessToolProvider::new(
-        // W1-A（P-4）：进程唯一 SandboxOwner 注入 —— 执行链与经验闭环
-        // 拦截率报告器共享同一沙箱实例，SecurityInterceptionReported
-        // 不再系统性低估。
-        crate::tool_plane::shared_sandbox_owner(),
-        plane.max_payload_bytes,
-    ))))?;
+    registry.register(wrap_hooks(Arc::new(
+        crate::tool_plane::ProcessToolProvider::new(
+            // W1-A（P-4）：进程唯一 SandboxOwner 注入 —— 执行链与经验闭环
+            // 拦截率报告器共享同一沙箱实例，SecurityInterceptionReported
+            // 不再系统性低估。
+            crate::tool_plane::shared_sandbox_owner(),
+            plane.max_payload_bytes,
+        ),
+    )))?;
     // W1（L2 方案 §7 W1-c）：fs 只读工具补齐进 tool_plane——LLM 发布面自此与
     // 计划面共享同一 fs 工具集（实现同源 exec_plan，双面行为逐位一致）。
     // 行为变化登记：LLM tools 表 +2（fs.read/fs.list，均 ReadOnly）。
@@ -639,32 +884,25 @@ fn assemble_tool_plane(config: &ChimeraConfig) -> Result<SharedToolPlane> {
     // WHY 无重复注入风险：assemble_tool_plane 每次调用都新建 scheduler（无状态
     // builder），注入随构造一次性完成；静态单例槽 SHARED_TOOL_PLANE 只缓存首个
     // 成功装配的结果，后续调用拿到同一份，不存在二次叠加。
-    let arbiter_total = config.tool_policy.arbiter_total;
-    let arbiter = arbiter_total.and_then(|t| {
-        std::num::NonZeroUsize::new(t)
-            .map(|total| Arc::new(gqep_executor::tool_plane::BudgetArbiter::new(total)))
-    });
-    let scheduler = Arc::new(
-        gqep_executor::tool_plane::BoundedToolScheduler::new(
-            plane.max_inflight,
-            plane.max_inflight,
-            256,
-            plane.max_inflight,
-        )
-        .with_arbiter(arbiter),
-    );
-    let runtime_config = gqep_executor::tool_plane::ToolRuntimeConfig {
+    let arbiter = shared_budget_arbiter(config);
+    let limits = gqep_executor::tool_plane::SchedulerLimits {
         interactive_inflight: plane.max_inflight,
         background_inflight: plane.max_inflight,
         max_waiters: 256,
         max_provider_inflight: plane.max_inflight,
+    };
+    let scheduler = Arc::new(
+        gqep_executor::tool_plane::BoundedToolScheduler::from_limits(limits).with_arbiter(arbiter),
+    );
+    let runtime_config = gqep_executor::tool_plane::ToolRuntimeConfig {
         default_timeout_ms: plane.default_timeout_ms,
         max_payload_bytes: plane.max_payload_bytes,
         max_batch: 1024,
+        cleanup_timeout_ms: 30_000,
     };
     let runtime = Arc::new(gqep_executor::tool_plane::ToolRuntime::new(
         Arc::new(registry),
-        None,
+        tool_exec_policy(config),
         scheduler,
         runtime_config,
     ));
@@ -683,6 +921,8 @@ fn assemble_tool_plane(config: &ChimeraConfig) -> Result<SharedToolPlane> {
         descriptors,
         // 保活：这里一 drop，MCP 的 runtime 与会话全部结束。
         _mcp: mcp_plane,
+        #[cfg(feature = "hooks")]
+        hook_chain: hook_chain.map(Arc::new),
     })
 }
 
@@ -974,6 +1214,7 @@ pub fn build_mca_probe_stack(
 /// R10 WP-T3 骨架冒烟:mca feature 下探针栈构造——空目录=空表 + Observe 模式
 /// + health 可用(observe 手动档,不烧 token)
 #[cfg(all(test, feature = "mca"))]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
 mod probe_stack_tests {
     use super::*;
 
@@ -1000,13 +1241,92 @@ mod probe_stack_tests {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::field_reassign_with_default
+)]
 mod tests {
     use super::*;
     use nexus_contracts::app::{AppEvent, AppOp, Item, ThreadStartParams, UserInput};
 
+    #[test]
+    fn budget_mode_defaults_to_observe_and_off_is_not_assembled() {
+        let mut cfg = ChimeraConfig::default();
+        cfg.tool_policy.arbiter_total = Some(1);
+        let arbiter = shared_budget_arbiter(&cfg).expect("legacy config should assemble Observe");
+        assert_eq!(
+            arbiter.mode(),
+            gqep_executor::tool_plane::BudgetMode::Observe
+        );
+        cfg.tool_policy.arbiter_mode = ToolBudgetMode::Off;
+        assert!(shared_budget_arbiter(&cfg).is_none());
+        cfg.tool_policy.arbiter_mode = ToolBudgetMode::Apply;
+        let arbiter = shared_budget_arbiter(&cfg).expect("Apply should assemble");
+        assert_eq!(arbiter.mode(), gqep_executor::tool_plane::BudgetMode::Apply);
+    }
+
+    /// A11 RED：LLM 直达的共享 ToolRuntime 必须执行与四环链同源的 Deny 策略。
+    #[tokio::test]
+    async fn shared_tool_plane_direct_invoke_honors_configured_deny() {
+        let cfg = ChimeraConfig {
+            tool_policy: crate::config_types::ToolPolicyConfig {
+                default_action: ToolPolicyAction::Allow,
+                rules: vec![crate::config_types::ToolPolicyRuleDef {
+                    pattern: "text.echo".to_string(),
+                    action: ToolPolicyAction::Deny,
+                }],
+                ..crate::config_types::ToolPolicyConfig::default()
+            },
+            ..ChimeraConfig::default()
+        };
+        let plane = assemble_tool_plane(&cfg).expect("共享工具执行面应装配成功");
+        let outcome = plane
+            .runtime()
+            .invoke(
+                gqep_executor::tool_plane::ToolInvocation {
+                    call_id: "a11-deny".to_string(),
+                    tool: "echo.echo".to_string(),
+                    args_json: r#"{"text":"must-not-run"}"#.to_string(),
+                    timeout_ms: None,
+                    priority: gqep_executor::tool_plane::ToolPriority::Normal,
+                    origin: gqep_executor::tool_plane::ToolOrigin::Llm,
+                    quest_id: None,
+                    task_id: None,
+                    approved: true,
+                },
+                &tokio_util::sync::CancellationToken::new(),
+            )
+            .await;
+
+        assert_eq!(
+            outcome.status,
+            gqep_executor::tool_plane::ToolStatus::Denied,
+            "配置 Deny 必须在直达 provider 之前短路，实际: {outcome:?}"
+        );
+        assert!(outcome.payload.is_none(), "被拒调用不得产生 provider 载荷");
+    }
+
+    #[cfg(feature = "hooks")]
+    #[tokio::test]
+    async fn shared_tool_plane_exposes_idempotent_audit_shutdown() {
+        let plane = assemble_tool_plane(&ChimeraConfig::default()).expect("tool plane assembly");
+        plane.shutdown().await;
+        plane.shutdown().await;
+    }
+
     fn make_ctx() -> AppContext {
         build(&ChimeraConfig::default()).expect("装配应成功")
+    }
+
+    /// A11：四环链与 ToolPlane 直达路径必须共享同一份策略 Arc。
+    #[tokio::test]
+    async fn composition_shares_exact_policy_arc_between_dispatch_paths() {
+        let ctx = build(&ChimeraConfig::default()).expect("装配应成功");
+        assert!(
+            Arc::ptr_eq(ctx.tool_runtime.exec_policy(), ctx.tool_plane.exec_policy()),
+            "四环链不得复制策略；两条路径必须观察同一份规则与默认动作"
+        );
     }
 
     /// WI-D1 验收：默认（cross_vendor_debate off）→ cross_vendor_providers 为 None，
@@ -1210,19 +1530,21 @@ mod tests {
     /// ③ 与注册表实况同名同序 —— 证明 ①② 缓存的是真内容而非一份空东西。
     #[test]
     fn shared_tool_plane_descriptors_are_a_snapshot_not_a_relist() {
-        let cached = shared_tool_plane()
+        let cached = ensure_tool_plane_from_config(&ChimeraConfig::default())
             .expect("assemble shared tool plane")
             .descriptors();
         assert!(
             !cached.is_empty(),
             "空描述符会让下面的指针等值断言恒真（dangling 指针彼此相等）"
         );
-        let again = shared_tool_plane().expect("second access").descriptors();
+        let again = ensure_tool_plane_from_config(&ChimeraConfig::default())
+            .expect("second access")
+            .descriptors();
         assert!(
             std::ptr::eq(cached.as_ptr(), again.as_ptr()),
             "两次取用必须返回同一段内存，而不是每次重新 clone + sort 一张新表"
         );
-        let fresh = shared_tool_plane()
+        let fresh = ensure_tool_plane_from_config(&ChimeraConfig::default())
             .expect("access")
             .runtime()
             .registry()
@@ -1247,9 +1569,128 @@ mod tests {
 /// 接线若退回无总线构造（`ShadowModeCircuitBreaker::new()`），
 /// `trip → bus 收到事件` 即断链，本模块锁定之。
 #[cfg(all(test, feature = "r2_unfreeze"))]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::field_reassign_with_default
+)]
 mod r2_breaker_bus_tests {
     use super::*;
-    use nexus_contracts::formal_props::VerificationResult;
+    use gsoe_evolution::error::GsoeError;
+    use gsoe_evolution::formal_gate::FormalEvidenceCollector;
+    use gsoe_evolution::types::EvolutionPolicy;
+    use nexus_contracts::formal_props::{
+        CandidateDigest, EvidenceBinding, FormalEvidence, FormalPropertyId, ProposalId,
+        SignalCounts, VerificationResult,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn binding() -> EvidenceBinding {
+        EvidenceBinding::new(
+            ProposalId::new("composition-test"),
+            CandidateDigest::new([7; 32]),
+            0,
+            SignalCounts::default(),
+        )
+    }
+
+    struct SatisfiedCollector {
+        calls: AtomicUsize,
+    }
+
+    impl FormalEvidenceCollector for SatisfiedCollector {
+        fn collect(
+            &self,
+            binding: &EvidenceBinding,
+            _candidate: &EvolutionPolicy,
+        ) -> Result<FormalEvidence, GsoeError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(FormalEvidence::from_results(
+                binding.clone(),
+                FormalPropertyId::ALL.into_iter().map(|property| {
+                    (
+                        property,
+                        VerificationResult::Satisfied { samples_tested: 1 },
+                    )
+                }),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn orchestrator_proposes_collects_and_commits_bound_candidate() {
+        let bus = EventBus::new();
+        let mut events = bus.subscribe();
+        let collector = Arc::new(SatisfiedCollector {
+            calls: AtomicUsize::new(0),
+        });
+        let mut orchestrator = EvolutionOrchestrator::new(
+            GsoeEvolutionEngine::with_event_bus(GsoeConfig::default(), bus.clone()),
+            ShadowModeCircuitBreaker::with_event_bus(bus.clone()),
+            bus.clone(),
+            Arc::clone(&collector) as Arc<dyn FormalEvidenceCollector>,
+        );
+
+        orchestrator.step().await.expect("完整绑定证据应允许提交");
+
+        assert_eq!(collector.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(orchestrator.engine.generation(), 1);
+        let mut saw_update = false;
+        while let Ok(event) =
+            tokio::time::timeout(std::time::Duration::from_millis(100), events.recv()).await
+        {
+            if matches!(
+                event,
+                Ok(nexus_events::NexusEvent::GsoePolicyUpdated { .. })
+            ) {
+                saw_update = true;
+                break;
+            }
+        }
+        assert!(saw_update, "成功提交必须发布策略更新事件");
+    }
+
+    #[tokio::test]
+    async fn runtime_collector_fail_closed_rejection_preserves_engine_state() {
+        let bus = EventBus::new();
+        let collector = RuntimeFormalEvidenceCollector::new();
+        let evidence = collector
+            .collect(&binding(), &EvolutionPolicy::default())
+            .expect("合法候选应产生完整但诚实的证据");
+        assert_eq!(evidence.binding(), &binding());
+        assert!(evidence.validate_strict().is_err());
+        assert!(FormalPropertyId::ALL.into_iter().all(|property| evidence
+            .get(property)
+            .is_some_and(VerificationResult::is_skipped)));
+
+        let mut orchestrator = EvolutionOrchestrator::new(
+            GsoeEvolutionEngine::new(GsoeConfig::default()),
+            ShadowModeCircuitBreaker::with_event_bus(bus),
+            EventBus::new(),
+            Arc::new(collector),
+        );
+        let before = orchestrator.engine.current_policy().clone();
+        let signals = orchestrator.engine.signal_counts();
+        let error = orchestrator.step().await.expect_err("无观测数据必须拒绝");
+        assert!(matches!(
+            error,
+            GsoeError::FormalVerificationRejected { .. }
+        ));
+        assert_eq!(orchestrator.engine.generation(), 0);
+        assert_eq!(orchestrator.engine.current_policy(), &before);
+        assert_eq!(orchestrator.engine.signal_counts(), signals);
+    }
+
+    #[test]
+    fn runtime_collector_rejects_non_finite_candidate() {
+        let collector = RuntimeFormalEvidenceCollector::new();
+        let mut candidate = EvolutionPolicy::default();
+        candidate.selection_pressure = f32::NAN;
+        let error = collector
+            .collect(&binding(), &candidate)
+            .expect_err("非有限候选不得进入验证");
+        assert!(matches!(error, GsoeError::InvalidPolicy { .. }));
+    }
 
     #[tokio::test]
     async fn shadow_breaker_emits_on_trip() {

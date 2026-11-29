@@ -51,10 +51,9 @@ session-store = { workspace = true }
 # Task 1.1/1.2: chimera run / quest 命令真实接入 QuestEngine API
 quest-engine = { workspace = true }
 # §16.1 闭环装配(Phase 10 审计修复):组合根接线 L3 持久化 / L2 卡片消费 /
-# L6 算子回流 / L10 五维审计(均 L10→低层向下合规,跨层仅经 EventBus/卡片总线)
+# L5 算子回流 / L10 五维审计(均 L10→低层向下合规,跨层仅经 EventBus/卡片总线)
 cmt-tiering = { workspace = true }
 mlc-engine = { workspace = true }
-faae-router = { workspace = true }
 # §16.4 消费接线(Phase 10 Wave 4):variant_subscriber 注入 L5 三因子选择器,
 # ParentSelected 事件同步选择统计(L10→L5 向下允许,与 repo-wiki 同层先例)
 gsoe-evolution = { workspace = true }
@@ -163,6 +162,8 @@ human-panic = { workspace = true }
 futures = { workspace = true }
 
 [dev-dependencies]
+# A8 故障注入:测试内独立连接删除 L3 表,验证适配器不吞存储错误
+rusqlite = { workspace = true }
 # tempfile:集成测试中生成临时配置文件
 tempfile = { workspace = true }
 # proptest:属性测试框架,验证 CLI 参数解析的不变量(对应 E-MINOR-1)

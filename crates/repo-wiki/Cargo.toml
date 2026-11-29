@@ -48,10 +48,7 @@ tracing = { workspace = true }
 
 # 向量运算(预留,Week 6 NMC 集成时使用)
 
-# HNSW 近似最近邻搜索(P2-W8.1:VectorStore trait 的 HnswStore 生产实现)
-# WHY 添加:VectorIndex(内存 KNN)仅支持 ≤1000 entry,P3 HCW-Sparse v2.0 精排需 10K-100K entry;
-# hnsw_rs 0.3.4 纯 Rust 实现,支持 DistCosine/DistL2 距离,API:insert/search/parallel_insert/parallel_search
-hnsw_rs = { workspace = true }
+# HNSW 实现已随 A2 迁至 nexus-compute；本 crate 不再直接依赖 hnsw_rs。
 
 # Prometheus 监控指标(M1 触发条件监控:wiki_entries_total gauge)
 # WHY 仅引入 gauge 类型:event-bus 已用同一依赖暴露 counter/histogram,
@@ -66,6 +63,9 @@ prometheus-client = { workspace = true }
 # sqlite-vec = { workspace = true }
 
 [dev-dependencies]
+# 仅测试启用 authorizer，用于证明 JSON1 被拒绝时不会降级为无状态过滤。
+rusqlite = { workspace = true, features = ["hooks"] }
+
 # 基准测试框架
 criterion = { workspace = true }
 # 测试用临时文件/目录

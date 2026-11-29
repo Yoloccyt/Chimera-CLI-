@@ -62,6 +62,7 @@ pub mod io_dispatch;
 pub mod newtype;
 pub mod ids;
 pub mod path_util;
+pub mod schema_migration;
 // NOTE(B2/ADR-311): resilience / rl_client / stat_learning 三个 RL/学习预留面已随
 // 2026-11-15 破坏式重构退役（生产代码零消费者,仅自身 tests 引用;决策与重建触发
 // 条件登记 ADR-311）。RL 闸门开启时按 L0 rl_hooks 契约（nexus-contracts-seams）重建。
@@ -77,6 +78,7 @@ pub mod storage_traits;
 pub use clv::{cosine_similarity_slices, CLV};
 pub use error::NexusError;
 pub use ids::{CapabilityId, OperationId, QuestId, TaskId};
+pub use schema_migration::{run_migrations, Migration, MigrationConnection, MigrationReport};
 // P1-1 观察者接线:状态变更类型 + 监听器 trait(依赖倒置,适配层在 L9 quest-engine)
 pub use state::{NexusState, StateChangeKind, StateChangeListener};
 pub use storage_traits::{apply_performance_pragmas, PragmaCapable};
@@ -90,6 +92,9 @@ pub mod prelude {
     // NOTE(B4d/ADR-311): L0 领域类型 re-export 已退役，消费方直连 nexus_contracts。
     pub use crate::error::NexusError;
     pub use crate::ids::{CapabilityId, OperationId, QuestId, TaskId};
+    pub use crate::schema_migration::{
+        run_migrations, Migration, MigrationConnection, MigrationReport,
+    };
     // P1-1:状态变更观察者类型加入 prelude
     pub use crate::state::{NexusState, StateChangeKind, StateChangeListener};
     pub use crate::storage_traits::{apply_performance_pragmas, PragmaCapable};

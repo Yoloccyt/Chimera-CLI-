@@ -1,9 +1,9 @@
 //! CRATE-CONTRACT BEGIN
 //! LAYER:    L1
-//! ROLE:     NEXUS-OMEGA L0-B 核心基础面 — CPU 卸载计算面（ADR-309 自 nexus-core 迁出）
+//! ROLE:     NEXUS-OMEGA L0-B 核心基础面 — CPU 卸载计算面与通用 HNSW 向量存储
 //! BACKEND:  fs
 //! PRODUCERS: 1 ComputePoolSaturated
-//! CONSUMERS: 8 chimera-cli,decay-engine,faae-router,gsoe-evolution,hcw-window…
+//! CONSUMERS: 9 chimera-cli,decay-engine,faae-router,gsoe-evolution,hcw-window,chimera-mas,nmc-encoder,osa-coordinator,repo-wiki
 //! MATURITY: TRUE
 //! CRATE-CONTRACT END
 //! NEXUS-OMEGA L0-B 核心基础面 — CPU 卸载计算面（ADR-309 自 nexus-core 迁出）
@@ -34,6 +34,7 @@
 //! - [`telemetry`]:ADR-197 计算面遥测适配层（ADR-222 D3）— 纯判定与上报循环已上提
 //!   `nexus-telemetry`，本模块只留 `ComputeTelemetry` 适配器与旧签名包装
 //! - [`counters`]:按 TaskKind 归因的有状态计数器（定长原子数组，热路径零分配零锁）
+//! - [`vector`]:通用 HNSW 存储、有限浮点校验、batch 原子性与 compact CAS
 //! - [`calibration`]:ADR-198 Phase B1 阈值校准闭环 — 把已有的 SPRT 序贯检验
 //!   接到 [`update_threshold`](bridge::ComputeBridge::update_threshold);
 //!   默认 `off`（不探测不写表），`observe` 只出证据，`apply` 才写表
@@ -56,6 +57,7 @@ pub mod reduce;
 pub mod seam;
 pub mod telemetry;
 pub mod utilization;
+pub mod vector;
 
 pub use bridge::{bridge, ComputeBridge, ComputeError};
 pub use dispatch::{DispatchPlan, TaskKind};
@@ -67,6 +69,8 @@ pub use hts::{HtsTable, ThresholdSource};
 pub use reduce::{reduce, repro_reduce, tree_reduce_fixed, ReduceMode, DEFAULT_CHUNK};
 // T1(WI-34):CPU 利用率测量基座(手册 §8.5 / v4.0 §7.5.4)
 pub use utilization::{RayonProbe, TokioProbe, UtilizationSampler, UtilizationSnapshot};
+// A2：通用 HNSW 向量存储与独立错误/配置契约。
+pub use vector::{HnswConfigSnapshot, HnswConfigSource, HnswStore, VectorError};
 // A1/ADR-197:饱和判定与按类型归因遥测(装配层直接调用上报器与判定纯函数)
 // 纯判定与契约来自 nexus-telemetry（ADR-222 D3），计数器来自 counters；两者经本模块保持旧路径。
 pub use telemetry::{

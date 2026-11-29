@@ -226,10 +226,10 @@ L1   Core ─────── nexus-core · event-bus · nexus-events · nexus
 | 项 | 说明 |
 | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **架构层** | L1 Core |
-| **核心职责** | CLV 向量（512-dim 潜在语言）、`NexusState` 全局运行时状态、库层错误类型、ID newtype 体系（`ids.rs` + `id_newtype!` 宏）、跨平台路径工具、共享衰减公式、存储 trait 抽象——**领域类型权威在 L0 `nexus-contracts`**（B4d/ADR-311：`types.rs` 纯 re-export 汇聚点已退役，消费方直连 L0；2026-11-16 R7-docs 按磁盘现态重写本行旧口径） |
-| **关键文件** | [lib.rs](file:///d:/Chimera%20CLI/crates/nexus-core/src/lib.rs) · [clv.rs](file:///d:/Chimera%20CLI/crates/nexus-core/src/clv.rs) · [state.rs](file:///d:/Chimera%20CLI/crates/nexus-core/src/state.rs) · [error.rs](file:///d:/Chimera%20CLI/crates/nexus-core/src/error.rs) · [ids.rs](file:///d:/Chimera%20CLI/crates/nexus-core/src/ids.rs) · [newtype.rs](file:///d:/Chimera%20CLI/crates/nexus-core/src/newtype.rs) · [path_util.rs](file:///d:/Chimera%20CLI/crates/nexus-core/src/path_util.rs) · [decay.rs](file:///d:/Chimera%20CLI/crates/nexus-core/src/decay.rs) · [storage_traits.rs](file:///d:/Chimera%20CLI/crates/nexus-core/src/storage_traits.rs)（src 现存 9 文件，2026-11-16 现取） |
+| **核心职责** | CLV 向量（512-dim 潜在语言）、`NexusState` 全局运行时状态、库层错误类型、ID newtype 体系（`ids.rs` + `id_newtype!` 宏）、跨平台路径工具、共享衰减公式、存储 trait 抽象与后端无关 schema 迁移框架——**领域类型权威在 L0 `nexus-contracts`**（B4d/ADR-311：`types.rs` 纯 re-export 汇聚点已退役，消费方直连 L0；2026-11-16 R7-docs 按磁盘现态重写本行旧口径） |
+| **关键文件** | [lib.rs](file:///d:/Chimera%20CLI/crates/nexus-core/src/lib.rs) · [clv.rs](file:///d:/Chimera%20CLI/crates/nexus-core/src/clv.rs) · [state.rs](file:///d:/Chimera%20CLI/crates/nexus-core/src/state.rs) · [error.rs](file:///d:/Chimera%20CLI/crates/nexus-core/src/error.rs) · [ids.rs](file:///d:/Chimera%20CLI/crates/nexus-core/src/ids.rs) · [newtype.rs](file:///d:/Chimera%20CLI/crates/nexus-core/src/newtype.rs) · [path_util.rs](file:///d:/Chimera%20CLI/crates/nexus-core/src/path_util.rs) · [decay.rs](file:///d:/Chimera%20CLI/crates/nexus-core/src/decay.rs) · [storage_traits.rs](file:///d:/Chimera%20CLI/crates/nexus-core/src/storage_traits.rs) · [schema_migration.rs](file:///d:/Chimera%20CLI/crates/nexus-core/src/schema_migration.rs) |
 | **关键类型** | `CLV` · `NexusState`（本 crate 权威归属；其余领域类型 `UserIntent`/`Quest`/`Task`/`TaskStatus`/`Checkpoint`/`ThinkingMode`/`MultimodalInput` 权威归属 L0 `nexus-contracts`——本 crate 已**不再设 re-export 汇聚面**（B4d/ADR-311 `types.rs` 已退役），见 §3.0 L0 行与 agents.md §5.1，ADR-215 D-25 订正本行旧口径） |
-| **关键函数** | `CLV::basis()` · `CLV::cosine_similarity()` · `cosine_similarity_slices()`(定义已下沉 L0 `nexus-contracts::util`,此处 `pub use` 重导出,调用路径不变) |
+| **关键函数** | `CLV::basis()` · `CLV::cosine_similarity()` · `cosine_similarity_slices()`(定义已下沉 L0 `nexus-contracts::util`,此处 `pub use` 重导出,调用路径不变) · `run_migrations()` |
 | **主要依赖** | ndarray · serde · serde_json · thiserror · sha2 · hex · event-bus · tracing · nexus-contracts（2026-11-16 现取 `crates/nexus-core/Cargo.toml`：9 个生产依赖；tokio/chrono 已随 L1-R1/B2 摘除——chrono 降 dev 面，commit 66cad462。旧记「chrono · uuid」不成立：uuid 从来不是本 crate 依赖） |
 
 #### [nexus-events](file:///d:/Chimera%20CLI/crates/nexus-events)（ADR-322，2026-11-18）
@@ -366,9 +366,9 @@ L1   Core ─────── nexus-core · event-bus · nexus-events · nexus
 | ---------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **架构层** | L3 Storage(v2.28 新增,workspace 第 40 个 crate) |
 | **核心职责** | 会话事件流存储:把会话持久化从「Checkpoint 线性全量快照」升级为「append-only 事件流 + CBMR 微批写」;JSONL 段文件(每 Thread 一段,长度前缀 WAL 意向,`append` 返回 Ok 前 fsync)+ SQLite 树索引(segments/events 单事务批量);Offset 双键 `{seq 全局单调, row 段内行号}` 供 k-way 归并回放;`fork(session, offset)` 前缀段元数据零拷贝复制 |
-| **关键文件** | [lib.rs](file:///d:/Chimera%20CLI/crates/session-store/src/lib.rs) · [segment.rs](file:///d:/Chimera%20CLI/crates/session-store/src/segment.rs) · [writer.rs](file:///d:/Chimera%20CLI/crates/session-store/src/writer.rs) · [tree.rs](file:///d:/Chimera%20CLI/crates/session-store/src/tree.rs) · [replay.rs](file:///d:/Chimera%20CLI/crates/session-store/src/replay.rs) · [model\_view.rs](file:///d:/Chimera%20CLI/crates/session-store/src/model_view.rs) · [error.rs](file:///d:/Chimera%20CLI/crates/session-store/src/error.rs) |
+| **关键文件** | [lib.rs](file:///d:/Chimera%20CLI/crates/session-store/src/lib.rs) · [segment.rs](file:///d:/Chimera%20CLI/crates/session-store/src/segment.rs) · [writer.rs](file:///d:/Chimera%20CLI/crates/session-store/src/writer.rs) · [tree.rs](file:///d:/Chimera%20CLI/crates/session-store/src/tree.rs) · [schema_migration.rs](file:///d:/Chimera%20CLI/crates/session-store/src/schema_migration.rs) · [replay.rs](file:///d:/Chimera%20CLI/crates/session-store/src/replay.rs) · [model\_view.rs](file:///d:/Chimera%20CLI/crates/session-store/src/model_view.rs) · [error.rs](file:///d:/Chimera%20CLI/crates/session-store/src/error.rs) |
 | **关键类型** | `SegmentOffset{seq,row}` · `CbmrWriter` |
-| **关键方法** | `append(ev)`(攒批→spawn\_blocking flush) · `read_events()`(SQLite 树索引,与写并发 WAL) · `fork(session, offset)` |
+| **关键方法** | `append(ev)`(攒批→spawn\_blocking flush) · `read_events()`(SQLite 树索引,与写并发 WAL) · `fork(session, offset)` · `SESSION_STORE_MIGRATIONS`(L1 迁移框架) |
 | **主要依赖** | tokio · serde · serde\_json · rusqlite(spawn\_blocking 包装) · thiserror · nexus-contracts |
 | **设计模式** | append-only 段 · CBMR 微批写(N 次直写降为 ceil(N/64) 次) · Write-Ahead 长度前缀 · 崩溃尾部截断 |
 | **模型视图面** | `model_view` 白名单投影 + **投影时映射**（`MODEL_VISIBLE_MAPPING`,ADR-201 D1）;生产消费者 = `AppServer::model_visible_context`（首个真实消费方,ADR-201 D2 / WI-G11,2026-10-07 接线） |
@@ -397,12 +397,12 @@ L1   Core ─────── nexus-core · event-bus · nexus-events · nexus
 | 项 | 说明 |
 | -------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
 | **架构层** | L4 Security |
-| **核心职责** | 能力衰减引擎，基于连续权限流体模型，能力随时间/风险动态衰减 |
-| **关键文件** | [lib.rs](file:///d:/Chimera%20CLI/crates/decay-engine/src/lib.rs) · [engine.rs](file:///d:/Chimera%20CLI/crates/decay-engine/src/engine.rs) |
-| **关键类型** | `DecayEngine` · `CapabilityToken` · `DecayProfile` |
-| **关键方法** | `DecayEngine::decay()` · `DecayEngine::decay_with_policy()` · `DecayEngine::freeze()` |
-| **主要依赖** | tokio · serde · dashmap · chrono · tracing · nexus-core · event-bus |
-| **装配态** | 生产装配面 = `ShadowModeCircuitBreaker` 单面（消费方 gsoe-evolution engine.rs / chimera-mas shadow/* / chimera-cli r2_unfreeze GATED）；`DecayEngine`/`CapabilityTokenRegistry`/`DecayLearnerHolder` 三主类型为 RL/R2 解冻域保留面，生产构造 0（ADR-331 W-L4-4 诚实登记，处置待 RL 解冻裁决） |
+| **核心职责** | 能力衰减引擎，基于连续权限流体模型，能力随时间/风险动态衰减；A6 起承载 L4 FormalVerifier hub 与 R2 解冻范围/统一决策闸门 |
+| **关键文件** | [lib.rs](file:///d:/Chimera%20CLI/crates/decay-engine/src/lib.rs) · [engine.rs](file:///d:/Chimera%20CLI/crates/decay-engine/src/engine.rs) · [formal/mod.rs](file:///d:/Chimera%20CLI/crates/decay-engine/src/formal/mod.rs) · [r2_governance/mod.rs](file:///d:/Chimera%20CLI/crates/decay-engine/src/r2_governance/mod.rs) |
+| **关键类型** | `DecayEngine` · `CapabilityToken` · `DecayProfile` · `CriticMonotonicityChecker` · `LineageChecker` · `InvariantClosureChecker` · `UnfreezeScope` · `UnfreezeGovernor` |
+| **关键方法** | `DecayEngine::decay()` · `DecayEngine::decay_with_policy()` · `DecayEngine::freeze()` · `LineageChecker::verify_dag_property()` · `InvariantClosureChecker::verify_dependency_acyclic()` · `UnfreezeGovernor::decide()` |
+| **主要依赖** | tokio · serde · dashmap · chrono · tracing · nexus-core · nexus-compute · event-bus · nexus-events · nexus-contracts（L0 formal/R2 DTO） |
+| **装配态** | 生产装配面 = `ShadowModeCircuitBreaker` 单面（消费方 gsoe-evolution engine.rs / chimera-mas shadow/* / chimera-cli r2_unfreeze GATED）；`DecayEngine`/`CapabilityTokenRegistry`/`DecayLearnerHolder` 三主类型为 RL/R2 解冻域保留面，生产构造 0（ADR-331 W-L4-4 诚实登记，处置待 RL 解冻裁决）。**A6**：三个 formal 验证器与 unfreeze scope/governor 从 L5 迁入，图/裁决纯 DTO 归 L0；实现不依赖 L5 GSOE |
 
 #### [qeep-protocol](file:///d:/Chimera%20CLI/crates/qeep-protocol)
 
@@ -418,30 +418,31 @@ L1   Core ─────── nexus-core · event-bus · nexus-events · nexus
 
 ***
 
-### 3.5 L5 Knowledge (3 crates)
+### 3.5 L5 Knowledge (2 crates)
 
 #### [repo-wiki](file:///d:/Chimera%20CLI/crates/repo-wiki)
 
 | 项 | 说明 |
 | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **架构层** | L5 Knowledge |
-| **核心职责** | 代码知识库，ISCM跨层共享索引、FTS5全文检索、内存KNN向量检索、知识沉淀与指标 |
-| **关键文件** | [lib.rs](file:///d:/Chimera%20CLI/crates/repo-wiki/src/lib.rs) · [store.rs](file:///d:/Chimera%20CLI/crates/repo-wiki/src/store.rs) · [iscm.rs](file:///d:/Chimera%20CLI/crates/repo-wiki/src/iscm.rs) · [fts.rs](file:///d:/Chimera%20CLI/crates/repo-wiki/src/fts.rs) · [vector.rs](file:///d:/Chimera%20CLI/crates/repo-wiki/src/vector.rs) · [generator.rs](file:///d:/Chimera%20CLI/crates/repo-wiki/src/generator.rs) · [metrics.rs](file:///d:/Chimera%20CLI/crates/repo-wiki/src/metrics.rs) |
-| **关键类型** | `RepoWiki` · `WikiEntry` · `WikiMetrics` |
-| **关键方法** | `VectorIndex::search()` · `WikiStore::count()` · `WikiStore::create_anchor()` |
-| **主要依赖** | tokio · serde · serde\_json · rmp-serde · rusqlite · ndarray · dashmap · sha2 · hex · chrono · uuid · nexus-core · event-bus |
+| **核心职责** | 知识条目持久化、时间状态、Current-only FTS/HNSW 混合检索；HNSW 通用实现归 L0-B `nexus-compute`，本 crate 只拥有索引生命周期 |
+| **关键文件** | [lib.rs](file:///d:/Chimera%20CLI/crates/repo-wiki/src/lib.rs) · [store.rs](file:///d:/Chimera%20CLI/crates/repo-wiki/src/store.rs) · [fts.rs](file:///d:/Chimera%20CLI/crates/repo-wiki/src/fts.rs) · [knowledge_ports.rs](file:///d:/Chimera%20CLI/crates/repo-wiki/src/knowledge_ports.rs) · [row.rs](file:///d:/Chimera%20CLI/crates/repo-wiki/src/row.rs) · [schema_migration.rs](file:///d:/Chimera%20CLI/crates/repo-wiki/src/schema_migration.rs) · [metrics.rs](file:///d:/Chimera%20CLI/crates/repo-wiki/src/metrics.rs) |
+| **关键类型** | `WikiStore` · L0 `WikiEntry`/`WikiEntryId`/`SearchLimit` · `WikiMetrics` · `nexus_compute::HnswStore`（旧路径 re-export） |
+| **关键方法** | `WikiStore::{upsert_current,archive,search,get_many,count}()`；UPSERT 带 `IdempotencyKey` 与事务回执；默认只召回 Current，Historical 仅精确读取/审计 |
+| **主要依赖** | tokio · serde · serde\_json · rusqlite · sha2 · chrono · nexus-contracts · nexus-compute · nexus-events · event-bus |
+| **装配态** | CLI 经 L0 `KnowledgeSearchPort` 生产消费；未提供 embedding 时如实为 sparse-only。`wiki --ingest/--anchors/--skills` 已生产消费 generator、矛盾关系、ISCM 与 skills 三链路；MAS 检索仍 GATED（ADR-347） |
 
 #### [gsoe-evolution](file:///d:/Chimera%20CLI/crates/gsoe-evolution)
 
 | 项 | 说明 |
 | ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **架构层** | L5 Knowledge |
-| **核心职责** | 引导式自组织进化(GSOE)，GRPO风格策略进化 + 适应度评估 + 变异 |
-| **关键文件** | [lib.rs](file:///d:/Chimera%20CLI/crates/gsoe-evolution/src/lib.rs) · [engine.rs](file:///d:/Chimera%20CLI/crates/gsoe-evolution/src/engine.rs) · [policy/grpo.rs](file:///d:/Chimera%20CLI/crates/gsoe-evolution/src/policy/grpo.rs) · [policy/fitness.rs](file:///d:/Chimera%20CLI/crates/gsoe-evolution/src/policy/fitness.rs) · [policy/mutation.rs](file:///d:/Chimera%20CLI/crates/gsoe-evolution/src/policy/mutation.rs) |
-| **关键类型** | `GsoeEngine` · `EvolutionRecord` · `GsoeEvolutionEngine` |
-| **关键方法** | `GsoeEvolutionEngine::evolve_once()` · `GsoeEvolutionEngine::current_policy()` · `GsoeEvolutionEngine::evolve_with_formal_verification()` |
-| **主要依赖** | tokio · serde · ndarray · rand · dashmap · chrono · uuid · tracing · nexus-core · event-bus |
-| **L4 形式化验证门** | ADR-047(Proposed, 2026-07-27):GSOE 进化主路径将新增 `evolve_with_formal_verification()` 方法(append-only,决策 5),在 L3 执行反馈通过后追加 L4 形式化验证门作为第二道闸;L4 门失败的候选发布 `NexusEvent::FormalVerificationFailed`(Critical 级,走 mpsc 旁路通道)并否决,不进入 AutoDPO 偏好对生成;L4 门通过发布 `NexusEvent::FormalVerificationPassed`(Normal 级);对齐 ADR-042 R2 冻结解冻前置条件 + 三重悖论进化悖论红线(L3→L4 跃迁);落地时间表 M1 集成 2026-09-15 |
+| **核心职责** | 进化候选、算子与父本选择、候选 CI 门、受控提交；正式验证器与 R2 治理归 L4，本 crate 只消费绑定证据 |
+| **关键文件** | [lib.rs](file:///d:/Chimera%20CLI/crates/gsoe-evolution/src/lib.rs) · [engine.rs](file:///d:/Chimera%20CLI/crates/gsoe-evolution/src/engine.rs) · [formal_gate.rs](file:///d:/Chimera%20CLI/crates/gsoe-evolution/src/formal_gate.rs) · [ci_gate.rs](file:///d:/Chimera%20CLI/crates/gsoe-evolution/src/ci_gate.rs) · [spec_registry.rs](file:///d:/Chimera%20CLI/crates/gsoe-evolution/src/spec_registry.rs) · [operators/mod.rs](file:///d:/Chimera%20CLI/crates/gsoe-evolution/src/operators/mod.rs) |
+| **关键类型** | `GsoeEvolutionEngine` · `EvolutionProposal` · `FormalEvidence` · `EvolutionOperatorRouter` · `SpecRegistry` |
+| **关键方法** | `propose()` → collector `collect()` → `commit()`；`evolve_once()` 为无 formal 门的裸进化路径；三因子评分纯、选择有状态、RNG 可注入 |
+| **主要依赖** | tokio · serde · sha2 · toml · async-trait · rand · tracing · nexus-contracts · nexus-compute · nexus-events · event-bus · **decay-engine**（L4 唯一 formal/R2 实现；L5→L4 向下依赖） |
+| **形式化证据与状态** | `FormalEvidence` 绑定 proposal/digest/base generation/signal counts，Strict 七属性由 L0 `validate_strict` 单点裁决；breaker 先 observe 再 gate；Violated 否决并跳闸。生产 collector 对缺少真实观测的属性返回 Skipped，Strict 提交 fail-closed；`r2_unfreeze` 默认关闭。成功事件的生产者主张已删除，不新增零消费者事件（ADR-342/347） |
 
 ***
 
@@ -496,7 +497,8 @@ L1   Core ─────── nexus-core · event-bus · nexus-events · nexus
 | **关键文件** | [lib.rs](file:///d:/Chimera%20CLI/crates/faae-router/src/lib.rs) · [router.rs](file:///d:/Chimera%20CLI/crates/faae-router/src/router.rs) · [expert.rs](file:///d:/Chimera%20CLI/crates/faae-router/src/expert.rs) · [edsb.rs](file:///d:/Chimera%20CLI/crates/faae-router/src/edsb.rs) |
 | **关键类型** | `FaaeRouter` · `Expert` · `ExpertRegistry` |
 | **关键方法** | `FaaeRouter::route()` · `FaaeRouter::register_expert()` |
-| **主要依赖** | tokio · serde · rand · dashmap · uuid · chrono · tracing · nexus-core · event-bus · nexus-contracts · thiserror |
+| **主要依赖** | tokio · serde · rand · uuid · chrono · tracing · nexus-core · nexus-compute · event-bus · nexus-events · nexus-contracts · thiserror |
+| **装配态** | **GATED**：专家路由能力保留，但原 chimera-cli 依赖为零引用幽灵边，A9 删除后无生产消费者（ADR-340）；不得据此宣称 LIVE |
 
 #### [sesa-router](file:///d:/Chimera%20CLI/crates/sesa-router)
 
@@ -675,7 +677,7 @@ L1   Core ─────── nexus-core · event-bus · nexus-events · nexus
 | **关键文件** | [lib.rs](file:///d:/Chimera%20CLI/crates/chimera-mas/src/lib.rs) · [orchestrator.rs](file:///d:/Chimera%20CLI/crates/chimera-mas/src/orchestrator.rs) · [quadrant.rs](file:///d:/Chimera%20CLI/crates/chimera-mas/src/quadrant.rs) · [scheduler.rs](file:///d:/Chimera%20CLI/crates/chimera-mas/src/scheduler.rs) · [experts.rs](file:///d:/Chimera%20CLI/crates/chimera-mas/src/experts.rs) · [agent/meta.rs](file:///d:/Chimera%20CLI/crates/chimera-mas/src/agent/meta.rs) · [delegation.rs](file:///d:/Chimera%20CLI/crates/chimera-mas/src/delegation.rs) · [context/budget\_model.rs](file:///d:/Chimera%20CLI/crates/chimera-mas/src/context/budget_model.rs) · [chunker.rs](file:///d:/Chimera%20CLI/crates/chimera-mas/src/chunker.rs) · [archive/mod.rs](file:///d:/Chimera%20CLI/crates/chimera-mas/src/archive/mod.rs) · [knowledge/mod.rs](file:///d:/Chimera%20CLI/crates/chimera-mas/src/knowledge/mod.rs) · [stability.rs](file:///d:/Chimera%20CLI/crates/chimera-mas/src/stability.rs) · [pdca.rs](file:///d:/Chimera%20CLI/crates/chimera-mas/src/pdca.rs) · [invariants.rs](file:///d:/Chimera%20CLI/crates/chimera-mas/src/invariants.rs) |
 | **关键类型** | `RootOrchestrator` · `AgentMeta` · `AgentType` · `AgentContext` · `AgentTask` · `TaskComplexity` · `Quadrant` · `QuadrantPlan` · `PriorityScheduler` · `ExpertRegistry` · `MasError` · `MemoryBudgetModel`(§15) · `AdmissionGate`(§15/INV-7) · `TaskChunker`(§16) · `BatchExecutor`(§16) · `ArchiveTier`(§17/INV-8) · `ExpertConsultant`(§18) · `MutualInquirer`(§18) · `WikiRetriever`(§18) · `StabilityGuard`(§19) · `CircuitBreaker`(§19) · `DegradationChain`(§19) · `PdcaLoop`(§20) · `PdcaMetrics`(§20) · `InvariantChecker`(§21) |
 | **关键方法** | `RootOrchestrator::delegate()` · `RootOrchestrator::delegate_quadrants()` · `AgentContext::build_prompt()` · `AdmissionGate::check()` · `TaskChunker::chunk()` · `InvariantChecker::check_inv8_archive_monotonicity()` · `WikiRetriever::search()` · `PdcaLoop::check()` · `act()` · `plan_reflux()` |
-| **主要依赖** | tokio · serde · thiserror · chrono · uuid · tracing · futures · regex · nexus-core · event-bus · hcw-window · osa-coordinator · repo-wiki · parliament · mlc-engine〔仅测试边〕 · cmt-tiering〔仅测试边〕 · decay-engine · gea-activator · gsoe-evolution · nexus-contracts · nmc-encoder · pvl-layer |
+| **主要依赖** | tokio · serde · thiserror · chrono · uuid · tracing · futures · regex · nexus-core · event-bus · hcw-window · osa-coordinator · repo-wiki · parliament · mlc-engine〔仅测试边〕 · cmt-tiering〔仅测试边〕 · decay-engine（L4 formal/R2/breaker 唯一实现） · gsoe-evolution〔仅测试边：INV-9 双实现对账〕 · gea-activator · nexus-contracts · nmc-encoder · pvl-layer |
 | **设计模式** | 层级递归委托 · 四象限稳定分工(INV-3/4) · WSJF 优先级调度 · 包装模式(AgentTask wrapper) · 独立上下文隔离 · 上下文预算 + 派生准入闸(INV-7) · 任务复杂度分块调度 · 三级归档单调性(INV-8) · 专家咨询/互询/Wiki 检索知识协同 · 稳定闭环降级链 + CircuitBreaker · PDCA 端到端闭环 + criterion 基准 · 不变量编码(InvariantChecker) |
 | **v2.10.0-omega 关键变化** | (1) `AgentTask` 新增 `quest_id` 归因字段(`#[serde(default)]` 兼容)+ `with_quest()` builder;(2) 委托批次 wall-clock 聚合(非 duration 求和,并行不重复计费);(3) `DelegationCompleted` 事件携带真实开销,`quest-engine::metrics_sync` 消费合并到 `delegation_overhead_ms` 字段 |
 | **v2.11.0-omega 关键变化** | (1) `execute_delegation`/`execute_batch_delegation` 去重:`run_delegation_batch` 私有内核(仅 agent\_id 中缀/文案参数化),公开 API 零变更;(2) `chimera-mas/benches/delegation_bench` 新增 fan-out 1/4/16 三档基准 |
@@ -1106,8 +1108,8 @@ pub enum EventSeverity {
 | 事件 | 域归属 | 发布方→订阅方 | 载荷关键字段 | Wave |
 | ----------------------------------- | --------------- | --------------------------------------------------------------------------------------------- | ------------------------------------------------------ | ---- |
 | `StopRulingIssued` \[Critical] | L9 Quest 停止姿态 | `chimera-cli/quest_loop.rs` (ThreeFactorAdjudicator)→`quest-engine/control.rs`(cancel\_quest) | quest\_id, reason, payload | W4 |
-| `VariantApproved` | L5 GSOE 变体批准 | `quest_loop.rs`→`faae-router/variant_subscriber.rs`(批准注册表) | variant\_id, approval | W4 |
-| `ParentSelected` | L9 终局父本 | `quest_loop.rs`→`faae-router/variant_subscriber.rs`(register\_visit 同步 UCB) | parent\_id, child | W4 |
+| `VariantApproved` | L5 GSOE 变体批准 | `quest_loop.rs`→`gsoe-evolution/operators/variant_subscriber.rs`(批准注册表) | variant\_id, approval | W4 |
+| `ParentSelected` | L9 终局父本 | `quest_loop.rs`→`gsoe-evolution/operators/variant_subscriber.rs`(register\_visit 同步 UCB) | parent\_id, child | W4 |
 | `TokenLedgerRecorded` | L1 token 账本 | token\_ledger 记录路径→L3 持久化 | ledger\_id, delta | W4 |
 | `AssessmentUpdated` | L9 自我评估 | RuntimeAuditor 周期报告(组合根装配)→L9 策略调整 | assessment, score | W4 |
 | `BusThroughputReported` | L1 EventBus 吞吐量 | `event-bus/bus.rs::spawn_throughput_reporter`→订阅器 | published\_total, rate | W6 |
@@ -1312,7 +1314,7 @@ sync方法(audit/verify\_security/switch\_tier)使用`publish_blocking`；async�
 | **broadcast先subscribe再spawn** | Week 6 SSRA + Week 7 4 crate | `bus.subscribe()`必须在`tokio::spawn()`之前同步调用，否则事件静默丢失 |
 | **BudgetExceeded severity = Critical** | C2修复 | 禁止降级，必须返回`EventSeverity::Critical` |
 | **Critical安全事件用mpsc** | efficiency-monitor | SkepticVeto/RedTeamAudit/AsaIntervention/BudgetExceeded必须用mpsc channel确保送达 |
-| **sqlite-vec禁用** | ADR-005降级 | sqlite-vec 0.1.9 binding需unsafe，改内存KNN(10-1000 entry scale) |
+| **sqlite-vec禁用** | ADR-005降级 | sqlite-vec 0.1.9 binding需unsafe，改用 nexus-compute HNSW（10K-100K entry scale） |
 | **Top-K用select\_nth\_unstable** | 工程约定 | O(n)替代O(n log n) sort\_by |
 | **f32禁止隐式转f64比较** | sesa-router教训 | `0.4f32 as f64`精度膨胀导致稀疏度误判，全程保持f32 |
 
@@ -1544,7 +1546,7 @@ chimera tui
 | ADR-002 | 能力衰减模型设计 | 连续权限流体模型,能力随时间/风险动态衰减 | ✅ 落地 | `decay-engine` 3 个依赖(thiserror/dashmap/tracing),2 源文件 |
 | ADR-003 | Event Bus 实现选型 | Tokio broadcast + mpsc 双通道 | ✅ 落地 | **NexusEvent 变体数以 `crates/event-bus/src/types.rs` 现计(权威口径 = types.rs 单表 + metadata() 分类;event\_types.rs 镜像已按 ADR-160 退役;本行旧值 145 为 2026-08-30 时点)** (v2.3.1=74 → v3.1.0=+8 TuiAction/Chat → v5.0=+3 R1Shadow → polish-v2.7=+24 增量 → v2.10.0=+3 观测事件 → MCA M0=+6 Affinity 事件 → P9 演进=+11 → W10=+2 TuiHello/TuiHelloAck → Phase 10=+8 StopRuling/VariantApproved/ParentSelected/ErrorSignatureMatched/TokenLedgerRecorded/AssessmentUpdated/BusThroughputReported/SecurityInterceptionReported),broadcast + mpsc 旁路(Critical 事件);`arc-swap` RCU 原语保护内环共享状态(P2-W7.2.3);v2.11.0 新增 `publish_batch`/`publish_batch_blocking` 原语(摊销 receiver\_count 背压采样,N=5 降 16.3% / N=10 降 20.4%) |
 | ADR-004 | 消息序列化协议 | MessagePack(rmp-serde) | ✅ 落地 | `crates/*/src` 内 26 个 .rs 文件引用 rmp-serde(2026-09-21 实测;连 tests 共 41 个)——旧记「18 个文件」为 v1.0 时点值,未复现;Checkpoint 持久化主流协议 |
-| ADR-005 | 持久化存储选型 | SQLite + 向量,sqlite-vec 降级为内存 KNN(10-1000 entry) | ⚠️ **部分降级** | `repo-wiki/Cargo.toml` L50 注释 `# sqlite-vec = { workspace = true }`(已注释);v5.0 P2 引入 `hnsw_rs` HNSW 近似最近邻(10K-100K entry scale,生产路径) |
+| ADR-005 | 持久化存储选型 | SQLite + 向量,sqlite-vec 降级为内存 HNSW | ⚠️ **部分降级** | sqlite-vec 因 unsafe 禁用；通用 HNSW 归 `nexus-compute`，repo-wiki 拥有 Current-only 索引生命周期（ADR-344） |
 | ADR-026 | CHIMERA-MAS 多 Agent 协同子系统 | L9 Quest 层归属 + event-bus 扩展 + AgentTask wrapper | ✅ 落地 | `chimera-mas/Cargo.toml` **14 个内部 crate 依赖**(2026-09-21 实测 `[dependencies]`;旧记 24 未复现) + 5 个 Part II 章节;v2.0.0-omega Stage A 骨架 |
 | ADR-027 | CHIMERA-MAS 四象限 + 优先级调度 | 孙代理四象限(INV-3/4) + WSJF + E01-E08 专家团队 | ✅ 落地 | `chimera-mas/src/quadrant.rs` + `scheduler.rs`;v2.1.0-omega Stage B |
 | ADR-028 | CHIMERA-MAS Part II 闭环能力 | 7 项闭环(上下文预算/分块/归档/知识/稳定/PDCA/INV) | ✅ 落地 | `chimera-mas/src/{context,chunker,archive,knowledge,stability,pdca,invariants}.rs`;v2.2.0-omega;INV-7/INV-8 不变量 |
@@ -1588,6 +1590,15 @@ chimera tui
 | **ADR-197** | **计算池饱和观测事件与契约 API 有生产者巡检（CPU 计算面 Phase A）** | 源于四维审计（docs/reports/cpu-hetero-four-dimension-audit-2026-10-01.md）识别的同类缺陷：**契约已承诺、闭环未接上**，且 nexus-core 235 项测试全绿 + clippy 零告警均不能发现（公开 API 不受 dead_code 约束）。D1 新增 NexusEvent 变体 ComputePoolSaturated（Normal/System，字段全为整型与千分比；**单口径占用与双口径合成两字段并存**，避开重现 ADR-155 的单侧化误读；按同族周期观测事件惯例用扁平内联而不进 payloads.rs，因其结构体仅在消费者跳层不可达时才存在），**不进** Critical mpsc 清单与分片禁区 ⇒ Critical 双清单不动；六锁同步（types.rs / registry.rs 宏定级 / membrane.rs 只读指标归类 / variant_count_test 样本与序数 152 与 Normal 121 / doc_count_freeze 重锁 / chimera-tui 事件分类臂），事件变体账面 151→152。D2 饱和阈值走 env（CHIMERA_COMPUTE_SATURATION_BP 默认 900 = 90%，非法值 fail-safe 回落；CHIMERA_COMPUTE_STRICT_POOL 默认关），**默认降级 Inline（变慢不变错）而非报错**，仅严格模式返 Saturated ⇒ “熔断未接线”的旧注释与实现首次一致；**不新增 Figment 配置段**（避开 14 段模型/sample parity/fuzz 面）。D3 上报器由**装配层启动**（与吞吐量、拦截率两个周期报告器同族；上报器只驱动周期，采样/累计/去抖/发布收敛在新接入的 UtilizationSampler::sample_and_report，先例 = dispatch.rs::decide 的分离面），**否决 efficiency-monitor 直依 nexus-core**（dep_edge_freeze 无此边，新增即撞 G-33 只减不增棘轮；而 nexus-core 已依 event-bus 并有 ClvSnapshotReported 先例）。D4 静默失真分两类处置：gsoe 并行适应度 unwrap_or(0.0) 改为失败回退同式串行值并告警（保持下标对齐）；10 处 enable_sharding 的静默忽略收敛到 EventBus::try_enable_sharding(component)（降级方向不变、结果按级别落日志）；**对照组明确不改**：hcw 的空入参保护与 osa 的启发式回退不是静默失真。D5 新建 scripts/check_dead_contract_apis.py（WIRED 项必须有生产调用点，未接线项标 DEFERRED 并写理据，自测带真阳/真阴双向夹具防假守护），**暂不登记为正式门**（G-85 待委员会与 spec_ref）。诚实遗留：单任务卸载 API 与阈值更新入口仍为 DEFERRED（前者需“接真调用方或删 API”决议，后者属 Phase B1/ADR-196） | ✅ Accepted 2026-10-01（用户批准实施计划） | ADR-197-compute-pool-saturation-event.md + crates/event-bus/src/types.rs + crates/event-bus/src/registry.rs + event-bus/src/membrane.rs（B5/ADR-312 已退役）+ crates/event-bus/src/bus/mod.rs + crates/nexus-compute/src/telemetry.rs + crates/nexus-compute/src/utilization.rs + crates/nexus-compute/src/bridge.rs（ADR-309 随迁）+ crates/gsoe-evolution/src/fitness_parallel.rs + crates/efficiency-monitor/src/collectors.rs + crates/chimera-cli/src/experience_loop.rs + scripts/check_dead_contract_apis.py
 | **ADR-198** | **PowerShell 5.1 parity 守门与计算面阈值校准闭环（Phase B1）** | 两条线索同一根因家族：声称的守护没有牙。线一（parity）：实测 24 个 scripts/*.ps1 中 **17 个无 UTF-8 BOM 且含非 ASCII**，其中 **11 个在 Windows PowerShell 5.1 下根本解析失败（合计 55 个 parse error）**，包括被根 e2e tests/dependency_rules_inner_ring_test.rs 调用的 check_dependency_rules.ps1（pwsh 7 侧 rc=0，5.1 侧 386:1 意外标记 —— 首字节无 EF BB BF 且含 1034 个非 ASCII 字节，按 ANSI 解码吞掉引号使 tokenizer 错位）;修复 = **字节级前置 BOM**（每文件 +3 字节）。**完成审计重定位**：`git show HEAD:` 实测 24 个 blob 中 20 个已带 BOM，4 个不带的均为纯 ASCII（按规则合法），`ls-files -v` 全为 H ⇒ 丢失属**本机工作树漂移而非仓库缺陷**，补 BOM 等于还原提交态（`git diff HEAD` 对这 17 个文件为 0）；所以 G-85 的真实价值是把 BOM 存在性从依赖 git 可见性（漂移期间 status 报无改动，已证不可靠）改为逐字节机器判据。修后 PARSE_FAIL=0/24 且根 e2e 5 passed/0 failed（上批全量回归唯一失败的根因）;门实物 check_ps1_bom_gate.py（带 --selftest 四夹具）登记为 **G-85 并同批接入 ci.yml 阻断位**：因为只登记不接线则 audit_gate_parity 立即红，而“账面有门、实物无守护”正是此缺陷能长期存活的原因（实测登记后未接线 rc=1 → 接线后 rc=0）;台账纠偏：旧文声称的“G-60 = BOM 门”在 gate_manifest.toml 从未存在。线二（Phase B1）：新增 compute/calibration.rs，把已有 SPRT（hts::sequential_test，不改 Wald 常数与 s_min）接到 update_threshold;CHIMERA_COMPUTE_CALIBRATION 三态 off（**默认**，不探测不写表）/observe（采样+判定不写表）/apply（Promote 才写表），非法值 fail-safe 回落 off;关键约束——入参是 FnOnce 闭包不能双跑，成对样本只能由“探测式分流”获得（每 64 次取 1、奇偶交替走池/Inline），两桶统一按 µs/项 记账以免把“任务更大”误判为“池更慢”;写表候选 = 当前阈值折半（下限 16，一次只走一小步，终局一次性 alpha 预算墙防 p-hacking），Reject 不写表也不反向调;写表只在低频周期上报器发生，不进卸载热路径。默认取 off 而非计划原写的 observe：探测本身会改执行路径，与 ADR-197 A1 教训（无拐点数据不做默认行为变更）一致。同轮 bench（off vs observe）batch/16 11.47→11.08µs、batch/128 41.3→38.4µs，均落在已知 ±40% 同机方差内 ⇒ 探测无可测代价；台账升级 update_threshold 由 DEFERRED → WIRED（uses=1）;边界：B1 不依赖 ADR-196（TaskKind 扩容是 B2 前置）;audit_gate_selfreport 的 rc=1（GAP-B1：三份文档未记 crate 数 39）经调用链（走 pwsh 而非 5.1）与 git status（文档处提交态）双向证据判为既存红，本批不越界代改 | ✅ Accepted 2026-10-02（用户批准实施计划） | ADR-198-ps1-bom-parity-and-threshold-calibration.md + scripts/check_ps1_bom_gate.py + scripts/gate_manifest.toml（G-85） + .github/workflows/ci.yml + scripts/*.ps1（17 个各 +3 字节） + crates/nexus-compute/src/calibration.rs + crates/nexus-compute/src/bridge.rs + crates/nexus-compute/src/telemetry.rs（ADR-309 随迁）
 
+| **ADR-340** | **EvolutionOperatorRouter 归 L5 与 CardQuery 所有权（DEC-L5-01）** | router/card feedback/父本与变体订阅归 gsoe；faae 删除 L6→L5 与 chimera-cli 幽灵边；CardQuery 抽象留 L5、L10 适配 L3；三因子评分/选择/RNG 分离；无真实 execute 消费者保持 GATED | ✅ Accepted(2026-11-28) | `ADR-340-l5-operator-and-card-query-ownership.md` |
+| **ADR-341** | **repo-wiki Current-only 与严格数据契约（DEC-L5-02）** | 知识契约归 L0；默认仅召回 Current；应用层+trigger 拒状态逆转；严格行解码、有限浮点、batch 原子性、compact CAS、FTS schema/LIMIT、typed API 与幂等事务回执 | ✅ Accepted(2026-11-28) | `ADR-341-repo-wiki-current-only-and-strict-data.md` |
+| **ADR-342** | **正式验证归 L4、证据绑定 proposal、breaker 先观察（DEC-L5-03）** | 验证器与 Unfreeze 治理归 decay-engine，DTO 归 L0；FormalEvidence 绑定 proposal/digest/generation/signals；Strict 单点裁决；propose→collect→commit；NaN/未知节点/截断 fail-closed | ✅ Accepted(2026-11-28) | `ADR-342-l4-formal-evidence-and-proposal-binding.md` |
+| **ADR-343** | **候选 CI 隔离与子进程资源边界（DEC-L5-04）** | 注册字节预算；candidate 新于 active 且属后代并绑定 CI；临时目录物化、spec/workspace 指纹分离；stdout/stderr 上限；Unix 进程组与 Windows 进程树回收；DFS 迭代 | ✅ Accepted(2026-11-28) | `ADR-343-candidate-ci-isolation-and-resource-bounds.md` |
+| **ADR-344** | **L0 知识端口与通用 HNSW 所有权（DEC-L5-05）** | WikiEntry/Query/Embedding/端口归 L0；HnswStore 归 nexus-compute；MAS 经端口与 L4 消费，删除 L9→L5 生产边；L10 KnowledgePorts 保持 GATED | ✅ Accepted(2026-11-28) | `ADR-344-l0-knowledge-ports-and-hnsw-ownership.md` |
+| **ADR-345** | **统一 ExecPolicy、取消 drain、AccessSet 与 ResourceGate（DEC-L5-06）** | 共享 runtime 强制策略；ToolCallSet 有界 drain 与守恒报告；drain/cleanup 共享绝对 deadline；reads/writes 资源语义与 RAII gate；Budget→provider→resource→lane 准入；共享 arbiter 防重复扣费 | ✅ Accepted(2026-11-28) | `ADR-345-tool-policy-cancellation-and-resource-gate.md` |
+| **ADR-346** | **性能门单一口径与 strict ghost（DEC-L5-07）** | formal `/7` 关键词；恢复 HNSW 1K bench；wiki median/p95 口径分明；bench strict ghost；L5 src 触发；Wiki/Tool/Post audit 观测；新阈值先校准 | ✅ Accepted(2026-11-28) | `ADR-346-performance-gate-truthfulness.md` |
+| **ADR-347** | **GATED 面接线/退役窗口与文档三态（DEC-L5-08）** | LIVE/GATED/RETIRED 与生产可达性一致；generator/MAS/router 如实 GATED；删除不存在成功事件主张；补 r2_unfreeze 与 mca+hooks CI；文档/contract/index 同批更新 | ✅ Accepted(2026-11-28) | `ADR-347-gated-surfaces-and-documentation-truth.md` |
+
 ### 11.1 ADR 降级追溯
 
 **ADR-001 沙箱降级路径**:
@@ -1609,9 +1620,8 @@ chimera tui
     ↓ [技术冲突:sqlite-vec 0.1.9 Rust binding 需 sqlite3_auto_extension + unsafe]
 冲突:违反 `#![forbid(unsafe_code)]` crate 级属性(§2.2 依赖铁律延伸,工程红线 §6.1)
     ↓ 降级方案
-方案 1(当前):内存 KNN,适用 10-1000 entry scale(`repo-wiki/src/vector.rs`)
-方案 2(未来):Week 6 NMC 集成后引入 HNSW/Annoy 专用向量索引
-方案 3(待定):自定义 sqlite-vec 绑定,封装 unsafe 到独立 crate
+历史方案 1(已替代):内存 KNN,适用 10-1000 entry scale
+当前方案(ADR-344):通用 HNSW 归 L0-B `nexus-compute/src/vector/`,repo-wiki 只持有知识索引生命周期并提供兼容 re-export；继续禁止 sqlite-vec 的 unsafe 绑定
 ```
 
 ***
@@ -1848,11 +1858,11 @@ my-crate/
 
 ### 13.6 关键架构洞察(分布式分析沉淀)
 
-★ **Insight 1 — L1 上帝 crate 现象**:`nexus-core` 被 **38 crate** 中 33 个依赖;`event-bus` 被 **38 crate** 中 30+ 个依赖。两者构成 L1 上帝节点,任何核心 API 变更需 major 版本升级。改进方向:内环/外环重组(参考 `三环循环_十层接口_元架构重组深度分析.md` Phase 0;**Phase 0 评估已于 2026-08-04 完成,P9-T1**);v5.0 P2 引入 `nexus-contracts` 零依赖契约层作为 L0 解耦基底(ADR-033)。
+★ **Insight 1 — L1 上帝 crate 现象**:`nexus-core` 与 `event-bus` 是跨层依赖密度最高的核心节点（具体数量以各 `Cargo.toml` 与依赖图现取）。两者构成 L1 上帝节点,任何核心 API 变更需 major 版本升级。改进方向:内环/外环重组(参考 `三环循环_十层接口_元架构重组深度分析.md` Phase 0;**Phase 0 评估已于 2026-08-04 完成,P9-T1**);v5.0 P2 引入 `nexus-contracts` 零依赖契约层作为 L0 解耦基底(ADR-033)。
 
-★ **Insight 2 — L6 Router 耦合面(现状)**:`osa-coordinator` 曾被记为 L6 router 的星型中心;**该星型已消解** —— `kvbsr-router`/`faae-router`/`sesa-router`/`omega-learner` 的 manifest 现只依赖 L0 `nexus-contracts`(各 `Cargo.toml` 的 `nexus-contracts = { workspace = true }` 行),对 `osa-coordinator` **无依赖边**(仅注释提及)。共享类型定义点:`OmniSparseMasks` = `crates/nexus-contracts-sparse/src/sparse/omni_masks.rs:46`,`SparseMask<T>` = `crates/nexus-contracts-sparse/src/sparse/masks.rs:53`(ADR-033 基底 + P2-W5.2/P9-T3 上提)。
+★ **Insight 2 — L6 Router 耦合面(现状)**:`osa-coordinator` 曾被记为 L6 router 的星型中心;**该星型已消解** —— `kvbsr-router`/`faae-router`/`sesa-router`/`omega-learner` 对 `osa-coordinator` **无生产依赖边**(仅注释提及)；各 crate 的完整依赖以自身 `Cargo.toml` 现取。共享类型定义点:`OmniSparseMasks` = `crates/nexus-contracts-sparse/src/sparse/omni_masks.rs:46`,`SparseMask<T>` = `crates/nexus-contracts-sparse/src/sparse/masks.rs:53`(ADR-033 基底 + P2-W5.2/P9-T3 上提)。
 
-★ **Insight 3 — chimera-mas 协同广度**:`chimera-mas` 作为 L9 hub 协同 16 个跨层 crate(L1/L2/L3/L4/L6/L7/L8/L9 全部),是迄今依赖最广的单一 crate(24 个内部依赖 + 3 个外部),但严格遵守依赖铁律(只依赖 L(N-1) 及以下)。
+★ **Insight 3 — chimera-mas 协同广度**:`chimera-mas` 作为 L9 hub 通过 L0 知识端口、L0-B HNSW 与 L4 formal/治理消费跨层能力；A10 后不再直接依赖 L5 repo-wiki/gsoe-evolution，也不再把 L6 RiskLevel 混入知识风险类型。依赖数量以各 `Cargo.toml` 现取，不在本文登记。
 
 ★ **Insight 4 — 双通道事件总线的工程价值**:`event-bus` 的 Normal 通道(broadcast)+ Critical 通道(mpsc fan-out)设计,有效解决"事件静默丢失"问题(Week 6 SSRA 教训 + Week 7 4 crate 遵循)。
 

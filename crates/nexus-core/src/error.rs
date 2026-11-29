@@ -71,6 +71,10 @@ pub enum NexusError {
         actual: u64,
     },
 
+    /// Schema 迁移失败 — 版本表非法、数据库版本过高或迁移步骤执行失败。
+    #[error("schema migration error: {0}")]
+    SchemaMigrationError(String),
+
     /// 批量计数不守恒 — 成功 + 失败 != 总数（ADR-328 W5-1）
     ///
     /// WHY 守恒是硬判据：派发数、成功数、失败数三者不守恒 ⇒ 有子任务去向不明。

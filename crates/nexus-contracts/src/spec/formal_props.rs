@@ -19,6 +19,7 @@
 //!   的 `samples_tested`),非数学证明——R2 解冻治理引用本框架时按统计置信度解读
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 /// 形式化属性类别 — 验证器按类别分派验证策略
 ///
@@ -188,70 +189,306 @@ impl InvariantSpec {
     }
 }
 
-/// 形式化验证结果提供者 trait（依赖倒置抽象）
-///
-/// WHY trait:chimera-cli(L10) 不能直接依赖 omega-learner(L6)，
-/// 因此定义 trait 在 L0，由 omega-learner 实现，chimera-cli 通过
-/// trait 抽象调用（依赖倒置）。
+/// 形式化验证结果提供者 trait（仅测试夹具；生产必须使用候选绑定证据）
+#[cfg(test)]
 pub trait FormalResultProvider {
     /// 收集单个属性的验证结果（返回属性名 + 验证结果）
-    fn collect_results(&self) -> Vec<(String, VerificationResult)>;
+    fn collect_results(&self) -> Vec<(FormalPropertyId, VerificationResult)>;
 }
 
-/// 空实现 — 返回所有属性 Skipped 状态
-///
-/// WHY 默认实现：当没有真实验证器可用时，返回全 Skipped 避免 panic；
-/// 消费方（如 FormalVerifierGate）会将其视为"证据不足"而门禁失败。
+/// 空实现 — 仅供测试证明无观测数据会被严格门禁拒绝。
+#[cfg(test)]
 #[derive(Debug, Default)]
 pub struct EmptyFormalProvider;
 
+#[cfg(test)]
 impl FormalResultProvider for EmptyFormalProvider {
-    fn collect_results(&self) -> Vec<(String, VerificationResult)> {
-        // 返回 7 个属性全 Skipped
+    fn collect_results(&self) -> Vec<(FormalPropertyId, VerificationResult)> {
         vec![
             (
-                "lineage-dag".into(),
+                FormalPropertyId::LineageDag,
                 VerificationResult::Skipped {
                     reason: "no data".into(),
                 },
             ),
             (
-                "critic-monotonicity".into(),
+                FormalPropertyId::CriticMonotonicity,
                 VerificationResult::Skipped {
                     reason: "no data".into(),
                 },
             ),
             (
-                "preference-consistency".into(),
+                FormalPropertyId::PreferenceConsistency,
                 VerificationResult::Skipped {
                     reason: "no data".into(),
                 },
             ),
             (
-                "causal-consistency".into(),
+                FormalPropertyId::CausalConsistency,
                 VerificationResult::Skipped {
                     reason: "no data".into(),
                 },
             ),
             (
-                "learning-monotonicity".into(),
+                FormalPropertyId::LearningMonotonicity,
                 VerificationResult::Skipped {
                     reason: "no data".into(),
                 },
             ),
             (
-                "decay-consistency".into(),
+                FormalPropertyId::DecayConsistency,
                 VerificationResult::Skipped {
                     reason: "no data".into(),
                 },
             ),
             (
-                "invariant-closure".into(),
+                FormalPropertyId::InvariantClosure,
                 VerificationResult::Skipped {
                     reason: "no data".into(),
                 },
             ),
         ]
+    }
+}
+
+/// 七属性注册表的封闭标识。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FormalPropertyId {
+    /// 谱系图保持 DAG。
+    LineageDag,
+    /// Critic 评分满足单调性与反奖励黑客约束。
+    CriticMonotonicity,
+    /// 偏好关系满足非对称与传递闭包。
+    PreferenceConsistency,
+    /// 事件因果顺序一致。
+    CausalConsistency,
+    /// 学习步数与奖励趋势满足单调约束。
+    LearningMonotonicity,
+    /// 能力衰减方向与边界一致。
+    DecayConsistency,
+    /// 不变量前置闭包与终端锚点成立。
+    InvariantClosure,
+}
+
+impl std::fmt::Display for FormalPropertyId {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+impl FormalPropertyId {
+    /// 稳定注册顺序，同时是 Strict 策略的完整集合。
+    pub const ALL: [Self; 7] = [
+        Self::LineageDag,
+        Self::CriticMonotonicity,
+        Self::PreferenceConsistency,
+        Self::CausalConsistency,
+        Self::LearningMonotonicity,
+        Self::DecayConsistency,
+        Self::InvariantClosure,
+    ];
+
+    /// 审计与序列化使用的稳定标识。
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::LineageDag => "lineage-dag",
+            Self::CriticMonotonicity => "critic-monotonicity",
+            Self::PreferenceConsistency => "preference-consistency",
+            Self::CausalConsistency => "causal-consistency",
+            Self::LearningMonotonicity => "learning-monotonicity",
+            Self::DecayConsistency => "decay-consistency",
+            Self::InvariantClosure => "invariant-closure",
+        }
+    }
+}
+
+/// 一次进化提议的稳定标识。
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct ProposalId(String);
+
+impl ProposalId {
+    /// 构造提议标识；空标识没有审计意义。
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    /// 读取稳定字符串标识。
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// 候选策略规范化字节的 SHA-256 摘要。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct CandidateDigest([u8; 32]);
+
+impl CandidateDigest {
+    /// 构造 32 字节候选摘要。
+    pub const fn new(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    /// 读取摘要字节。
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+/// 提议生成时消费的信号快照。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignalCounts {
+    /// 待处理议会共识信号数。
+    pub consensus: u32,
+    /// 待处理红队审计信号数。
+    pub red_team: u32,
+}
+
+/// 把形式化证据绑定到唯一候选与引擎状态快照。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvidenceBinding {
+    /// 本次提议标识。
+    pub proposal_id: ProposalId,
+    /// 候选策略摘要。
+    pub candidate_digest: CandidateDigest,
+    /// 提议前的引擎世代。
+    pub base_generation: u64,
+    /// 提议时的信号计数快照。
+    pub signal_counts: SignalCounts,
+}
+
+impl EvidenceBinding {
+    /// 构造完整证据绑定。
+    pub const fn new(
+        proposal_id: ProposalId,
+        candidate_digest: CandidateDigest,
+        base_generation: u64,
+        signal_counts: SignalCounts,
+    ) -> Self {
+        Self {
+            proposal_id,
+            candidate_digest,
+            base_generation,
+            signal_counts,
+        }
+    }
+}
+
+/// 一次进化提交的形式化证据集合。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FormalEvidence {
+    binding: EvidenceBinding,
+    // 保留输入顺序与重复项，严格校验才能观察并拒绝重复证据。
+    results: Vec<(FormalPropertyId, VerificationResult)>,
+}
+
+/// 证据构造或校验失败。
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum FormalEvidenceError {
+    /// 同一属性被重复提交。
+    #[error("duplicate formal property: {0}")]
+    Duplicate(FormalPropertyId),
+    /// 缺少一个或多个注册属性。
+    #[error("missing formal properties: {properties:?}")]
+    Missing {
+        /// 缺失的属性集合。
+        properties: Vec<FormalPropertyId>,
+    },
+    /// Satisfied 结果没有实际采样证据。
+    #[error("zero samples for satisfied property: {0}")]
+    ZeroSamples(FormalPropertyId),
+    /// Strict 策略不接受跳过证据。
+    #[error("skipped formal property: {0}")]
+    Skipped(FormalPropertyId),
+    /// 形式化属性被违反。
+    #[error("violated formal property {property}: {counterexample}")]
+    Violated {
+        /// 被违反的属性。
+        property: FormalPropertyId,
+        /// 验证器反例。
+        counterexample: String,
+    },
+}
+
+impl FormalEvidence {
+    /// 构造候选绑定证据；完整性由 [`Self::validate_strict`] 统一裁决。
+    pub fn from_results(
+        binding: EvidenceBinding,
+        results: impl IntoIterator<Item = (FormalPropertyId, VerificationResult)>,
+    ) -> Self {
+        Self {
+            binding,
+            results: results.into_iter().collect(),
+        }
+    }
+
+    /// Strict 要求七属性唯一、齐全、Violated/Skipped 拒绝且 Satisfied 样本数大于零。
+    pub fn validate_strict(&self) -> Result<(), FormalEvidenceError> {
+        self.validate(false)
+    }
+
+    /// Shadow 允许 Skipped，但完整性、唯一性、违规和零样本仍 fail-closed。
+    pub fn validate_shadow(&self) -> Result<(), FormalEvidenceError> {
+        self.validate(true)
+    }
+
+    fn validate(&self, allow_skipped: bool) -> Result<(), FormalEvidenceError> {
+        let mut seen = BTreeSet::new();
+        for (property, result) in &self.results {
+            if !seen.insert(*property) {
+                return Err(FormalEvidenceError::Duplicate(*property));
+            }
+            match result {
+                VerificationResult::Satisfied { samples_tested: 0 } => {
+                    return Err(FormalEvidenceError::ZeroSamples(*property));
+                }
+                VerificationResult::Skipped { .. } if !allow_skipped => {
+                    return Err(FormalEvidenceError::Skipped(*property));
+                }
+                VerificationResult::Violated { counterexample, .. } => {
+                    return Err(FormalEvidenceError::Violated {
+                        property: *property,
+                        counterexample: counterexample.clone(),
+                    });
+                }
+                VerificationResult::Satisfied { .. } | VerificationResult::Skipped { .. } => {}
+            }
+        }
+        let missing: Vec<_> = FormalPropertyId::ALL
+            .into_iter()
+            .filter(|property| !seen.contains(property))
+            .collect();
+        if missing.is_empty() {
+            Ok(())
+        } else {
+            Err(FormalEvidenceError::Missing {
+                properties: missing,
+            })
+        }
+    }
+
+    /// 读取证据绑定。
+    #[must_use]
+    pub const fn binding(&self) -> &EvidenceBinding {
+        &self.binding
+    }
+
+    /// 读取单个属性的首个验证结果。
+    #[must_use]
+    pub fn get(&self, property: FormalPropertyId) -> Option<&VerificationResult> {
+        self.results
+            .iter()
+            .find_map(|(candidate, result)| (*candidate == property).then_some(result))
+    }
+
+    /// 按采集顺序迭代证据，包括重复项。
+    pub fn iter(&self) -> impl Iterator<Item = (FormalPropertyId, &VerificationResult)> {
+        self.results
+            .iter()
+            .map(|(property, result)| (*property, result))
     }
 }
 
@@ -302,6 +539,115 @@ impl FormalProperty {
 #[allow(clippy::unwrap_used, clippy::expect_used)] // test-module unwrap is the Rust idiom; E-5 targets production code
 mod tests {
     use super::*;
+
+    fn binding() -> EvidenceBinding {
+        EvidenceBinding::new(
+            ProposalId::new("unit-proposal"),
+            CandidateDigest::new([0; 32]),
+            0,
+            SignalCounts::default(),
+        )
+    }
+
+    fn complete_evidence() -> FormalEvidence {
+        FormalEvidence::from_results(
+            binding(),
+            FormalPropertyId::ALL.into_iter().map(|property| {
+                (
+                    property,
+                    VerificationResult::Satisfied { samples_tested: 1 },
+                )
+            }),
+        )
+    }
+
+    #[test]
+    fn formal_property_registry_is_closed_and_stable() {
+        assert_eq!(FormalPropertyId::ALL.len(), 7);
+        assert_eq!(
+            FormalPropertyId::ALL.map(FormalPropertyId::as_str),
+            [
+                "lineage-dag",
+                "critic-monotonicity",
+                "preference-consistency",
+                "causal-consistency",
+                "learning-monotonicity",
+                "decay-consistency",
+                "invariant-closure",
+            ]
+        );
+        for property in FormalPropertyId::ALL {
+            let json = serde_json::to_string(&property).expect("serialize property");
+            assert_eq!(json, format!("\"{}\"", property.as_str()));
+            assert_eq!(
+                serde_json::from_str::<FormalPropertyId>(&json).expect("deserialize property"),
+                property
+            );
+        }
+        assert!(serde_json::from_str::<FormalPropertyId>("\"unknown\"").is_err());
+    }
+
+    #[test]
+    fn formal_evidence_rejects_duplicate_properties() {
+        let result = FormalEvidence::from_results(
+            binding(),
+            [
+                (
+                    FormalPropertyId::LineageDag,
+                    VerificationResult::Satisfied { samples_tested: 1 },
+                ),
+                (
+                    FormalPropertyId::LineageDag,
+                    VerificationResult::Satisfied { samples_tested: 2 },
+                ),
+            ],
+        );
+        assert_eq!(
+            result.validate_strict(),
+            Err(FormalEvidenceError::Duplicate(FormalPropertyId::LineageDag))
+        );
+    }
+
+    #[test]
+    fn strict_evidence_requires_all_seven_properties() {
+        let evidence = FormalEvidence::from_results(
+            binding(),
+            [(
+                FormalPropertyId::LineageDag,
+                VerificationResult::Satisfied { samples_tested: 1 },
+            )],
+        );
+        assert!(matches!(
+            evidence.validate_strict(),
+            Err(FormalEvidenceError::Missing { properties }) if properties.len() == 6
+        ));
+        assert!(complete_evidence().validate_strict().is_ok());
+    }
+
+    #[test]
+    fn strict_evidence_rejects_zero_sample_satisfaction() {
+        let evidence = FormalEvidence::from_results(
+            binding(),
+            FormalPropertyId::ALL.into_iter().map(|p| {
+                (
+                    p,
+                    VerificationResult::Satisfied {
+                        samples_tested: if p == FormalPropertyId::LineageDag {
+                            0
+                        } else {
+                            1
+                        },
+                    },
+                )
+            }),
+        );
+        assert_eq!(
+            evidence.validate_strict(),
+            Err(FormalEvidenceError::ZeroSamples(
+                FormalPropertyId::LineageDag
+            ))
+        );
+    }
 
     // ── PropertyCategory 测试 ──
 

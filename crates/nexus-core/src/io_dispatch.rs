@@ -451,7 +451,8 @@ mod tests {
     #[test]
     fn run_blocking_degrades_to_sync_without_runtime() {
         // 无 tokio runtime ⇒ 降级同步执行（futures executor 不建立 tokio runtime）
-        let value = futures::executor::block_on(run_blocking(|| Ok::<u32, String>(7))).expect("join");
+        let value =
+            futures::executor::block_on(run_blocking(|| Ok::<u32, String>(7))).expect("join");
         assert_eq!(value, 7);
     }
 }

@@ -22,8 +22,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use gqep_executor::tool_runtime::{
-    DispatchError, DispatchRequest, DispatchRequestRef, SandboxGate, SeccoreSandboxGate,
-    SandBoxedDispatchChain,
+    DispatchError, DispatchRequest, DispatchRequestRef, SandBoxedDispatchChain, SandboxGate,
+    SeccoreSandboxGate,
 };
 use gqep_executor::ToolExecutor;
 use nexus_contracts::tool_dispatch::DispatchRequestRef as L0DispatchRequestRef;
@@ -49,7 +49,8 @@ fn echo_only_policy() -> Arc<ExecPolicy> {
 }
 
 fn runtime() -> SandBoxedDispatchChain {
-    SandBoxedDispatchChain::new(Arc::new(EchoExecutor), echo_only_policy()).expect("四环齐备的装配应成功")
+    SandBoxedDispatchChain::new(Arc::new(EchoExecutor), echo_only_policy())
+        .expect("四环齐备的装配应成功")
 }
 
 // 不变量 1：借用派发与拥有派发逐位等价。

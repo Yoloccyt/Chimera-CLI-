@@ -281,15 +281,10 @@ impl SemanticResponseCache {
             let candidates: Vec<nexus_core::eviction::EvictionCandidate<usize>> = entries
                 .iter()
                 .enumerate()
-                .map(|(index, entry)| {
-                    (
-                        index,
-                        0u64,
-                        entry.hit_count.load(Ordering::Relaxed),
-                    )
-                })
+                .map(|(index, entry)| (index, 0u64, entry.hit_count.load(Ordering::Relaxed)))
                 .collect();
-            let decision = nexus_core::eviction::select_lowest_heat(&candidates, &|_: &usize| false);
+            let decision =
+                nexus_core::eviction::select_lowest_heat(&candidates, &|_: &usize| false);
             if let Some(evict_idx) = decision.victim {
                 entries.swap_remove(evict_idx);
             }
@@ -327,9 +322,7 @@ impl SemanticResponseCache {
         context_hash: [u8; 32],
         now_secs: u64,
     ) {
-        if let Err(err) =
-            self.try_insert(namespace, key, clv, response, context_hash, now_secs)
-        {
+        if let Err(err) = self.try_insert(namespace, key, clv, response, context_hash, now_secs) {
             tracing::error!(error = %err, "语义缓存拒绝写入:CLV 维度非法,已跳过该条目");
         }
     }

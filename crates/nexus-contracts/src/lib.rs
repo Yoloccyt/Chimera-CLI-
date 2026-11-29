@@ -196,6 +196,8 @@ pub use nexus_contracts_mca::mca;
 // 与两条外部路径逐字不变（34 个消费 crate 零改动）。
 pub use nexus_contracts_memory::memory;
 pub mod protocol;
+/// 知识检索跨层契约 — 条目、查询、端口与强类型标识。
+pub use spec::knowledge;
 // L0-A sibling（ADR-222 D2）：core re-export 保持 `crate::safety::<leaf>`
 // 与两条外部路径逐字不变（34 个消费 crate 零改动）。
 pub use nexus_contracts_safety::safety;
@@ -283,6 +285,9 @@ pub use spec::tool_dispatch;
 
 /// 批派发准入契约 — BatchPlan/BatchReport 四段守恒（P-A，ADR-新-3）
 pub use spec::tool_admission;
+
+/// 工具资源访问契约 — Windows 路径前缀规范化与保守冲突判定（A9）。
+pub use spec::tool_access;
 
 /// 工具名解析契约 — 双 MCP 命名格式单一解析入口（W1 / L2 工具层重构方案 §6.1）；
 /// 与 tool_plan/tool_dispatch/tool_admission 同为工具族根面叶子，
@@ -486,6 +491,10 @@ pub const ADR_033_EXCEPTION_MODULES: &[&str] = &[
     // W4（L2 方案 §6.2）：类型化执行结果纯函数族（from_legacy_err 前缀解析
     // 脚手架 / error_text 重构 / ok 构造）达 G-119 派生逻辑检阈；同批加入。
     "tool_result",
+    // A9：工具资源访问契约的 Windows 路径规范化、前缀冲突与 Unknown 保守判定。
+    "tool_access",
+    // A1：知识检索契约的 ID/Limit/Embedding 校验与对象安全端口。
+    "knowledge",
 ];
 
 // ============================================================
@@ -533,8 +542,10 @@ crate::facade_surface::l0_surface! {
     blueprint top { BlueprintSource, BlueprintStep, PlanViolation, ProceduralBlueprint }
     // P2-W7.3: 向量存储契约（VectorStore trait + VectorHit + 扩展 trait）
     vector prelude { VectorBackend, VectorHit, VectorStore, VectorStoreExt, VectorStoreStats }
+    // A1：知识契约只进顶层，避免 glob prelude 引入 Query/Limit 等泛用名。
+    knowledge top { EmbeddingError, EmbeddingSpec, EncoderId, IdempotencyKey, KnowledgeError, KnowledgeHit, KnowledgeQuery, KnowledgeSearchPort, QueryEmbedding, SearchLimit, TextEmbeddingPort, WikiEntry, WikiEntryId }
     // T6-2: 形式化属性定义框架（FormalVerifier L4 骨架基础类型）
-    formal_props prelude { EmptyFormalProvider, FormalProperty, FormalResultProvider, InvariantSpec, PropertyCategory, VerificationMethod, VerificationResult, VerifiedWithStrength }
+    formal_props prelude { FormalProperty, InvariantSpec, PropertyCategory, VerificationMethod, VerificationResult, VerifiedWithStrength }
     // P3-T8: 工具计划契约（WI-16 ToolPlan DSL）— 有意取舍：ToolOp/PlanEdge 等泛用名只进顶层
     tool_plan top { guards, PlanEdge, PlanError, SideEffectDecl, ToolNode, ToolOp, ToolPlan }
     // P3-T2 补: 调度契约（WI-29 mas-sched 类型先移 L0）— Quota/Priority 泛用名只进顶层

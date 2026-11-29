@@ -195,7 +195,14 @@ impl SandBoxedDispatchChain {
         for rule in rules {
             policy = policy.add_rule(rule);
         }
-        let policy = Arc::new(policy);
+        Self::with_policy(delegate, Arc::new(policy))
+    }
+
+    /// 使用调用方持有的策略实例装配四环链，供共享 ToolPlane 与直达路径保持一致。
+    pub fn with_policy(
+        delegate: Option<Arc<dyn ToolExecutor>>,
+        policy: Arc<ExecPolicy>,
+    ) -> Result<Self, DispatchError> {
         // 能力视图:先取出原 delegate 的自述，再把 delegate 交给传输环。
         // `None` 分支（尚未接入真实执行器）⇒ 视图指向 `UnwiredToolExecutor` 本身,
         // 其 `declared_tools()` 为空 ⇒ 路由表空、能力未知 ⇒ 全量保守（与今日一致）。
@@ -228,6 +235,12 @@ impl SandBoxedDispatchChain {
             batch_sink: None,
             admission: AdmissionRings { policy, sandbox },
         })
+    }
+
+    /// 返回四环链与准入环共享的策略实例。
+    #[must_use]
+    pub fn exec_policy(&self) -> &Arc<ExecPolicy> {
+        &self.admission.policy
     }
 
     /// 注入批量归因出口（W3 / ADR-248；组合根唯一装配点调用）
@@ -313,6 +326,30 @@ impl ToolExecutor for SandBoxedDispatchChain {
             .as_deref()
             .map(|view| view.declared_side_effects())
             .unwrap_or_default()
+    }
+
+    fn declared_access(&self, tool_name: &str) -> nexus_contracts::spec::tool_access::AccessSet {
+        self.capabilities
+            .as_deref()
+            .map(|view| view.declared_access(tool_name))
+            .unwrap_or_else(nexus_contracts::spec::tool_access::AccessSet::unknown)
+    }
+
+    fn declared_access_for(
+        &self,
+        tool_name: &str,
+        args_json: &str,
+    ) -> nexus_contracts::spec::tool_access::AccessSet {
+        self.capabilities
+            .as_deref()
+            .map(|view| view.declared_access_for(tool_name, args_json))
+            .unwrap_or_else(nexus_contracts::spec::tool_access::AccessSet::unknown)
+    }
+
+    fn manages_shared_budget(&self, arbiter: &Arc<crate::tool_plane::BudgetArbiter>) -> bool {
+        self.capabilities
+            .as_deref()
+            .is_some_and(|view| view.manages_shared_budget(arbiter))
     }
 
     /// typed 终点（W4b / ADR-325 D6）：四环 `DispatchError` 原生映射

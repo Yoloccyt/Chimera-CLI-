@@ -560,7 +560,7 @@ impl AgentContext {
     /// 任何 recall 管线错误 → fallback 老路径（build_prompt_legacy），不阻断任务
     ///
     /// # 依赖
-    /// - `repo-wiki HnswStore`（L9→L5 向下依赖合规）实现 `VectorStore` trait
+    /// - `nexus-compute HnswStore`（L9→L0-B 向下依赖）实现 `VectorStore` trait
     /// - `hcw_window::recall`（fine/rerank）
     async fn build_prompt_recall(&self) -> Result<String> {
         // 1. 收集有 CLV 的块 + token 映射
@@ -577,7 +577,7 @@ impl AgentContext {
         }
 
         // 2. HnswStore（512 维）upsert 有 CLV 块（block_id = name）
-        let store = repo_wiki::HnswStore::with_dim(CLV::DIMENSION);
+        let store = nexus_compute::HnswStore::with_dim(CLV::DIMENSION);
         let mut block_clvs: std::collections::HashMap<String, CLV> =
             std::collections::HashMap::with_capacity(clv_blocks.len());
         for b in &clv_blocks {

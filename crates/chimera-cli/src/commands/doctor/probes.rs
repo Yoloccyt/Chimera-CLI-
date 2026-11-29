@@ -513,8 +513,7 @@ pub(super) async fn check_session_store() -> HealthCheck {
     // 段文件计数：目录不存在 = 首次运行前（诚实 Warn,非 Fail）
     // doctor 无会话清单 ⇒ 全目录 .jsonl 段文件计数（跨会话聚合;段文件命名
     // = segment_path 的 `{stem}.{index}.jsonl`,session-store/segment.rs:89）
-    let (segment_count, segments_ready) = if tokio::fs::try_exists(&dir).await.unwrap_or(false)
-    {
+    let (segment_count, segments_ready) = if tokio::fs::try_exists(&dir).await.unwrap_or(false) {
         let mut total = 0usize;
         if let Ok(mut rd) = tokio::fs::read_dir(&dir).await {
             while let Some(entry) = rd.next_entry().await.ok().flatten() {
@@ -541,7 +540,9 @@ pub(super) async fn check_session_store() -> HealthCheck {
             HealthStatus::Ok,
             format!(
                 "DB={} (WAL={}) 段文件={} @ {}",
-                db_ready, wal_ready, segment_count,
+                db_ready,
+                wal_ready,
+                segment_count,
                 dir.display()
             ),
         )

@@ -32,7 +32,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use gqep_executor::tool_runtime::{BatchLimits, DispatchError, DispatchRequest, SandBoxedDispatchChain};
+use gqep_executor::tool_runtime::{
+    BatchLimits, DispatchError, DispatchRequest, SandBoxedDispatchChain,
+};
 use gqep_executor::ToolExecutor;
 use seccore::execpolicy::{ExecPolicy, ExecPolicyRule, PolicyAction, RulePattern};
 

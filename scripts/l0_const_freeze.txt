@@ -35,6 +35,9 @@ seams/strategy::ALL
 seams/strategy::ARM_COUNT
 spec/harness_spec::ALL_CONST
 spec/harness_spec::REQUIRED_ACCEPTANCE_GATES
+spec/formal_props::ALL  # A7: 七属性封闭注册表
+spec/knowledge::MAX  # A1: SearchLimit 最大结果数
+spec/knowledge::MAX_SEARCH_LIMIT  # A1: 稀疏检索最大结果数
 spec/scheduler_contract::HANDOFF
 spec/tool_plan::MAX_BUDGET_BYTES
 spec/tool_plan::MAX_STEPS

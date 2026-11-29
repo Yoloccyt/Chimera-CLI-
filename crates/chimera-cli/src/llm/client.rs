@@ -14,6 +14,7 @@
 
 use async_trait::async_trait;
 use nexus_contracts::affinity::{AffinityRequest, AffinityResponse, UsageReport};
+use nexus_contracts::tool_admission::BatchReport;
 use thiserror::Error;
 
 /// LLM 客户端契约 —— 一次补全请求
@@ -94,6 +95,16 @@ pub enum LlmLoopError {
         turns: usize,
         /// 已派发工具调用数
         tool_calls: usize,
+        /// 工具批取消时已完成 drain 的守恒回执；provider 补全阶段取消为 None。
+        report: Option<BatchReport>,
+    },
+    /// 批回执违反四段守恒，属于执行面契约破坏。
+    #[error("batch report not conserved: expected {expected}, got {actual}")]
+    BatchConservation {
+        /// 批内调用总数。
+        expected: usize,
+        /// 实际回执总数。
+        actual: usize,
     },
 }
 

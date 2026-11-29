@@ -272,7 +272,7 @@ pub const SEED_KEYS: &[&str] = &[
     "panel.parliament.coordination",
     "panel.parliament.gain",
     "panel.parliament.cap",
-    "panel.parliament.immune_unwired",
+    "panel.parliament.immune_unreported",
     // U-3 第二波:Security 面板正文与详情
     "panel.security.body_title",
     "panel.security.no_events",
@@ -858,7 +858,7 @@ fn lookup_table_3(key: &str) -> Option<&'static str> {
         "panel.parliament.coordination" => "协调",
         "panel.parliament.gain" => "增益",
         "panel.parliament.cap" => "封顶",
-        "panel.parliament.immune_unwired" => "未接线(待 ImmuneSystem 装配)",
+        "panel.parliament.immune_unreported" => "未上报(尚未收到悖论风险事件)",
         // U-3 第二波:Security 面板正文与详情
         "panel.security.body_title" => "安全事件",
         "panel.security.no_events" => "暂无安全事件",

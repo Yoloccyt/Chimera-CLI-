@@ -11,8 +11,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use chrono::Utc;
 use gsoe_evolution::{
-    AtomicOperatorTrait, CardQuery, CrossoverOperator, DebugOperator, DraftOperator,
-    ImproveOperator, OperatorContext, OperatorError,
+    AtomicOperatorTrait, CardQuery, CardQueryError, CrossoverOperator, DebugOperator,
+    DraftOperator, ImproveOperator, OperatorContext, OperatorError,
 };
 use nexus_contracts::experience_card::{
     AtomicOperator, CardMetadata, ErrorSignature, ExecutionStatus, ThreeFactorScore,
@@ -122,6 +122,7 @@ async fn operator_chain_draft_improve_debug() {
         error_summary: "E0308".into(),
         error_hash: "hash-x".into(),
     });
+    debug_ctx.card_query = Some(Arc::new(MockCardQuery { cards: Vec::new() }));
     let debug_result = debug.execute(&debug_ctx).await.expect("Debug 成功");
     assert_eq!(debug_result.operator, AtomicOperator::Debug);
     assert_eq!(debug_result.execution_status, ExecutionStatus::Success);
@@ -142,8 +143,8 @@ impl CardQuery for MockCardQuery {
         &self,
         _error_hash: &str,
         limit: usize,
-    ) -> Vec<ExperienceCard> {
-        self.cards.iter().take(limit).cloned().collect()
+    ) -> Result<Vec<ExperienceCard>, CardQueryError> {
+        Ok(self.cards.iter().take(limit).cloned().collect())
     }
 
     async fn query_by_three_factor(
@@ -151,8 +152,30 @@ impl CardQuery for MockCardQuery {
         _task_id: &str,
         _min_quality: f32,
         k: usize,
-    ) -> Vec<ExperienceCard> {
-        self.cards.iter().take(k).cloned().collect()
+    ) -> Result<Vec<ExperienceCard>, CardQueryError> {
+        Ok(self.cards.iter().take(k).cloned().collect())
+    }
+}
+
+struct FailingCardQuery;
+
+#[async_trait]
+impl CardQuery for FailingCardQuery {
+    async fn query_by_error_signature(
+        &self,
+        _error_hash: &str,
+        _limit: usize,
+    ) -> Result<Vec<ExperienceCard>, CardQueryError> {
+        Err(CardQueryError::QueryFailed("sqlite unavailable".into()))
+    }
+
+    async fn query_by_three_factor(
+        &self,
+        _task_id: &str,
+        _min_quality: f32,
+        _k: usize,
+    ) -> Result<Vec<ExperienceCard>, CardQueryError> {
+        Err(CardQueryError::QueryFailed("sqlite unavailable".into()))
     }
 }
 
@@ -173,12 +196,44 @@ async fn crossover_with_injected_card_query() {
 
 #[tokio::test]
 async fn crossover_without_card_query_fails() {
-    // 无 card_query 注入 → 候选为空 → InsufficientCandidates（D-3 解耦验证）
+    // 无 card_query 注入 → 历史不可用，不得伪装成候选不足
     let ctx = base_context();
     let op = CrossoverOperator;
     assert!(matches!(
         op.execute(&ctx).await,
-        Err(OperatorError::InsufficientCandidates)
+        Err(OperatorError::HistoryUnavailable)
+    ));
+}
+
+#[tokio::test]
+async fn debug_without_card_query_fails_explicitly() {
+    let mut ctx = base_context();
+    ctx.parent_card = Some(parent_card(0.4));
+    ctx.error_signature = Some(ErrorSignature {
+        error_type: "compile_error".into(),
+        error_location: "src/x.rs".into(),
+        error_summary: "E0308".into(),
+        error_hash: "hash-x".into(),
+    });
+    assert!(matches!(
+        DebugOperator.execute(&ctx).await,
+        Err(OperatorError::HistoryUnavailable)
+    ));
+}
+
+#[tokio::test]
+async fn card_query_errors_remain_visible_to_callers() {
+    let mut ctx = base_context();
+    ctx.card_query = Some(Arc::new(FailingCardQuery));
+    let error = CrossoverOperator
+        .execute(&ctx)
+        .await
+        .err()
+        .expect("后端失败不得返回空成功");
+    assert!(matches!(
+        error,
+        OperatorError::CardQueryFailed(CardQueryError::QueryFailed(reason))
+            if reason == "sqlite unavailable"
     ));
 }
 

@@ -217,6 +217,7 @@ impl SelfImprovementPipeline {
     /// # 参数
     /// - `requirements`:改进需求(仓库类型/达标分/迭代上限)
     /// - `ci_gate`:CI 执行门(生产用 `CargoCiGate`,测试用 `MockCiGate`)
+    /// - `workspace_root`:候选物化并接受 CI 检查的工作树根目录
     ///
     /// # 流程
     /// 1. 创建候选 spec
@@ -231,6 +232,7 @@ impl SelfImprovementPipeline {
         &mut self,
         requirements: &ImprovementRequirements,
         ci_gate: &dyn CiGate,
+        workspace_root: &std::path::Path,
     ) -> ImprovementResult {
         // Step 1: 创建 Target Agent(模板候选 spec)
         let mut current = self.creator.create(requirements);
@@ -262,7 +264,7 @@ impl SelfImprovementPipeline {
             );
             match self
                 .optimizer
-                .run_once(&[trajectory], &current, ci_gate)
+                .run_once(&[trajectory], &current, ci_gate, workspace_root)
                 .await
             {
                 Ok(verdict) => {
@@ -280,7 +282,7 @@ impl SelfImprovementPipeline {
                     );
                 }
             }
-            iterations += 1;
+            iterations = iterations.saturating_add(1);
         }
     }
 }

@@ -1043,6 +1043,7 @@ fn dispatch_viz_switch_dimension_osa_honest_no_toggle() -> Result<(), Box<dyn st
     let mut app = make_app()?;
     // i18n:断言中文状态文案,持 locale guard 与 pin En 的渲染测试互斥
     let _locale_guard = crate::i18n::locale_test_guard();
+    crate::i18n::set_locale(crate::i18n::Locale::Zh);
     app.switch_panel_to(PanelId::OsaSparse);
     app.dispatch_action(
         "viz.switch_dimension",
@@ -1136,6 +1137,7 @@ fn dispatch_view_apply_saved_no_file_gives_honest_status() -> Result<(), Box<dyn
     // i18n:断言中文文案,须持 locale 序列化 guard——否则与 guard 测试的
     // En 捕获窗口并行竞态(全量回归实测复现的偶发失败根因)
     let _locale_guard = crate::i18n::locale_test_guard();
+    crate::i18n::set_locale(crate::i18n::Locale::Zh);
     app.dispatch_action(
         "view.apply_saved",
         "{}".to_string(),
@@ -1225,6 +1227,7 @@ fn dispatch_quest_jump_empty_switches_eventstream_honest() -> Result<(), Box<dyn
     let mut app = make_app()?;
     // i18n:断言中文状态文案,持 locale guard 与 pin En 的渲染测试互斥
     let _locale_guard = crate::i18n::locale_test_guard();
+    crate::i18n::set_locale(crate::i18n::Locale::Zh);
     app.state.quest_list = vec![];
     app.dispatch_action(
         "quest.jump",
@@ -1243,6 +1246,7 @@ fn dispatch_quest_jump_multi_switches_eventstream_hint() -> Result<(), Box<dyn s
     let mut app = make_app()?;
     // i18n:断言中文状态文案,持 locale guard 与 pin En 的渲染测试互斥
     let _locale_guard = crate::i18n::locale_test_guard();
+    crate::i18n::set_locale(crate::i18n::Locale::Zh);
     app.state.quest_list = vec![sample_quest("q1", "First"), sample_quest("q2", "Second")];
     // §1.3b:焦点切非 Quest 面板(无选中上下文)以测多 Quest 回退路径
     app.switch_panel_to(PanelId::Budget);
@@ -1525,6 +1529,7 @@ fn test_log_panel_content_uses_state() -> Result<(), Box<dyn std::error::Error>>
     // WHY locale 锁:断言依赖中文文案“系统日志”,并行测试切换语言会偶发失败
     // (既有 flaky,2026-08-07 修复)
     let _locale_guard = crate::i18n::locale_test_guard();
+    crate::i18n::set_locale(crate::i18n::Locale::Zh);
     let snapshot = DataSnapshot {
         latest_events: std::sync::Arc::new(VecDeque::from([NexusEvent::CacheHit {
             metadata: EventMetadata::new("scc-cache"),

@@ -45,6 +45,8 @@ chimera-tui|v3_output_bench|dev-only|v3 输出渲染补充基准,主链已注册
 # G-01/G-02 报红。两者 Cargo.toml 注释/文件自述均有明确用途且无 SLO 阈值,故登记 dev-only。
 chimera-tui|curator_bench|dev-only|FC-2(ADR-081) /compact 上下文策展端到端耗时基线(五段分类 + 0-1 背包 + 抽取式摘要,500/5000 条会话规模),无 SLO 阈值
 chimera-tui|v3_frame_clone_cost_bench|dev-only|零拷贝重构回归守卫:量化每帧整帧克隆代价(全量帧 3→1 / 静默帧 1→0),防止回归重引入 clone,无 SLO 阈值;来源 PS-1 渲染零拷贝批次,ADR 号待补
+# repo-wiki|e2e_parallel 与 repo-wiki|knn_parallel 两行已删除(2026-11-27,A13)：
+#   两个 bench 文件均已不存在，登记不得比实体活得更久；KNN 主链由 wiki_knn_slo 守护。
 # 2026-09-12 补登记(架构方向 H-b 前提量化):报告原提案主张"DataSnapshot 每 250ms
 # 无条件全量重建(≥8 Vec)构成性能债",但该主张从未量化。本 bench 用公开类型复现各
 # 分量并实测,结论为**否决**:单次 tick 重建合计 540ns(4Hz = 2.2µs/s,占 250ms 预算
@@ -74,11 +76,11 @@ event-bus|tui_action_dispatch_bench|dev-only|TUI 动作分发基准,功能层无
 #   + faae_scoring/faae_hot_scoring 两阈值键(静默 median ×2.5);
 #   并发组 faae_concurrent_route 阈值待 CI 首跑数据校准(不假锁)。
 #   删除一行 = 该 bench 升格为受门禁守护 —— 本文件自订约定。
-faae-router|operator_select|dev-only|算子选择开发基准
 faae-router|route|dev-only|路由热路径补充开发基准
 gqep-executor|dispatch_borrowed_chain|dev-only|ADR-249 否决裁决的同轮对照基准(owned vs borrowed,保留供复现与重评估)
 gsoe-evolution|channel_b_benchmark|dev-only|Channel-B 进化通道实验基准
 gsoe-evolution|evolution_benchmark|dev-only|进化引擎整体开发基准
+gsoe-evolution|operator_select|dev-only|四算子选择开发基准(A9 从 faae-router 归位 gsoe-evolution)
 hcw-window|parallel_compress|dev-only|并行压缩补充基准
 hcw-window|shadow_recall_1m|dev-only|1M 影子召回压力开发基准
 hcw-window|streaming_fill|dev-only|流式填充开发基准
@@ -103,9 +105,7 @@ parliament|variant_route|dev-only|变体路由实验基准
 pvl-layer|gtpo_rlvr_bench|dev-only|RL 变体训练前端基准(RL 闸门:仅规划外观)
 qeep-protocol|protocol_bench|dev-only|QEEP 协议基准,功能层无契约
 quest-engine|ttg_select|dev-only|任务标签组选择开发基准
-repo-wiki|e2e_parallel|dev-only|检索 E2E 并行开发基准
 repo-wiki|fts_bench|dev-only|全文检索 FTS 开发基准
-repo-wiki|knn_parallel|dev-only|KNN 并行基准(主链已由 wiki_knn_slo 守护)
 repo-wiki|store_bench|dev-only|存储层开发基准
 scc-cache|semantic_cache_bench|dev-only|语义缓存整体基准
 seccore|asa_audit|dev-only|ASA 审计链路开发基准

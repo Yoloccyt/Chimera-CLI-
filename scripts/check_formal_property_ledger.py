@@ -11,10 +11,10 @@
 #              causal-consistency / learning-monotonicity / decay-consistency /
 #              invariant-closure
 #            实装 checker（`pub struct` 型验证器，8 个）
-#              LineageChecker(gsoe/formal/lineage_checker.rs:146)
-#              CriticMonotonicityChecker(gsoe/formal/critic_monotonicity.rs:27)
-#              invariant_closure 模块(gsoe/formal/invariant_closure.rs)
-#              DecayConsistencyChecker(decay-engine/formal.rs:96)
+#              LineageChecker(decay-engine/formal/lineage_checker.rs)
+#              CriticMonotonicityChecker(decay-engine/formal/critic_monotonicity.rs)
+#              invariant_closure 模块(decay-engine/formal/invariant_closure.rs)
+#              DecayConsistencyChecker(decay-engine/formal/decay_consistency.rs)
 #              CausalConsistencyChecker(根 E2E 夹具 tests/e2e/causal_consistency_support.rs;
 #                                      L1-B-3 波次 2026-11-16 自 event-bus/src/formal.rs 迁出:
 #                                      生产面零消费 ⇒ 迁入测试夹具,验证能力不减)
@@ -52,12 +52,12 @@ PROVIDER = "crates/nexus-contracts/src/spec/formal_props.rs"
 # 名册 id -> checker 落点（“checker” = 该属性唯一的 src 侧验证器文件或模块文件）。
 # 每条都是本轮现取的行号级证据；checker 文件被移动/删除 ⇒ 本门必红。
 ROSTER = [
-    ("lineage-dag", "crates/gsoe-evolution/src/formal/lineage_checker.rs"),
-    ("critic-monotonicity", "crates/gsoe-evolution/src/formal/critic_monotonicity.rs"),
+    ("lineage-dag", "crates/decay-engine/src/formal/lineage_checker.rs"),
+    ("critic-monotonicity", "crates/decay-engine/src/formal/critic_monotonicity.rs"),
     # ADR-331 W-L4-2:preference checker 恢复,宿根 E2E 夹具(零生产消费者口径)
     ("preference-consistency", "tests/e2e/preference_consistency_support.rs"),
-    ("invariant-closure", "crates/gsoe-evolution/src/formal/invariant_closure.rs"),
-    ("decay-consistency", "crates/decay-engine/src/formal.rs"),
+    ("invariant-closure", "crates/decay-engine/src/formal/invariant_closure.rs"),
+    ("decay-consistency", "crates/decay-engine/src/formal/decay_consistency.rs"),
     ("causal-consistency", "tests/e2e/causal_consistency_support.rs"),
     ("learning-monotonicity", "crates/omega-learner/src/formal.rs"),
     ("consensus-safety", "crates/parliament/src/formal/consensus_safety.rs"),
@@ -78,8 +78,8 @@ LEDGER_EXEMPT = [
     },
 ]
 
-ID_IN_PROVIDER = re.compile(r'^\s*"([a-z][a-z-]+)"\.into\(\),?\s*$', re.M)
-BLOCK_START = "impl FormalResultProvider for EmptyFormalProvider"
+ENUM_START = "pub enum FormalPropertyId"
+ENUM_VARIANT = re.compile(r'^\s*([A-Z][A-Za-z0-9]*)\s*,\s*$', re.M)
 PUB_STRUCT = re.compile(r"^\s*pub struct \w+", re.M)
 
 
@@ -91,22 +91,27 @@ def read(rel, root=ROOT):
         return path, fh.read()
 
 
-def parse_ledger_ids(root=ROOT):
-    """从唯一 src 侧枚举（EmptyFormalProvider）解析名册 id 集合。
+def _kebab_case(name):
+    return re.sub(r'(?<!^)(?=[A-Z])', '-', name).lower()
 
-    WHY 只取该函数体内：`"xxx".into()` 在别处也出现（PropertySpec id 等），
-    全文正则会把非名册 id 混进来 ⇒ 名册集合必须是“provider 体内的那一段”。
+
+def parse_ledger_ids(root=ROOT):
+    """从唯一 src 侧封闭枚举 `FormalPropertyId` 解析名册 id 集合。
+
+    A7 后证据绑定使用强类型枚举,不再从测试用 EmptyFormalProvider 的字符串
+    投影取真源;枚举变体经稳定 kebab-case 映射为审计 id。
     """
     _path, src = read(PROVIDER, root)
-    start = src.find(BLOCK_START)
+    start = src.find(ENUM_START)
     if start < 0:
-        raise RuntimeError("名册源缺失：%s 内找不到 %s" % (PROVIDER, BLOCK_START))
+        raise RuntimeError("名册源缺失：%s 内找不到 %s" % (PROVIDER, ENUM_START))
     tail = src[start:]
     end = tail.find("\n}\n")
     body = tail[:end] if end > 0 else tail
-    ids = ID_IN_PROVIDER.findall(body)
+    variants = ENUM_VARIANT.findall(body)
+    ids = [_kebab_case(name) for name in variants]
     if not ids:
-        raise RuntimeError("名册解析为空（provider 体被改写？不静默放行）")
+        raise RuntimeError("名册解析为空（FormalPropertyId 枚举被改写？不静默放行）")
     return ids
 
 
@@ -204,24 +209,18 @@ def main(argv):
 # --selftest：合成 root + 合成名册源，逐条锁“会红”的形状。
 # 夹具数由本门自报（写死数字就会漂，同 G-92 的教训）。
 # ---------------------------------------------------------------------------
-_PROVIDER_TMPL = """pub struct EmptyFormalProvider;
-impl FormalResultProvider for EmptyFormalProvider {
-    fn collect_results(&self) -> Vec<(String, VerificationResult)> {
-        vec![
+_PROVIDER_TMPL = """pub enum FormalPropertyId {
 %s
-        ]
-    }
 }
 """
 
 
 def _ids_block(ids):
-    """必须与真源**同形**（id 独占一行）：否则名册解析读到 0 条，
-    夹具会把“自己写错”当成“门退 2”而误判为有牙。"""
+    """生成与真源同形的封闭枚举变体行。"""
     return "\n".join(
-        '            (\n                "%s".into(),\n'
-        '                VerificationResult::Skipped {\n                    reason: "no data".into(),\n'
-        '                },\n            ),' % i for i in ids)
+        "        %s," % "".join(part[:1].upper() + part[1:] for part in ident.split("-"))
+        for ident in ids
+    )
 
 
 def _mk(root, rel, text):

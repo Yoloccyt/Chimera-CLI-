@@ -29,7 +29,9 @@
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use gqep_executor::tool_plane::{ToolDescriptor, ToolError, ToolInvocation, ToolProvider};
+use gqep_executor::tool_plane::{
+    CleanupState, ToolDescriptor, ToolError, ToolInvocation, ToolProvider,
+};
 use nexus_contracts::command_validation::CommandPolicy;
 use nexus_contracts::tool_plan::SideEffectDecl;
 use seccore::os_backend::{ProcessFence, SandboxMode};
@@ -95,6 +97,10 @@ impl ToolProvider for ProcessToolProvider {
             side_effect: SideEffectDecl::Write,
             timeout_ms: 30_000,
             max_concurrency: 1,
+        max_rps: 0,
+        max_burst: 0,
+        tool_class: nexus_contracts::spec::tool_access::ToolClass::Io,
+        access: nexus_contracts::spec::tool_access::AccessSet::unknown(),
             input_schema: Some(
                 r#"{"type":"object","properties":{"program":{"type":"string"},"args":{"type":"array","items":{"type":"string"}}},"required":["program"]}"#
                     .to_string(),
@@ -170,6 +176,32 @@ impl ToolProvider for ProcessToolProvider {
         })
         .to_string())
     }
+
+    async fn cleanup(&self, inv: &ToolInvocation, _cancel: CancellationToken) -> CleanupState {
+        #[cfg(windows)]
+        {
+            match self
+                .owner
+                .with_lease(async |sandbox| sandbox.cleanup_active_processes().await)
+                .await
+            {
+                Ok(_) => CleanupState::Completed,
+                Err(error) => {
+                    tracing::warn!(
+                        call_id = %inv.call_id,
+                        error = %error,
+                        "process cleanup could not confirm termination; state remains unknown"
+                    );
+                    CleanupState::Unknown
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (inv, _cancel);
+            CleanupState::Unknown
+        }
+    }
 }
 
 fn parse_args(value: Option<&Value>) -> Result<Vec<String>, ToolError> {
@@ -197,4 +229,81 @@ fn truncate_lossy(bytes: &[u8], max_bytes: usize) -> String {
         end -= 1;
     }
     text[..end].to_string()
+}
+
+#[cfg(all(test, windows))]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use gqep_executor::tool_plane::{
+        BoundedToolScheduler, CleanupState, ToolOrigin, ToolPriority, ToolRegistry,
+        ToolRuntimeConfig, ToolStatus,
+    };
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn cancellation_kills_process_tree_and_restores_sandbox_owner() {
+        let policy = CommandPolicy::new().allow_command("cmd");
+        let owner = Arc::new(SandboxOwner::new(
+            seccore::Sandbox::new(policy.clone(), seccore::EnvPolicy::default_secure())
+                .with_timeout(Duration::from_secs(10)),
+        ));
+        let mut provider = ProcessToolProvider::new(Arc::clone(&owner), 1024);
+        provider.fence = Mutex::new(ProcessFence::new(Arc::new(policy), SandboxMode::Standard));
+
+        let mut registry = ToolRegistry::new();
+        registry
+            .register(Arc::new(provider))
+            .expect("register proc");
+        let runtime = Arc::new(gqep_executor::tool_plane::ToolRuntime::new(
+            Arc::new(registry),
+            Arc::new(seccore::execpolicy::ExecPolicy::with_default_action(
+                seccore::execpolicy::PolicyAction::Allow,
+            )),
+            Arc::new(BoundedToolScheduler::new(8, 8, 64, 8)),
+            ToolRuntimeConfig {
+                default_timeout_ms: 10_000,
+                ..ToolRuntimeConfig::default()
+            },
+        ));
+        let invocation = ToolInvocation {
+            call_id: "proc-cancel".into(),
+            tool: "proc.exec".into(),
+            args_json: r#"{"program":"cmd","args":["/K","ping","-n","30","127.0.0.1"]}"#.into(),
+            timeout_ms: Some(10_000),
+            priority: ToolPriority::Normal,
+            origin: ToolOrigin::Cli,
+            quest_id: None,
+            task_id: None,
+            approved: true,
+        };
+        let cancel = CancellationToken::new();
+        let call = tokio::spawn({
+            let runtime = Arc::clone(&runtime);
+            let cancel = cancel.clone();
+            async move { runtime.invoke(invocation, &cancel).await }
+        });
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while owner.active_process_ids().is_empty() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            !owner.active_process_ids().is_empty(),
+            "测试必须先观测到真实子进程，取消空进程不能证明清理"
+        );
+        cancel.cancel();
+        let outcome = tokio::time::timeout(Duration::from_secs(5), call)
+            .await
+            .expect("cancelled process call must finish")
+            .expect("provider task");
+
+        assert_eq!(outcome.status, ToolStatus::Cancelled);
+        assert_eq!(outcome.cleanup, CleanupState::Completed);
+        assert!(owner.active_process_ids().is_empty());
+        owner
+            .with_lease(async |_sandbox| Ok(()))
+            .await
+            .expect("cancelled lease must restore the sandbox for cleanup");
+    }
 }

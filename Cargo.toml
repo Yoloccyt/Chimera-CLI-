@@ -147,7 +147,7 @@ crossterm = "0.28"
 # seccore 是唯一使用 wasmtime 的 crate,且通过 `wasm-sandbox` feature gate 隔离,
 # 在 workspace 级声明会导致孤儿依赖(seccore 用 `version = "22.0"` 而非 `workspace = true`)。
 # 保持 wasmtime 版本单一源(seccore/Cargo.toml),避免 workspace 级误导。
-rusqlite = { version = "0.32", features = ["bundled", "chrono"] }
+rusqlite = { version = "0.41", features = ["bundled", "chrono"] }
 ndarray = { version = "0.16", features = ["serde"] }
 # tract: 纯 Rust ONNX 推理引擎，无 C 依赖，跨平台兼容
 # WHY 添加到 workspace: nmc-encoder 需 ONNX Runtime 执行图像/视频/音频语义嵌入推理，
@@ -165,7 +165,7 @@ image = "0.25"
 # tokenizers: 分词器,TextPerceptor ONNX 推理分词(all-MiniLM-L6-v2,纯 Rust 分词栈)
 tokenizers = "0.21"
 # mel_spec: Mel 频谱生成,Whisper encoder 的 log-mel 频谱计算(纯 Rust)
-mel_spec = "0.4"
+mel_spec = "0.5"
 # hound: WAV 音频解码,音频预处理解析 WAV 文件头与 f32 PCM 数据
 hound = "3.5"
 reqwest = { version = "0.12", features = ["json", "rustls-tls", "blocking"] }

@@ -91,13 +91,14 @@ pub const NULL_HYPOTHESIS_P: f64 = 0.5;
 ///
 /// # 算法选择
 ///
-/// - **迭代乘法**:O(k) 时间复杂度,数值稳定(k <= n <= 32 时无溢出,
-///   与下方 checked_mul 断言边界一致;R3-E06-4 订正旧注释的 n <= 10)
-/// - **对数空间**:O(k) 时间,适合大 n,但 N <= 32 时无必要
+/// - **迭代乘法**:O(k) 时间复杂度;中间值使用 u128,避免 n <= 32 的
+///   中间乘法溢出(R3-E06-4 订正旧注释的 n <= 10)
+/// - **对数空间**:大 n 的 PMF 走对数路径,避免组合数溢出
 ///
 /// # 边界
 /// - k > n:返回 0(不可能)
 /// - k = 0 或 k = n:返回 1
+/// - 超过 u64 表示范围的组合数饱和为 u64::MAX(该辅助函数不用于大 n PMF)
 #[inline]
 fn binomial_coefficient(n: u32, k: u32) -> u64 {
     if k > n {
@@ -105,18 +106,14 @@ fn binomial_coefficient(n: u32, k: u32) -> u64 {
     }
     // 取 min(k, n-k) 减少迭代次数
     let k = k.min(n - k);
-    let mut result: u64 = 1;
+    let mut result: u128 = 1;
     for i in 0..k {
-        // result = result * (n - i) / (i + 1)
-        // 先乘后除避免精度损失(整数除法)
-        // API contract: 仅由本模块 PMF 以 n <= 32 调用(上方数值论证+R3-E06-4)，
-        // 溢出属超契约输入，显式 panic 优于静默错值(亦不依赖 expect)
-        match result.checked_mul((n - i) as u64) {
-            Some(v) => result = v / (i + 1) as u64,
-            None => panic!("binomial_coefficient: 乘法溢出(n > 32 超契约)"),
-        }
+        let Some(product) = result.checked_mul((n - i) as u128) else {
+            return u64::MAX;
+        };
+        result = product / (i + 1) as u128;
     }
-    result
+    u64::try_from(result).unwrap_or(u64::MAX)
 }
 
 /// 计算二项分布概率质量函数 PMF: P(X = k | n, p)
@@ -132,13 +129,34 @@ fn binomial_coefficient(n: u32, k: u32) -> u64 {
 /// P(X = k | n, p),范围 [0.0, 1.0]
 #[inline]
 fn binomial_pmf(k: u32, n: u32, p: f64) -> f64 {
-    if k > n {
+    if k > n || !p.is_finite() || !(0.0..=1.0).contains(&p) {
         return 0.0;
     }
-    let c = binomial_coefficient(n, k) as f64;
-    let p_k = p.powi(k as i32);
-    let q_nk = (1.0 - p).powi((n - k) as i32);
-    c * p_k * q_nk
+    if n <= 32 {
+        let c = binomial_coefficient(n, k) as f64;
+        let p_k = p.powi(k as i32);
+        let q_nk = (1.0 - p).powi((n - k) as i32);
+        return c * p_k * q_nk;
+    }
+    binomial_log_pmf(k, n, p).exp()
+}
+
+/// 对数域 PMF,避免大 n 组合数溢出;非法概率返回负无穷(概率为 0)。
+fn binomial_log_pmf(k: u32, n: u32, p: f64) -> f64 {
+    if k > n || !p.is_finite() || !(0.0..=1.0).contains(&p) {
+        return f64::NEG_INFINITY;
+    }
+    if (p == 0.0 && k > 0) || (p == 1.0 && k < n) {
+        return f64::NEG_INFINITY;
+    }
+
+    let symmetric_k = k.min(n - k);
+    let log_coefficient: f64 = (0..symmetric_k)
+        .map(|i| ((n - i) as f64).ln() - ((i + 1) as f64).ln())
+        .sum();
+    let log_p = if p == 0.0 { 0.0 } else { p.ln() };
+    let log_q = if p == 1.0 { 0.0 } else { (1.0 - p).ln() };
+    log_coefficient + (k as f64) * log_p + ((n - k) as f64) * log_q
 }
 
 /// 计算二项分布生存函数 SF: P(X >= k | n, p)
@@ -162,9 +180,7 @@ fn binomial_pmf(k: u32, n: u32, p: f64) -> f64 {
 ///
 /// # 数值稳定性
 ///
-/// N <= 32 时直接求和,PMF 各项和 = 1.0,无累积误差问题
-/// (与 binomial_coefficient 溢出断言边界一致,R3-E06-4 订正)。
-/// N > 32 时建议改用对数空间计算(本模块不需要,VETO_STREAK_THRESHOLD = 3)。
+/// N <= 32 时直接求和;N > 32 时在对数域逐项递推,避免组合数溢出。
 fn binomial_sf(k: u32, n: u32, p: f64) -> f64 {
     if k == 0 {
         return 1.0;
@@ -172,11 +188,27 @@ fn binomial_sf(k: u32, n: u32, p: f64) -> f64 {
     if k > n {
         return 0.0;
     }
-    let mut sum = 0.0;
-    for i in k..=n {
-        sum += binomial_pmf(i, n, p);
+    if !p.is_finite() || !(0.0..=1.0).contains(&p) {
+        return 0.0;
     }
-    // 钳制到 [0.0, 1.0] 避免浮点误差导致的微小越界
+    if n <= 32 {
+        let sum: f64 = (k..=n).map(|i| binomial_pmf(i, n, p)).sum();
+        return sum.clamp(0.0, 1.0);
+    }
+
+    let mut sum = 0.0;
+    let mut log_pmf = binomial_log_pmf(k, n, p);
+    for i in k..=n {
+        if i > k {
+            let previous = i - 1;
+            if p == 0.0 || p == 1.0 {
+                log_pmf = f64::NEG_INFINITY;
+            } else {
+                log_pmf += ((n - previous) as f64 / i as f64).ln() + p.ln() - (1.0 - p).ln();
+            }
+        }
+        sum += log_pmf.exp();
+    }
     sum.clamp(0.0, 1.0)
 }
 
@@ -218,7 +250,11 @@ fn binomial_sf(k: u32, n: u32, p: f64) -> f64 {
 /// assert!(check_veto_evidence(3, 0.06).is_err());
 /// ```
 pub fn check_veto_evidence(regression_streak: u32, significance: f64) -> Result<(), GsoeError> {
-    if regression_streak >= VETO_STREAK_THRESHOLD && significance < SIGNIFICANCE_THRESHOLD {
+    if significance.is_finite()
+        && (0.0..=1.0).contains(&significance)
+        && regression_streak >= VETO_STREAK_THRESHOLD
+        && significance < SIGNIFICANCE_THRESHOLD
+    {
         Ok(()) // 证据充分,允许否决
     } else {
         Err(GsoeError::VetoEvidenceInsufficient {
@@ -287,8 +323,8 @@ impl SignificanceDetector {
     ///
     /// 调用方在 `CiGate::execute()` 返回 `passed=false` 时调用此方法。
     pub fn record_regression(&mut self) {
-        self.regression_streak += 1;
-        self.observed_runs += 1;
+        self.regression_streak = self.regression_streak.saturating_add(1);
+        self.observed_runs = self.observed_runs.saturating_add(1);
     }
 
     /// 记录一次非回归(streak 重置为 0, observed_runs +1)
@@ -297,7 +333,7 @@ impl SignificanceDetector {
     /// WHY 重置 streak:连续性是"连续 3 次"的语义,任意一次通过即打断连续性。
     pub fn record_pass(&mut self) {
         self.regression_streak = 0;
-        self.observed_runs += 1;
+        self.observed_runs = self.observed_runs.saturating_add(1);
     }
 
     /// 重置检测器状态(streak=0, observed_runs=0)
@@ -576,6 +612,13 @@ mod tests {
     }
 
     #[test]
+    fn test_check_veto_evidence_rejects_non_finite_or_out_of_range() {
+        for significance in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.1, 1.1] {
+            assert!(check_veto_evidence(5, significance).is_err());
+        }
+    }
+
+    #[test]
     fn test_check_veto_evidence_error_carries_context() {
         let err = check_veto_evidence(2, 0.10).unwrap_err();
         match err {
@@ -631,6 +674,26 @@ mod tests {
         // streak 重置, runs +1
         assert_eq!(detector.regression_streak(), 0);
         assert_eq!(detector.observed_runs(), 3);
+    }
+
+    #[test]
+    fn test_detector_counters_saturate() {
+        let mut detector = SignificanceDetector::new();
+        detector.regression_streak = u32::MAX;
+        detector.observed_runs = u32::MAX;
+        detector.record_regression();
+        assert_eq!(detector.regression_streak(), u32::MAX);
+        assert_eq!(detector.observed_runs(), u32::MAX);
+        detector.record_pass();
+        assert_eq!(detector.regression_streak(), 0);
+        assert_eq!(detector.observed_runs(), u32::MAX);
+    }
+
+    #[test]
+    fn test_binomial_sf_large_n_does_not_overflow() {
+        let p = binomial_sf(33, 100, 0.5);
+        assert!(p.is_finite());
+        assert!((0.0..=1.0).contains(&p));
     }
 
     #[test]

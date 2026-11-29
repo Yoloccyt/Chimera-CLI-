@@ -62,11 +62,9 @@ pub fn select_victim(
 
     // 钉住判定：外部仍持强引用（strong_count > 1）⇒ 不可驱逐；
     // 条目已不在 entries 中（strong_count == 0 的不一致态）⇒ 同样不可驱逐。
-    let decision = select_lru_oldest(&candidates, &|id: &ContextId| {
-        match entries.get(id) {
-            Some(entry_arc) => Arc::strong_count(&entry_arc) > 1,
-            None => true,
-        }
+    let decision = select_lru_oldest(&candidates, &|id: &ContextId| match entries.get(id) {
+        Some(entry_arc) => Arc::strong_count(&entry_arc) > 1,
+        None => true,
     });
     decision.victim
 }

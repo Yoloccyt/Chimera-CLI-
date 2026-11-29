@@ -37,6 +37,9 @@ pub mod config;
 pub mod cost;
 /// 系统健康检查子命令(Task 1.13)
 pub mod doctor;
+/// R2 解冻进化编排(仅 r2_unfreeze 构建)
+#[cfg(feature = "r2_unfreeze")]
+pub mod evolve;
 /// WI-02: 非交互执行契约（exec stdout 纪律 + 退出码四类语义）
 pub mod exec;
 /// Milestone B-5: Agent Grep 双通道检索子命令
@@ -78,25 +81,9 @@ pub mod wiki;
 /// 注:参数命名为 `cfg` 而非 `config`,避免遮蔽 `pub mod config;` 声明的模块名,
 /// 否则 `config::execute(...)` 会被解析为对 `&ChimeraConfig` 参数的方法调用。
 pub async fn dispatch(cli: &Cli, cfg: &ChimeraConfig) -> Result<()> {
-    // 从 Cli 构造 PermissionCtx(各命令按需消费,不破坏不需要 prompt 的命令签名)
     let perm = PermissionCtx::from_cli(cli);
-    // C12 单一装配点保留；只把调用时机下沉到 FullContext 命令。
-    // NoContext 命令（help/completions/config/cost/wiki/grep/audit/llm/mcp）
-    // 不再为 EventBus/64 分片/8 experts/SccCache 付费。
-    // D1：FullContext 按 spec::plan 选定的分片策略装配 —— one-shot（run/exec/…）
-    // 走 Off（不付 64 worker 启动税），长驻宿主（chat/tui/serve/acp/None）走 Auto。
-    let assemble_started = std::time::Instant::now();
-    let mut ctx = match crate::spec::plan(cli.command.as_ref()) {
-        crate::spec::CommandPlan::FullContext { sharding } => {
-            Some(crate::composition::build_with_sharding(cfg, sharding)?)
-        }
-        crate::spec::CommandPlan::NoContext => None,
-    };
-    tracing::info!(
-        assemble_ms = assemble_started.elapsed().as_secs_f64() * 1000.0,
-        "startup phase: assemble"
-    );
-    match &cli.command {
+    let mut ctx = assemble_command_context(cli, cfg)?;
+    let result = match &cli.command {
         // Task 5 of spec: EXAMPLES 一级入口 — 顶级命令位置(Run 之前)
         // 不消费 json/perm(纯字符串输出)
         Some(Commands::Help { command }) => help::execute(command.as_deref(), cli).await,
@@ -168,6 +155,7 @@ pub async fn dispatch(cli: &Cli, cfg: &ChimeraConfig) -> Result<()> {
                     ),
                 },
             };
+            crate::composition::shutdown_shared_tool_plane().await;
             match result {
                 Ok(()) => Ok(()),
                 Err(e) => {
@@ -213,8 +201,46 @@ pub async fn dispatch(cli: &Cli, cfg: &ChimeraConfig) -> Result<()> {
         }
         // Wiki:全局 --json 优先,子命令级 --json 兼容保留（B4a 门禁同 Quest）;
         // --limit 由子命令参数传递(SubTask 1.3.3,默认 10)
-        Some(Commands::Wiki { query, json, limit }) => {
-            wiki::execute(query, cfg, cli.json || *json, *limit).await
+        Some(Commands::Wiki {
+            query,
+            ingest,
+            anchors,
+            skills,
+            skill_outcome,
+            full_load,
+            json,
+            limit,
+        }) => {
+            let mode = if let Some(path) = ingest {
+                wiki::WikiMode::Ingest(path.clone())
+            } else if let Some(entity) = anchors {
+                wiki::WikiMode::Anchors(entity.clone())
+            } else if let Some(query) = skills {
+                wiki::WikiMode::Skills {
+                    query: query.clone(),
+                    outcome: *skill_outcome,
+                    limit: *limit,
+                    full_load: *full_load,
+                }
+            } else {
+                wiki::WikiMode::Search {
+                    query: query.clone().unwrap_or_default(),
+                    limit: *limit,
+                }
+            };
+            wiki::execute(mode, cfg, cli.json || *json).await
+        }
+        #[cfg(feature = "r2_unfreeze")]
+        Some(Commands::Evolve { request }) => {
+            let orchestrator = ctx_mut(&mut ctx)?
+                .evolution_orchestrator
+                .as_mut()
+                .ok_or_else(|| {
+                    ChimeraCliError::EngineError(
+                        "r2_unfreeze 构建缺少 EvolutionOrchestrator".into(),
+                    )
+                })?;
+            evolve::execute(orchestrator, request, cli.json).await
         }
         // Milestone B-5: Agent Grep 双通道检索 — 全局 --json 优先,子命令级兼容保留
         Some(Commands::Grep { pattern, json }) => {
@@ -285,7 +311,28 @@ pub async fn dispatch(cli: &Cli, cfg: &ChimeraConfig) -> Result<()> {
             // --help/--version 由 Clap 在 Cli::parse() 阶段内置处理,不会进入此分支
             tui::execute_with_ctx(ctx_ref(&ctx)?, cfg, false, false).await
         }
-    }
+    };
+    crate::composition::shutdown_shared_tool_plane().await;
+    result
+}
+
+/// C12 单一装配点：仅 FullContext 命令构造共享上下文，NoContext 保持零装配税。
+fn assemble_command_context(
+    cli: &Cli,
+    cfg: &ChimeraConfig,
+) -> Result<Option<crate::composition::AppContext>> {
+    let assemble_started = std::time::Instant::now();
+    let ctx = match crate::spec::plan(cli.command.as_ref()) {
+        crate::spec::CommandPlan::FullContext { sharding } => {
+            Some(crate::composition::build_with_sharding(cfg, sharding)?)
+        }
+        crate::spec::CommandPlan::NoContext => None,
+    };
+    tracing::info!(
+        assemble_ms = assemble_started.elapsed().as_secs_f64() * 1000.0,
+        "startup phase: assemble"
+    );
+    Ok(ctx)
 }
 
 /// 取 FullContext 命令的共享上下文引用。
@@ -296,6 +343,16 @@ fn ctx_ref(
     ctx: &Option<crate::composition::AppContext>,
 ) -> Result<&crate::composition::AppContext> {
     ctx.as_ref().ok_or_else(|| {
+        ChimeraCliError::EngineError("内部装配错误：FullContext 命令缺少 AppContext".into()).into()
+    })
+}
+
+/// 取 FullContext 命令的共享上下文可变引用(进化编排器等有状态命令)。
+#[cfg(feature = "r2_unfreeze")]
+fn ctx_mut(
+    ctx: &mut Option<crate::composition::AppContext>,
+) -> Result<&mut crate::composition::AppContext> {
+    ctx.as_mut().ok_or_else(|| {
         ChimeraCliError::EngineError("内部装配错误：FullContext 命令缺少 AppContext".into()).into()
     })
 }

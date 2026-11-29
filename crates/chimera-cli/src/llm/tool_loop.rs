@@ -3,8 +3,8 @@
 //! 对应架构层: L10 Interface（chimera-cli）
 //!
 //! # 一条执行路径
-//! 工具调用一律经 L7 `ToolRuntime::invoke_batch`，本模块不自建执行/超时/并发逻辑：
-//! 并行水位、审批位点、payload 截断、取消传播都由 L7 负责。本层只做四件
+//! 工具调用一律经 L7 `ToolRuntime::invoke`，本模块不自建执行/超时/并发内核：
+//! 并行水位、payload 截断与 provider cleanup 都由 L7 负责。本层只做四件
 //! 只有 L10 才该做的事：
 //!
 //! 1. 组装 `AffinityRequest`（含逐轮增长的 messages）；
@@ -16,9 +16,10 @@
 //!
 //! # 守恒
 //! `Thinking` 块原样进历史（`VerbatimThinking` 策略），不 strip、不重排；
-//! 结果顺序与模型给出的调用顺序严格一致（`invoke_batch` 保序 + 按下标回填）。
+//! 结果顺序与模型给出的调用顺序严格一致（按 `call_id` 归位；批内 seq 仅用于守恒报告）。
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::Arc;
 
 use event_bus::EventBus;
@@ -32,12 +33,14 @@ use nexus_contracts::affinity::{
 };
 use nexus_contracts::tool_admission::{
     BatchPlan, BatchPolicy, BatchReport, CallOutcome, DenyReason, EffectClass, PlannedCall,
+    TruncationCause,
 };
 use nexus_contracts::tool_dispatch::DispatchRequest;
 use nexus_contracts::tool_effects::{resolve_effect_with_descriptor, SideEffectIndex};
 use nexus_contracts::tool_name::{canonical_name, parse_tool_name, ParsedToolName};
 use nexus_contracts::tool_plan::SideEffectDecl;
 use nexus_events::{EventMetadata, NexusEvent};
+use seccore::execpolicy::{ExecPolicy, PolicyAction};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
@@ -57,6 +60,83 @@ pub const ASK_REQUIRED_MARKER: &str = "ask_required";
 /// `bench_check`/`slo` 的档位；把可见性押在 debug 上等于在最需要它的构建里失明。
 const ATTRIBUTION_MISMATCH_MARKER: &str = "attribution_mismatch";
 
+/// 持有一次 LLM turn 的全部调用 future；批 token 取消后必须显式收齐，不能靠 Drop 跳过 cleanup。
+///
+/// `max_parallel_tools` 仍由 dispatch 的两把信号量约束；本结构只负责 future 生命周期，
+/// 不重复实现 L7 调度器。
+struct ToolCallSet<F> {
+    futures: FuturesUnordered<F>,
+    cancel: CancellationToken,
+}
+
+/// 有界 drain 的显式结果；`pending > 0` 表示对应 future 被丢弃且没有终态回执。
+struct ToolCallDrain<T> {
+    completed: Vec<T>,
+    pending: usize,
+}
+
+impl<F> ToolCallSet<F> {
+    fn new(parent: &CancellationToken) -> Self {
+        Self {
+            futures: FuturesUnordered::new(),
+            cancel: parent.child_token(),
+        }
+    }
+
+    fn cancel_token(&self) -> CancellationToken {
+        self.cancel.clone()
+    }
+
+    fn push(&mut self, future: F) {
+        self.futures.push(future);
+    }
+
+    async fn next(&mut self) -> Option<F::Output>
+    where
+        F: Future,
+    {
+        self.futures.next().await
+    }
+
+    async fn cancel_and_drain(mut self, deadline: tokio::time::Instant) -> ToolCallDrain<F::Output>
+    where
+        F: Future,
+    {
+        self.cancel.cancel();
+        let capacity = self.futures.len();
+        let mut completed = Vec::with_capacity(capacity);
+        let drain = async {
+            while let Some(result) = self.futures.next().await {
+                completed.push(result);
+            }
+        };
+        let _ = tokio::time::timeout_at(deadline, drain).await;
+        let pending = capacity - completed.len();
+        if pending > 0 {
+            warn!(
+                pending,
+                deadline = ?deadline,
+                "tool-call cancellation drain timed out; pending futures dropped without outcomes"
+            );
+        }
+        ToolCallDrain { completed, pending }
+    }
+}
+
+impl<F> Drop for ToolCallSet<F> {
+    fn drop(&mut self) {
+        // 正常收齐后无害；异常丢弃循环 future 时仍会向 provider 传播取消。
+        self.cancel.cancel();
+    }
+}
+
+struct DispatchContext<'a> {
+    ask_sem: Arc<Semaphore>,
+    exec_sem: Arc<Semaphore>,
+    cancel: CancellationToken,
+    approval: &'a dyn ToolApproval,
+}
+
 /// 循环配置
 #[derive(Debug, Clone)]
 pub struct LlmToolLoopConfig {
@@ -72,6 +152,8 @@ pub struct LlmToolLoopConfig {
     pub max_repeat_tool_calls: usize,
     /// 累计 token 上限（input + output）
     pub max_total_tokens: u64,
+    /// 取消工具批后收齐 invoke future 的绝对时限；future 数量另受 `max_tool_calls` 约束。
+    pub cancel_drain_timeout_ms: u64,
     /// 系统提示
     pub system_prompt: String,
     /// 思考档位
@@ -88,6 +170,7 @@ impl Default for LlmToolLoopConfig {
             max_parallel_tools: 8,
             max_repeat_tool_calls: 3,
             max_total_tokens: 128_000,
+            cancel_drain_timeout_ms: 30_000,
             system_prompt: "你是 Chimera 工具编排助手。需要外部事实时必须调用工具，\
 并在拿到结果后给出最终中文回答。"
                 .to_string(),
@@ -118,7 +201,7 @@ pub struct LlmToolLoop {
 impl LlmToolLoop {
     /// 装配循环 —— 客户端 / 工具运行时 / 事件总线 / 配置全部外部注入
     ///
-    /// WHY 不收 `&Arc<ToolRuntime>`：`run` 内部把 runtime 交给 `invoke_batch`
+    /// WHY 不收 `&Arc<ToolRuntime>`：`run` 内部把 runtime 交给各条 `invoke` future
     /// 并跨 await 持有，`Arc` 是本层的生命周期前提而非调用方偏好。
     #[must_use]
     pub fn new(
@@ -211,13 +294,13 @@ impl LlmToolLoop {
 
         for turn in 1..=self.cfg.max_turns {
             if cancel.is_cancelled() {
-                return Err(cancelled(&outcome));
+                return Err(cancelled(&outcome, None));
             }
             outcome.turns = turn;
 
             let response = tokio::select! {
                 biased;
-                _ = cancel.cancelled() => return Err(cancelled(&outcome)),
+                _ = cancel.cancelled() => return Err(cancelled(&outcome, None)),
                 result = self.client.complete(&request) => result.map_err(LlmLoopError::Client)?,
             };
 
@@ -308,129 +391,74 @@ impl LlmToolLoop {
             calls,
             side_effects,
             declared,
-            BatchPolicy::new(self.cfg.max_parallel_tools, false, 0),
+            BatchPolicy::new(window, false, 0),
+            self.runtime.exec_policy(),
         );
         let ask_sem = Arc::new(Semaphore::new(window));
         let exec_sem = Arc::new(Semaphore::new(window));
         // 计数发生在派发之前、逐条累加 ⇒ "派发了几条"与旧结构逐位相同（不是"执行了几条"）。
         outcome.tool_calls = outcome.tool_calls.saturating_add(plan.calls.len());
 
-        let mut futures = FuturesUnordered::new();
+        let drain_deadline = deadline_after(
+            tokio::time::Instant::now(),
+            self.cfg.cancel_drain_timeout_ms,
+        );
+        let mut call_set = ToolCallSet::new(cancel);
+        let batch_cancel = call_set.cancel_token();
         for planned in &plan.calls {
             let seq = planned.seq as usize;
-            let (ask_sem, exec_sem) = (Arc::clone(&ask_sem), Arc::clone(&exec_sem));
             let id = calls[seq].0.clone();
-            let name = planned.req.tool_name.clone();
-            let input_json = planned.req.args_json.clone();
-            // 审批判定入参：`Unknown` 按「可能写」fail-closed（与 W3b 前口径一致）
-            let side_effect = match planned.effect {
-                EffectClass::ReadOnly => SideEffectDecl::ReadOnly,
-                EffectClass::Write | EffectClass::Unknown => SideEffectDecl::Write,
-            };
-            let approval_required = planned.approval_required;
-            futures.push(async move {
-                let mut invocation = ToolInvocation {
-                    call_id: id.clone(),
-                    tool: name,
-                    args_json: input_json,
-                    timeout_ms: None,
-                    priority: ToolPriority::Normal,
-                    origin: ToolOrigin::Llm,
-                    quest_id: None,
-                    task_id: None,
-                    approved: false,
-                };
-                // WHY permit 跨 await 不触犯 §6.2「禁止持锁跨 await」：那条红线针对
-                // Mutex/DashMap/RwLock 的**写锁**（持锁期间不得阻塞），而 Semaphore 的
-                // permit 是设计上可持有的额度，只在本窗口内共享，不与其他路径互踩。
-                //
-                // ask 窗口只被 `approval_required` 调用占用（W-U2：只读直达 exec
-                // 窗口——CliApproval 对只读恒 true，行为等价且问人额度从此只被
-                // 真弹窗消费）。
-                if approval_required {
-                    let _ask = match ask_sem.acquire_owned().await {
-                        Ok(permit) => permit,
-                        // 闭包内两把闸随 dispatch 存活，理论上不可达；仍按拒收口而不 unwrap
-                        Err(_) => {
-                            return (seq, denied_result(&invocation), Some(DenyReason::Overloaded))
-                        }
-                    };
-                    let allowed = approval.approve(&invocation, side_effect).await;
-                    drop(_ask); // 立刻归还问人额度 ⇒ 下一条可以同时在问
-                    if !allowed {
-                        return (
-                            seq,
-                            denied_result(&invocation),
-                            Some(DenyReason::Policy("denied by approval".to_string())),
-                        );
-                    }
-                }
-                invocation.approved = true;
-                let _exec = match exec_sem.acquire_owned().await {
-                    Ok(permit) => permit,
-                    Err(_) => return (seq, denied_result(&invocation), Some(DenyReason::Overloaded)),
-                };
-                let executed = self.runtime.invoke(invocation, cancel).await;
-                drop(_exec);
-                (seq, executed, None)
-            });
+            call_set.push(self.dispatch_one(
+                planned,
+                id,
+                DispatchContext {
+                    ask_sem: Arc::clone(&ask_sem),
+                    exec_sem: Arc::clone(&exec_sem),
+                    cancel: batch_cancel.clone(),
+                    approval,
+                },
+            ));
         }
 
-        // 逐条收齐而不是 `collect`：与旧写法一样保留"取消优先"（biased）的语义。
         let mut executed: Vec<(usize, ToolOutcome, Option<DenyReason>)> =
             Vec::with_capacity(plan.calls.len());
         for _ in 0..plan.calls.len() {
             let next = tokio::select! {
                 biased;
-                _ = cancel.cancelled() => return Err(cancelled(outcome)),
-                item = futures.next() => item,
+                _ = cancel.cancelled() => {
+                    let drained = call_set.cancel_and_drain(drain_deadline).await;
+                    if drained.pending > 0 {
+                        warn!(
+                            pending = drained.pending,
+                            expected = plan.calls.len(),
+                            "cancelled batch has unknown outcomes; missing receipts remain explicit"
+                        );
+                    }
+                    executed.extend(drained.completed);
+                    let report = report_from_executed(&executed, plan.calls.len(), Some(TruncationCause::Cancelled))?;
+                    outcome.denied_tool_calls = outcome
+                        .denied_tool_calls
+                        .saturating_add(approval_denied_count(&executed));
+                    return Err(cancelled(outcome, Some(report)));
+                }
+                item = call_set.next() => item,
             };
             match next {
                 Some(triple) => executed.push(triple),
-                // 每条 future 必产出一个结果。拿到 None 说明有调用凭空消失 ——
-                // 这是「结果不许丢」的破口，走下面 attribute_results 的显式标记分支
-                // （运行时可见），不用 debug_assert（release 档会被编译掉 ⇒ 假绿）。
                 None => break,
             }
         }
 
-        // W-U2：L0 批回执——**四段守恒**（失败可见，不假装收敛）。
-        let report_outcomes: Vec<CallOutcome> = executed
-            .iter()
-            .map(|(seq, oc, denied)| match denied {
-                Some(reason) => CallOutcome::Denied {
-                    seq: *seq as u32,
-                    reason: reason.clone(),
-                },
-                None if oc.status == ToolStatus::Ok => CallOutcome::Succeeded {
-                    seq: *seq as u32,
-                    output: oc.payload.clone().unwrap_or_default(),
-                },
-                None => CallOutcome::Failed {
-                    seq: *seq as u32,
-                    error: oc.error.clone().unwrap_or_else(|| format!("{:?}", oc.status)),
-                },
-            })
-            .collect();
-        let report = BatchReport::new(report_outcomes, None);
-        if !report.is_conserved(plan.calls.len()) {
-            warn!(
-                expected = plan.calls.len(),
-                got = executed.len(),
-                "BatchReport 四段守恒失败：批内调用与回执数目不一致（派发/回执契约破口）"
-            );
-        }
-        let (_succeeded, _failed, denied_seg, _not_started) = report.segment_counts();
-        outcome.denied_tool_calls = outcome.denied_tool_calls.saturating_add(denied_seg);
+        report_from_executed(&executed, plan.calls.len(), None)?;
+        outcome.denied_tool_calls = outcome
+            .denied_tool_calls
+            .saturating_add(approval_denied_count(&executed));
 
-        // 槽位回填：保留 call_id 归位防御（乱序/缺条/批外 id 三条锁不动，V12 中
-        // 报告归因键平移 seq、槽位面 call_id 防御原样保留）。
         let executed_outcomes: Vec<ToolOutcome> =
             executed.into_iter().map(|(_, oc, _)| oc).collect();
         let mut slots: Vec<Option<ContentBlock>> = vec![None; calls.len()];
         let all: Vec<usize> = (0..calls.len()).collect();
         attribute_results(&executed_outcomes, &all, calls, &mut slots);
-        // attribute_results 已保证每槽有内容；这里是防御性收尾，缺位显式标记而非静默丢。
         Ok(slots
             .into_iter()
             .enumerate()
@@ -438,6 +466,87 @@ impl LlmToolLoop {
                 slot.unwrap_or_else(|| error_result(&calls[i].0, ATTRIBUTION_MISMATCH_MARKER))
             })
             .collect())
+    }
+
+    async fn dispatch_one(
+        &self,
+        planned: &nexus_contracts::tool_admission::PlannedCall,
+        id: String,
+        context: DispatchContext<'_>,
+    ) -> (usize, ToolOutcome, Option<DenyReason>) {
+        let seq = planned.seq as usize;
+        let DispatchContext {
+            ask_sem,
+            exec_sem,
+            cancel: batch_cancel,
+            approval,
+        } = context;
+        // 审批判定入参：`Unknown` 按「可能写」fail-closed（与 W3b 前口径一致）。
+        let side_effect = match planned.effect {
+            EffectClass::ReadOnly => SideEffectDecl::ReadOnly,
+            EffectClass::Write | EffectClass::Unknown => SideEffectDecl::Write,
+        };
+        let invocation = ToolInvocation {
+            call_id: id,
+            tool: planned.req.tool_name.clone(),
+            args_json: planned.req.args_json.clone(),
+            timeout_ms: None,
+            priority: ToolPriority::Normal,
+            origin: ToolOrigin::Llm,
+            quest_id: None,
+            task_id: None,
+            approved: false,
+        };
+
+        if planned.approval_required {
+            let _ask = tokio::select! {
+                biased;
+                _ = batch_cancel.cancelled() => {
+                    return (seq, denied_result(&invocation), Some(DenyReason::Cancelled));
+                }
+                permit = ask_sem.acquire_owned() => match permit {
+                    Ok(permit) => permit,
+                    Err(_) => {
+                        return (seq, denied_result(&invocation), Some(DenyReason::Overloaded));
+                    }
+                },
+            };
+            let allowed = tokio::select! {
+                biased;
+                _ = batch_cancel.cancelled() => {
+                    return (seq, denied_result(&invocation), Some(DenyReason::Cancelled));
+                }
+                allowed = approval.approve(&invocation, side_effect) => allowed,
+            };
+            drop(_ask);
+            if !allowed {
+                return (
+                    seq,
+                    denied_result(&invocation),
+                    Some(DenyReason::Policy("denied by approval".to_string())),
+                );
+            }
+        }
+
+        let mut invocation = invocation;
+        // 只有实际经过审批的调用才携带批准事实；Allow 只读不需要伪造审批。
+        invocation.approved = planned.approval_required;
+        let _exec = tokio::select! {
+            biased;
+            _ = batch_cancel.cancelled() => {
+                return (seq, denied_result(&invocation), Some(DenyReason::Cancelled));
+            }
+            permit = exec_sem.acquire_owned() => match permit {
+                Ok(permit) => permit,
+                Err(_) => {
+                    return (seq, denied_result(&invocation), Some(DenyReason::Overloaded));
+                }
+            },
+        };
+        let call_cancel = batch_cancel.child_token();
+        let executed = self.runtime.invoke(invocation, &call_cancel).await;
+        drop(_exec);
+        (seq, executed, None)
     }
 
     /// 发布既有 `BudgetExceeded`（Critical ⇒ `publish_critical` 走 mpsc 旁路）
@@ -479,6 +588,10 @@ impl LlmToolLoopConfig {
                 defaults.max_repeat_tool_calls,
             ),
             max_total_tokens: env_u64("CHIMERA_LLM_MAX_TOTAL_TOKENS", defaults.max_total_tokens),
+            cancel_drain_timeout_ms: env_u64(
+                "CHIMERA_LLM_CANCEL_DRAIN_TIMEOUT_MS",
+                defaults.cancel_drain_timeout_ms,
+            ),
             system_prompt: defaults.system_prompt,
             thinking_pref: match std::env::var("CHIMERA_LLM_THINKING").ok().as_deref() {
                 Some("fast") => ThinkingPreference::Fast,
@@ -498,6 +611,12 @@ fn env_usize(name: &str, default: usize) -> usize {
         .and_then(|value| value.parse().ok())
         .filter(|value| *value > 0)
         .unwrap_or(default)
+}
+
+fn deadline_after(start: tokio::time::Instant, timeout_ms: u64) -> tokio::time::Instant {
+    start
+        .checked_add(std::time::Duration::from_millis(timeout_ms))
+        .unwrap_or(start)
 }
 
 fn env_u64(name: &str, default: u64) -> u64 {
@@ -556,9 +675,8 @@ fn resolve_llm_side_effect(
 ///   槽位面的 call_id 防御原样保留）；
 /// - `effect`: [`resolve_llm_side_effect`] 判定 → 三态分类
 ///   （None = 未声明 → `Unknown` ⇒ 按可能写 fail-closed）；
-/// - `approval_required` = effect ≠ ReadOnly：CliApproval 对只读恒 `true`
-///   （approval.rs 实证），只读跳过 ask 窗口行为等价——问人额度从此只被
-///   真弹窗消费。
+/// - `approval_required` = 非 Deny 且（effect ≠ ReadOnly 或 ExecPolicy 为 Ask）：
+///   默认 Allow 的只读调用不占审批窗口，显式 Ask 则必须逐条取得批准。
 ///
 /// # 三层额度职责（ADR-325 D4，各旋钮单载体，禁止跨层写入）
 /// 1. **turn 层** = [`BatchPolicy::max_in_flight`]（本函数入参 policy，源自
@@ -573,6 +691,7 @@ fn build_batch_plan(
     registry: &HashMap<&str, SideEffectDecl>,
     declared: &SideEffectIndex,
     policy: BatchPolicy,
+    exec_policy: &ExecPolicy,
 ) -> BatchPlan {
     let planned: Vec<PlannedCall> = calls
         .iter()
@@ -583,7 +702,9 @@ fn build_batch_plan(
                 Some(SideEffectDecl::Write) => EffectClass::Write,
                 None => EffectClass::Unknown,
             };
-            let approval_required = effect != EffectClass::ReadOnly;
+            let policy_action = exec_policy.evaluate(name, std::slice::from_ref(args_json));
+            let approval_required = policy_action != PolicyAction::Deny
+                && (policy_action == PolicyAction::Ask || effect != EffectClass::ReadOnly);
             PlannedCall::new(
                 seq as u32,
                 DispatchRequest {
@@ -642,10 +763,110 @@ fn total_tokens(usage: &UsageReport) -> u64 {
     usage.input_tokens.saturating_add(usage.output_tokens)
 }
 
-fn cancelled(outcome: &LlmLoopOutcome) -> LlmLoopError {
+/// 缺失回执显式物化为 NotStarted；重复或越界 seq 仍是执行面契约错误。
+fn report_from_executed(
+    executed: &[(usize, ToolOutcome, Option<DenyReason>)],
+    expected: usize,
+    truncated: Option<TruncationCause>,
+) -> Result<BatchReport, LlmLoopError> {
+    let outcomes = executed
+        .iter()
+        .map(|(seq, oc, denied)| match denied {
+            Some(reason) => CallOutcome::Denied {
+                seq: *seq as u32,
+                reason: reason.clone(),
+            },
+            None if oc.status == ToolStatus::Ok => CallOutcome::Succeeded {
+                seq: *seq as u32,
+                output: oc.payload.clone().unwrap_or_default(),
+            },
+            None if matches!(oc.status, ToolStatus::Denied | ToolStatus::AskRequired) => {
+                CallOutcome::Denied {
+                    seq: *seq as u32,
+                    reason: DenyReason::Policy(
+                        oc.error
+                            .clone()
+                            .unwrap_or_else(|| format!("{:?}", oc.status)),
+                    ),
+                }
+            }
+            None => CallOutcome::Failed {
+                seq: *seq as u32,
+                error: failure_detail(oc),
+            },
+        })
+        .collect();
+    conserved_batch_report(outcomes, expected, truncated)
+}
+
+/// 四段回执不扩充状态枚举，但在失败文本中保留结构化终态，避免 Timeout/Cancelled/
+/// Overloaded/ProviderError 被压成同一种不可诊断的 Failed。
+fn failure_detail(outcome: &ToolOutcome) -> String {
+    let status = match outcome.status {
+        ToolStatus::Skipped => "skipped",
+        ToolStatus::NotFound => "not_found",
+        ToolStatus::InvalidArgs => "invalid_args",
+        ToolStatus::Timeout => "timeout",
+        ToolStatus::Cancelled => "cancelled",
+        ToolStatus::Overloaded => "overloaded",
+        ToolStatus::ProviderError => "provider_error",
+        ToolStatus::Ok | ToolStatus::Denied | ToolStatus::AskRequired => {
+            return outcome
+                .error
+                .clone()
+                .unwrap_or_else(|| format!("{:?}", outcome.status));
+        }
+    };
+    match &outcome.error {
+        Some(error) => format!("{status}: {error}"),
+        None => status.to_string(),
+    }
+}
+
+/// 公开 outcome 的计数口径仍是“审批未通过”，不含 runtime 策略拒绝。
+fn approval_denied_count(executed: &[(usize, ToolOutcome, Option<DenyReason>)]) -> usize {
+    executed
+        .iter()
+        .filter(|(_, _, denied)| denied.is_some())
+        .count()
+}
+
+fn conserved_batch_report(
+    mut outcomes: Vec<CallOutcome>,
+    expected: usize,
+    truncated: Option<TruncationCause>,
+) -> Result<BatchReport, LlmLoopError> {
+    let mut seen = vec![false; expected];
+    for outcome in &outcomes {
+        let seq = outcome.seq() as usize;
+        if seq >= expected || seen[seq] {
+            return Err(LlmLoopError::BatchConservation {
+                expected,
+                actual: outcomes.len(),
+            });
+        }
+        seen[seq] = true;
+    }
+    for (seq, present) in seen.iter().enumerate() {
+        if !present {
+            outcomes.push(CallOutcome::NotStarted { seq: seq as u32 });
+        }
+    }
+    let report = BatchReport::new(outcomes, truncated);
+    if !report.is_conserved(expected) {
+        return Err(LlmLoopError::BatchConservation {
+            expected,
+            actual: report.outcomes.len(),
+        });
+    }
+    Ok(report)
+}
+
+fn cancelled(outcome: &LlmLoopOutcome, report: Option<BatchReport>) -> LlmLoopError {
     LlmLoopError::Cancelled {
         turns: outcome.turns,
         tool_calls: outcome.tool_calls,
+        report,
     }
 }
 
@@ -695,6 +916,7 @@ fn denied_result(inv: &ToolInvocation) -> ToolOutcome {
         duration_ms: 0,
         attempts: 0,
         truncated: false,
+        cleanup: gqep_executor::tool_plane::CleanupState::NotRequired,
     }
 }
 
@@ -786,6 +1008,8 @@ mod tests {
     //! "把 A 调用的结果写进 B 的槽位"，模型收到的 tool_result 还带着另一个调用的 id。
 
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
 
     fn outcome(call_id: &str, payload: &str) -> ToolOutcome {
         ToolOutcome {
@@ -798,6 +1022,22 @@ mod tests {
             duration_ms: 0,
             attempts: 1,
             truncated: false,
+            cleanup: gqep_executor::tool_plane::CleanupState::NotRequired,
+        }
+    }
+
+    fn failed_outcome(call_id: &str, status: ToolStatus, error: &str) -> ToolOutcome {
+        ToolOutcome {
+            call_id: call_id.to_string(),
+            tool: "echo.echo".to_string(),
+            provider: "echo".to_string(),
+            status,
+            payload: None,
+            error: Some(error.to_string()),
+            duration_ms: 0,
+            attempts: 1,
+            truncated: false,
+            cleanup: gqep_executor::tool_plane::CleanupState::NotRequired,
         }
     }
 
@@ -817,6 +1057,55 @@ mod tests {
             }) => (tool_use_id.to_string(), content.to_string()),
             other => panic!("expected a tool result block in the slot, got {other:?}"),
         }
+    }
+
+    struct DropFlag(Arc<AtomicBool>);
+
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_and_drain_returns_after_its_own_bound_and_drops_pending_futures() {
+        let dropped = Arc::new(AtomicBool::new(false));
+        let mut calls = ToolCallSet::new(&CancellationToken::new());
+        calls.push({
+            let dropped = Arc::clone(&dropped);
+            async move {
+                let _probe = DropFlag(dropped);
+                std::future::pending::<usize>().await
+            }
+        });
+
+        let started = std::time::Instant::now();
+        let drained = match tokio::time::timeout(
+            Duration::from_millis(250),
+            calls.cancel_and_drain(tokio::time::Instant::now() + Duration::from_millis(40)),
+        )
+        .await
+        {
+            Ok(drained) => drained,
+            Err(_) => panic!("cancel_and_drain 必须由自身 deadline 返回，不能靠外层丢弃 future"),
+        };
+        assert!(started.elapsed() < Duration::from_millis(200));
+        assert!(drained.completed.is_empty());
+        assert_eq!(drained.pending, 1);
+        assert!(dropped.load(Ordering::SeqCst), "超时的 future 必须被丢弃");
+    }
+
+    #[tokio::test]
+    async fn cancel_and_drain_keeps_completed_results_and_counts_pending() {
+        let mut calls = ToolCallSet::new(&CancellationToken::new());
+        calls.push(Box::pin(async { 7_usize }) as std::pin::Pin<Box<dyn Future<Output = usize>>>);
+        calls.push(Box::pin(async { std::future::pending::<usize>().await }));
+
+        let drained = calls
+            .cancel_and_drain(tokio::time::Instant::now() + Duration::from_millis(40))
+            .await;
+        assert_eq!(drained.completed, vec![7]);
+        assert_eq!(drained.pending, 1);
     }
 
     #[test]
@@ -1070,7 +1359,7 @@ mod tests {
     #[test]
     fn batch_plan_seq_and_effect_mapping() {
         // seq = 批内声明序；effect 三态映射（Unknown = 未知工具 fail-closed）；
-        // approval_required = effect ≠ ReadOnly。
+        // 默认 Allow 下 approval_required = effect ≠ ReadOnly。
         let registry = registry_table(&[
             ("echo.echo", SideEffectDecl::ReadOnly),
             ("proc.exec", SideEffectDecl::Write),
@@ -1081,11 +1370,13 @@ mod tests {
             call("c1", "proc.exec"),
             call("c2", "ghost.tool"),
         ];
+        let exec_policy = ExecPolicy::with_default_action(PolicyAction::Allow);
         let plan = build_batch_plan(
             &calls,
             &registry,
             &declared,
             BatchPolicy::new(8, false, 0),
+            &exec_policy,
         );
         let effects: Vec<WUEffect> = plan.calls.iter().map(|c| c.effect).collect();
         assert_eq!(
@@ -1100,13 +1391,46 @@ mod tests {
             assert_eq!(
                 planned.approval_required,
                 planned.effect != WUEffect::ReadOnly,
-                "approval_required = 非 ReadOnly（CliApproval 只读恒 true，行为等价）"
+                "默认 Allow 下 approval_required = 非 ReadOnly"
             );
         }
         assert_eq!(plan.policy.max_in_flight, 8);
         assert!(!plan.policy.fail_fast, "LLM fail-soft：错误回喂模型");
         assert_eq!(plan.policy.deadline_ms, 0, "批级截止由 turn/预算承担");
         assert_eq!(plan.read_safe_count(), 1);
+    }
+
+    #[test]
+    fn batch_plan_policy_ask_and_deny_override_side_effect_approval() {
+        let registry = registry_table(&[
+            ("echo.echo", SideEffectDecl::ReadOnly),
+            ("proc.exec", SideEffectDecl::Write),
+        ]);
+        let declared = SideEffectIndex::empty();
+        let calls = vec![call("c0", "echo.echo"), call("c1", "proc.exec")];
+        let exec_policy = ExecPolicy::with_default_action(PolicyAction::Allow)
+            .add_rule(seccore::execpolicy::ExecPolicyRule {
+                pattern: seccore::execpolicy::RulePattern::new("echo.echo", "*"),
+                action: PolicyAction::Ask,
+            })
+            .add_rule(seccore::execpolicy::ExecPolicyRule {
+                pattern: seccore::execpolicy::RulePattern::new("proc.exec", "*"),
+                action: PolicyAction::Deny,
+            });
+
+        let plan = build_batch_plan(
+            &calls,
+            &registry,
+            &declared,
+            BatchPolicy::new(8, false, 0),
+            &exec_policy,
+        );
+
+        assert!(plan.calls[0].approval_required, "只读 Ask 也必须经过审批");
+        assert!(
+            !plan.calls[1].approval_required,
+            "Deny 应直接交给 runtime 拒绝，不先问人"
+        );
     }
 
     #[test]
@@ -1119,18 +1443,145 @@ mod tests {
             SideEffectDecl::ReadOnly,
         )]);
         let calls = vec![call("c0", "mcp:fsy/deploy")];
+        let exec_policy = ExecPolicy::with_default_action(PolicyAction::Allow);
         let plan = build_batch_plan(
             &calls,
             &registry,
             &declared,
             BatchPolicy::new(8, false, 0),
+            &exec_policy,
         );
         assert_eq!(plan.calls[0].effect, WUEffect::ReadOnly);
         assert!(!plan.calls[0].approval_required);
     }
 
+    #[test]
+    fn runtime_policy_denials_are_reported_as_denied_not_failed() {
+        let executed = vec![
+            (
+                0,
+                failed_outcome("denied", ToolStatus::Denied, "denied by execpolicy"),
+                None,
+            ),
+            (
+                1,
+                failed_outcome("asked", ToolStatus::AskRequired, "ask_required"),
+                None,
+            ),
+        ];
+
+        let report = match report_from_executed(&executed, 3, Some(TruncationCause::Cancelled)) {
+            Ok(report) => report,
+            Err(error) => panic!("runtime 拒绝也必须形成守恒回执: {error:?}"),
+        };
+
+        assert!(report.is_conserved(3));
+        assert_eq!(report.segment_counts(), (0, 0, 2, 1));
+        assert_eq!(approval_denied_count(&executed), 0);
+        assert!(matches!(
+            &report.outcomes[0],
+            CallOutcome::Denied {
+                seq: 0,
+                reason: DenyReason::Policy(_),
+            }
+        ));
+        assert!(matches!(
+            &report.outcomes[1],
+            CallOutcome::Denied {
+                seq: 1,
+                reason: DenyReason::Policy(_),
+            }
+        ));
+    }
+
+    #[test]
+    fn failed_receipts_preserve_each_runtime_terminal_status() {
+        let statuses = [
+            ToolStatus::Skipped,
+            ToolStatus::NotFound,
+            ToolStatus::InvalidArgs,
+            ToolStatus::Timeout,
+            ToolStatus::Cancelled,
+            ToolStatus::Overloaded,
+            ToolStatus::ProviderError,
+        ];
+        let executed: Vec<_> = statuses
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(seq, status)| (seq, failed_outcome("call", status, "detail"), None))
+            .collect();
+        let report = match report_from_executed(&executed, statuses.len(), None) {
+            Ok(report) => report,
+            Err(error) => panic!("终态回执应守恒: {error:?}"),
+        };
+        let expected = [
+            "skipped: detail",
+            "not_found: detail",
+            "invalid_args: detail",
+            "timeout: detail",
+            "cancelled: detail",
+            "overloaded: detail",
+            "provider_error: detail",
+        ];
+        for (outcome, expected) in report.outcomes.iter().zip(expected) {
+            assert!(matches!(outcome, CallOutcome::Failed { error, .. } if error == expected));
+        }
+    }
+
+    #[test]
+    fn missing_batch_results_are_materialized_as_not_started() {
+        let report = match conserved_batch_report(
+            vec![CallOutcome::Succeeded {
+                seq: 1,
+                output: "ok".into(),
+            }],
+            3,
+            None,
+        ) {
+            Ok(report) => report,
+            Err(error) => panic!("缺失回执应显式物化: {error:?}"),
+        };
+        assert!(report.is_conserved(3));
+        assert_eq!(report.segment_counts(), (1, 0, 0, 2));
+        assert!(report
+            .outcomes
+            .contains(&CallOutcome::NotStarted { seq: 0 }));
+        assert!(report
+            .outcomes
+            .contains(&CallOutcome::NotStarted { seq: 2 }));
+    }
+
+    #[test]
+    fn duplicate_batch_result_is_a_contract_error() {
+        let error = match conserved_batch_report(
+            vec![
+                CallOutcome::Failed {
+                    seq: 0,
+                    error: "first".into(),
+                },
+                CallOutcome::Failed {
+                    seq: 0,
+                    error: "duplicate".into(),
+                },
+            ],
+            1,
+            None,
+        ) {
+            Err(error) => error,
+            Ok(report) => panic!("重复 seq 必须拒绝，实际: {report:?}"),
+        };
+        assert!(matches!(
+            error,
+            LlmLoopError::BatchConservation {
+                expected: 1,
+                actual: 2
+            }
+        ));
+    }
+
     proptest::proptest! {
-        /// 批载体不变量：任意工具名/声明矩阵下，seq 单调 == 下标、
+        /// 批载体不变量：默认 Allow 下，seq 单调 == 下标、
         /// approval_required ≡ effect ≠ ReadOnly、read_safe_count 与逐条计数一致。
         #[test]
         fn batch_plan_carrier_invariants(
@@ -1154,7 +1605,14 @@ mod tests {
                     (format!("c{i}"), name.to_string(), "{}".to_string())
                 })
                 .collect();
-            let plan = build_batch_plan(&calls, &registry, &declared, BatchPolicy::new(8, false, 0));
+            let exec_policy = ExecPolicy::with_default_action(PolicyAction::Allow);
+            let plan = build_batch_plan(
+                &calls,
+                &registry,
+                &declared,
+                BatchPolicy::new(8, false, 0),
+                &exec_policy,
+            );
             let mut read_safe = 0usize;
             for (seq, planned) in plan.calls.iter().enumerate() {
                 proptest::prop_assert_eq!(planned.seq as usize, seq);

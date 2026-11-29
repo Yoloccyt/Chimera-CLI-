@@ -6,8 +6,8 @@
 //!
 //! # 职责:闭合属性 #7 的采集接线
 //!
-//! Phase 8.2 交付了 `gsoe_evolution` 的 `InvariantClosureChecker`(属性 #7),
-//! 但它验证的是**抽象不变量图**;M2 报告明确遗留"上层负责将各 crate
+//! Phase 8.2 交付的 `InvariantClosureChecker`(属性 #7)在 A6 迁至 L4
+//! `decay-engine`。它验证的是**抽象不变量图**;M2 报告明确遗留"上层负责将各 crate
 //! InvariantChecker 实际结果映射为节点投喂"。本模块闭合该接线:
 //!
 //! 1. 采集 chimera-mas `InvariantChecker` 对 INV-7/8/9 的**真实检查结果**
@@ -16,11 +16,10 @@
 //! 4. 喂给 `InvariantClosureChecker` 三验证器(依赖无环/满足传播/终端锚点)
 //! 5. 汇总为 `InvariantHealthReport`,供 RuntimeAuditor / CI 消费
 //!
-//! # 架构依赖(WHY L9→L5 合规)
+//! # 架构依赖(WHY L9→L4/L0 合规)
 //!
-//! 本模块依赖 `gsoe_evolution`(L5)的 `InvariantClosureChecker`。L9→L5 是
-//! 向下依赖(§2.2 铁律允许);gsoe-evolution 不反向依赖 chimera-mas(见
-//! `invariants.rs` §P2-7 双实现说明),无循环依赖。
+//! 本模块从 L4 `decay-engine` 消费 `InvariantClosureChecker`，从 L0
+//! `nexus-contracts` 消费图 DTO；L9→L4/L0 均为向下依赖。
 //!
 //! # 设计原则
 //!
@@ -29,10 +28,9 @@
 //! - **终端锚点语义**:INV-7/8/9 是系统安全地基,映射为 `terminal=true`
 //!   节点——属性 #7 的"终端锚点不可绕过"验证器据此判定安全地基是否被违反
 
-use gsoe_evolution::formal::invariant_closure::{
-    InvariantClosureChecker, InvariantEdge, InvariantNode,
-};
+use decay_engine::formal::invariant_closure::InvariantClosureChecker;
 use nexus_contracts::formal_props::VerificationResult;
+use nexus_contracts::spec::formal_dtos::{InvariantEdge, InvariantNode};
 
 use crate::invariants::{ArchiveTier, DelegationEdge, InvariantChecker};
 

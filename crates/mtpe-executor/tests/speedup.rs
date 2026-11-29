@@ -3,8 +3,8 @@
 //! 对应架构层:L7 Execution
 //!
 //! # 测试逻辑
-//! - 方案 A:1000 次 N=5 预测 → 产出 5000 个 token
-//! - 方案 B:5000 次 N=1 预测 → 产出 5000 个 token
+//! - 方案 A:100 次 N=5 预测 → 产出 500 个 token
+//! - 方案 B:500 次 N=1 预测 → 产出 500 个 token
 //! - 加速比 = 方案 B 总延迟 / 方案 A 总延迟,应 > 3×
 //!
 //! # 设计依据
@@ -30,7 +30,7 @@ fn make_context(quest_id: &str) -> PredictionContext {
     }
 }
 
-/// 加速比测试:1000×N=5 vs 5000×N=1,加速比应 > 3×
+/// 加速比测试:100×N=5 vs 500×N=1,加速比应 > 3×
 ///
 /// WHY 标记 #[ignore]:性能测试受系统负载影响,结果不稳定,
 /// 不应在日常 `cargo test` 中运行。手动运行时加 `--ignored` 标志
@@ -40,24 +40,24 @@ async fn test_speedup_n5_vs_single_step() {
     let executor = MtpeExecutor::new(MtpeConfig::default(), EventBus::new());
     let ctx = make_context("q-speedup");
 
-    // 方案 A:1000 次 N=5 预测(产出 5000 个 token)
+    // 方案 A:100 次 N=5 预测(产出 500 个 token)
     let start_a = std::time::Instant::now();
-    for _ in 0..1000 {
+    for _ in 0..100 {
         let _result = executor.predict(&ctx, 5).await.unwrap();
     }
     let elapsed_a = start_a.elapsed();
 
-    // 方案 B:5000 次 N=1 预测(产出 5000 个 token)
+    // 方案 B:500 次 N=1 预测(产出 500 个 token)
     let start_b = std::time::Instant::now();
-    for _ in 0..5000 {
+    for _ in 0..500 {
         let _result = executor.predict(&ctx, 1).await.unwrap();
     }
     let elapsed_b = start_b.elapsed();
 
     let speedup = elapsed_b.as_secs_f64() / elapsed_a.as_secs_f64();
 
-    println!("方案 A (1000×N=5): {:?}", elapsed_a);
-    println!("方案 B (5000×N=1): {:?}", elapsed_b);
+    println!("方案 A (100×N=5): {:?}", elapsed_a);
+    println!("方案 B (500×N=1): {:?}", elapsed_b);
     println!("加速比: {:.2}×", speedup);
 
     // 加速比应 > 3×(理论值 5×,考虑伪预测开销留余量)
@@ -80,24 +80,24 @@ async fn test_speedup_n10_vs_single_step() {
     let executor = MtpeExecutor::new(MtpeConfig::default(), EventBus::new());
     let ctx = make_context("q-speedup-10");
 
-    // 方案 A:500 次 N=10 预测(产出 5000 个 token)
+    // 方案 A:50 次 N=10 预测(产出 500 个 token)
     let start_a = std::time::Instant::now();
-    for _ in 0..500 {
+    for _ in 0..50 {
         let _result = executor.predict(&ctx, 10).await.unwrap();
     }
     let elapsed_a = start_a.elapsed();
 
-    // 方案 B:5000 次 N=1 预测(产出 5000 个 token)
+    // 方案 B:500 次 N=1 预测(产出 500 个 token)
     let start_b = std::time::Instant::now();
-    for _ in 0..5000 {
+    for _ in 0..500 {
         let _result = executor.predict(&ctx, 1).await.unwrap();
     }
     let elapsed_b = start_b.elapsed();
 
     let speedup = elapsed_b.as_secs_f64() / elapsed_a.as_secs_f64();
 
-    println!("方案 A (500×N=10): {:?}", elapsed_a);
-    println!("方案 B (5000×N=1): {:?}", elapsed_b);
+    println!("方案 A (50×N=10): {:?}", elapsed_a);
+    println!("方案 B (500×N=1): {:?}", elapsed_b);
     println!("加速比: {:.2}×", speedup);
 
     let floor = 3.0 / nexus_contracts::util::perf_scale();

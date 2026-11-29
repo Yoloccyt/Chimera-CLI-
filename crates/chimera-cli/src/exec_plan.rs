@@ -223,6 +223,25 @@ impl ToolExecutor for RuntimeToolExecutor {
     fn declared_side_effects(&self) -> Vec<(String, SideEffectDecl)> {
         ToolExecutor::declared_side_effects(self.inner.as_ref())
     }
+
+    fn declared_access(&self, tool_name: &str) -> nexus_contracts::spec::tool_access::AccessSet {
+        self.inner.declared_access(tool_name)
+    }
+
+    fn declared_access_for(
+        &self,
+        tool_name: &str,
+        args_json: &str,
+    ) -> nexus_contracts::spec::tool_access::AccessSet {
+        self.inner.declared_access_for(tool_name, args_json)
+    }
+
+    fn manages_shared_budget(
+        &self,
+        arbiter: &Arc<gqep_executor::tool_plane::BudgetArbiter>,
+    ) -> bool {
+        self.inner.manages_shared_budget(arbiter)
+    }
 }
 
 /// 单操作超时执行器 — 每个工具调用独立 `tokio::time::timeout`
@@ -293,6 +312,25 @@ impl ToolExecutor for OpTimeoutExecutor {
     fn declared_side_effects(&self) -> Vec<(String, SideEffectDecl)> {
         self.inner.declared_side_effects()
     }
+
+    fn declared_access(&self, tool_name: &str) -> nexus_contracts::spec::tool_access::AccessSet {
+        self.inner.declared_access(tool_name)
+    }
+
+    fn declared_access_for(
+        &self,
+        tool_name: &str,
+        args_json: &str,
+    ) -> nexus_contracts::spec::tool_access::AccessSet {
+        self.inner.declared_access_for(tool_name, args_json)
+    }
+
+    fn manages_shared_budget(
+        &self,
+        arbiter: &Arc<gqep_executor::tool_plane::BudgetArbiter>,
+    ) -> bool {
+        self.inner.manages_shared_budget(arbiter)
+    }
 }
 
 /// 失败计数装饰器 — `PlanSummary` 无逐节点状态，本层统计工具失败节点数
@@ -344,6 +382,25 @@ impl ToolExecutor for CountingExecutor {
     // 批量副作用声明逐层转发（R11 W1 / ADR-295 D1，同 capability_of 纪律）
     fn declared_side_effects(&self) -> Vec<(String, SideEffectDecl)> {
         self.inner.declared_side_effects()
+    }
+
+    fn declared_access(&self, tool_name: &str) -> nexus_contracts::spec::tool_access::AccessSet {
+        self.inner.declared_access(tool_name)
+    }
+
+    fn declared_access_for(
+        &self,
+        tool_name: &str,
+        args_json: &str,
+    ) -> nexus_contracts::spec::tool_access::AccessSet {
+        self.inner.declared_access_for(tool_name, args_json)
+    }
+
+    fn manages_shared_budget(
+        &self,
+        arbiter: &Arc<gqep_executor::tool_plane::BudgetArbiter>,
+    ) -> bool {
+        self.inner.manages_shared_budget(arbiter)
     }
 }
 
@@ -536,7 +593,9 @@ pub async fn run_plan_with_failures_timed(
         inner: timed,
         failed: Arc::clone(&failed),
     });
-    let runner = PlanRunner::new(executor, guards).with_concurrency(concurrency);
+    let runner = PlanRunner::new(executor, guards)
+        .with_concurrency(concurrency)
+        .with_arbiter(ctx.tool_plane.shared_arbiter().cloned());
 
     // 外层兜底：计划级 × 2，防止实现缺陷导致永久挂起
     let outer_timeout = Duration::from_millis(plan_timeout_ms.saturating_mul(2).max(1));
@@ -651,6 +710,16 @@ mod tests {
             fn declared_side_effects(&self) -> Vec<(String, SideEffectDecl)> {
                 vec![("mcp.acme.search".to_string(), SideEffectDecl::ReadOnly)]
             }
+            fn declared_access(
+                &self,
+                _tool_name: &str,
+            ) -> nexus_contracts::spec::tool_access::AccessSet {
+                [nexus_contracts::spec::tool_access::ResourceRef::path(
+                    "repo/search",
+                )]
+                .into_iter()
+                .collect()
+            }
         }
 
         let counting: Arc<dyn ToolExecutor> = Arc::new(CountingExecutor {
@@ -668,6 +737,10 @@ mod tests {
         );
         assert_eq!(table[0].0, "mcp.acme.search");
         assert_eq!(table[0].1, SideEffectDecl::ReadOnly);
+        let access = counting.declared_access("mcp.acme.search");
+        assert!(access.iter().any(|resource| matches!(resource,
+            nexus_contracts::spec::tool_access::ResourceRef::Path(path) if path == "repo\\search"
+        )), "资源声明必须穿透计数层+超时层，实得 {access:?}");
     }
 
     /// 单操作超时三层收敛：CLI/配置默认 → 计划级 → 全局 gather（>0 才参与）

@@ -19,17 +19,18 @@
 | `session_turns` | mca-gateway (L10, **GATED**) | `src/session.rs:133` | 复合 PK `(session_id, turn_index)` | MCA 会话轮次；仅 `--features mca` 装配 |
 | `thread_handles` | mca-gateway (L10, **GATED**) | `src/session.rs:140` | PK `session_id`（`provider` / `provider_thread_id` / `updated_at`） | provider 线程句柄续写面（ADR-292/294） |
 | `procedural_memory` | mlc-engine (L2) | `src/l3_procedural.rs:94`（`:116` 同文第二处） | PK `pattern_key` | L3 程序性记忆；值列存 JSON 以免频繁 ALTER |
-| `entries` | repo-wiki (L5) | `src/store.rs:1127` | PK `entry_id` + `idx_entries_tags`(`:1144`) | ISCM 知识条目主表 |
-| `anchors` | repo-wiki (L5) | `src/store.rs:1148` | PK `anchor_id` | 代码锚点 |
-| `entry_relations` | repo-wiki (L5) | `src/store.rs:1169` | PK `relation_id` | 条目关系边 |
-| `distilled_insights` | repo-wiki (L5) | `src/store.rs:1192` | PK `insight_id` | 蒸馏洞察 |
-| `entries_fts` (虚拟表) | repo-wiki (L5) | trigram `src/fts.rs:163`；unicode61 降级 `src/fts.rs:201`；名常量 `src/fts.rs:72` | FTS5 外部内容表 | CJK 全文检索（§3） |
-| `entries`（**独立库同名表**） | repo-wiki (L5) | `src/agent_grep.rs:209`（`CREATE TABLE`，**无** `IF NOT EXISTS`） | PK `entry_id` | `chimera grep` 专用一次性索引库，与 WikiStore 不共库 |
-| `segments` | session-store (L3) | `src/tree.rs:595` | PK `segment_id` + `idx_segments_session`(`:601` 起) | 会话分段树（ADR-141） |
-| `events` | session-store (L3) | `src/tree.rs:605` | 复合 PK `(session_id, offset)` + `idx_events_session_offset`(`:613` 起) | append-only 会话事件流 |
-| `index_meta` | session-store (L3) | `src/tree.rs:618` | PK `key`（`value`） | schema 版本面（R11 W3b，ADR-213 Checkpoint F3 同款模式；首行 `schema_version='1'` 经 `INSERT OR IGNORE` 补记，legacy 库补建后即 v1，无需数据迁移） |
+| `entries` | repo-wiki (L5) | `src/store.rs:1419` | PK `entry_id` + `idx_entries_tags` + Current partial index(`:1578`) + invalid temporal partial index(`:1580`) | 知识条目主表；`schema_meta.entries_schema_version` 当前为 v4 |
+| `wiki_write_receipts` | repo-wiki (L5) | `src/store.rs:1429` | PK `idempotency_key`；entry_id/request_digest/created/changed/reason | 幂等 UPSERT 事务回执；同键不同请求显式冲突 |
+| `anchors` | repo-wiki (L5) | `src/store.rs:1469` | PK `anchor_id` | 代码锚点 |
+| `entry_relations` | repo-wiki (L5) | `src/store.rs:1490` | PK `relation_id` | 条目关系边 |
+| `distilled_insights` | repo-wiki (L5) | `src/store.rs:1515` | PK `insight_id` | 蒸馏洞察（保留零写入） |
+| `entries_fts` (虚拟表) | repo-wiki (L5) | `src/fts.rs:94`（trigram/unicode61 共用建表点）；名常量 `src/fts.rs:16` | FTS5 外部内容表 + schema/tokenizer/trigger/摘要校验 | CJK 全文检索；查询统一 Current 谓词（§3） |
+| `entries`（**独立库同名表**） | repo-wiki (L5) | `src/agent_grep.rs:190`（`CREATE TABLE`，**无** `IF NOT EXISTS`） | PK `entry_id` | `chimera grep` 专用一次性索引库，与 WikiStore 不共库 |
+| `segments` | session-store (L3) | `src/tree.rs:603` | PK `segment_id` + `idx_segments_session`(`:611` 起) | 会话分段树（ADR-141） |
+| `events` | session-store (L3) | `src/tree.rs:613` | 复合 PK `(session_id, offset)` + `idx_events_session_offset`(`:621` 起) | append-only 会话事件流 |
+| `index_meta` | session-store (L3) | `src/tree.rs:626` | PK `key`（`value`） | schema 版本面（R11 W3b，ADR-213 Checkpoint F3 同款模式；首行 `schema_version='1'` 经 `INSERT OR IGNORE` 补记，legacy 库补建后即 v1，无需数据迁移） |
 
-> **表级闭合自检（2026-11-21 重算，ADR-328 G-5 现测，复算即用）**：对 `crates/*/src` 抽 `CREATE [VIRTUAL] TABLE [IF NOT EXISTS] <name>`（`tests/` 与 bench 不属生产建库面）去重 = **15 名**，与本节行集合双向差集为空。DDL 指针共 **17 处**（`procedural_memory` 两处 `:94/:116`、`entries_fts` 两 tokenizer 分支 `:163/:201`，其余各 1）。⚠ **改表或搬行后必须复跑**，且**按 crate 限定解析路径**——本仓库曾有多个同名 `wal.rs`（`scc-cache` 已退场，现存 `quest-engine`/`mcp-mesh/quantum`），只按 basename 匹配会把锚点误判。本自检的机器化执行体 = G-41 的 DDL 指针校验（见文件头「机器守护」）。
+> **表级闭合自检（ADR-328 G-5 / A14 复算）**：对 `crates/*/src` 抽 `CREATE [VIRTUAL] TABLE [IF NOT EXISTS] <name>`（`tests/` 与 bench 不属生产建库面）去重，与本节行集合双向差集必须为空；每个 DDL 指针必须落在现存建表语句上。⚠ **改表或搬行后必须复跑**，且**按 crate 限定解析路径**——本仓库曾有多个同名 `wal.rs`（`scc-cache` 已退场，现存 `quest-engine`/`mcp-mesh/quantum`），只按 basename 匹配会把锚点误判。本自检的机器化执行体 = G-41 的 DDL 指针校验（见文件头「机器守护」）。
 
 ## 2. 库文件落点（默认值即代码默认，可被配置覆盖）
 
@@ -48,22 +49,21 @@
 - **统一基线 5 项**（L1 单一真值源 `nexus_core::apply_performance_pragmas`，`crates/nexus-core/src/storage_traits.rs:77-82`）：`synchronous=NORMAL`、`cache_size=-65536`(64 MB)、`mmap_size=268435456`(256 MB)、`temp_store=MEMORY`、`wal_autocheckpoint=1000`。ADR-328 W3-1 起 session-store/cmt-tiering 均经该真值源设置（L3 内不再手写这五条）。
 - **WAL 按库各设**（不在 L1 五条内，逐库直设）：`chimera-tui/src/data/metrics_history.rs:125`、`cmt-tiering/src/experience_card_storage.rs:152`（`apply_pragmas` 内，先于 L1 基线）、`mlc-engine/src/l3_procedural.rs:87`、`repo-wiki/src/store.rs:249/:287`（writer 连接与读连接分别设置，保证 journal_mode 一致）、`session-store/src/tree.rs:514`（W3-1 注记 `:513-529` 说明保留理由）、`mca-gateway/src/session.rs:131`（`.ok()` 容忍失败——只读/临时目录场景）。
   > 另有 3 处 `journal_mode=WAL` 落在 `#[test]`/bench 夹具内（`cmt-tiering/src/storage_impl.rs:41`、`mlc-engine/src/storage_impl.rs:41`、`cmt-tiering/benches/pragma_capable_bench.rs:33`），**不属生产建库路径**，故不入上列清单。
-- **红线**：PRAGMA 必须走 `pragma_update` / `pragma_update_*`，不得 `execute_batch("PRAGMA …")`（`crates/nexus-core/src/storage_traits.rs` 提供 `PragmaCapable` trait；`sqlite-vec` 因违反 `forbid(unsafe_code)` 永久禁用，向量检索走内存 KNN，见 ADR-005 降级）。
+- **红线**：PRAGMA 必须走 `pragma_update` / `pragma_update_*`，不得 `execute_batch("PRAGMA …")`（`crates/nexus-core/src/storage_traits.rs` 提供 `PragmaCapable` trait；`sqlite-vec` 因违反 `forbid(unsafe_code)` 永久禁用，向量检索走 `nexus-compute` 的 HNSW，见 ADR-005 降级与 ADR-344）。
 - **busy_timeout**：session-store 直设 `busy_timeout=5000`（`tree.rs:538`，并发读者的写锁等待语义，属本 crate 并发策略，非通用性能 pragma，W3-1 注记）。
 - **FTS5 双 tokenizer**：`init_fts_table` 先试 `trigram`（SQLite 3.34+，bundled 3.43+ 支持），失败降级 `unicode61`；选 trigram 是为免 `libicu` 编译依赖 + CJK 三字以上子串命中，代价是 <3 字符查询无收益（`crates/repo-wiki/src/fts.rs:23-38,56-58`）。
 
-## 4. 迁移现状与**待实现**
+## 4. 迁移框架与现状
 
-- **现状**：**无通用版本化迁移框架** —— 全库 `crates/*/src` 无 `PRAGMA user_version`（2026-11-21 普查 0 命中）。既有的在线迁移共两类：
-  1. repo-wiki 补列：以 `PRAGMA table_info(entries)`（`src/store.rs:1213`）探测后执行 `ALTER TABLE entries ADD COLUMN temporal_meta TEXT`（`src/store.rs:1222`，WHY 见 `:1123,1140,1208-1209`）。
-  2. session-store `index_meta` 版本面：`schema_version` 键值行（`tree.rs:562` 建表 + `INSERT OR IGNORE` 补记 v1），是「未来迁移的分支判据」，当前 v1 即两表现状，尚无分支逻辑。
-- **易误认点（2026-11-21 订正）**：原记载的 `cmt-tiering/src/migrator.rs`（`TierMigrator`）陷阱段随该文件在 ADR-328 W2-1 退场而消失——其语义是 hot→warm→cold 层级间数据搬移，与 schema 迁移无关；该陷阱不复存在，但「按 `migrations` 全文检索误判已有迁移框架」的检索习惯仍应避免（`index_meta` 的 `schema_version` 是分支判据占位，不是迁移执行器）。
-  另一同型陷阱：`crates/faae-router/src/routing_history.rs` 的 `schema_version: u64` 是**记录体自身的格式版本**，不是数据库 schema 版本。
-- **待实现（草案，推演自现有结构）**：以 `PRAGMA user_version` 承载版本号 + 每 crate 一张迁移步骤常量表，替换「每次启动用 `table_info` 猜列」的模式。可行性依据：所有建表点已集中在单一函数内（§1 各行），且 `nexus-core` 已有 PRAGMA 抽象（`PragmaCapable`）与 `index_meta` 先例可挂载 —— 无需新增 crate，属 L1 契约扩展。**尚未开工**。
+- **L1 通用契约**：`nexus_core::schema_migration::{Migration, MigrationConnection, run_migrations}` 提供后端无关的迁移注册表、严格连续版本校验、单事务执行、成功后写版本与失败回滚。L1 不依赖 rusqlite；具体连接适配留在 L3/L5。
+- **repo-wiki**：`REPO_WIKI_MIGRATIONS` 当前 v1–v4，版本镜像是 `schema_meta.entries_schema_version`。v1 建基础表，v2 补 `temporal_meta`，v3 安装 archived→Current 回归触发器与 Current/invalid partial index，v4 建幂等写回执表。FTS5 虚拟表在迁移成功后由 `init_fts_table` 独立初始化/修复，其版本与 digest 仍写 `schema_meta`。
+- **session-store**：`SESSION_STORE_MIGRATIONS` 当前 v1，版本镜像为 `index_meta.schema_version`；v1 创建 `segments`/`events`/`index_meta`。
+- **兼容语义**：旧库版本不高于迁移表时只执行缺失步骤；数据库版本高于迁移表或版本文本非法时显式拒绝。任一步骤失败回滚 schema 与版本，禁止部分升级。
+- **易误认点**：`cmt-tiering` 已无 `migrator.rs`；`faae-router/src/routing_history.rs` 的 `schema_version` 是记录体格式版本，不是数据库 schema 版本。`index_meta.schema_version` 现在是真实迁移分支判据，不再是占位。
 
 ## 5. 扩展指引（新增一张表时）
 
 1. 建表 DDL 放该 crate 的 `open`/`new` 路径内，`IF NOT EXISTS` 幂等，并在 `.await` 之前完成（rusqlite 必须 `spawn_blocking`，见 `.trae/rules/nuxus规则.md` §4.4-2）。
 2. 时间列统一 ISO 8601 `TEXT`（`experience_cards` 现状）或毫秒 `INTEGER`（`samples`）；新表择一并沿用。
-3. 表结构演进不得静默改列：补列需 `table_info` 探测 + `ALTER`（repo-wiki 先例），或接入 `index_meta`/`user_version` 版本面。
+3. 表结构演进不得静默改列：新增 `Migration` 步骤，条件 DDL 使用 `MigrationConnection::has_column` 探测，版本号由框架在事务内写入。
 4. **回填本文件 §1/§2**：新增表与新增默认落点必须同 PR 登记，否则本索引失去权威源地位；G-41 的 DDL 指针校验会把未登记/失效指针判红。

@@ -32,6 +32,12 @@ DagViz 若复活可从 SpecRegistered 事件流重建(PS-2 已验证此路径)�
    fuzz 计数锁同步演进),每次 NexusEvent 定级变更按批对齐是有意设计,
    单边去定长反而破坏该机制的一致性。
 
+## 后续接线(2026-11-29)
+
+`aegis`/`spec_loader`/`spec_registry`/`significance`/`rtl_shadow`/`epts`/
+`self_improvement`/`meta_adapter`/`checkpoint_preserver` 已由 `r2_unfreeze`
+的 `chimera evolve` 请求驱动;默认构建行为不变。
+
 ## CRATE-CONTRACT 重写
 
 MATURITY 回填 TRUE;增 LIVE/GATED/RETIRED 模块面状态节(GATED:

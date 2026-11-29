@@ -97,7 +97,6 @@ pub enum SecCoreError {
         /// 升级原因(人类可读,用于审计追溯与用户提示)
         reason: String,
     },
-
     // ADR-330 W-A: WasmSandboxError 随 sandbox_wasm.rs 死面退役（唯一使用点
     // 是该文件自身,全仓其它引用为零）。
 }

@@ -20,8 +20,7 @@ use std::sync::{Mutex, MutexGuard};
 use session_store::{
     compose_content_fingerprint, content_probe_enabled, content_probe_verdict, list_segment_files,
     segment_path, ContentProbeEntry, ContentProbeOutcome, ContentProbeVerdict, EventRow,
-    IndexContentFingerprint, SegmentId, SessionEvent, SessionId, TreeIndex,
-    INDEX_PROBE_ENV,
+    IndexContentFingerprint, SegmentId, SessionEvent, SessionId, TreeIndex, INDEX_PROBE_ENV,
 };
 // ADR-328 W3-1：SegmentWriter 已从 crate 根摘除 ⇒ 测试改走模块路径
 use session_store::segment::SegmentWriter;

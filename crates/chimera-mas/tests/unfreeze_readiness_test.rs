@@ -9,9 +9,9 @@
 
 use chimera_mas::shadow::orchestrator::Stage3Prerequisites;
 use chimera_mas::shadow::readiness::{R2UnfreezeReadiness, R2UnfreezeReadinessInput};
+use decay_engine::r2_governance::unfreeze_governor::{UnfreezeDecision, UnfreezeGovernor};
+use decay_engine::r2_governance::unfreeze_scope::{RlUpdateTarget, UnfreezeScope};
 use decay_engine::shadow_breaker::ShadowModeCircuitBreaker;
-use gsoe_evolution::unfreeze_governor::{UnfreezeDecision, UnfreezeGovernor};
-use gsoe_evolution::unfreeze_scope::{RlUpdateTarget, UnfreezeScope};
 
 /// 全就绪装配：Armed 熔断器 + 含目标的范围 + 阶段③ 全前置
 fn ready_assembly() -> R2UnfreezeReadiness {

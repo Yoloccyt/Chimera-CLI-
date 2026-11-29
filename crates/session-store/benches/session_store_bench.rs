@@ -236,10 +236,7 @@ fn bench_microbatch_parallel(c: &mut Criterion) {
                 // 8 会话交错 append（组 = 单会话切片;交错保证一次 flush 出 8 组）
                 for round in 0..8u64 {
                     for sid in &sids {
-                        writer
-                            .append(sid, ev(base + round))
-                            .await
-                            .expect("append");
+                        writer.append(sid, ev(base + round)).await.expect("append");
                     }
                 }
                 writer.flush().await.expect("并行 flush");
@@ -325,7 +322,7 @@ fn bench_read_pool_concurrent_replay(c: &mut Criterion) {
         });
         let mut group = c.benchmark_group("read_pool_concurrent_replay");
         group.sample_size(10); // 并发回放较重,降采样防单 bench 超时（样板惯例）
-        group.bench_function(&format!("4_sessions_replay_pool{pool}"), |b| {
+        group.bench_function(format!("4_sessions_replay_pool{pool}"), |b| {
             b.iter(|| {
                 rt.block_on(async {
                     // 4 任务并发,每任务回放一个会话（纯读,走读池轮询）

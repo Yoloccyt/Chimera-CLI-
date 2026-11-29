@@ -110,6 +110,22 @@ impl ToolExecutor for ExecPolicyToolExecutor {
         self.delegate.declared_side_effects()
     }
 
+    fn declared_access(&self, tool_name: &str) -> nexus_contracts::spec::tool_access::AccessSet {
+        self.delegate.declared_access(tool_name)
+    }
+
+    fn declared_access_for(
+        &self,
+        tool_name: &str,
+        args_json: &str,
+    ) -> nexus_contracts::spec::tool_access::AccessSet {
+        self.delegate.declared_access_for(tool_name, args_json)
+    }
+
+    fn manages_shared_budget(&self, arbiter: &Arc<crate::tool_plane::BudgetArbiter>) -> bool {
+        self.delegate.manages_shared_budget(arbiter)
+    }
+
     // typed 终点（W4b / ADR-325 D6）：策略前置判定与 [`Self::execute`] 同口径，
     // Allow 臂按 delegate 的 typed 覆盖态分派——native delegate 带 ctx 透传
     // typed 面（截断标志与精确归因穿透本层），legacy delegate 经 execute +

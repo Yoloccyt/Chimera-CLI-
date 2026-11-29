@@ -84,6 +84,10 @@ pub fn plan(cmd: Option<&Commands>) -> CommandPlan {
         | Some(Doctor { .. }) => CommandPlan::FullContext {
             sharding: ShardingPolicy::Off,
         },
+        #[cfg(feature = "r2_unfreeze")]
+        Some(Evolve { .. }) => CommandPlan::FullContext {
+            sharding: ShardingPolicy::Off,
+        },
         // ADR-273：`mcp call` 需要 AppContext —— 复用组合根唯一 SandBoxedDispatchChain 的
         // policy+sandbox 两环做准入前置（此前命令面直调 mesh，无策略/沙箱）。
         // one-shot（秒级退出）⇒ Off。必须排在下面的 `Mcp { .. }` 之前。
@@ -167,7 +171,12 @@ mod tests {
             (Some(Commands::Cost), CommandClass::NoContext),
             (
                 Some(Commands::Wiki {
-                    query: "x".into(),
+                    query: Some("x".into()),
+                    ingest: None,
+                    anchors: None,
+                    skills: None,
+                    skill_outcome: None,
+                    full_load: 1,
                     json: false,
                     limit: 10,
                 }),
@@ -179,6 +188,13 @@ mod tests {
                     json: false,
                 }),
                 CommandClass::NoContext,
+            ),
+            #[cfg(feature = "r2_unfreeze")]
+            (
+                Some(Commands::Evolve {
+                    request: std::path::PathBuf::from("request.json"),
+                }),
+                CommandClass::FullContext,
             ),
             (
                 Some(Commands::Audit {

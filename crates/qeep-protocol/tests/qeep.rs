@@ -1172,8 +1172,9 @@ async fn test_entangle_spawn_error_path() {
     // P9-T3: 协议超时参数缩放;缺省 scale=1.0 与原行为等价,CI fast 档 scale=0.1
     let protocol = QeepProtocol::new(scaled_timeout!(5));
 
-    let handle = protocol
-        .entangle_spawn(async { Err::<(), _>(QeepError::SerializationError("spawn failure".to_string())) });
+    let handle = protocol.entangle_spawn(async {
+        Err::<(), _>(QeepError::SerializationError("spawn failure".to_string()))
+    });
     let result = handle.await.expect("JoinHandle 不应 panic");
 
     assert!(
@@ -1467,7 +1468,7 @@ async fn exemption_spawn_detach_does_not_report_orphan() {
     let protocol = QeepProtocol::new(scaled_timeout!(30));
     let handle = protocol.entangle_spawn(async { Ok::<i32, QeepError>(42) });
     drop(handle); // 显式 detach(未 await)
-    // yield 数轮让 spawn future 有机会完成(结果仍正确,只是无人跟踪)
+                  // yield 数轮让 spawn future 有机会完成(结果仍正确,只是无人跟踪)
     for _ in 0..10 {
         tokio::task::yield_now().await;
     }

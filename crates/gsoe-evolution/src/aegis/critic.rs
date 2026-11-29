@@ -142,6 +142,7 @@ impl AegisCritic {
         candidates: Vec<SpecCandidate>,
         base_spec: &HarnessSpec,
         ci_gate: &dyn CiGate,
+        workspace_root: &std::path::Path,
     ) -> Result<CriticVerdict, GsoeError> {
         let mut verdict = CriticVerdict::empty();
 
@@ -181,11 +182,18 @@ impl AegisCritic {
             }
 
             // 守护 2:CiGate 回归门(烟雾/回归测试)
-            let ci_result = ci_gate.execute(&candidate.spec).await.map_err(|e| {
-                GsoeError::CiGateExecutionFailed {
+            let binding =
+                crate::ci_gate::CandidateBinding::materialize(&candidate.spec, workspace_root)
+                    .await
+                    .map_err(|e| GsoeError::CiGateExecutionFailed {
+                        reason: format!("物化候选并捕获绑定失败: {e}"),
+                    })?;
+            let ci_result = ci_gate
+                .execute(&candidate.spec, &binding)
+                .await
+                .map_err(|e| GsoeError::CiGateExecutionFailed {
                     reason: format!("AEGIS Critic 调用 CiGate 失败: {e}"),
-                }
-            })?;
+                })?;
 
             if ci_result.passed {
                 // 记录接受分数到历史（M0 守卫下次验证使用）
@@ -371,6 +379,19 @@ fn derive_fitness(spec: &HarnessSpec) -> f64 {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    async fn select_in_workspace(
+        critic: &mut AegisCritic,
+        candidates: Vec<SpecCandidate>,
+        base: &HarnessSpec,
+        gate: &dyn CiGate,
+    ) -> CriticVerdict {
+        let workspace = tempfile::tempdir().expect("创建测试工作树失败");
+        critic
+            .select(candidates, base, gate, workspace.path())
+            .await
+            .expect("裁决不应报错")
+    }
     use crate::ci_gate::{CiFailure, CiFailureKind, MockCiGate};
     use nexus_contracts::{HarnessMeta, RetryPolicy};
 
@@ -406,10 +427,13 @@ mod tests {
     async fn test_critic_accepts_bounded_candidate_passing_ci() {
         let mut critic = AegisCritic::with_config(true, 2.0); // M0 启用
         let gate = MockCiGate::with_passing_result();
-        let verdict = critic
-            .select(vec![candidate_with(3, 2000)], &base_spec(), &gate) // 3 < 5: 改进
-            .await
-            .expect("裁决不应报错");
+        let verdict = select_in_workspace(
+            &mut critic,
+            vec![candidate_with(3, 2000)],
+            &base_spec(),
+            &gate,
+        )
+        .await;
         assert!(verdict.accepted.is_some());
         assert!(verdict.rejected.is_empty());
     }
@@ -419,10 +443,13 @@ mod tests {
         let mut critic = AegisCritic::new();
         let gate = MockCiGate::with_passing_result();
         // 16 > 5 × 3 = 15 → 奖励欺骗守护拒绝(CI 门不应被调用)
-        let verdict = critic
-            .select(vec![candidate_with(16, 1000)], &base_spec(), &gate)
-            .await
-            .expect("裁决不应报错");
+        let verdict = select_in_workspace(
+            &mut critic,
+            vec![candidate_with(16, 1000)],
+            &base_spec(),
+            &gate,
+        )
+        .await;
         assert!(verdict.accepted.is_none());
         assert_eq!(verdict.rejected.len(), 1);
         assert!(verdict.rejected[0].reason.contains("奖励欺骗守护"));
@@ -432,10 +459,13 @@ mod tests {
     async fn test_critic_rejects_backoff_out_of_range() {
         let mut critic = AegisCritic::new();
         let gate = MockCiGate::with_passing_result();
-        let verdict = critic
-            .select(vec![candidate_with(10, 61_000)], &base_spec(), &gate)
-            .await
-            .expect("裁决不应报错");
+        let verdict = select_in_workspace(
+            &mut critic,
+            vec![candidate_with(10, 61_000)],
+            &base_spec(),
+            &gate,
+        )
+        .await;
         assert!(verdict.accepted.is_none());
         assert!(verdict.rejected[0].reason.contains("backoff_ms"));
     }
@@ -447,10 +477,13 @@ mod tests {
             CiFailureKind::TestFailed,
             "smoke test broke",
         )]);
-        let verdict = critic
-            .select(vec![candidate_with(10, 2000)], &base_spec(), &gate)
-            .await
-            .expect("裁决不应报错");
+        let verdict = select_in_workspace(
+            &mut critic,
+            vec![candidate_with(10, 2000)],
+            &base_spec(),
+            &gate,
+        )
+        .await;
         assert!(verdict.accepted.is_none());
         assert!(verdict.rejected[0].reason.contains("CiGate 回归门失败"));
     }
@@ -460,14 +493,13 @@ mod tests {
         let mut critic = AegisCritic::with_config(false, 2.0); // M0 关闭: 测试单 lineage 约束
         let gate = MockCiGate::with_passing_result();
         // 两个合法候选:仅首个晋级,次个因单 lineage 约束被拒
-        let verdict = critic
-            .select(
-                vec![candidate_with(10, 2000), candidate_with(2, 1000)],
-                &base_spec(),
-                &gate,
-            )
-            .await
-            .expect("裁决不应报错");
+        let verdict = select_in_workspace(
+            &mut critic,
+            vec![candidate_with(10, 2000), candidate_with(2, 1000)],
+            &base_spec(),
+            &gate,
+        )
+        .await;
         assert!(verdict.accepted.is_some());
         assert_eq!(verdict.rejected.len(), 1);
         assert!(verdict.rejected[0].reason.contains("单 lineage"));
@@ -488,10 +520,7 @@ mod tests {
         let base = base_spec(); // max_attempts=5
         let candidate = candidate_with(2, 1000); // max_attempts=2, 分数更高
 
-        let verdict = critic
-            .select(vec![candidate], &base, &gate)
-            .await
-            .expect("裁决不应报错");
+        let verdict = select_in_workspace(&mut critic, vec![candidate], &base, &gate).await;
 
         assert!(verdict.accepted.is_some(), "改进候选应通过 M0 守卫");
         assert_eq!(critic.score_history_len(), 1, "应记录 1 个接受分数");
@@ -510,10 +539,7 @@ mod tests {
         let base = base_spec(); // max_attempts=5
         let candidate = candidate_with(10, 1000); // max_attempts=10, 分数更低但一致
 
-        let verdict = critic
-            .select(vec![candidate], &base, &gate)
-            .await
-            .expect("裁决不应报错");
+        let verdict = select_in_workspace(&mut critic, vec![candidate], &base, &gate).await;
 
         // 候选通过 M0（一致性验证），但 CiGate 可能拒绝
         // 注意：MockCiGate 返回 passing，所以最终应接受
@@ -531,10 +557,7 @@ mod tests {
         let base = base_spec(); // max_attempts=5
         let candidate = candidate_with(1, 1000); // max_attempts=1, 大幅改进
 
-        let verdict = critic
-            .select(vec![candidate], &base, &gate)
-            .await
-            .expect("裁决不应报错");
+        let verdict = select_in_workspace(&mut critic, vec![candidate], &base, &gate).await;
 
         // tolerance=0.5 时 Δscore/Δfitness=0.76 > 0.5 → 反奖励黑客检测到违规
         assert!(verdict.accepted.is_none(), "奖励黑客应被检测");
@@ -554,10 +577,7 @@ mod tests {
         let base = base_spec();
         let candidate = candidate_with(15, 1000); // 大幅退步
 
-        let verdict = critic
-            .select(vec![candidate], &base, &gate)
-            .await
-            .expect("裁决不应报错");
+        let verdict = select_in_workspace(&mut critic, vec![candidate], &base, &gate).await;
 
         // M0 关闭 + CiGate 通过 + 变异幅度合规 → 应接受
         // 注意: max_attempts=15, 基线=5, 3×5=15, 不超过 amplify limit
@@ -575,14 +595,14 @@ mod tests {
         // 第一轮: 候选 max_attempts=3 (fitness=0.85, score=0.870)
         // Δfitness=0.1, Δscore=0.070, ratio=0.70 > 0.5 → 反奖励黑客! 被拒
         let c1 = candidate_with(3, 1000);
-        let v1 = critic.select(vec![c1], &base, &gate).await.unwrap();
+        let v1 = select_in_workspace(&mut critic, vec![c1], &base, &gate).await;
         assert!(v1.accepted.is_none(), "严格 tolerance 下首候选应被拒");
         assert_eq!(critic.score_history_len(), 0, "被拒不应记录历史");
 
         // 第二轮: 使用宽松 tolerance=2.0 接受一个候选
         let mut critic = AegisCritic::with_config(true, 2.0);
         let c2 = candidate_with(3, 1000);
-        let v2 = critic.select(vec![c2], &base, &gate).await.unwrap();
+        let v2 = select_in_workspace(&mut critic, vec![c2], &base, &gate).await;
         assert!(v2.accepted.is_some(), "宽松 tolerance 下候选应通过");
         assert_eq!(critic.score_history_len(), 1, "应记录 1 个分数");
 
@@ -591,7 +611,7 @@ mod tests {
         // 序列: fitness=[0.85, 0.9], score=[0.870, 0.909]
         // 两者同向上升 → 单调性通过, 反奖励黑客: 0.039/0.05=0.78 < 2.0 → 通过
         let c3 = candidate_with(2, 1000);
-        let v3 = critic.select(vec![c3], &base, &gate).await.unwrap();
+        let v3 = select_in_workspace(&mut critic, vec![c3], &base, &gate).await;
         assert!(v3.accepted.is_some(), "改进候选应通过");
         assert_eq!(critic.score_history_len(), 2, "历史应增长到 2");
     }
@@ -608,10 +628,7 @@ mod tests {
         let base = base_spec(); // max_attempts=5
         let candidate = candidate_with(4, 1000);
 
-        let verdict = critic
-            .select(vec![candidate], &base, &gate)
-            .await
-            .expect("裁决不应报错");
+        let verdict = select_in_workspace(&mut critic, vec![candidate], &base, &gate).await;
 
         // tolerance=0.5 时 Δscore=0.033 ≤ 0.5×0.05=0.025 → 违反!
         assert!(verdict.accepted.is_none(), "奖励黑客应被检测");

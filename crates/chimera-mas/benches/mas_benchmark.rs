@@ -459,7 +459,7 @@ fn bench_mlc_l2_knn_top10_4096(c: &mut Criterion) {
 // SubTask 20.5: wiki_knn@1000 / wiki_knn@10 — Wiki 向量 KNN
 // ============================================================
 
-/// `wiki_knn` 基准 — repo-wiki HnswStore::top_k 在不同规模下的 KNN 延迟
+/// `wiki_knn` 基准 — nexus-compute HnswStore::top_k 在不同规模下的 KNN 延迟
 /// (W1-R1:原 VectorIndex 已退役,HnswStore 为生产唯一向量索引实现)
 ///
 /// 目标:
@@ -480,7 +480,7 @@ fn bench_wiki_knn(c: &mut Criterion) {
         group.sample_size(if size >= 1000 { 20 } else { 50 });
 
         // 预填充向量索引(W1-R1:VectorIndex 退役,改 HnswStore 生产实现)
-        let idx = repo_wiki::HnswStore::with_dim(CLV::DIMENSION);
+        let idx = nexus_compute::HnswStore::with_dim(CLV::DIMENSION);
         for i in 0..size {
             let mut v = vec![0.0f32; CLV::DIMENSION];
             v[i % CLV::DIMENSION] = 1.0;

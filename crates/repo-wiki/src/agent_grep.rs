@@ -42,6 +42,7 @@
 
 use crate::error::WikiError;
 use crate::fts;
+use crate::store::{validate_search_input, MAX_SEARCH_LIMIT};
 use crate::types::WikiEntry;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
@@ -131,19 +132,27 @@ impl AgentGrep {
     /// # 错误
     /// - `WikiError`: 知识通道 SQL 执行失败(降级路径也失败时)
     pub fn search(&self, conn: &Connection, query: &str) -> Result<AgentGrepReport, WikiError> {
-        // 知识通道:FTS5 优先,失败/空结果降级 LIKE
-        // WHY 空结果也降级:FTS5 分词对中文/符号 query 可能零命中,
-        // LIKE 子串匹配作为召回兜底(与 WikiStore::search_fulltext 同款语义)
-        let (entries, degraded) = match fts::search_fts(conn, query) {
-            Ok(hits) if !hits.is_empty() => (hits, false),
-            Ok(_) => (fts::search_like(conn, query)?, true),
-            Err(_) => (fts::search_like(conn, query)?, true),
+        let limit = self.config.max_knowledge_hits.min(MAX_SEARCH_LIMIT);
+        validate_search_input(query, limit)?;
+        if limit == 0 || query.trim().is_empty() {
+            return Ok(AgentGrepReport {
+                query: query.to_string(),
+                knowledge_hits: Vec::new(),
+                knowledge_degraded: false,
+            });
+        }
+        let limit = limit as i64;
+        // 先取 ranked ID,仅在 SQL 限制后再物化,避免全库正文/向量进入 Agent 上下文。
+        let (ids, degraded) = match fts::search_fts_ids(conn, query, limit) {
+            Ok(ids) if !ids.is_empty() => (ids, false),
+            Ok(_) => (fts::search_like_ids(conn, query, limit)?, true),
+            Err(error) if fts::is_compatible_fts_error(&error) => {
+                (fts::search_like_ids(conn, query, limit)?, true)
+            }
+            Err(error) => return Err(error),
         };
-        let knowledge_hits = entries
-            .iter()
-            .take(self.config.max_knowledge_hits)
-            .map(entry_to_hit)
-            .collect();
+        let entries = fts::materialize_ids(conn, &ids, None)?;
+        let knowledge_hits = entries.iter().map(entry_to_hit).collect();
 
         Ok(AgentGrepReport {
             query: query.to_string(),
@@ -176,7 +185,7 @@ mod tests {
 
     /// 构建带 entries 表 + FTS5 索引的内存库(schema 与 store.rs 生产定义对齐)
     fn setup_conn() -> Connection {
-        let conn = Connection::open_in_memory().unwrap();
+        let mut conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
             "CREATE TABLE entries (
                 entry_id      TEXT PRIMARY KEY,
@@ -190,7 +199,7 @@ mod tests {
             );",
         )
         .unwrap();
-        init_fts_table(&conn);
+        init_fts_table(&mut conn).unwrap();
         conn
     }
 
@@ -203,9 +212,6 @@ mod tests {
             rusqlite::params![id, title, content, Vec::<u8>::new()],
         )
         .unwrap();
-        // 同步 FTS 索引:复用生产写路径公开 API(避免硬编码表名/列名漂移)
-        let entry = WikiEntry::new(id, title, content, Vec::new(), Vec::new());
-        fts::sync_fts_insert_new(conn, &entry).unwrap();
     }
 
     #[test]

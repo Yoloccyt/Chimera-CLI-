@@ -10,24 +10,23 @@
 //! A_i = (r_i - mean(r)) / (std(r) + eps)
 //! ```
 //!
-//! 当前为占位实现(ADR-042 冻结期刻意规则化,接入真实模型推理须 RL 闸门开启):
-//! 基于规则的采样(不引入真实模型推理)。
-//! // TODO(Week 7): 接入 MCP Mesh 真实模型
+//! 默认使用确定性规则采样；`sample_rollouts_with_invoker` 可注入真实模型 logits。
+//! 默认回退不启用 RL 训练，也不改变 ADR-042 冻结红线。
 
 use crate::types::{EvolutionPolicy, GrpoRollout};
 
 /// 防除零常数(GRPO 论文标准值)
 const EPS: f32 = 1e-8;
 
-/// 单条轨迹的动作维度(本周占位固定为 10)
+/// 单条轨迹的固定动作维度。
 const ACTION_DIM: usize = 10;
 
-/// 最优解动作(本周占位:全 1.0 向量,reward 基于距离该向量的负距离)
+/// 规则回退的最优动作；reward 为到该向量的负距离。
 const OPTIMAL_ACTION: f32 = 1.0;
 
 /// 线性同余 PRNG — 零外部依赖的伪随机数生成器
 ///
-/// WHY:本周占位不引入 rand crate(避免 workspace 依赖膨胀)。
+/// WHY:确定性回退复用线性同余序列，避免为可选模型注入路径引入随机依赖。
 /// 使用 glibc 同余参数(a=1103515245, c=12345, m=2^31),周期 2^31
 /// 足够覆盖采样需求。Week 7 接入真实模型后由模型 logits 替代。
 pub(crate) struct Lcg {

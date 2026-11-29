@@ -504,7 +504,7 @@ fn lookup_table_3(key: &str) -> Option<&'static str> {
         "panel.parliament.coordination" => "Coord",
         "panel.parliament.gain" => "Gain",
         "panel.parliament.cap" => "Cap",
-        "panel.parliament.immune_unwired" => "not wired (pending ImmuneSystem assembly)",
+        "panel.parliament.immune_unreported" => "not reported (no paradox risk event yet)",
         // U-3 wave 2: Security panel body & details
         "panel.security.body_title" => "Security Events",
         "panel.security.no_events" => "No security events",

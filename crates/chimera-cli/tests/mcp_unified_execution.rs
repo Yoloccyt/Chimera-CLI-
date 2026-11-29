@@ -136,16 +136,15 @@ async fn unified_execution_end_to_end_contracts() {
         .expect("注册表无重名");
     let plane = Arc::new(ToolRuntime::new(
         Arc::new(registry),
-        None,
+        Arc::new(seccore::execpolicy::ExecPolicy::with_default_action(
+            seccore::execpolicy::PolicyAction::Allow,
+        )),
         Arc::new(BoundedToolScheduler::new(8, 8, 64, 8)),
         ToolRuntimeConfig {
-            interactive_inflight: 8,
-            background_inflight: 8,
-            max_waiters: 64,
-            max_provider_inflight: 8,
             default_timeout_ms: 5_000,
             max_payload_bytes: 64 * 1024,
             max_batch: 64,
+            cleanup_timeout_ms: 30_000,
         },
     ));
     let adapter = Arc::new(UnifiedExecutorAdapter::from_shared_plane(

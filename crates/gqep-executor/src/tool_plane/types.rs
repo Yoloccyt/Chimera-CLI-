@@ -6,6 +6,7 @@
 //! imperative single-call carrier used by schedulers, providers and the LLM
 //! tool loop.
 
+use nexus_contracts::spec::tool_access::{AccessSet, ToolClass};
 use nexus_contracts::tool_plan::SideEffectDecl;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
@@ -107,6 +108,19 @@ impl ToolStatus {
     }
 }
 
+/// Provider 清理确认状态。远程或无法观测的 provider 必须保持 `Unknown`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CleanupState {
+    /// 没有启动需要清理的 provider 工作。
+    #[default]
+    NotRequired,
+    /// provider 已明确确认清理完成。
+    Completed,
+    /// 已尝试清理，但无法确认远端/进程状态。
+    Unknown,
+}
+
 /// Result of one tool call.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolOutcome {
@@ -130,6 +144,9 @@ pub struct ToolOutcome {
     pub attempts: u8,
     /// Whether the payload was truncated to the runtime budget.
     pub truncated: bool,
+    /// 取消/超时后的 provider 清理确认状态。
+    #[serde(default)]
+    pub cleanup: CleanupState,
 }
 
 impl ToolOutcome {
@@ -150,6 +167,7 @@ impl ToolOutcome {
             duration_ms,
             attempts: 1,
             truncated,
+            cleanup: CleanupState::NotRequired,
         }
     }
 
@@ -170,8 +188,13 @@ impl ToolOutcome {
             duration_ms,
             attempts: 1,
             truncated: false,
+            cleanup: CleanupState::NotRequired,
         }
     }
+}
+
+fn default_unknown_access() -> AccessSet {
+    AccessSet::unknown()
 }
 
 /// Static descriptor registered by a provider.
@@ -196,6 +219,18 @@ pub struct ToolDescriptor {
     /// `tests/tool_descriptor_concurrency_not_enforced.rs`（文件名保留历史锁名，
     /// 内容已是生效断言）防止它静默腐烂回任何一侧。
     pub max_concurrency: usize,
+    /// Provider request-rate limit; `0` disables rate limiting.
+    #[serde(default)]
+    pub max_rps: u32,
+    /// Provider token-bucket burst; `0` disables rate limiting.
+    #[serde(default)]
+    pub max_burst: u32,
+    /// Scheduling/resource class for this tool.
+    #[serde(default)]
+    pub tool_class: ToolClass,
+    /// Declared resources. Unknown remains conservative for existing providers.
+    #[serde(default = "default_unknown_access")]
+    pub access: AccessSet,
     /// Optional JSON-schema text for the input.
     #[serde(default)]
     pub input_schema: Option<String>,
@@ -254,6 +289,14 @@ pub trait ToolProvider: Send + Sync {
         inv: &ToolInvocation,
         cancel: CancellationToken,
     ) -> Result<String, ToolError>;
+
+    /// 在 provider future 已 abort/drain 后执行清理。
+    ///
+    /// 默认 `Unknown`：仅取消 token 或丢弃本地 future 不能证明远端副作用已停止。
+    /// 能确认清理完成的 provider 必须显式返回 `Completed`。
+    async fn cleanup(&self, _inv: &ToolInvocation, _cancel: CancellationToken) -> CleanupState {
+        CleanupState::Unknown
+    }
 }
 
 /// [`ToolOutcome`] 终态 → L0 类型化结果 —— **单一映射真值**（W4b / ADR-325 D6）。

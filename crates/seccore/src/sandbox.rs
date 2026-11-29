@@ -18,14 +18,16 @@
 //! 3. 沙箱执行(execute_in_sandbox):进程隔离(Windows 降级)/gVisor(Linux)
 //! 4. 审计记录(audit_chain.append):SHA-256 Merkle 链,不可篡改
 
+use std::collections::{HashMap, HashSet};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use event_bus::EventBus;
 use nexus_events::{EventMetadata, NexusEvent};
 use sha2::{Digest, Sha256};
 use tokio::process::Command as TokioCommand;
+use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
 use crate::asa::{AsaAuditor, OperationAuditInput};
@@ -37,6 +39,136 @@ use crate::gvisor::GvisorRuntime;
 use crate::interception_stats::InterceptorStats;
 use crate::policy::{validate_command, validate_env, CommandPolicy, EnvPolicy};
 use crate::types::{Command, CommandSpec, EscalationTier, ExecutionResult};
+
+type ProcessOutputTask = JoinHandle<std::io::Result<std::process::Output>>;
+
+#[derive(Default)]
+struct ActiveProcessRegistry {
+    active: Mutex<HashSet<u32>>,
+    pending: Mutex<HashMap<u32, ProcessOutputTask>>,
+}
+
+/// 当前沙箱降级执行路径启动的本地进程树。
+///
+/// 执行任务独立持有 child 与输出管道；provider future 被 abort 时任务回到此处
+/// 登记，使 cleanup barrier 能先按 `taskkill /T /F` 杀树，再 abort/drain 任务。
+#[derive(Clone, Default)]
+pub struct ActiveProcesses(Arc<ActiveProcessRegistry>);
+
+impl ActiveProcesses {
+    /// 返回当前仍待回收的 PID 快照。
+    #[must_use]
+    pub fn ids(&self) -> Vec<u32> {
+        let mut ids: Vec<u32> = self
+            .0
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .copied()
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    fn start(&self, pid: u32, task: ProcessOutputTask) -> ActiveProcessLease {
+        self.0
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(pid);
+        ActiveProcessLease {
+            pid,
+            registry: self.clone(),
+            task: Some(task),
+        }
+    }
+
+    fn finish(&self, pid: u32) {
+        self.0
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&pid);
+    }
+
+    fn restore(&self, pid: u32, task: ProcessOutputTask) {
+        self.0
+            .pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(pid, task);
+    }
+
+    async fn drain(&self, pid: u32) -> Result<(), SecCoreError> {
+        let task = self
+            .0
+            .pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&pid);
+        let Some(task) = task else {
+            return Err(SecCoreError::SandboxError(format!(
+                "进程 {pid} 未处于可回收状态"
+            )));
+        };
+        task.abort();
+        let result = task.await;
+        self.finish(pid);
+        match result {
+            Ok(_) => Ok(()),
+            Err(error) if error.is_cancelled() => Ok(()),
+            Err(error) => Err(SecCoreError::SandboxError(format!(
+                "进程 {pid} 的受管执行任务异常退出: {error}"
+            ))),
+        }
+    }
+}
+
+/// 外层执行 future 的取消安全租赁；Drop 把仍在运行的执行任务交还登记表。
+struct ActiveProcessLease {
+    pid: u32,
+    registry: ActiveProcesses,
+    task: Option<ProcessOutputTask>,
+}
+
+impl ActiveProcessLease {
+    async fn wait(&mut self) -> Result<std::io::Result<std::process::Output>, SecCoreError> {
+        let task = self
+            .task
+            .as_mut()
+            .ok_or_else(|| SecCoreError::SandboxError("进程执行任务已结束".to_string()))?;
+        let result = task.await;
+        self.task = None;
+        self.registry.finish(self.pid);
+        result.map_err(|error| SecCoreError::SandboxError(format!("进程执行任务异常退出: {error}")))
+    }
+
+    async fn abort_and_drain(&mut self) -> Result<(), SecCoreError> {
+        let Some(task) = self.task.take() else {
+            return Ok(());
+        };
+        task.abort();
+        let result = task.await;
+        self.registry.finish(self.pid);
+        match result {
+            Ok(_) => Ok(()),
+            Err(error) if error.is_cancelled() => Ok(()),
+            Err(error) => Err(SecCoreError::SandboxError(format!(
+                "进程 {} 的受管执行任务异常退出: {error}",
+                self.pid
+            ))),
+        }
+    }
+}
+
+impl Drop for ActiveProcessLease {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            self.registry.restore(self.pid, task);
+        }
+    }
+}
 
 /// 零信任沙箱 — 封装策略、环境策略与审计链,提供统一的执行入口。
 ///
@@ -101,6 +233,8 @@ pub struct Sandbox {
     event_bus: Option<EventBus>,
     /// §16.5(Phase 10 Wave 6):拦截率统计(请求/拦截原子计数,周期报告)
     stats: Arc<InterceptorStats>,
+    /// 本地降级执行路径的在飞 PID；cleanup barrier 与执行面共享同一登记。
+    active_processes: ActiveProcesses,
 }
 
 // ============================================================
@@ -119,6 +253,39 @@ enum EscalationOutcome {
 }
 
 impl Sandbox {
+    /// 取回在飞本地进程登记句柄；执行期间读取无需等待沙箱租赁。
+    #[must_use]
+    pub fn active_processes(&self) -> ActiveProcesses {
+        self.active_processes.clone()
+    }
+
+    /// 回收 abort 后仍登记的本地进程树。
+    ///
+    /// Windows 复用超时路径的 `taskkill /PID <pid> /T /F` 语义；任一 PID 无法
+    /// 确认终止即返回错误，调用方必须把 cleanup 状态降为 `Unknown`。
+    pub async fn cleanup_active_processes(&self) -> Result<usize, SecCoreError> {
+        let pids = self.active_processes.ids();
+        if pids.is_empty() {
+            return Ok(0);
+        }
+        #[cfg(windows)]
+        {
+            let count = pids.len();
+            for pid in pids {
+                taskkill_process_tree(pid).await?;
+                self.active_processes.drain(pid).await?;
+            }
+            Ok(count)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = pids;
+            Err(SecCoreError::SandboxError(
+                "当前平台无法确认 abort 后的本地进程树已清理".to_string(),
+            ))
+        }
+    }
+
     /// 创建沙箱,携带指定的命令策略与环境变量策略。
     ///
     /// 默认超时 30 秒(防止恶意命令永久阻塞),可用 `with_timeout` 调整。
@@ -136,6 +303,7 @@ impl Sandbox {
             gvisor_runtime: None,
             event_bus: None,
             stats: Arc::new(InterceptorStats::new()),
+            active_processes: ActiveProcesses::default(),
         }
     }
 
@@ -824,13 +992,14 @@ impl Sandbox {
             let mut child = cmd
                 .spawn()
                 .map_err(|e| SecCoreError::SandboxError(format!("进程启动失败: {e}")))?;
+            let process_id = child
+                .id()
+                .ok_or_else(|| SecCoreError::SandboxError("子进程启动后缺少 PID".to_string()))?;
 
-            // 取走 stdout/stderr 管道:输出收集与 wait 并行,且不消费 child 本体,
-            // 保证超时后仍可访问 child 做进程树清理(对比 wait_with_output 按值消费)。
+            // 受管任务独立持有 child 与管道，外层 provider 被 abort 时仍保留树根。
             let mut stdout_pipe = child.stdout.take();
             let mut stderr_pipe = child.stderr.take();
-
-            let collect = async {
+            let collect_task = tokio::spawn(async move {
                 let mut stdout_buf = Vec::new();
                 let mut stderr_buf = Vec::new();
                 if let Some(s) = stdout_pipe.as_mut() {
@@ -845,17 +1014,23 @@ impl Sandbox {
                     stdout: stdout_buf,
                     stderr: stderr_buf,
                 })
-            };
+            });
+            let mut process = self.active_processes.start(process_id, collect_task);
 
-            // match 作为 else 块最终表达式(与路径 A 的 match 结构一致)
-            match tokio::time::timeout(self.timeout, collect).await {
-                Ok(Ok(output)) => output,
-                Ok(Err(e)) => {
+            match tokio::time::timeout(self.timeout, process.wait()).await {
+                Ok(Ok(Ok(output))) => output,
+                Ok(Ok(Err(e))) => {
                     return Err(SecCoreError::SandboxError(format!("进程执行失败: {e}")));
                 }
+                Ok(Err(e)) => return Err(e),
                 Err(_) => {
-                    // 超时:先终止整个进程树再返回超时错误(修复进程泄漏)
-                    kill_process_tree(&mut child).await?;
+                    #[cfg(windows)]
+                    let kill_result = kill_process_tree(process_id).await;
+                    #[cfg(not(windows))]
+                    let kill_result = Ok(());
+                    let drain_result = process.abort_and_drain().await;
+                    kill_result?;
+                    drain_result?;
                     return Err(SecCoreError::SandboxTimeout {
                         timeout: self.timeout,
                         program: spec.program.clone(),
@@ -908,30 +1083,23 @@ fn compute_audit_hash(exit_code: i32, stdout: &str, stderr: &str, duration: Dura
 /// 清理(实测 1s 超时测试被拖至 ~29s),且违背沙箱"超时即终止"的安全承诺。
 /// Windows 用 `taskkill /T`(终止进程树);Unix 直接 kill(目标命令为单进程)。
 #[cfg(windows)]
-async fn kill_process_tree(child: &mut tokio::process::Child) -> Result<(), SecCoreError> {
-    let pid = child.id().ok_or_else(|| {
-        SecCoreError::SandboxError("子进程已退出,无法获取 PID 做进程树清理".to_string())
-    })?;
-    // taskkill /PID <pid> /T /F:终止 pid 及其全部后代进程
+async fn taskkill_process_tree(pid: u32) -> Result<(), SecCoreError> {
     let status = TokioCommand::new("taskkill")
         .args(["/PID", &pid.to_string(), "/T", "/F"])
         .status()
         .await
         .map_err(|e| SecCoreError::SandboxError(format!("taskkill 失败: {e}")))?;
     if !status.success() {
-        // taskkill 失败(进程可能已自行退出),降级为直接 kill
-        let _ = child.kill().await;
+        return Err(SecCoreError::SandboxError(format!(
+            "taskkill /PID {pid} /T /F 未成功"
+        )));
     }
-    // 等待子进程退出,确保清理完成(进程已死,立即返回)
-    let _ = child.wait().await;
     Ok(())
 }
 
-#[cfg(not(windows))]
-async fn kill_process_tree(child: &mut tokio::process::Child) -> Result<(), SecCoreError> {
-    let _ = child.kill().await;
-    let _ = child.wait().await;
-    Ok(())
+#[cfg(windows)]
+async fn kill_process_tree(pid: u32) -> Result<(), SecCoreError> {
+    taskkill_process_tree(pid).await
 }
 
 /// 从 CommandSpec 构造 ASA 审计输入 — 用于 Parliament 档前置审计(P1-W3.2 / D6 修复)。

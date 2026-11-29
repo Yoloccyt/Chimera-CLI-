@@ -188,53 +188,9 @@ pub async fn execute_with_ctx(
     // B2:策展配置在 tui_config 被 move 进 TuiApp 前提取(编排器 compact 消费)
     let curation_cfg = tui_config.curation.clone();
 
-    // WI-01 协议模式: TUI 数据层经 AppOp/AppEvent 协议面与核心交互
-    // (核心-表面分离 dogfooding——Quest 生命周期走协议面,其他面板默认空;
-    // A1 双跑窗口过渡态,直联路径(DataPipeline)保留)
+    // WI-01 协议模式独立成函数，保持组合根主体可读且受 fn-length 棘轮约束。
     if protocol {
-        tracing::info!("TUI 协议模式: Quest 生命周期经 AppOp/AppEvent 协议面驱动");
-        let mut protocol_ds = chimera_tui::ProtocolDataSource::new(
-            chimera_tui::DataSourceConfig::from_tui_config(&tui_config),
-        );
-        protocol_ds
-            .start_session("tui-protocol", "run-1")
-            .await
-            .context("协议会话启动失败")?;
-        let mut app = chimera_tui::TuiApp::with_data_source(tui_config, Box::new(protocol_ds))
-            .context("TUI 初始化失败")?;
-        app = chimera_tui::TuiApp::with_event_bus(app, bus.clone());
-        // /bench 一期：安装 build.rs 静态计数 provider（总基准数/阈值总数真实，
-        // 运行时性能指标诚实 N/A）；未安装则面板维持 awaiting 态。
-        app.install_bench_provider(std::sync::Arc::new(
-            crate::bench_provider::StaticBenchProvider,
-        ));
-        // W-H-TUI（ADR-327）：hook 审计计数注入状态栏（--features hooks 门控；
-        // 非 hooks 构建零代码零符号——状态栏零变化）。Pre 拒否/Post 审计数
-        // 每帧 poll（进程级 Relaxed 计数），静默帧复用路径同步重绘。
-        #[cfg(feature = "hooks")]
-        app.install_hook_audit_provider(std::sync::Arc::new(
-            crate::tool_plane::hooked_provider::TuiHookAuditStatsProvider,
-        ));
-
-        // Quest 编排器保留(EventBus 双向控制: TUI ↔ 编排器回环)
-        let engine = crate::composition::build_engine(&bus);
-        let mut handles = RuntimeHandles {
-            control: Some(quest_engine::spawn_control_subscriber(
-                Arc::clone(&engine),
-                bus.clone(),
-            )),
-            quest: Some(crate::orchestrator::spawn_quest_orchestrator(
-                bus.clone(),
-                Arc::clone(&engine),
-                orchestrator_config_from_env(),
-            )),
-            ..Default::default()
-        };
-
-        let run_result = app.run().context("TUI 协议模式运行失败");
-        handles.abort_all();
-        tracing::info!("TUI 协议模式退出");
-        return run_result;
+        return execute_protocol_tui(bus, tui_config).await;
     }
 
     // M4 review fix:启动 quest-engine 控制事件订阅者,
@@ -383,6 +339,49 @@ pub async fn execute_with_ctx(
     pipeline.shutdown().await;
 
     tracing::info!("TUI 已退出");
+    run_result
+}
+
+/// WI-01 协议模式：协议数据源、控制/编排器与运行期清理自成生命周期。
+async fn execute_protocol_tui(
+    bus: event_bus::EventBus,
+    tui_config: chimera_tui::TuiConfig,
+) -> Result<()> {
+    tracing::info!("TUI 协议模式: Quest 生命周期经 AppOp/AppEvent 协议面驱动");
+    let mut protocol_ds = chimera_tui::ProtocolDataSource::new(
+        chimera_tui::DataSourceConfig::from_tui_config(&tui_config),
+    );
+    protocol_ds
+        .start_session("tui-protocol", "run-1")
+        .await
+        .context("协议会话启动失败")?;
+    let mut app = chimera_tui::TuiApp::with_data_source(tui_config, Box::new(protocol_ds))
+        .context("TUI 初始化失败")?;
+    app = chimera_tui::TuiApp::with_event_bus(app, bus.clone());
+    app.install_bench_provider(std::sync::Arc::new(
+        crate::bench_provider::StaticBenchProvider,
+    ));
+    #[cfg(feature = "hooks")]
+    app.install_hook_audit_provider(std::sync::Arc::new(
+        crate::tool_plane::hooked_provider::TuiHookAuditStatsProvider,
+    ));
+
+    let engine = crate::composition::build_engine(&bus);
+    let mut handles = RuntimeHandles {
+        control: Some(quest_engine::spawn_control_subscriber(
+            Arc::clone(&engine),
+            bus.clone(),
+        )),
+        quest: Some(crate::orchestrator::spawn_quest_orchestrator(
+            bus.clone(),
+            Arc::clone(&engine),
+            orchestrator_config_from_env(),
+        )),
+        ..Default::default()
+    };
+    let run_result = app.run().context("TUI 协议模式运行失败");
+    handles.abort_all();
+    tracing::info!("TUI 协议模式退出");
     run_result
 }
 

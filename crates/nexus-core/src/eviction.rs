@@ -136,7 +136,10 @@ where
 ///
 /// # 返回
 /// [`EvictionDecision`]；`victim` 为 `None` 表示本轮不淘汰（候选为空或全部被 pin）。
-pub fn select_lru_oldest<K, F>(candidates: &[EvictionCandidate<K>], pinned: &F) -> EvictionDecision<K>
+pub fn select_lru_oldest<K, F>(
+    candidates: &[EvictionCandidate<K>],
+    pinned: &F,
+) -> EvictionDecision<K>
 where
     K: Clone,
     F: Fn(&K) -> bool,

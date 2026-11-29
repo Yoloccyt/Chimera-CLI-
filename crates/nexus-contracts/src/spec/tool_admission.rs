@@ -97,8 +97,24 @@ pub enum CallOutcome {
         /// 拒绝归因
         reason: DenyReason,
     },
-    /// 从未派发（显式可见，重试幂等判据）
-    NotStarted,
+    /// 从未派发（显式可见，重试幂等判据）。
+    NotStarted {
+        /// 批内序号（归因键）。
+        seq: u32,
+    },
+}
+
+impl CallOutcome {
+    /// 返回回执归因序号。
+    #[must_use]
+    pub const fn seq(&self) -> u32 {
+        match self {
+            Self::Succeeded { seq, .. }
+            | Self::Failed { seq, .. }
+            | Self::Denied { seq, .. }
+            | Self::NotStarted { seq } => *seq,
+        }
+    }
 }
 
 /// 批内单条计划 —— 结构化派发载体（执行面，构造必经 [`PlannedCall::new`]）
@@ -229,7 +245,7 @@ impl BatchReport {
                 CallOutcome::Succeeded { .. } => counts.0 += 1,
                 CallOutcome::Failed { .. } => counts.1 += 1,
                 CallOutcome::Denied { .. } => counts.2 += 1,
-                CallOutcome::NotStarted => counts.3 += 1,
+                CallOutcome::NotStarted { .. } => counts.3 += 1,
             }
         }
         counts
@@ -289,7 +305,7 @@ mod tests {
                     seq: 2,
                     reason: DenyReason::Overloaded,
                 },
-                CallOutcome::NotStarted,
+                CallOutcome::NotStarted { seq: 3 },
             ],
             None,
         );
@@ -301,7 +317,10 @@ mod tests {
     #[test]
     fn truncated_reports_still_conserve() {
         let report = BatchReport::new(
-            vec![CallOutcome::NotStarted, CallOutcome::NotStarted],
+            vec![
+                CallOutcome::NotStarted { seq: 0 },
+                CallOutcome::NotStarted { seq: 1 },
+            ],
             Some(TruncationCause::Deadline),
         );
         assert!(report.is_conserved(2));

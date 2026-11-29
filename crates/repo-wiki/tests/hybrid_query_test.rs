@@ -6,7 +6,7 @@
 //! - 查询嵌入维度不匹配的显式报错
 //! - 惰性 HNSW 索引在写操作后脏重建
 
-#![allow(clippy::unwrap_used, clippy::expect_used)] // test/bench code idiom; E-5 targets production code
+#![allow(clippy::unwrap_used, clippy::expect_used, deprecated)] // test/bench code idiom; E-5 targets production code
 use repo_wiki::{WikiEntry, WikiError, WikiStore};
 
 fn make_entry(id: &str, content: &str, embedding: Vec<f32>) -> WikiEntry {
@@ -146,7 +146,9 @@ async fn test_hybrid_query_concurrent_write_never_lost() {
     let tmp = tempfile::tempdir().unwrap();
     let store = WikiStore::open(&tmp.path().join("wiki.db")).unwrap();
 
-    let v_seed: Vec<f32> = (0..512).map(|i| if i % 2 == 0 { 1.0 } else { 0.0 }).collect();
+    let v_seed: Vec<f32> = (0..512)
+        .map(|i| if i % 2 == 0 { 1.0 } else { 0.0 })
+        .collect();
     store
         .insert(make_entry("seed", "检索基准", v_seed.clone()))
         .await

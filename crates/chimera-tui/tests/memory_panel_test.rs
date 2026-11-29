@@ -9,11 +9,9 @@ use chimera_tui::{
     set_locale, DataSnapshot, DataSourceConfig, Locale, MemoryMetrics, PanelId, TuiApp, TuiConfig,
     TuiDataSource, TuiError,
 };
-use event_bus::{EventMetadata, NexusEvent};
 use ratatui::backend::TestBackend;
 use ratatui::Terminal;
-use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 /// locale 串行化锁 — 与 i18n_chrome_test 同模式,避免 En 固定窗口被并行测试复位
 static LOCALE_LOCK: Mutex<()> = Mutex::new(());
