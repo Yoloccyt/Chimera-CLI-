@@ -10,6 +10,7 @@
 ## 1. 表清单（生产建表点）
 
 > **2026-11-21 全量重锚（ADR-328 W2-1/W2-2/W2-3 后）**：`warm_capabilities`/`cold_capabilities`（cmt 四层退场）与 `wal_entries`（scc WAL 面退场）三行删除；新增 `thread_handles`（ADR-294 面）与 `index_meta`（R11 W3b schema 版本面）两行；全部 DDL 指针按现取行号重锚。**同日二次重锚（W5-5/S5-6 行号位移）**：tree.rs 读池插入与 cmt 阻塞桥收敛使 DDL 行号整体位移（171→204 / 223→256 / 539→595 / 549→605 / 562→618），由 G-41 的 DDL 指针校验门捕获并按符号名重锚——门牙按设计生效。
+> **三次重锚（2026-11-29 迁移框架落位，L5 W-V1 捕获）**：M-2/M-3 统一迁移框架（nexus-core `run_migrations`）使 repo-wiki 5 表与 session-store 3 表的 DDL 整体迁入各自 `src/schema_migration.rs`，旧 8 条 CREATE TABLE 指针 + 4 条索引指针失效；G-41 DDL 指针校验门捕获后按符号名重锚至迁移文件（entries:102 / wiki_write_receipts:169 / anchors:113 / entry_relations:124 / distilled_insights:137 / segments:84 / events:94 / index_meta:103）——门牙按设计生效。
 
 | 表 | crate（层） | DDL 证据 | 键 / 索引 | 用途 |
 |----|------------|---------|-----------|------|
@@ -19,16 +20,16 @@
 | `session_turns` | mca-gateway (L10, **GATED**) | `src/session.rs:133` | 复合 PK `(session_id, turn_index)` | MCA 会话轮次；仅 `--features mca` 装配 |
 | `thread_handles` | mca-gateway (L10, **GATED**) | `src/session.rs:140` | PK `session_id`（`provider` / `provider_thread_id` / `updated_at`） | provider 线程句柄续写面（ADR-292/294） |
 | `procedural_memory` | mlc-engine (L2) | `src/l3_procedural.rs:94`（`:116` 同文第二处） | PK `pattern_key` | L3 程序性记忆；值列存 JSON 以免频繁 ALTER |
-| `entries` | repo-wiki (L5) | `src/store.rs:1419` | PK `entry_id` + `idx_entries_tags` + Current partial index(`:1578`) + invalid temporal partial index(`:1580`) | 知识条目主表；`schema_meta.entries_schema_version` 当前为 v4 |
-| `wiki_write_receipts` | repo-wiki (L5) | `src/store.rs:1429` | PK `idempotency_key`；entry_id/request_digest/created/changed/reason | 幂等 UPSERT 事务回执；同键不同请求显式冲突 |
-| `anchors` | repo-wiki (L5) | `src/store.rs:1469` | PK `anchor_id` | 代码锚点 |
-| `entry_relations` | repo-wiki (L5) | `src/store.rs:1490` | PK `relation_id` | 条目关系边 |
-| `distilled_insights` | repo-wiki (L5) | `src/store.rs:1515` | PK `insight_id` | 蒸馏洞察（保留零写入） |
+| `entries` | repo-wiki (L5) | `src/schema_migration.rs:102` | PK `entry_id` + `idx_entries_tags`(`:112`) + Current partial index(`:160`) + invalid temporal partial index(`:162`) | 知识条目主表；`schema_meta.entries_schema_version` 当前为 v4 |
+| `wiki_write_receipts` | repo-wiki (L5) | `src/schema_migration.rs:169` | PK `idempotency_key`；entry_id/request_digest/created/changed/reason | 幂等 UPSERT 事务回执；同键不同请求显式冲突 |
+| `anchors` | repo-wiki (L5) | `src/schema_migration.rs:113` | PK `anchor_id`（`idx_anchors_entity`/`idx_anchors_layer` `:122-123`） | 代码锚点 |
+| `entry_relations` | repo-wiki (L5) | `src/schema_migration.rs:124` | PK `relation_id`（`idx_relations_source/target` `:135-136`） | 条目关系边 |
+| `distilled_insights` | repo-wiki (L5) | `src/schema_migration.rs:137` | PK `insight_id` | 蒸馏洞察（保留零写入） |
 | `entries_fts` (虚拟表) | repo-wiki (L5) | `src/fts.rs:94`（trigram/unicode61 共用建表点）；名常量 `src/fts.rs:16` | FTS5 外部内容表 + schema/tokenizer/trigger/摘要校验 | CJK 全文检索；查询统一 Current 谓词（§3） |
 | `entries`（**独立库同名表**） | repo-wiki (L5) | `src/agent_grep.rs:190`（`CREATE TABLE`，**无** `IF NOT EXISTS`） | PK `entry_id` | `chimera grep` 专用一次性索引库，与 WikiStore 不共库 |
-| `segments` | session-store (L3) | `src/tree.rs:603` | PK `segment_id` + `idx_segments_session`(`:611` 起) | 会话分段树（ADR-141） |
-| `events` | session-store (L3) | `src/tree.rs:613` | 复合 PK `(session_id, offset)` + `idx_events_session_offset`(`:621` 起) | append-only 会话事件流 |
-| `index_meta` | session-store (L3) | `src/tree.rs:626` | PK `key`（`value`） | schema 版本面（R11 W3b，ADR-213 Checkpoint F3 同款模式；首行 `schema_version='1'` 经 `INSERT OR IGNORE` 补记，legacy 库补建后即 v1，无需数据迁移） |
+| `segments` | session-store (L3) | `src/schema_migration.rs:84` | PK `segment_id` + `idx_segments_session`(`:92`) | 会话分段树（ADR-141） |
+| `events` | session-store (L3) | `src/schema_migration.rs:94` | 复合 PK `(session_id, offset)` + `idx_events_session_offset`(`:101`) | append-only 会话事件流 |
+| `index_meta` | session-store (L3) | `src/schema_migration.rs:103` | PK `key`（`value`） | schema 版本面（R11 W3b，ADR-213 Checkpoint F3 同款模式；首行 `schema_version='1'` 经 `INSERT OR IGNORE` 补记，legacy 库补建后即 v1，无需数据迁移） |
 
 > **表级闭合自检（ADR-328 G-5 / A14 复算）**：对 `crates/*/src` 抽 `CREATE [VIRTUAL] TABLE [IF NOT EXISTS] <name>`（`tests/` 与 bench 不属生产建库面）去重，与本节行集合双向差集必须为空；每个 DDL 指针必须落在现存建表语句上。⚠ **改表或搬行后必须复跑**，且**按 crate 限定解析路径**——本仓库曾有多个同名 `wal.rs`（`scc-cache` 已退场，现存 `quest-engine`/`mcp-mesh/quantum`），只按 basename 匹配会把锚点误判。本自检的机器化执行体 = G-41 的 DDL 指针校验（见文件头「机器守护」）。
 
