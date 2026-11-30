@@ -101,4 +101,36 @@ pub(super) enum WriteOp {
         wiki_hash: String,
         respond: oneshot::Sender<Result<bool, WikiError>>,
     },
+
+    /// 真实写线程故障注入：等待测试释放后在命令处理路径上 panic。
+    #[cfg(test)]
+    Panic {
+        started: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        release: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        respond: oneshot::Sender<Result<(), WikiError>>,
+    },
+}
+
+impl WriteOp {
+    /// 终态错误必须送达每个已接收命令；通道已关闭时由调用方记录取消。
+    pub(super) fn send_error(self, error: WikiError) -> bool {
+        macro_rules! send {
+            ($respond:expr) => {
+                $respond.send(Err(error)).is_ok()
+            };
+        }
+        match self {
+            Self::Insert(_, _, respond) => send!(respond),
+            Self::UpsertCurrent(_, _, _, respond) => send!(respond),
+            Self::Delete(_, respond) => send!(respond),
+            Self::Archive(_, _, _, respond) => send!(respond),
+            Self::InsertBatch(_, _, respond) => send!(respond),
+            Self::CreateAnchor { respond, .. } => send!(respond),
+            Self::ResolveAnchor(_, respond) => send!(respond),
+            Self::MarkDangling(_, respond) => send!(respond),
+            Self::InsertWithContradictionCheck { respond, .. } => send!(respond),
+            #[cfg(test)]
+            Self::Panic { respond, .. } => send!(respond),
+        }
+    }
 }

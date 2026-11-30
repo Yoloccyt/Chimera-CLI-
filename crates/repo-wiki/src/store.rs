@@ -3,9 +3,10 @@
 //! 对应架构层:L5 Knowledge
 //!
 //! # 设计要点
-//! - **写线程分离**:所有写操作(insert/delete/anchor 变更)通过 `mpsc` 发送到
+//! - **写线程分离**:所有写操作(insert/delete/anchor 变更)通过有界 `mpsc` 发送到
 //!   专用 `std::thread` 持有的单一 `Connection`,由该线程串行执行。
-//!   这样消除了写操作之间的锁竞争,并保证写顺序。
+//!   这样消除了写操作之间的锁竞争,并保证写顺序。命令处理 panic 时写线程 fail-closed：
+//!   当前、已排队与等待空位的命令显式收到 `WikiError::WriterPanicked`，队列不自动重放。
 //! - **读连接池并发**:配置 `read_pool_size` 个独立只读 `Connection`,用
 //!   `AtomicUsize` round-robin 选取,再在 `spawn_blocking` 中上锁查询。
 //!   配合 WAL 模式,读操作可与写操作真正并发。
@@ -109,7 +110,7 @@ pub struct WikiStore {
     ///
     /// WHY:insert/delete 后无需再执行 SELECT COUNT(*) 即可更新 Prometheus gauge,
     /// 将 O(1) 的 spawn_blocking 查询从每次写操作的热路径移除。
-    /// 计数由写入线程返回的实际影响结果驱动,保证与 DB 一致(UPSERT/幂等删除正确)。
+    /// 计数由写入线程在事务提交后应用实际 effect，保证与 DB 一致(UPSERT/幂等删除正确)。
     entry_count: Arc<AtomicUsize>,
     /// 惰性 HNSW dense 索引(P1-2 hybrid_query dense 通道)
     ///
@@ -382,7 +383,7 @@ impl WikiStore {
         self
     }
 
-    /// 返回有界写队列的深度、等待与取消指标快照。
+    /// 返回有界写队列的深度、等待、取消与 writer 终态失败指标快照。
     pub fn write_queue_metrics(&self) -> WriteQueueSnapshot {
         self.writer_state
             .queue_metrics
@@ -956,7 +957,7 @@ impl WikiStore {
 
     /// 计算一次 Wiki 写入的 `wiki_hash` — 变更 entry_id **集合**的 SHA-256 hex。
     ///
-    /// 两条语义约束(均由消费方需求决定,见 [`Self::publish_wiki_updated`]):
+    /// 两条语义约束(均由消费方需求决定,见 `writer::WriterState::publish_wiki_updated`):
     /// - **与写入顺序无关**:先排序再哈希 ⇒ 同一变更集在不同调用顺序下同一读数;
     /// - **逐 id 追加 `0x00` 分隔符**:否则 `["ab","c"]` 与 `["a","bc"]` 会同哈希,
     ///   两个不同变更集在消费方看起来完全相同(假同一)。
@@ -1128,14 +1129,11 @@ impl WikiStore {
         &self.metrics
     }
 
-    /// 刷新 Prometheus 指标 — 调用 `count()` 后更新 `wiki_entries_total` gauge
+    /// 按数据库当前计数刷新 Prometheus gauge，供外部变更后的显式重校准使用。
     ///
-    /// WHY 在 insert/delete 后自动调用:保证 gauge 与实际数据库条目数一致。
-    /// `count()` 是 O(1) 的 `SELECT COUNT(*)`(SQLite 维护行计数,无需全表扫描),
-    /// 在 `spawn_blocking` 中执行不阻塞 async runtime,性能开销可接受。
-    ///
-    /// 对于 `open_with_config` 打开已有数据库的场景,调用方应手动调用此方法
-    /// 初始化指标(因 open_with_config 是同步函数,无法调用 async 的 count)。
+    /// `open_with_config` 已在启动时同步初始化 gauge；正常 insert/delete 由写线程
+    /// 在事务提交后按 effect 更新，无需调用此方法。`count()` 经 `spawn_blocking`
+    /// 执行，不阻塞 async runtime。
     pub async fn refresh_metrics(&self) -> Result<(), WikiError> {
         let count = self.count().await?;
         self.metrics.set_entries(count);

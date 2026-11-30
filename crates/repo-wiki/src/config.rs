@@ -169,6 +169,7 @@ mod tests {
         assert_eq!(config.hnsw, HnswConfig::default());
         // Task 3: 旧配置文件(无 hybrid_search 段)也应反序列化为默认值
         assert_eq!(config.hybrid_search, HybridSearchConfig::default());
+        assert_eq!(config.write_queue_capacity, 64);
     }
 
     #[test]
@@ -187,5 +188,15 @@ mod tests {
         let json = serde_json::to_string(&config).unwrap();
         let de: WikiConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(de.hybrid_search, config.hybrid_search);
+    }
+
+    #[tokio::test]
+    async fn zero_write_queue_capacity_is_rejected_before_opening_database() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("zero-capacity.db");
+        let config = WikiConfig::with_path(&db_path).write_queue_capacity(0);
+        let result = crate::WikiStore::open_with_config(config);
+        assert!(matches!(result, Err(crate::WikiError::InvalidInput(_))));
+        assert!(!db_path.exists(), "非法容量不得创建数据库文件");
     }
 }

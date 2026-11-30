@@ -1,6 +1,6 @@
 //! 专用写线程：串行提交 SQLite，并在同一提交点应用派生状态。
 
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
@@ -28,6 +28,8 @@ pub struct WriteQueueSnapshot {
     pub cancelled: u64,
     /// 成功入队并开始执行的命令数。
     pub started: u64,
+    /// 写线程终态 panic 次数；每次写线程最多累计一次。
+    pub writer_failures: u64,
 }
 
 #[derive(Debug, Default)]
@@ -37,6 +39,8 @@ pub(crate) struct WriteQueueMetrics {
     wait_max_ns: AtomicU64,
     cancelled: AtomicU64,
     started: AtomicU64,
+    writer_failures: AtomicU64,
+    failed: AtomicBool,
 }
 
 impl WriteQueueMetrics {
@@ -64,7 +68,18 @@ impl WriteQueueMetrics {
             wait_max_ns: self.wait_max_ns.load(Ordering::Relaxed),
             cancelled: self.cancelled.load(Ordering::Relaxed),
             started: self.started.load(Ordering::Relaxed),
+            writer_failures: self.writer_failures.load(Ordering::Relaxed),
         }
+    }
+
+    fn mark_writer_failed(&self) {
+        // 先发布终态再计数，后续 enqueue 不会因观察顺序误报普通通道关闭。
+        self.failed.store(true, Ordering::Release);
+        self.writer_failures.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn writer_failed(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
     }
 }
 
@@ -82,8 +97,39 @@ impl Drop for PendingDepth<'_> {
     fn drop(&mut self) {
         if self.armed {
             self.metrics.depth.fetch_sub(1, Ordering::Relaxed);
+            if !self.metrics.writer_failed() {
+                self.metrics.cancelled.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// 即使提交后的 effect/event 应用 panic，也保留当前命令的显式错误回执。
+struct PanicResponse<'a, T> {
+    respond: Option<tokio::sync::oneshot::Sender<Result<T, WikiError>>>,
+    metrics: &'a WriteQueueMetrics,
+    finished: bool,
+}
+
+impl<T> Drop for PanicResponse<'_, T> {
+    fn drop(&mut self) {
+        if !self.finished
+            && std::thread::panicking()
+            && self
+                .respond
+                .take()
+                .is_some_and(|respond| respond.send(Err(WikiError::WriterPanicked)).is_err())
+        {
             self.metrics.cancelled.fetch_add(1, Ordering::Relaxed);
         }
+    }
+}
+
+fn write_channel_error(metrics: &WriteQueueMetrics) -> WikiError {
+    if metrics.writer_failed() {
+        WikiError::WriterPanicked
+    } else {
+        WikiError::WriteChannelClosed
     }
 }
 
@@ -93,6 +139,9 @@ pub(crate) async fn enqueue_write(
     metrics: &WriteQueueMetrics,
     op: WriteOp,
 ) -> Result<(), WikiError> {
+    if metrics.writer_failed() {
+        return Err(WikiError::WriterPanicked);
+    }
     let queued = QueuedWrite {
         op,
         enqueued_at: Instant::now(),
@@ -108,7 +157,7 @@ pub(crate) async fn enqueue_write(
         Ok(()) => Ok(()),
         Err(TrySendError::Full(queued)) => tx.reserve().await.map(|permit| permit.send(queued)),
         Err(TrySendError::Closed(_)) => {
-            return Err(WikiError::WriteChannelClosed);
+            return Err(write_channel_error(metrics));
         }
     };
     match result {
@@ -116,7 +165,7 @@ pub(crate) async fn enqueue_write(
             pending.armed = false;
             Ok(())
         }
-        Err(_) => Err(WikiError::WriteChannelClosed),
+        Err(_) => Err(write_channel_error(metrics)),
     }
 }
 
@@ -174,36 +223,118 @@ impl WriterState {
 
     fn complete<T>(
         &self,
-        respond: tokio::sync::oneshot::Sender<Result<T, WikiError>>,
+        respond: &mut Option<tokio::sync::oneshot::Sender<Result<T, WikiError>>>,
         result: Result<WriteOutcome<T>, WikiError>,
     ) {
+        let Some(sender) = respond.as_mut() else {
+            return;
+        };
         match result {
             Ok(outcome) => {
                 // 提交后先更新派生状态，再唤醒调用方；调用方取消也不会跳过这一步。
                 self.apply_effect(&outcome.effect);
-                if respond.is_closed() {
+                if sender.is_closed() {
                     self.queue_metrics.cancelled.fetch_add(1, Ordering::Relaxed);
                 }
-                let _ = respond.send(Ok(outcome.receipt));
+                let _ = respond
+                    .take()
+                    .map(|respond| respond.send(Ok(outcome.receipt)));
             }
             Err(error) => {
-                if respond.is_closed() {
+                if sender.is_closed() {
                     self.queue_metrics.cancelled.fetch_add(1, Ordering::Relaxed);
                 }
-                let _ = respond.send(Err(error));
+                let _ = respond.take().map(|respond| respond.send(Err(error)));
             }
         }
     }
 
     fn complete_plain<T>(
         &self,
-        respond: tokio::sync::oneshot::Sender<Result<T, WikiError>>,
+        respond: &mut Option<tokio::sync::oneshot::Sender<Result<T, WikiError>>>,
         result: Result<T, WikiError>,
     ) {
-        if respond.is_closed() {
+        let Some(sender) = respond.as_mut() else {
+            return;
+        };
+        if sender.is_closed() {
             self.queue_metrics.cancelled.fetch_add(1, Ordering::Relaxed);
         }
-        let _ = respond.send(result);
+        let _ = respond.take().map(|respond| respond.send(result));
+    }
+
+    fn complete_caught<T>(
+        &self,
+        respond: tokio::sync::oneshot::Sender<Result<T, WikiError>>,
+        result: Result<Result<WriteOutcome<T>, WikiError>, Box<dyn std::any::Any + Send>>,
+    ) -> bool {
+        let mut response = PanicResponse {
+            respond: Some(respond),
+            metrics: &self.queue_metrics,
+            finished: false,
+        };
+        match result {
+            Ok(result) => {
+                let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    self.complete(&mut response.respond, result);
+                }))
+                .is_err();
+                response.finished = true;
+                panicked
+            }
+            Err(_) => {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    self.complete_plain(&mut response.respond, Err(WikiError::WriterPanicked));
+                }));
+                response.finished = true;
+                true
+            }
+        }
+    }
+
+    fn complete_plain_caught<T>(
+        &self,
+        respond: tokio::sync::oneshot::Sender<Result<T, WikiError>>,
+        result: Result<Result<T, WikiError>, Box<dyn std::any::Any + Send>>,
+    ) -> bool {
+        let mut response = PanicResponse {
+            respond: Some(respond),
+            metrics: &self.queue_metrics,
+            finished: false,
+        };
+        match result {
+            Ok(result) => {
+                let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    self.complete_plain(&mut response.respond, result);
+                }))
+                .is_err();
+                response.finished = true;
+                panicked
+            }
+            Err(_) => {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    self.complete_plain(&mut response.respond, Err(WikiError::WriterPanicked));
+                }));
+                response.finished = true;
+                true
+            }
+        }
+    }
+
+    fn fail_op(&self, op: WriteOp) {
+        if !op.send_error(WikiError::WriterPanicked) {
+            self.queue_metrics.cancelled.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn fail_writer(&self, rx: &mut Receiver<QueuedWrite>) {
+        self.queue_metrics.mark_writer_failed();
+        // 先关闭接收端唤醒 reserve 等待者，再排空已接收命令并逐一显式失败。
+        rx.close();
+        while let Some(queued) = rx.blocking_recv() {
+            self.queue_metrics.depth.fetch_sub(1, Ordering::Relaxed);
+            self.fail_op(queued.op);
+        }
     }
 }
 
@@ -213,69 +344,249 @@ pub(crate) fn run_writer(mut conn: Connection, mut rx: Receiver<QueuedWrite>, st
         let wait_ns = u64::try_from(queued.enqueued_at.elapsed().as_nanos()).unwrap_or(u64::MAX);
         state.queue_metrics.record_wait(wait_ns);
         state.queue_metrics.started.fetch_add(1, Ordering::Relaxed);
-        let op = queued.op;
-        match op {
-            WriteOp::Insert(entry, wiki_hash, respond) => {
-                let result = super::writer_insert(&mut conn, entry).map(|mut outcome| {
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            execute_write(&mut conn, &state, queued.op)
+        }))
+        .unwrap_or(true);
+        if panicked {
+            state.fail_writer(&mut rx);
+            return;
+        }
+    }
+}
+
+fn execute_write(conn: &mut Connection, state: &WriterState, op: WriteOp) -> bool {
+    match op {
+        WriteOp::Insert(entry, wiki_hash, respond) => {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                super::writer_insert(conn, entry).map(|mut outcome| {
                     outcome.effect.wiki_hash = Some(wiki_hash);
                     outcome
-                });
-                state.complete(respond, result);
-            }
-            WriteOp::UpsertCurrent(entry, key, wiki_hash, respond) => {
-                let result =
-                    super::writer_upsert_current(&mut conn, entry, key).map(|mut outcome| {
-                        if !outcome.receipt.replayed {
-                            outcome.effect.wiki_hash = Some(wiki_hash);
-                        }
-                        outcome
-                    });
-                state.complete(respond, result);
-            }
-            WriteOp::Delete(entry_id, respond) => {
-                let result = super::writer_delete(&mut conn, entry_id);
-                state.complete(respond, result);
-            }
-            WriteOp::Archive(entry_id, reason, wiki_hash, respond) => {
-                let result =
-                    super::writer_archive(&mut conn, entry_id, reason).map(|mut outcome| {
+                })
+            }));
+            state.complete_caught(respond, result)
+        }
+        WriteOp::UpsertCurrent(entry, key, wiki_hash, respond) => {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                super::writer_upsert_current(conn, entry, key).map(|mut outcome| {
+                    if !outcome.receipt.replayed {
+                        outcome.effect.wiki_hash = Some(wiki_hash);
+                    }
+                    outcome
+                })
+            }));
+            state.complete_caught(respond, result)
+        }
+        WriteOp::Delete(entry_id, respond) => {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                super::writer_delete(conn, entry_id)
+            }));
+            state.complete_caught(respond, result)
+        }
+        WriteOp::Archive(entry_id, reason, wiki_hash, respond) => {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                super::writer_archive(conn, entry_id, reason).map(|mut outcome| {
+                    outcome.effect.wiki_hash = Some(wiki_hash);
+                    outcome
+                })
+            }));
+            state.complete_caught(respond, result)
+        }
+        WriteOp::InsertBatch(entries, wiki_hash, respond) => {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                super::writer_insert_batch(conn, entries).map(|mut outcome| {
+                    outcome.effect.wiki_hash = Some(wiki_hash);
+                    outcome
+                })
+            }));
+            state.complete_caught(respond, result)
+        }
+        WriteOp::CreateAnchor { anchor, respond } => {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                super::writer_create_anchor(conn, anchor)
+            }));
+            state.complete_plain_caught(respond, result)
+        }
+        WriteOp::ResolveAnchor(anchor_id, respond) => {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                super::writer_resolve_anchor(conn, anchor_id)
+            }));
+            state.complete_plain_caught(respond, result)
+        }
+        WriteOp::MarkDangling(anchor_id, respond) => {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                super::writer_mark_dangling(conn, anchor_id)
+            }));
+            state.complete_plain_caught(respond, result)
+        }
+        WriteOp::InsertWithContradictionCheck {
+            entry,
+            target_ids,
+            relations,
+            wiki_hash,
+            respond,
+        } => {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                super::writer_insert_with_contradiction_check(conn, entry, target_ids, relations)
+                    .map(|mut outcome| {
                         outcome.effect.wiki_hash = Some(wiki_hash);
                         outcome
-                    });
-                state.complete(respond, result);
-            }
-            WriteOp::InsertBatch(entries, wiki_hash, respond) => {
-                let result = super::writer_insert_batch(&mut conn, entries).map(|mut outcome| {
-                    outcome.effect.wiki_hash = Some(wiki_hash);
-                    outcome
-                });
-                state.complete(respond, result);
-            }
-            WriteOp::CreateAnchor { anchor, respond } => {
-                state.complete_plain(respond, super::writer_create_anchor(&conn, anchor));
-            }
-            WriteOp::ResolveAnchor(anchor_id, respond) => {
-                state.complete_plain(respond, super::writer_resolve_anchor(&conn, anchor_id));
-            }
-            WriteOp::MarkDangling(anchor_id, respond) => {
-                state.complete_plain(respond, super::writer_mark_dangling(&conn, anchor_id));
-            }
-            WriteOp::InsertWithContradictionCheck {
-                entry,
-                target_ids,
-                relations,
-                wiki_hash,
-                respond,
-            } => {
-                let result = super::writer_insert_with_contradiction_check(
-                    &mut conn, entry, target_ids, relations,
-                )
-                .map(|mut outcome| {
-                    outcome.effect.wiki_hash = Some(wiki_hash);
-                    outcome
-                });
-                state.complete(respond, result);
-            }
+                    })
+            }));
+            state.complete_caught(respond, result)
         }
+        #[cfg(test)]
+        WriteOp::Panic {
+            started,
+            release,
+            respond,
+        } => {
+            let result = std::panic::catch_unwind(|| {
+                started.store(true, Ordering::Release);
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while !release.load(Ordering::Acquire) {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "panic hook release timed out"
+                    );
+                    std::thread::yield_now();
+                }
+                panic!("injected writer panic");
+            });
+            state.complete_plain_caught(respond, result)
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use crate::metrics::WikiMetrics;
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+    use tokio::sync::{mpsc, oneshot};
+
+    fn writer_state(queue_metrics: Arc<WriteQueueMetrics>) -> WriterState {
+        WriterState {
+            metrics: Arc::new(WikiMetrics::new()),
+            entry_count: Arc::new(AtomicUsize::new(0)),
+            hnsw_epoch: Arc::new(AtomicUsize::new(0)),
+            bus: Arc::new(RwLock::new(None)),
+            queue_metrics,
+        }
+    }
+
+    #[tokio::test]
+    async fn writer_panic_fails_current_queued_and_waiting_commands_then_exits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let conn = Connection::open(tmp.path().join("writer-panic.db")).unwrap();
+        super::super::init_schema(&conn).unwrap();
+        let queue_metrics = Arc::new(WriteQueueMetrics::default());
+        let (tx, rx) = mpsc::channel(1);
+        let writer = std::thread::spawn({
+            let state = writer_state(Arc::clone(&queue_metrics));
+            move || run_writer(conn, rx, state)
+        });
+
+        let started = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let (current_tx, current_rx) = oneshot::channel();
+        enqueue_write(
+            &tx,
+            &queue_metrics,
+            WriteOp::Panic {
+                started: Arc::clone(&started),
+                release: Arc::clone(&release),
+                respond: current_tx,
+            },
+        )
+        .await
+        .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !started.load(Ordering::Acquire) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "writer did not enter panic hook"
+            );
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+
+        let (queued_tx, queued_rx) = oneshot::channel();
+        enqueue_write(
+            &tx,
+            &queue_metrics,
+            WriteOp::Delete("queued".into(), queued_tx),
+        )
+        .await
+        .unwrap();
+        let waiting = tokio::spawn({
+            let tx = tx.clone();
+            let queue_metrics = Arc::clone(&queue_metrics);
+            async move {
+                let (respond, rx) = oneshot::channel();
+                enqueue_write(
+                    &tx,
+                    &queue_metrics,
+                    WriteOp::Delete("waiting".into(), respond),
+                )
+                .await?;
+                rx.await.map_err(|_| WikiError::WriteChannelClosed)
+            }
+        });
+        while queue_metrics.snapshot(1).depth != 2 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "waiting command did not reserve depth"
+            );
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+
+        release.store(true, Ordering::Release);
+        let timeout = Duration::from_secs(5);
+        assert!(matches!(
+            tokio::time::timeout(timeout, current_rx)
+                .await
+                .unwrap()
+                .unwrap(),
+            Err(WikiError::WriterPanicked)
+        ));
+        assert!(matches!(
+            tokio::time::timeout(timeout, queued_rx)
+                .await
+                .unwrap()
+                .unwrap(),
+            Err(WikiError::WriterPanicked)
+        ));
+        let waiting_result = tokio::time::timeout(timeout, waiting)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(
+                waiting_result,
+                Ok(Err(WikiError::WriterPanicked)) | Err(WikiError::WriterPanicked)
+            ),
+            "等待空位的命令也必须在入队或等待回执阶段显式失败: {waiting_result:?}"
+        );
+        tokio::task::spawn_blocking(move || writer.join().unwrap())
+            .await
+            .unwrap();
+
+        let snapshot = queue_metrics.snapshot(1);
+        assert_eq!(snapshot.depth, 0);
+        assert_eq!(snapshot.started, 1);
+        assert_eq!(snapshot.cancelled, 0);
+        assert_eq!(snapshot.writer_failures, 1);
+        let (later_tx, _later_rx) = oneshot::channel();
+        assert!(matches!(
+            enqueue_write(
+                &tx,
+                &queue_metrics,
+                WriteOp::Delete("later".into(), later_tx),
+            )
+            .await,
+            Err(WikiError::WriterPanicked)
+        ));
     }
 }

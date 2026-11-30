@@ -61,6 +61,14 @@ async fn aborted_write_cannot_leave_stale_dense_index() {
         .insert(entry("baseline", "baseline", baseline.clone()))
         .await
         .expect("写入基线条目失败");
+    while let Ok(Some(nexus_events::NexusEvent::WikiUpdated { wiki_hash, .. })) = events
+        .try_recv_matching(|event| matches!(event, nexus_events::NexusEvent::WikiUpdated { .. }))
+    {
+        assert_eq!(
+            wiki_hash, "d72aaf74f7981bf6f50ea2e69b2bf6abd2ff0bbbc36635052b1e6edb54d92240",
+            "排空的事件必须属于 baseline"
+        );
+    }
     let baseline_hits = store
         .hybrid_query("no-sparse-match", Some(&baseline), 1)
         .await
@@ -119,8 +127,8 @@ async fn aborted_write_cannot_leave_stale_dense_index() {
         "取消写入应已入队并等待回执"
     );
 
-    // oneshot send 会唤醒 future，但 epoch/计数/事件更新发生在下一次 poll。
-    // 在唤醒后、continuation 前丢弃 future，确定性覆盖该取消窗口。
+    // 写线程在唤醒 oneshot 等待方之前已应用 epoch/计数/事件；此处丢弃 future，
+    // 验证调用方 continuation 不参与派生状态更新。
     for _ in 0..1000 {
         if woken.0.load(Ordering::Acquire) {
             break;
@@ -147,7 +155,11 @@ async fn aborted_write_cannot_leave_stale_dense_index() {
             matches!(event, nexus_events::NexusEvent::WikiUpdated { .. })
         }) {
             assert_eq!(delta, 1);
-            assert_eq!(wiki_hash.len(), 64);
+            // 独立按 SHA-256("cancelled" + NUL) 计算，排除 baseline 事件误绿。
+            assert_eq!(
+                wiki_hash, "65d7f83b129303f014ec49aba95a8d76ce628c0a70d84f7bfe51c0002a9df67a",
+                "必须收到 cancelled 条目的提交事件，而非 baseline 事件"
+            );
             break;
         }
         assert!(

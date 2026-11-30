@@ -104,6 +104,13 @@ pub enum WikiError {
     #[error("write channel closed")]
     WriteChannelClosed,
 
+    /// 写线程处理命令时 panic，当前命令、已排队命令与等待空位的命令均显式失败。
+    ///
+    /// 未执行命令不会自动重放；若 panic 发生在 SQLite 提交后、回执发送前，
+    /// 调用方无法据此错误判断该命令是否已落库，必须重新读取业务状态核对。
+    #[error("wiki writer panicked; accepted writes were not replayed, verify committed state before retrying")]
+    WriterPanicked,
+
     /// 检索输入超过 Unicode 字符上限。
     #[error("search query too long: {actual} chars (max {max})")]
     SearchInputTooLong {
