@@ -8,7 +8,7 @@ use std::process::Command;
 
 use nexus_contracts::task::TaskStatus;
 use nexus_contracts::{Quest, Task, ThinkingMode};
-use repo_wiki::{Layer, WikiStore};
+use repo_wiki::{Layer, WikiError, WikiStore};
 
 fn sample_quest() -> Quest {
     Quest {
@@ -121,6 +121,77 @@ async fn every_ingest_anchor_resolves_to_its_corresponding_entry() {
         }
     }
     assert!(failures.is_empty(), "锚点契约失败: {failures:#?}");
+}
+
+#[tokio::test]
+async fn ingest_isolates_legacy_bare_task_anchors_without_mapping_them() {
+    let tmp = tempfile::tempdir().expect("创建临时目录失败");
+    let db_path = tmp.path().join("legacy-anchors.db");
+    let quest = sample_quest();
+    let store = WikiStore::open(&db_path).expect("初始化旧锚点失败");
+    let legacy_completed = store
+        .create_anchor(
+            Layer::L7_Execution,
+            "chimera-cli".into(),
+            "task-first".into(),
+        )
+        .await
+        .expect("创建旧 Completed Task 锚点失败");
+    let legacy_pending = store
+        .create_anchor(
+            Layer::L7_Execution,
+            "chimera-cli".into(),
+            "task-pending".into(),
+        )
+        .await
+        .expect("创建旧非 Completed Task 锚点失败");
+    drop(store);
+
+    let quest_path = write_quest(tmp.path(), &quest);
+    let output = run_ingest(&db_path, &quest_path);
+    assert!(
+        output.status.success(),
+        "ingest 应成功: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let store = WikiStore::open(&db_path).expect("打开升级结果失败");
+    let old_completed = store
+        .list_anchors_by_entity("task-first".into())
+        .await
+        .expect("读取旧 Completed Task 锚点失败");
+    let old_pending = store
+        .list_anchors_by_entity("task-pending".into())
+        .await
+        .expect("读取旧非 Completed Task 锚点失败");
+    assert_eq!(old_completed.len(), 1);
+    assert_eq!(old_pending.len(), 1);
+    assert_eq!(old_completed[0].anchor_id, legacy_completed.anchor_id);
+    assert_eq!(old_pending[0].anchor_id, legacy_pending.anchor_id);
+    assert!(old_completed[0].is_dangling, "旧裸 Task 锚点必须保留并悬空");
+    assert!(old_pending[0].is_dangling, "旧裸 Task 锚点必须保留并悬空");
+
+    let new_completed = store
+        .list_anchors_by_entity("quest-anchor::task-first".into())
+        .await
+        .expect("读取新 Completed Task 锚点失败");
+    assert_eq!(new_completed.len(), 1);
+    assert!(!new_completed[0].is_dangling);
+    let resolved = store
+        .resolve_anchor(new_completed[0].anchor_id)
+        .await
+        .expect("新 Completed Task 锚点必须可解析");
+    assert_eq!(resolved.entry_id, "quest-anchor::task-first");
+    assert!(matches!(
+        store.resolve_anchor(legacy_completed.anchor_id).await,
+        Err(WikiError::AnchorDangling(_))
+    ));
+
+    assert!(store
+        .list_anchors_by_entity("quest-anchor::task-pending".into())
+        .await
+        .expect("查询非 Completed Task 新锚点失败")
+        .is_empty());
 }
 
 #[tokio::test]

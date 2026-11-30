@@ -85,12 +85,10 @@ pub(super) enum WriteOp {
         String,
         oneshot::Sender<Result<usize, WikiError>>,
     ),
-    /// Quest 原子沉淀：条目、FTS、锚点与回执在同一事务提交。
+    /// Quest 原子沉淀：条目、FTS、矛盾关系、锚点与回执在同一事务提交。
     IngestQuest {
-        /// 领域输入；写线程按配置维度生成摘要与 Completed Task 条目。
+        /// 领域输入；写线程按配置维度生成条目，并由最终条目集合派生锚点。
         quest: Quest,
-        /// 与条目 ID 对齐的 Quest/Completed Task 锚点。
-        anchors: Vec<IscmAnchor>,
         /// 提交后才送达的业务回执。
         respond: oneshot::Sender<Result<IngestSummary, WikiError>>,
     },

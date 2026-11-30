@@ -524,20 +524,20 @@ impl WikiStore {
             .map(|_| ())
     }
 
-    /// 原子沉淀一个 Quest：摘要、Completed Task 条目、FTS、锚点与回执同事务提交。
+    /// 原子沉淀一个 Quest：摘要、Completed Task 条目、FTS、矛盾关系、锚点与回执同事务提交。
     ///
+    /// 旧 CLI 写入的裸 `task_id` L7 锚点无法可靠映射到 Quest，ingest 会在同一事务内
+    /// 将其标为悬空并保留审计，再按最终条目集合创建/恢复完整 ID 锚点；这不是自动映射。
     /// 重复提交相同 Quest 时，领域内容未变化的条目与锚点不会重写，返回的
     /// `entries_written`/`anchors_written` 均为 0；任一步 SQL 失败都会全部回滚。
     pub async fn ingest_quest(&self, quest: &Quest) -> Result<IngestSummary, WikiError> {
         ingest::validate_quest(quest)?;
-        let anchors = ingest::quest_anchors(quest);
         let (tx, rx) = oneshot::channel();
         enqueue_write(
             &self.write_tx,
             &self.writer_state.queue_metrics,
             WriteOp::IngestQuest {
                 quest: quest.clone(),
-                anchors,
                 respond: tx,
             },
         )
@@ -628,15 +628,7 @@ impl WikiStore {
         let dim = self.config.vector_dim;
         let metrics = Arc::clone(&self.metrics);
         self.with_read_conn(move |conn| {
-            let mut stmt = conn.prepare(
-                "SELECT e.entry_id, e.title, e.content, e.tags, e.embedding, e.created_at, e.updated_at, e.temporal_meta
-                 FROM entries e WHERE (e.temporal_meta IS NULL
-                     OR (json_valid(e.temporal_meta)
-                         AND json_extract(e.temporal_meta, '$.transition_type') = 'Current'));",
-            )?;
-            let entries = collect_entries(stmt.query_map([], EntryRow::from_row)?, Some(dim))
-                .map_err(|error| observe_corrupt_read(&metrics, error))?;
-            Ok(entries)
+            read_current_entries(conn, dim).map_err(|error| observe_corrupt_read(&metrics, error))
         })
         .await
     }
@@ -1329,6 +1321,17 @@ impl WikiStore {
     }
 }
 
+/// 读取 Current 候选；旧 API 与 ingest 共用同一状态谓词，避免检测面漂移。
+fn read_current_entries(conn: &Connection, vector_dim: usize) -> Result<Vec<WikiEntry>, WikiError> {
+    let sql = format!(
+        "SELECT e.entry_id, e.title, e.content, e.tags, e.embedding, e.created_at, e.updated_at, e.temporal_meta
+         FROM entries e WHERE ({CURRENT_ONLY_PREDICATE});"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let entries = collect_entries(stmt.query_map([], EntryRow::from_row)?, Some(vector_dim))?;
+    Ok(entries)
+}
+
 /// 初始化 schema — 由 L1 迁移框架执行连续版本迁移。
 fn init_schema(conn: &Connection) -> Result<(), WikiError> {
     ensure_json1_available(conn)?;
@@ -1654,29 +1657,36 @@ fn writer_insert_with_contradiction_check(
 ) -> Result<WriteOutcome<bool>, WikiError> {
     // 先取得 SQLite 写锁,再复验读池快照中的目标,消除候选检测到提交之间的 TOCTOU。
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    verify_contradiction_targets(&tx, &target_ids)?;
+    let is_new = writer_insert_with_contradiction_check_in_tx(&tx, entry, &target_ids, &relations)?;
+    tx.commit()?;
+    Ok(WriteOutcome {
+        receipt: is_new,
+        effect: WriteEffect {
+            epoch_delta: 1,
+            count_delta: i64::from(is_new),
+            wiki_hash: None,
+        },
+    })
+}
 
-    // 1. 写入新条目(保持 Current,复用 writer_insert_core)
-    //
-    // WHY 先写新条目(P3-W11.2.4 修复):
-    // entry_relations 表有 FOREIGN KEY 约束引用 entries(entry_id),
-    // 矛盾关系的 source_id(新条目)必须先存在于 entries 表才能写入关系记录。
-    // 原顺序(先标记 Historical → 写关系 → 写新条目)导致 source_id 尚未存在,
-    // 触发 "FOREIGN KEY constraint failed"(SQLite extended_code 787)。
-    // 调整为:先写新条目 → 标记旧条目 Historical → 写矛盾关系,确保 FK 完整性。
-    // Transaction: Deref<Target=Connection>,&tx 自动解引用为 &Connection
-    let is_new = writer_insert_core(&tx, entry)?;
+/// 矛盾写入的事务内 helper：旧 API 与 Quest ingest 共用，调用方负责最外层提交。
+///
+/// 顺序固定为“写新条目 → 标记旧条目 Historical → 写关系”：关系表 FK 要求
+/// source/target 均已存在；任何一步失败都由外层事务整体回滚。
+fn writer_insert_with_contradiction_check_in_tx(
+    tx: &Transaction,
+    entry: WikiEntry,
+    target_ids: &[String],
+    relations: &[EntryRelation],
+) -> Result<bool, WikiError> {
+    verify_contradiction_targets(tx, target_ids)?;
+    let is_new = writer_insert_core(tx, entry)?;
 
-    // 2. 标记旧条目为 Historical(P3-W11.2 INV-8 单调性)
-    for target_id in &target_ids {
-        mark_entry_historical(&tx, target_id)?;
+    for target_id in target_ids {
+        mark_entry_historical(tx, target_id)?;
     }
 
-    // 3. 写入矛盾关系到 entry_relations 表(INSERT OR REPLACE 保证幂等)
-    //
-    // WHY 此时写入:新条目(步骤 1)与旧条目(步骤 2 标记 Historical 但仍存在于 entries 表)
-    // 均已存在,FOREIGN KEY 约束(source_id/target_id → entries.entry_id)可满足。
-    for rel in &relations {
+    for rel in relations {
         tx.execute(
             "INSERT OR REPLACE INTO entry_relations
                 (relation_id, source_id, target_id, kind, evidence, confidence, created_at)
@@ -1693,15 +1703,7 @@ fn writer_insert_with_contradiction_check(
         )?;
     }
 
-    tx.commit()?;
-    Ok(WriteOutcome {
-        receipt: is_new,
-        effect: WriteEffect {
-            epoch_delta: 1,
-            count_delta: i64::from(is_new),
-            wiki_hash: None,
-        },
-    })
+    Ok(is_new)
 }
 
 /// 写锁内复验候选仍存在且为 Current;状态变化或损坏均使整批回滚。

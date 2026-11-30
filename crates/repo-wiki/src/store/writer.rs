@@ -397,13 +397,9 @@ fn execute_write(conn: &mut Connection, state: &WriterState, op: WriteOp) -> boo
             }));
             state.complete_caught(respond, result)
         }
-        WriteOp::IngestQuest {
-            quest,
-            anchors,
-            respond,
-        } => {
+        WriteOp::IngestQuest { quest, respond } => {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                super::ingest::writer_ingest_quest(conn, &quest, anchors, state.vector_dim)
+                super::ingest::writer_ingest_quest(conn, &quest, state.vector_dim)
             }));
             state.complete_caught(respond, result)
         }

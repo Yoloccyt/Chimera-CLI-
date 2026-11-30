@@ -537,6 +537,131 @@ async fn test_ingest_quest_anchor_failure_rolls_back_entries_and_fts() {
     assert_eq!(fts_count, 0);
 }
 
+#[tokio::test]
+async fn test_ingest_quest_detects_contradictions_and_archives_old_entry() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = WikiStore::open(&tmp.path().join("ingest-contradiction.db")).unwrap();
+    let quest = make_quest_with_completed_tasks("q-contradiction", 1);
+    let task_entry = WikiGenerator::new()
+        .generate_from_quest(&quest)
+        .into_iter()
+        .find(|entry| entry.entry_id == "q-contradiction::t-0")
+        .unwrap();
+    let mut legacy = task_entry.clone();
+    legacy.entry_id = "legacy-task-knowledge".into();
+    store.insert(legacy).await.unwrap();
+
+    store.ingest_quest(&quest).await.unwrap();
+
+    assert!(store
+        .get("legacy-task-knowledge".into())
+        .await
+        .unwrap()
+        .unwrap()
+        .is_historical());
+    assert!(store
+        .get("q-contradiction::t-0".into())
+        .await
+        .unwrap()
+        .unwrap()
+        .is_current());
+    let relation_count: i64 = store
+        .with_read_conn_sync(|conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM entry_relations
+                 WHERE source_id = 'q-contradiction::t-0'
+                   AND target_id = 'legacy-task-knowledge'
+                   AND kind = 'contradicts';",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(relation_count, 1, "ingest 必须持久化 Contradicts 关系");
+}
+
+#[tokio::test]
+async fn test_ingest_quest_contradiction_failure_rolls_back_relation_entry_and_anchors() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("ingest-contradiction-rollback.db");
+    let store = WikiStore::open(&path).unwrap();
+    let quest = make_quest_with_completed_tasks("q-contradiction-rollback", 1);
+    let task_entry = WikiGenerator::new()
+        .generate_from_quest(&quest)
+        .into_iter()
+        .find(|entry| entry.entry_id == "q-contradiction-rollback::t-0")
+        .unwrap();
+    let mut legacy = task_entry.clone();
+    legacy.entry_id = "legacy-rollback-knowledge".into();
+    store.insert(legacy).await.unwrap();
+    let legacy_anchor = store
+        .create_anchor(
+            repo_wiki::Layer::L7_Execution,
+            "chimera-cli".into(),
+            "legacy-rollback-knowledge".into(),
+        )
+        .await
+        .unwrap();
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER fail_ingest_after_contradiction
+             BEFORE INSERT ON anchors
+             WHEN NEW.entity_id = 'q-contradiction-rollback::t-0'
+              AND EXISTS (
+                  SELECT 1 FROM entry_relations
+                  WHERE source_id = NEW.entity_id
+                    AND target_id = 'legacy-rollback-knowledge'
+              )
+             BEGIN
+                 SELECT RAISE(ABORT, 'injected post-contradiction failure');
+             END;",
+        )
+        .unwrap();
+
+    let error = store.ingest_quest(&quest).await.unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("injected post-contradiction failure"));
+    assert!(store
+        .get("legacy-rollback-knowledge".into())
+        .await
+        .unwrap()
+        .unwrap()
+        .is_current());
+    assert!(store
+        .get("q-contradiction-rollback".into())
+        .await
+        .unwrap()
+        .is_none());
+    assert!(store
+        .get("q-contradiction-rollback::t-0".into())
+        .await
+        .unwrap()
+        .is_none());
+    let (relation_count, anchor_count): (i64, i64) = store
+        .with_read_conn_sync(|conn| {
+            Ok((
+                conn.query_row("SELECT COUNT(*) FROM entry_relations", [], |row| row.get(0))?,
+                conn.query_row("SELECT COUNT(*) FROM anchors", [], |row| row.get(0))?,
+            ))
+        })
+        .unwrap();
+    assert_eq!(relation_count, 0, "矛盾关系必须回滚");
+    assert_eq!(anchor_count, 1, "只保留预置旧锚点，新锚点必须回滚");
+    let legacy_anchors = store
+        .list_anchors_by_entity("legacy-rollback-knowledge".into())
+        .await
+        .unwrap();
+    assert_eq!(legacy_anchors.len(), 1);
+    assert_eq!(legacy_anchors[0].anchor_id, legacy_anchor.anchor_id);
+    assert!(
+        !legacy_anchors[0].is_dangling,
+        "失败事务必须回滚旧锚点的悬空标记"
+    );
+    assert_eq!(store.count().await.unwrap(), 1, "只保留预置旧条目");
+}
+
 // ============================================================
 // 边界场景:重复插入(UPSERT)
 // ============================================================

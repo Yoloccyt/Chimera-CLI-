@@ -2,10 +2,12 @@
 
 use std::collections::BTreeSet;
 
-use nexus_contracts::{Quest, TaskStatus};
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use chrono::Utc;
+use nexus_contracts::Quest;
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 
+use crate::contradiction::ContradictionDetector;
 use crate::error::WikiError;
 use crate::generator::WikiGenerator;
 use crate::iscm::{IscmAnchor, Layer};
@@ -47,42 +49,45 @@ pub(super) fn validate_quest(quest: &Quest) -> Result<(), WikiError> {
     Ok(())
 }
 
-/// 锚点 `entity_id` 与条目 ID 使用同一命名空间；未完成 Task 不产生锚点。
-pub(super) fn quest_anchors(quest: &Quest) -> Vec<IscmAnchor> {
-    let mut anchors = Vec::with_capacity(
-        quest
-            .tasks
-            .iter()
-            .filter(|task| task.status == TaskStatus::Completed)
-            .count()
-            + 1,
-    );
-    anchors.push(IscmAnchor::new(
-        Layer::L9_Quest,
-        INGEST_ANCHOR_CRATE,
-        quest.quest_id.clone(),
-    ));
-    anchors.extend(
-        quest
-            .tasks
-            .iter()
-            .filter(|task| task.status == TaskStatus::Completed)
-            .map(|task| {
-                IscmAnchor::new(
-                    Layer::L7_Execution,
-                    INGEST_ANCHOR_CRATE,
-                    format!("{}::{}", quest.quest_id, task.task_id),
-                )
-            }),
-    );
-    anchors
+/// 由最终生成的条目集合派生锚点，避免在 generator 与 ingest 两处重复过滤 Task 状态。
+fn anchors_for_entries(quest_id: &str, entries: &[WikiEntry]) -> Vec<IscmAnchor> {
+    entries
+        .iter()
+        .map(|entry| {
+            let layer = if entry.entry_id == quest_id {
+                Layer::L9_Quest
+            } else {
+                Layer::L7_Execution
+            };
+            IscmAnchor::new(layer, INGEST_ANCHOR_CRATE, entry.entry_id.clone())
+        })
+        .collect()
+}
+
+/// 旧 CLI 曾为所有 Task 创建裸 `task_id` 的 L7 锚点，无法可靠反查所属 Quest。
+///
+/// 这里只做兼容隔离：保留原审计行并标悬空，不把裸 ID 自动映射到任何新条目。
+fn writer_isolate_legacy_task_anchors(conn: &Connection) -> Result<(), WikiError> {
+    conn.execute(
+        "UPDATE anchors
+         SET is_dangling = 1, updated_at = ?1
+         WHERE crate_name = ?2
+           AND layer = ?3
+           AND instr(entity_id, '::') = 0
+           AND is_dangling = 0;",
+        params![
+            Utc::now().to_rfc3339(),
+            INGEST_ANCHOR_CRATE,
+            Layer::L7_Execution.as_str()
+        ],
+    )?;
+    Ok(())
 }
 
 /// 写线程专用：一个 IngestQuest 命令对应一个 SQLite 事务。
 pub(super) fn writer_ingest_quest(
     conn: &mut Connection,
     quest: &Quest,
-    anchors: Vec<IscmAnchor>,
     vector_dim: usize,
 ) -> Result<WriteOutcome<IngestSummary>, WikiError> {
     let entries = WikiGenerator::new()
@@ -91,6 +96,7 @@ pub(super) fn writer_ingest_quest(
     for entry in &entries {
         super::validate_entry_for_write(entry, vector_dim)?;
     }
+    let anchors = anchors_for_entries(&quest.quest_id, &entries);
     let wiki_hash =
         super::WikiStore::wiki_update_hash(entries.iter().map(|entry| entry.entry_id.as_str()));
 
@@ -98,13 +104,14 @@ pub(super) fn writer_ingest_quest(
     let mut entries_written = 0usize;
     let mut entries_created = 0usize;
     for entry in entries {
-        let (created, changed) = writer_ingest_entry(&tx, &entry)?;
+        let (created, changed) = writer_ingest_entry(&tx, entry, vector_dim)?;
         if changed {
             entries_written += 1;
             entries_created += usize::from(created);
         }
     }
 
+    writer_isolate_legacy_task_anchors(&tx)?;
     let mut anchors_written = 0usize;
     for anchor in anchors {
         anchors_written += usize::from(writer_ingest_anchor(&tx, &anchor)?);
@@ -127,9 +134,16 @@ pub(super) fn writer_ingest_quest(
 }
 
 /// 相同领域内容重复 ingest 时跳过写入，避免刷新时间戳、FTS 与派生状态。
-fn writer_ingest_entry(conn: &Connection, entry: &WikiEntry) -> Result<(bool, bool), WikiError> {
-    let incoming = EntryRow::from_entry(entry)?;
-    let existing = conn
+///
+/// 新增/更新条目时在同一个 IMMEDIATE 事务内查 Current 候选并执行矛盾检测，
+/// 保持旧 CLI 的“新条目 → 旧条目 Historical → Contradicts 关系”语义。
+fn writer_ingest_entry(
+    tx: &Transaction,
+    entry: WikiEntry,
+    vector_dim: usize,
+) -> Result<(bool, bool), WikiError> {
+    let incoming = EntryRow::from_entry(&entry)?;
+    let existing = tx
         .query_row(
             "SELECT entry_id, title, content, tags, embedding, created_at, updated_at, temporal_meta
              FROM entries WHERE entry_id = ?1;",
@@ -137,20 +151,30 @@ fn writer_ingest_entry(conn: &Connection, entry: &WikiEntry) -> Result<(bool, bo
             EntryRow::from_row,
         )
         .optional()?;
-    let Some(existing) = existing else {
-        super::writer_insert_core(conn, entry.clone())?;
-        return Ok((true, true));
-    };
-    if existing.title == incoming.title
-        && existing.content == incoming.content
-        && existing.tags_json == incoming.tags_json
-        && existing.embedding_blob == incoming.embedding_blob
-        && existing.temporal_meta_json == incoming.temporal_meta_json
-    {
-        return Ok((false, false));
+    if let Some(existing) = existing {
+        if existing.title == incoming.title
+            && existing.content == incoming.content
+            && existing.tags_json == incoming.tags_json
+            && existing.embedding_blob == incoming.embedding_blob
+            && existing.temporal_meta_json == incoming.temporal_meta_json
+        {
+            return Ok((false, false));
+        }
     }
-    super::writer_insert_core(conn, entry.clone())?;
-    Ok((false, true))
+
+    let candidates = super::read_current_entries(tx, vector_dim)?;
+    let contradictions = ContradictionDetector::new().detect(&entry, &candidates);
+    let target_ids: Vec<String> = contradictions
+        .iter()
+        .map(|relation| relation.target_id.clone())
+        .collect();
+    let created = super::writer_insert_with_contradiction_check_in_tx(
+        tx,
+        entry,
+        &target_ids,
+        &contradictions,
+    )?;
+    Ok((created, true))
 }
 
 /// 无 schema 变更的幂等锚点写入；已悬空锚点在条目恢复时同步复活。
