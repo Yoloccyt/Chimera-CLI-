@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 
+use event_bus::EventBus;
 use repo_wiki::{WikiEntry, WikiStore};
 use rusqlite::Connection;
 
@@ -48,7 +49,11 @@ async fn wait_for_entry(store: &WikiStore, id: &str) {
 async fn aborted_write_cannot_leave_stale_dense_index() {
     let tmp = tempfile::tempdir().expect("创建临时目录失败");
     let db_path = tmp.path().join("cancelled-write.db");
-    let store = WikiStore::open(&db_path).expect("打开 WikiStore 失败");
+    let bus = EventBus::new();
+    let mut events = bus.subscribe();
+    let store = WikiStore::open(&db_path)
+        .expect("打开 WikiStore 失败")
+        .with_event_bus(bus);
 
     let mut baseline = vec![0.0; 512];
     baseline[0] = 1.0;
@@ -125,6 +130,32 @@ async fn aborted_write_cannot_leave_stale_dense_index() {
     assert!(woken.0.load(Ordering::Acquire), "写线程未返回回执");
     drop(write);
     wait_for_entry(&store, "cancelled").await;
+    let committed_count = store.count().await.expect("计数");
+    assert!(committed_count >= 2, "基线与取消写必须均已提交");
+    assert_eq!(
+        store.metrics().entries_total.get(),
+        i64::from(committed_count)
+    );
+    assert_eq!(store.write_queue_metrics().depth, 0);
+    assert_eq!(store.write_queue_metrics().started, 3);
+    assert!(store.write_queue_metrics().cancelled >= 1);
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Ok(Some(nexus_events::NexusEvent::WikiUpdated {
+            wiki_hash, delta, ..
+        })) = events.try_recv_matching(|event| {
+            matches!(event, nexus_events::NexusEvent::WikiUpdated { .. })
+        }) {
+            assert_eq!(delta, 1);
+            assert_eq!(wiki_hash.len(), 64);
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "取消写提交后未发布事件"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 
     let mut query = vec![0.0; 512];
     query[1] = 1.0;
@@ -141,4 +172,68 @@ async fn aborted_write_cannot_leave_stale_dense_index() {
         "已提交条目必须使 dense 索引失效；陈旧命中={:?}",
         hits
     );
+}
+
+#[tokio::test]
+async fn bounded_queue_applies_backpressure_without_dropping_writes() {
+    let tmp = tempfile::tempdir().expect("创建临时目录失败");
+    let db_path = tmp.path().join("bounded-queue.db");
+    let config = repo_wiki::WikiConfig::with_path(&db_path).write_queue_capacity(1);
+    let store = WikiStore::open_with_config(config).expect("打开 WikiStore 失败");
+    let first_store = store.clone();
+    let batch: Vec<_> = (0..20_000)
+        .map(|index| entry(&format!("batch-{index}"), "batch", vec![0.0; 512]))
+        .collect();
+    let mut first = Box::pin(first_store.insert_batch(batch));
+    let (_, waker) = waker();
+    assert!(matches!(
+        Future::poll(first.as_mut(), &mut Context::from_waker(&waker)),
+        Poll::Pending
+    ));
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while store.write_queue_metrics().started == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "写线程未开始第一条命令"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    let second_store = store.clone();
+    let mut second = Box::pin(second_store.insert(entry("second", "second", vec![0.0; 512])));
+    assert!(matches!(
+        Future::poll(second.as_mut(), &mut Context::from_waker(&waker)),
+        Poll::Pending
+    ));
+    assert_eq!(
+        store.write_queue_metrics().depth,
+        1,
+        "第二条命令应占满有界队列"
+    );
+    let third_store = store.clone();
+    let mut third = Box::pin(third_store.insert(entry("third", "third", vec![0.0; 512])));
+    assert!(matches!(
+        Future::poll(third.as_mut(), &mut Context::from_waker(&waker)),
+        Poll::Pending
+    ));
+    assert_eq!(
+        store.write_queue_metrics().depth,
+        2,
+        "队列中一条、等待空位一条；等待者不得挤占队列容量"
+    );
+    assert_eq!(store.write_queue_metrics().started, 1);
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        first.await.expect("批次写入");
+        second.await.expect("第二条写入");
+        third.await.expect("第三条写入");
+    })
+    .await
+    .expect("队列背压解除后写入应完成");
+    assert_eq!(store.count().await.expect("计数"), 20_002);
+    let snapshot = store.write_queue_metrics();
+    assert_eq!(snapshot.depth, 0);
+    assert_eq!(snapshot.started, 3);
+    assert_eq!(snapshot.cancelled, 0);
+    assert!(snapshot.wait_total_ns > 0, "应观测到真实排队等待");
 }

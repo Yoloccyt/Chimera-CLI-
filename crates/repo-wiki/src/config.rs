@@ -17,6 +17,7 @@ impl WikiConfig {
             vector_dim: 512,
             wal_enabled: true,
             read_pool_size: 2,
+            write_queue_capacity: crate::types::default_write_queue_capacity(),
             fts_enabled: true,
             hnsw: HnswConfig::default(),
             hybrid_search: HybridSearchConfig::default(),
@@ -38,6 +39,12 @@ impl WikiConfig {
     /// 设置只读连接池大小(builder 风格)
     pub fn read_pool_size(mut self, size: usize) -> Self {
         self.read_pool_size = size;
+        self
+    }
+
+    /// 设置有界写队列容量（builder 风格）；零值在打开存储时拒绝。
+    pub fn write_queue_capacity(mut self, capacity: usize) -> Self {
+        self.write_queue_capacity = capacity;
         self
     }
 
@@ -107,6 +114,7 @@ mod tests {
         assert_eq!(config.vector_dim, 256);
         assert!(!config.wal_enabled);
         assert_eq!(config.read_pool_size, 4);
+        assert_eq!(config.write_queue_capacity, 64);
     }
 
     #[test]
@@ -122,6 +130,7 @@ mod tests {
         assert_eq!(config.hnsw.ef_search, None);
         // Task 3: 默认混合检索配置
         assert_eq!(config.hybrid_search, HybridSearchConfig::default());
+        assert_eq!(config.write_queue_capacity, 64);
         assert_eq!(config.hybrid_search.rrf_k, 60);
     }
 

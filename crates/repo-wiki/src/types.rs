@@ -42,6 +42,10 @@ pub struct WikiConfig {
     #[serde(default = "default_read_pool_size")]
     pub read_pool_size: usize,
 
+    /// 有界写队列容量（默认 64）；满时异步调用方等待空位，不丢弃命令。
+    #[serde(default = "default_write_queue_capacity")]
+    pub write_queue_capacity: usize,
+
     /// 是否启用 FTS5 全文索引(默认 true)
     ///
     /// WHY:FTS5 提供 O(log n) 全文检索,在大规模文档库(1000+)场景下
@@ -72,6 +76,11 @@ pub struct WikiConfig {
 /// 默认读连接池大小 — 与 `WikiConfig::default` 保持一致
 const fn default_read_pool_size() -> usize {
     2
+}
+
+/// 默认有界写队列容量。
+pub(crate) const fn default_write_queue_capacity() -> usize {
+    64
 }
 
 /// 默认 FTS5 启用状态 — 与 `WikiConfig::default` 保持一致
@@ -169,6 +178,7 @@ impl Default for WikiConfig {
             vector_dim: 512,
             wal_enabled: true,
             read_pool_size: default_read_pool_size(),
+            write_queue_capacity: default_write_queue_capacity(),
             fts_enabled: default_fts_enabled(),
             hnsw: HnswConfig::default(),
             hybrid_search: HybridSearchConfig::default(),

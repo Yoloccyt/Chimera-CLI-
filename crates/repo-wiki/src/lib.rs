@@ -133,7 +133,7 @@ pub use skills::loader::{
     skill_metadata_from_graph, BodyProvider, LoadedSkill, LoaderStats, ProgressiveSkillLoader,
     SkillBody, SkillMetadata,
 };
-pub use store::{ArchiveReason, WikiStore, WriteReceipt};
+pub use store::{ArchiveReason, WikiStore, WriteQueueSnapshot, WriteReceipt};
 pub use types::{HnswConfig, WikiConfig, WikiEntry};
 /// HNSW 向量存储生产路径实现(P2-W8.1;W1-R1 后为唯一向量索引实现)
 pub use vector::hnsw_store::HnswStore;

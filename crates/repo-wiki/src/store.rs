@@ -31,6 +31,12 @@
 //! );
 //! ```
 
+mod model;
+mod writer;
+
+pub use model::{ArchiveReason, WriteReceipt};
+pub use writer::WriteQueueSnapshot;
+
 use chrono::{DateTime, Utc};
 use event_bus::EventBus;
 use nexus_compute::HnswStore;
@@ -41,15 +47,13 @@ use nexus_contracts::{
     },
     TemporalMeta, TransitionType, VectorStore,
 };
-use nexus_events::{EventMetadata, NexusEvent};
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::borrow::Borrow;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex, RwLock};
-use tokio::sync::oneshot;
+use std::sync::{Arc, Mutex, RwLock};
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::spawn_blocking;
 use uuid::Uuid;
 
@@ -61,93 +65,11 @@ use crate::metrics::{IndexRebuildReason, WikiMetrics};
 use crate::relation::EntryRelation;
 use crate::row::{collect_entries, EntryRow};
 use crate::search::rrf_fuse;
+use crate::store::model::{WriteEffect, WriteOp, WriteOutcome};
+use crate::store::writer::{
+    enqueue_write, run_writer, QueuedWrite, WriteQueueMetrics, WriterState,
+};
 use crate::types::{WikiConfig, WikiEntry};
-
-/// 显式归档原因 — 仅描述本次操作意图，不改变 Historical 的存储语义。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ArchiveReason {
-    /// 调用方显式归档。
-    Explicit,
-    /// 条目被后续条目取代。
-    Superseded,
-    /// 矛盾检测判定条目不再有效。
-    Contradicted,
-    /// 条目有效期结束。
-    Expired,
-    /// Current 条目写入或更新。
-    Upsert,
-}
-
-/// 单次写入回执 — `changed=false` 表示幂等操作未改变存储状态。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WriteReceipt {
-    /// 被写入的条目 ID。
-    pub entry_id: String,
-    /// 是否实际改变存储状态。
-    pub changed: bool,
-    /// 是否新建条目；更新已有条目时为 false。
-    pub created: bool,
-    /// 是否命中同一幂等键的历史回执；命中时不再次发布事件。
-    pub replayed: bool,
-    /// 本次操作原因。
-    pub reason: ArchiveReason,
-}
-
-/// 写入线程接收的操作。
-///
-/// 每个变体携带 `oneshot::Sender`,写入线程执行完毕后通过它返回结果。
-/// 这种"命令 + 响应"模式让 async 调用方既能 await 结果,
-/// 又不必在写入线程里处理 async runtime。
-enum WriteOp {
-    /// 插入或替换 Wiki 条目
-    /// bool 表示是否真实新增(UPSERT 已存在条目时返回 false)
-    Insert(WikiEntry, oneshot::Sender<Result<bool, WikiError>>),
-    /// 带幂等键的 Current UPSERT，条目与回执在同一事务提交。
-    UpsertCurrent(
-        WikiEntry,
-        IdempotencyKey,
-        oneshot::Sender<Result<WriteReceipt, WikiError>>,
-    ),
-    /// 删除条目并联动标记悬空锚点
-    /// bool 表示是否真实删除(幂等删除不存在条目时返回 false)
-    Delete(String, oneshot::Sender<Result<bool, WikiError>>),
-    /// 显式归档条目，保留物理行并返回写入回执
-    Archive(
-        String,
-        ArchiveReason,
-        oneshot::Sender<Result<WriteReceipt, WikiError>>,
-    ),
-    /// 批量插入或替换 Wiki 条目
-    /// usize 表示本次真实新增的条目数
-    InsertBatch(Vec<WikiEntry>, oneshot::Sender<Result<usize, WikiError>>),
-    /// 创建 ISCM 锚点
-    CreateAnchor {
-        anchor: IscmAnchor,
-        respond: oneshot::Sender<Result<(), WikiError>>,
-    },
-    /// 解析锚点并返回对应条目
-    ResolveAnchor(Uuid, oneshot::Sender<Result<WikiEntry, WikiError>>),
-    /// 将锚点标记为悬空
-    MarkDangling(Uuid, oneshot::Sender<Result<(), WikiError>>),
-    /// 带矛盾检测的插入(P3-W11.2)— 事务内原子执行:
-    /// 标记旧条目 Historical + 写入矛盾关系 + 写入新条目
-    ///
-    /// WHY(P3-W11.2 D12):spec.md:298 "写入路径检测 Contradicts 关系 → 标记过渡期不删旧记录"
-    /// 矛盾检测在 async 调用方完成(用读连接池查相似候选),结果发送到写入线程
-    /// 事务执行,避免 TOCTOU 且保证原子性。
-    ///
-    /// bool 返回值表示新条目是否真实新增
-    InsertWithContradictionCheck {
-        /// 待插入的新条目(保持 Current 状态)
-        entry: WikiEntry,
-        /// 需标记 Historical 的旧条目 ID 列表(被矛盾的旧条目,不删除)
-        target_ids: Vec<String>,
-        /// 矛盾关系记录(写入 entry_relations 表)
-        relations: Vec<EntryRelation>,
-        /// 响应通道
-        respond: oneshot::Sender<Result<bool, WikiError>>,
-    },
-}
 
 /// Wiki 存储器 — 封装 SQLite Connection,提供线程安全的条目 CRUD
 ///
@@ -160,8 +82,8 @@ enum WriteOp {
 ///   每个查询在 `spawn_blocking` 中短暂持锁。
 /// - 所有 async fn 满足 `Send + 'static` 约束(架构红线)。
 pub struct WikiStore {
-    /// 写入命令发送端
-    write_tx: mpsc::Sender<WriteOp>,
+    /// 有界写入命令发送端
+    write_tx: mpsc::Sender<QueuedWrite>,
     /// 写入线程句柄 — 仅在最后一个 Clone 被 Drop 时才 join,
     /// 确保 SQLite 连接在线程退出前关闭,避免 Windows 上临时目录清理失败。
     writer_handle: Arc<Mutex<Option<std::thread::JoinHandle<()>>>>,
@@ -214,8 +136,8 @@ pub struct WikiStore {
     /// WHY tokio::sync::Mutex(而非 std):锁需跨 `spawn_blocking` 的 await
     /// 持有(重建全程单飞),std::sync::MutexGuard 跨 await 违反 §4.4 反模式 1。
     hnsw_rebuild_lock: Arc<tokio::sync::Mutex<()>>,
-    /// 可选事件总线 — 写入路径发布 `WikiUpdated` 的注入点(B4′)
-    bus: Option<EventBus>,
+    /// 写线程共享的派生状态与事件总线注入点
+    writer_state: Arc<WriterState>,
 }
 
 impl Clone for WikiStore {
@@ -233,7 +155,7 @@ impl Clone for WikiStore {
             hnsw_epoch: Arc::clone(&self.hnsw_epoch),
             hnsw_built_epoch: Arc::clone(&self.hnsw_built_epoch),
             hnsw_rebuild_lock: Arc::clone(&self.hnsw_rebuild_lock),
-            bus: self.bus.clone(),
+            writer_state: Arc::clone(&self.writer_state),
         }
     }
 }
@@ -241,7 +163,7 @@ impl Clone for WikiStore {
 impl Drop for WikiStore {
     fn drop(&mut self) {
         // 关闭发送端,写入线程的 recv 会收到 Disconnected,从而退出循环。
-        drop(std::mem::replace(&mut self.write_tx, mpsc::channel().0));
+        drop(std::mem::replace(&mut self.write_tx, mpsc::channel(1).0));
 
         // 只有当前是最后一个持有 store 的实例(包括所有 clone)时才 join 线程,
         // 避免 clone 仍存活时提前关闭底层 Connection。
@@ -342,6 +264,11 @@ impl WikiStore {
     /// 2. 启动专用写入线程,持有该初始化连接。
     /// 3. 创建 `read_pool_size` 个只读连接,供并发查询使用。
     pub fn open_with_config(config: WikiConfig) -> Result<Self, WikiError> {
+        if config.write_queue_capacity == 0 {
+            return Err(WikiError::InvalidInput(
+                "write queue capacity must be greater than zero".into(),
+            ));
+        }
         let db_path = config.db_path.to_string_lossy();
 
         // WHY:SQLite `:memory:` 数据库每个 Connection 是独立实例,
@@ -390,8 +317,28 @@ impl WikiStore {
             u32::try_from(count).unwrap_or(0)
         };
 
-        let (tx, rx) = mpsc::channel();
-        let handle = std::thread::spawn(move || run_writer(writer_conn, rx));
+        let queue_metrics = Arc::new(WriteQueueMetrics::default());
+        let metrics = Arc::new(WikiMetrics::new());
+        metrics.set_entries(initial_count);
+        let entry_count = Arc::new(AtomicUsize::new(initial_count as usize));
+        let hnsw_epoch = Arc::new(AtomicUsize::new(0));
+        let bus = Arc::new(RwLock::new(None));
+        let writer_state = Arc::new(WriterState {
+            metrics: Arc::clone(&metrics),
+            entry_count: Arc::clone(&entry_count),
+            hnsw_epoch: Arc::clone(&hnsw_epoch),
+            bus: Arc::clone(&bus),
+            queue_metrics: Arc::clone(&queue_metrics),
+        });
+        let (tx, rx) = mpsc::channel(config.write_queue_capacity);
+        let state_for_writer = WriterState {
+            metrics: Arc::clone(&metrics),
+            entry_count: Arc::clone(&entry_count),
+            hnsw_epoch: Arc::clone(&hnsw_epoch),
+            bus,
+            queue_metrics,
+        };
+        let handle = std::thread::spawn(move || run_writer(writer_conn, rx, state_for_writer));
 
         // 读连接池大小至少为 1,避免除零;默认 2 以体现并发优势。
         let pool_size = config.read_pool_size.max(1);
@@ -408,9 +355,6 @@ impl WikiStore {
             read_conns.push(Mutex::new(conn));
         }
 
-        let metrics = Arc::new(WikiMetrics::new());
-        metrics.set_entries(initial_count);
-
         Ok(Self {
             write_tx: tx,
             writer_handle: Arc::new(Mutex::new(Some(handle))),
@@ -419,23 +363,30 @@ impl WikiStore {
             config,
             fts_capability,
             metrics,
-            entry_count: Arc::new(AtomicUsize::new(initial_count as usize)),
-            // P1-2:惰性 HNSW 索引初始未构建(版本 0、未构建哨兵 usize::MAX),
-            // 首次 dense 检索时重建
+            entry_count,
             hnsw: Arc::new(RwLock::new(None)),
-            hnsw_epoch: Arc::new(AtomicUsize::new(0)),
+            hnsw_epoch,
             hnsw_built_epoch: Arc::new(AtomicUsize::new(usize::MAX)),
             hnsw_rebuild_lock: Arc::new(tokio::sync::Mutex::new(())),
-            bus: None,
+            writer_state,
         })
     }
 
     /// 链式注入事件总线 — 写入路径(`insert`/`insert_batch`/
     /// `insert_with_contradiction_check`)发布 `WikiUpdated` 的注入点。
     #[must_use]
-    pub fn with_event_bus(mut self, bus: EventBus) -> Self {
-        self.bus = Some(bus);
+    pub fn with_event_bus(self, bus: EventBus) -> Self {
+        if let Ok(mut slot) = self.writer_state.bus.write() {
+            *slot = Some(bus);
+        }
         self
+    }
+
+    /// 返回有界写队列的深度、等待与取消指标快照。
+    pub fn write_queue_metrics(&self) -> WriteQueueSnapshot {
+        self.writer_state
+            .queue_metrics
+            .snapshot(self.config.write_queue_capacity)
     }
 
     /// 返回配置的引用
@@ -469,37 +420,23 @@ impl WikiStore {
     /// 若 `entry_id` 已存在,则更新所有字段(含 `created_at` 重置);
     /// 否则插入新记录。
     ///
-    /// WHY 不再调用 `refresh_metrics`:`refresh_metrics` 会触发一次
-    /// `SELECT COUNT(*)` + `spawn_blocking`,在持续高频写入场景下成为热路径瓶颈。
-    /// 写入线程返回是否真实新增,调用方据此原子更新计数缓存与 gauge,
-    /// 既保证指标准确,又避免额外查询。
+    /// WHY 不再调用 `refresh_metrics`:写线程在事务提交后统一更新计数缓存与 gauge,
+    /// 无需额外 `SELECT COUNT(*)`,且调用方取消不会跳过派生状态。
     pub async fn insert(&self, entry: WikiEntry) -> Result<(), WikiError> {
         self.insert_inner(entry).await.map(|_| ())
     }
 
     async fn insert_inner(&self, entry: WikiEntry) -> Result<bool, WikiError> {
         validate_entry_for_write(&entry, self.config.vector_dim)?;
-        let (tx, rx) = oneshot::channel();
-        // WHY 在 `entry` 移入写线程前取指纹:此处借用 entry_id(零克隆),过了 send 就再也拿不到
         let wiki_hash = Self::wiki_update_hash(std::iter::once(entry.entry_id.as_str()));
-        self.write_tx
-            .send(WriteOp::Insert(entry, tx))
-            .map_err(|_| WikiError::WriteChannelClosed)?;
-        // WHY 双 ??:rx.await 返回 Result<Result<bool, WikiError>, RecvError>。
-        // 第一个 ? 展开 RecvError,第二个 ? 展开写入线程返回的 WikiError。
-        // bool 表示是否真实新增(UPSERT 已存在条目时返回 false)。
-        let is_new = rx.await.map_err(|_| WikiError::WriteChannelClosed)??;
-
-        // 更新计数缓存与 Prometheus gauge(失败不阻断已成功的 insert)
-        if is_new {
-            self.entry_count.fetch_add(1, Ordering::Relaxed);
-        }
-        let count = self.entry_count.load(Ordering::Relaxed) as u32;
-        self.metrics.set_entries(count);
-        // P1-2/W0-F3:写操作后 HNSW 索引数据版本前移,下次 dense 检索前重建
-        self.hnsw_epoch.fetch_add(1, Ordering::Relaxed);
-        self.publish_wiki_updated(&wiki_hash, u32::from(is_new));
-        Ok(is_new)
+        let (tx, rx) = oneshot::channel();
+        enqueue_write(
+            &self.write_tx,
+            &self.writer_state.queue_metrics,
+            WriteOp::Insert(entry, wiki_hash, tx),
+        )
+        .await?;
+        rx.await.map_err(|_| WikiError::WriteChannelClosed)?
     }
 
     /// 只接受 Current 条目的幂等 UPSERT；归档态及其复活意图显式拒绝。
@@ -520,22 +457,13 @@ impl WikiStore {
         validate_idempotency_key(&idempotency_key)?;
         let wiki_hash = Self::wiki_update_hash(std::iter::once(entry.entry_id.as_str()));
         let (tx, rx) = oneshot::channel();
-        self.write_tx
-            .send(WriteOp::UpsertCurrent(entry, idempotency_key, tx))
-            .map_err(|_| WikiError::WriteChannelClosed)?;
-        let receipt = rx.await.map_err(|_| WikiError::WriteChannelClosed)??;
-        if !receipt.replayed {
-            if receipt.created {
-                self.entry_count.fetch_add(1, Ordering::Relaxed);
-            }
-            if receipt.changed {
-                self.hnsw_epoch.fetch_add(1, Ordering::Relaxed);
-            }
-            let count = self.entry_count.load(Ordering::Relaxed) as u32;
-            self.metrics.set_entries(count);
-            self.publish_wiki_updated(&wiki_hash, u32::from(receipt.created));
-        }
-        Ok(receipt)
+        enqueue_write(
+            &self.write_tx,
+            &self.writer_state.queue_metrics,
+            WriteOp::UpsertCurrent(entry, idempotency_key, wiki_hash, tx),
+        )
+        .await?;
+        rx.await.map_err(|_| WikiError::WriteChannelClosed)?
     }
 
     /// 异步批量插入或更新 Wiki 条目(UPSERT 语义)
@@ -565,20 +493,15 @@ impl WikiStore {
         // WHY 空批已在上面早退：那是一次"什么都没变"的调用,发事件会凭空抬高沉淀计数
         let wiki_hash = Self::wiki_update_hash(entries.iter().map(|e| e.entry_id.as_str()));
         let (tx, rx) = oneshot::channel();
-        self.write_tx
-            .send(WriteOp::InsertBatch(entries, tx))
-            .map_err(|_| WikiError::WriteChannelClosed)?;
-        let newly_inserted = rx.await.map_err(|_| WikiError::WriteChannelClosed)??;
-
-        self.entry_count
-            .fetch_add(newly_inserted, Ordering::Relaxed);
-        let count = self.entry_count.load(Ordering::Relaxed) as u32;
-        self.metrics.set_entries(count);
-        // P1-2/W0-F3:批量写后 HNSW 索引数据版本前移
-        self.hnsw_epoch.fetch_add(1, Ordering::Relaxed);
-        // 一次批量写入 = 一条事件(delta 为其中真实新增的条数),不是每条一事件
-        self.publish_wiki_updated(&wiki_hash, newly_inserted as u32);
-        Ok(())
+        enqueue_write(
+            &self.write_tx,
+            &self.writer_state.queue_metrics,
+            WriteOp::InsertBatch(entries, wiki_hash, tx),
+        )
+        .await?;
+        rx.await
+            .map_err(|_| WikiError::WriteChannelClosed)?
+            .map(|_| ())
     }
 
     /// 带矛盾检测的插入(P3-W11.2 D12 修复)
@@ -633,27 +556,19 @@ impl WikiStore {
         //    变更集指纹须在 `entry` 移入 op 前取(借用 entry_id,零克隆)
         let wiki_hash = Self::wiki_update_hash(std::iter::once(entry.entry_id.as_str()));
         let (tx, rx) = oneshot::channel();
-        self.write_tx
-            .send(WriteOp::InsertWithContradictionCheck {
+        enqueue_write(
+            &self.write_tx,
+            &self.writer_state.queue_metrics,
+            WriteOp::InsertWithContradictionCheck {
                 entry,
                 target_ids,
                 relations: contradictions.clone(),
+                wiki_hash,
                 respond: tx,
-            })
-            .map_err(|_| WikiError::WriteChannelClosed)?;
+            },
+        )
+        .await?;
         let is_new = rx.await.map_err(|_| WikiError::WriteChannelClosed)??;
-
-        // 更新计数缓存与 Prometheus gauge(与 insert 一致)
-        if is_new {
-            self.entry_count.fetch_add(1, Ordering::Relaxed);
-        }
-        let count = self.entry_count.load(Ordering::Relaxed) as u32;
-        self.metrics.set_entries(count);
-        // P1-2/W0-F3:矛盾检测写入(标记 Historical)同样影响 dense 索引,版本前移
-        self.hnsw_epoch.fetch_add(1, Ordering::Relaxed);
-        // delta 只记新条目是否真新增;被归档的旧条目是"变更"而非"新增",
-        // 其数量在 `ContradictionResult.contradictions` 里由调用方直接取,不必绕事件
-        self.publish_wiki_updated(&wiki_hash, u32::from(is_new));
 
         Ok(crate::contradiction::ContradictionResult {
             inserted: is_new,
@@ -750,22 +665,15 @@ impl WikiStore {
     /// 真实删除结果原子更新计数缓存与 gauge,避免 delete 热路径上的 SELECT COUNT(*)。
     pub async fn delete(&self, entry_id: String) -> Result<(), WikiError> {
         let (tx, rx) = oneshot::channel();
-        self.write_tx
-            .send(WriteOp::Delete(entry_id, tx))
-            .map_err(|_| WikiError::WriteChannelClosed)?;
-        // WHY 双 ??:同 insert,展开 oneshot 的 RecvError + 写入线程的 WikiError。
-        // bool 表示是否真实删除(幂等删除不存在条目时返回 false)。
-        let is_deleted = rx.await.map_err(|_| WikiError::WriteChannelClosed)??;
-
-        // 更新计数缓存与 Prometheus gauge(失败不阻断已成功的 delete)
-        if is_deleted {
-            self.entry_count.fetch_sub(1, Ordering::Relaxed);
-        }
-        let count = self.entry_count.load(Ordering::Relaxed) as u32;
-        self.metrics.set_entries(count);
-        // P1-2/W0-F3:删除后 HNSW 索引数据版本前移
-        self.hnsw_epoch.fetch_add(1, Ordering::Relaxed);
-        Ok(())
+        enqueue_write(
+            &self.write_tx,
+            &self.writer_state.queue_metrics,
+            WriteOp::Delete(entry_id, tx),
+        )
+        .await?;
+        rx.await
+            .map_err(|_| WikiError::WriteChannelClosed)?
+            .map(|_| ())
     }
 
     /// 显式归档条目 — 保留物理行，将 Current/Transition 转为 Historical。
@@ -781,15 +689,13 @@ impl WikiStore {
         let entry_id = entry_id.to_string();
         let wiki_hash = Self::wiki_update_hash(std::iter::once(entry_id.as_str()));
         let (tx, rx) = oneshot::channel();
-        self.write_tx
-            .send(WriteOp::Archive(entry_id, reason.clone(), tx))
-            .map_err(|_| WikiError::WriteChannelClosed)?;
-        let receipt = rx.await.map_err(|_| WikiError::WriteChannelClosed)??;
-        if receipt.changed {
-            self.hnsw_epoch.fetch_add(1, Ordering::Relaxed);
-        }
-        self.publish_wiki_updated(&wiki_hash, 0);
-        Ok(receipt)
+        enqueue_write(
+            &self.write_tx,
+            &self.writer_state.queue_metrics,
+            WriteOp::Archive(entry_id, reason.clone(), wiki_hash, tx),
+        )
+        .await?;
+        rx.await.map_err(|_| WikiError::WriteChannelClosed)?
     }
 
     /// 异步按 tag 过滤(精确匹配 tags JSON 数组中的某个元素)
@@ -1077,37 +983,6 @@ impl WikiStore {
         hex
     }
 
-    /// 发布 `WikiUpdated` — Wiki 内容发生写入后的留痕(B4′ 事件接线)。
-    ///
-    /// 载荷语义:`wiki_hash` = 本次变更 entry_id 集合的指纹;`delta` = **真实新增**
-    /// 条目数,`0` 表示本次只更新既有条目(UPSERT 命中)。消费方
-    /// `efficiency-monitor/src/auditor.rs` 把 `count("WikiUpdated")` 计入"经验沉淀"
-    /// 维度分子 ⇒ delta 把"更新"算成"新增"会让沉淀率虚高,这是本函数唯一的硬语义。
-    ///
-    /// 未注入 EventBus 时静默跳过;发布失败仅 warn —— 条目已落库,通知是旁路观测面,
-    /// 不得因广播通道满而把成功的写入报成失败(广播类事件的同款投递纪律)。
-    ///
-    /// WHY 同步 + `publish_blocking`(§4.4 反模式 8):三个调用点都已拿到写线程回执,
-    /// 再 `.await` 一次 publish 会改变各自 async 状态机;同步投递既够
-    /// (broadcast `send` 本就即时)又不改变调用方的并发形状。
-    ///
-    /// ⚠ **可达性现状(2026-09-24 实测,勿据"已接 emit"就以为指标活了)**:本 crate 之外
-    /// 只有测试驱动 `WikiStore` 的写路径(`chimera-mas/tests/knowledge_test.rs`、
-    /// `quest-engine/tests/e2e.rs`);生产持有者(`chimera-cli` 的 `wiki`/`grep` 子命令、
-    /// `chimera-mas/src/knowledge/wiki_retrieval.rs`)只做读。⇒ 事件在**生产路径上目前
-    /// 不会触发**,要等"沉淀写入"接进命令面才算闭环(登记在 B4′ 决策 ⑩)。
-    fn publish_wiki_updated(&self, wiki_hash: &str, delta: u32) {
-        let Some(bus) = &self.bus else { return };
-        let event = NexusEvent::WikiUpdated {
-            metadata: EventMetadata::new("repo-wiki"),
-            wiki_hash: wiki_hash.to_string(),
-            delta,
-        };
-        if let Err(e) = bus.publish_blocking(event) {
-            tracing::warn!(error = %e, "发布 WikiUpdated 事件失败");
-        }
-    }
-
     /// 确保 dense 索引可用且未过期(单飞闸 + 双重校验,W0-F3)
     ///
     /// 快路径:无锁比对版本号(`hnsw_epoch == hnsw_built_epoch` 且索引已构建),
@@ -1284,12 +1159,15 @@ impl WikiStore {
         let anchor = IscmAnchor::new(layer, crate_name, entity_id);
         let anchor_for_writer = anchor.clone();
         let (tx, rx) = oneshot::channel();
-        self.write_tx
-            .send(WriteOp::CreateAnchor {
+        enqueue_write(
+            &self.write_tx,
+            &self.writer_state.queue_metrics,
+            WriteOp::CreateAnchor {
                 anchor: anchor_for_writer,
                 respond: tx,
-            })
-            .map_err(|_| WikiError::WriteChannelClosed)?;
+            },
+        )
+        .await?;
         rx.await.map_err(|_| WikiError::WriteChannelClosed)??;
         Ok(anchor)
     }
@@ -1304,9 +1182,12 @@ impl WikiStore {
     ///    (懒清理:发现悬空时才更新状态,避免删除时全表扫描)
     pub async fn resolve_anchor(&self, anchor_id: Uuid) -> Result<WikiEntry, WikiError> {
         let (tx, rx) = oneshot::channel();
-        self.write_tx
-            .send(WriteOp::ResolveAnchor(anchor_id, tx))
-            .map_err(|_| WikiError::WriteChannelClosed)?;
+        enqueue_write(
+            &self.write_tx,
+            &self.writer_state.queue_metrics,
+            WriteOp::ResolveAnchor(anchor_id, tx),
+        )
+        .await?;
         rx.await.map_err(|_| WikiError::WriteChannelClosed)?
     }
 
@@ -1315,9 +1196,12 @@ impl WikiStore {
     /// 幂等操作:对已悬空的锚点再次标记不会报错。
     pub async fn mark_dangling(&self, anchor_id: Uuid) -> Result<(), WikiError> {
         let (tx, rx) = oneshot::channel();
-        self.write_tx
-            .send(WriteOp::MarkDangling(anchor_id, tx))
-            .map_err(|_| WikiError::WriteChannelClosed)?;
+        enqueue_write(
+            &self.write_tx,
+            &self.writer_state.queue_metrics,
+            WriteOp::MarkDangling(anchor_id, tx),
+        )
+        .await?;
         rx.await.map_err(|_| WikiError::WriteChannelClosed)?
     }
 
@@ -1466,52 +1350,6 @@ pub(crate) const TEMPORAL_TRIGGER_SQL: &str = "CREATE TRIGGER entries_temporal_n
              SELECT RAISE(ABORT, 'temporal state regression: archived entry cannot become Current');
          END";
 
-/// 写入线程主循环 — 持有单一 `Connection` 串行执行写操作
-///
-/// `fts` 为 FTS5 可用性状态,用于决定 insert/delete 时是否同步 FTS5 索引。
-/// `Copy` 语义,每次循环复制无需担心所有权。
-fn run_writer(mut conn: Connection, rx: mpsc::Receiver<WriteOp>) {
-    while let Ok(op) = rx.recv() {
-        match op {
-            WriteOp::Insert(entry, respond) => {
-                let _ = respond.send(writer_insert(&mut conn, entry));
-            }
-            WriteOp::UpsertCurrent(entry, key, respond) => {
-                let _ = respond.send(writer_upsert_current(&mut conn, entry, key));
-            }
-            WriteOp::Delete(entry_id, respond) => {
-                let _ = respond.send(writer_delete(&mut conn, entry_id));
-            }
-            WriteOp::Archive(entry_id, reason, respond) => {
-                let _ = respond.send(writer_archive(&mut conn, entry_id, reason));
-            }
-            WriteOp::InsertBatch(entries, respond) => {
-                let _ = respond.send(writer_insert_batch(&mut conn, entries));
-            }
-            WriteOp::CreateAnchor { anchor, respond } => {
-                let _ = respond.send(writer_create_anchor(&conn, anchor));
-            }
-            WriteOp::ResolveAnchor(anchor_id, respond) => {
-                let _ = respond.send(writer_resolve_anchor(&conn, anchor_id));
-            }
-            WriteOp::MarkDangling(anchor_id, respond) => {
-                let _ = respond.send(writer_mark_dangling(&conn, anchor_id));
-            }
-            // P3-W11.2: 带矛盾检测的插入 — 事务内原子执行
-            WriteOp::InsertWithContradictionCheck {
-                entry,
-                target_ids,
-                relations,
-                respond,
-            } => {
-                let _ = respond.send(writer_insert_with_contradiction_check(
-                    &mut conn, entry, target_ids, relations,
-                ));
-            }
-        }
-    }
-}
-
 /// 写入线程:执行 entries 表写入(INSERT OR IGNORE + UPDATE),返回是否真实新增。
 ///
 /// entries 的 INSERT/UPDATE/DELETE 由数据库触发器在同一写事务内维护 FTS5;
@@ -1584,7 +1422,7 @@ fn writer_upsert_current(
     conn: &mut Connection,
     entry: WikiEntry,
     idempotency_key: IdempotencyKey,
-) -> Result<WriteReceipt, WikiError> {
+) -> Result<WriteOutcome<WriteReceipt>, WikiError> {
     validate_idempotency_key(&idempotency_key)?;
     let request_digest = hex_digest(&serde_json::to_vec(&entry)?);
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1604,7 +1442,14 @@ fn writer_upsert_current(
         }
         receipt.replayed = true;
         tx.commit()?;
-        return Ok(receipt);
+        return Ok(WriteOutcome {
+            receipt,
+            effect: WriteEffect {
+                epoch_delta: 0,
+                count_delta: 0,
+                wiki_hash: None,
+            },
+        });
     }
 
     ensure_no_temporal_regression(&tx, &entry)?;
@@ -1645,7 +1490,14 @@ fn writer_upsert_current(
         ],
     )?;
     tx.commit()?;
-    Ok(receipt)
+    Ok(WriteOutcome {
+        effect: WriteEffect {
+            epoch_delta: usize::from(changed),
+            count_delta: i64::from(created),
+            wiki_hash: None,
+        },
+        receipt,
+    })
 }
 
 fn read_write_receipt(
@@ -1695,11 +1547,18 @@ fn hex_digest(bytes: &[u8]) -> String {
 /// 写入线程:在单事务中执行 entries 与 FTS5 写入
 ///
 /// 返回 `true` 表示真实新增条目,`false` 表示仅为 UPSERT 替换。
-fn writer_insert(conn: &mut Connection, entry: WikiEntry) -> Result<bool, WikiError> {
+fn writer_insert(conn: &mut Connection, entry: WikiEntry) -> Result<WriteOutcome<bool>, WikiError> {
     let tx = conn.transaction()?;
     let is_new = writer_insert_core(&tx, entry)?;
     tx.commit()?;
-    Ok(is_new)
+    Ok(WriteOutcome {
+        receipt: is_new,
+        effect: WriteEffect {
+            epoch_delta: 1,
+            count_delta: i64::from(is_new),
+            wiki_hash: None,
+        },
+    })
 }
 
 /// 在写入前检查时间状态单调性,检查与 UPSERT 共用同一事务
@@ -1751,7 +1610,7 @@ fn writer_insert_with_contradiction_check(
     entry: WikiEntry,
     target_ids: Vec<String>,
     relations: Vec<EntryRelation>,
-) -> Result<bool, WikiError> {
+) -> Result<WriteOutcome<bool>, WikiError> {
     // 先取得 SQLite 写锁,再复验读池快照中的目标,消除候选检测到提交之间的 TOCTOU。
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     verify_contradiction_targets(&tx, &target_ids)?;
@@ -1794,7 +1653,14 @@ fn writer_insert_with_contradiction_check(
     }
 
     tx.commit()?;
-    Ok(is_new)
+    Ok(WriteOutcome {
+        receipt: is_new,
+        effect: WriteEffect {
+            epoch_delta: 1,
+            count_delta: i64::from(is_new),
+            wiki_hash: None,
+        },
+    })
 }
 
 /// 写锁内复验候选仍存在且为 Current;状态变化或损坏均使整批回滚。
@@ -1902,7 +1768,7 @@ fn writer_archive(
     conn: &mut Connection,
     entry_id: String,
     reason: ArchiveReason,
-) -> Result<WriteReceipt, WikiError> {
+) -> Result<WriteOutcome<WriteReceipt>, WikiError> {
     let tx = conn.transaction()?;
     let stored_meta: Option<Option<String>> = tx
         .query_row(
@@ -1934,12 +1800,19 @@ fn writer_archive(
     }
     tx.commit()?;
     tracing::info!(entry_id, reason = ?reason, changed, "wiki entry archive completed");
-    Ok(WriteReceipt {
-        entry_id,
-        changed,
-        created: false,
-        replayed: false,
-        reason,
+    Ok(WriteOutcome {
+        effect: WriteEffect {
+            epoch_delta: usize::from(changed),
+            count_delta: 0,
+            wiki_hash: None,
+        },
+        receipt: WriteReceipt {
+            entry_id,
+            changed,
+            created: false,
+            replayed: false,
+            reason,
+        },
     })
 }
 
@@ -1948,7 +1821,7 @@ fn writer_archive(
 /// entries 的 DELETE 触发器在同一事务内清除 FTS5 索引,随后再联动标记悬空锚点。
 ///
 /// 返回 `true` 表示真实删除条目,`false` 表示条目不存在(幂等删除)。
-fn writer_delete(conn: &mut Connection, entry_id: String) -> Result<bool, WikiError> {
+fn writer_delete(conn: &mut Connection, entry_id: String) -> Result<WriteOutcome<bool>, WikiError> {
     let tx = conn.transaction()?;
     tx.execute(
         "DELETE FROM entries WHERE entry_id = ?1;",
@@ -1963,7 +1836,14 @@ fn writer_delete(conn: &mut Connection, entry_id: String) -> Result<bool, WikiEr
     )?;
 
     tx.commit()?;
-    Ok(deleted)
+    Ok(WriteOutcome {
+        receipt: deleted,
+        effect: WriteEffect {
+            epoch_delta: 1,
+            count_delta: -i64::from(deleted),
+            wiki_hash: None,
+        },
+    })
 }
 
 /// 写入线程:批量 insert
@@ -1973,7 +1853,10 @@ fn writer_delete(conn: &mut Connection, entry_id: String) -> Result<bool, WikiEr
 ///
 /// 所有 entries 写入通过数据库触发器在本事务内同步 FTS5,无需按新增或
 /// UPSERT 选择不同的应用层索引策略。
-fn writer_insert_batch(conn: &mut Connection, entries: Vec<WikiEntry>) -> Result<usize, WikiError> {
+fn writer_insert_batch(
+    conn: &mut Connection,
+    entries: Vec<WikiEntry>,
+) -> Result<WriteOutcome<usize>, WikiError> {
     let tx = conn.transaction()?;
     let mut newly_inserted: usize = 0;
     for entry in entries {
@@ -1983,7 +1866,14 @@ fn writer_insert_batch(conn: &mut Connection, entries: Vec<WikiEntry>) -> Result
         }
     }
     tx.commit()?;
-    Ok(newly_inserted)
+    Ok(WriteOutcome {
+        receipt: newly_inserted,
+        effect: WriteEffect {
+            epoch_delta: 1,
+            count_delta: i64::try_from(newly_inserted).unwrap_or(i64::MAX),
+            wiki_hash: None,
+        },
+    })
 }
 
 /// 写入线程:创建锚点
