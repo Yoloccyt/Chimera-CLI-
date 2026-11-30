@@ -2,7 +2,7 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 #![forbid(unsafe_code)]
 
-use std::collections::HashMap;
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Command;
 
@@ -86,17 +86,19 @@ async fn every_ingest_anchor_resolves_to_its_corresponding_entry() {
     );
     assert_eq!(anchors.len(), 3, "Quest 与两个 Task 均应有一个锚点");
 
-    let expected = HashMap::from([
-        ("quest-anchor".to_string(), "quest-anchor".to_string()),
-        (
-            "quest-anchor::task-first".to_string(),
-            "quest-anchor::task-first".to_string(),
-        ),
-        (
-            "quest-anchor::task-second".to_string(),
-            "quest-anchor::task-second".to_string(),
-        ),
+    let expected = BTreeSet::from([
+        "quest-anchor".to_string(),
+        "quest-anchor::task-first".to_string(),
+        "quest-anchor::task-second".to_string(),
     ]);
+    let actual: BTreeSet<_> = anchors
+        .iter()
+        .map(|anchor| anchor.entity_id.clone())
+        .collect();
+    assert_eq!(
+        actual, expected,
+        "锚点 entity_id 集合必须与 Quest/Completed Task 条目 ID 精确相等"
+    );
     let mut failures = Vec::new();
     for anchor in anchors {
         let Some(target) = expected.get(&anchor.entity_id) else {
@@ -106,8 +108,8 @@ async fn every_ingest_anchor_resolves_to_its_corresponding_entry() {
         match store.resolve_anchor(anchor.anchor_id).await {
             Ok(entry) if &entry.entry_id == target => {}
             Ok(entry) => failures.push(format!(
-                "{} 解析到 {}，期望 {target}",
-                anchor.entity_id, entry.entry_id
+                "{} 解析到 {}，期望 {}",
+                anchor.entity_id, entry.entry_id, anchor.entity_id
             )),
             Err(error) => failures.push(format!("{} 解析失败: {error}", anchor.entity_id)),
         }
@@ -134,6 +136,11 @@ async fn injected_mid_ingest_write_failure_leaves_zero_entries_and_anchors() {
     let quest_path = write_quest(tmp.path(), &quest);
     let output = run_ingest(&db_path, &quest_path);
     assert!(!output.status.success(), "故障注入必须使 ingest 失败");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("injected mid-ingest failure"),
+        "失败必须由注入的写错误触发，实际 stderr: {stderr}"
+    );
 
     let store = WikiStore::open(&db_path).expect("打开提交结果失败");
     let entries = store.count().await.expect("统计部分提交条目失败");

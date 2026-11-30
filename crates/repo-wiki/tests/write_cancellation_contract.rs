@@ -60,6 +60,10 @@ async fn aborted_write_cannot_leave_stale_dense_index() {
         .hybrid_query("no-sparse-match", Some(&baseline), 1)
         .await
         .expect("构建基线 dense 索引失败");
+    assert!(
+        !baseline_hits.is_empty(),
+        "baseline dense search 必须非空，实际 hits={baseline_hits:?}"
+    );
     assert_eq!(baseline_hits[0].doc_id, "baseline");
 
     // 先排队一个必然回滚的大批次，延迟后续命令且不推进 epoch；回滚由 SQLite
@@ -128,6 +132,10 @@ async fn aborted_write_cannot_leave_stale_dense_index() {
         .hybrid_query("no-sparse-match", Some(&query), 1)
         .await
         .expect("取消后的 dense 检索失败");
+    assert!(
+        !hits.is_empty(),
+        "取消后的 dense search 必须非空，实际 hits={hits:?}"
+    );
     assert_eq!(
         hits[0].doc_id, "cancelled",
         "已提交条目必须使 dense 索引失效；陈旧命中={:?}",
