@@ -7,8 +7,9 @@
 //!   专用 `std::thread` 持有的单一 `Connection`,由该线程串行执行。
 //!   这样消除了写操作之间的锁竞争,并保证写顺序。命令处理 panic 时写线程 fail-closed：
 //!   当前、已排队与等待空位的命令显式收到 `WikiError::WriterPanicked`，队列不自动重放。
-//! - **读连接池并发**:配置 `read_pool_size` 个独立只读 `Connection`,用
-//!   `AtomicUsize` round-robin 选取,再在 `spawn_blocking` 中上锁查询。
+//! - **读连接池并发**:配置 `read_pool_size` 个以 `SQLITE_OPEN_READ_ONLY` 打开的
+//!   独立 `Connection`,用 `AtomicUsize` round-robin 选取,再在 `spawn_blocking`
+//!   中上锁查询。只读打开标志不可撤销,`PRAGMA query_only` 仅作纵深防御。
 //!   配合 WAL 模式,读操作可与写操作真正并发。
 //! - **spawn_blocking 包装所有 SQLite 读操作**(C-01 修复):
 //!   SQLite 查询是同步阻塞 I/O,直接在 async 上下文中调用会阻塞 Tokio
@@ -48,7 +49,9 @@ use nexus_contracts::{
     },
     TemporalMeta, TransitionType, VectorStore,
 };
-use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{
+    params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
+};
 use sha2::{Digest, Sha256};
 use std::borrow::Borrow;
 use std::path::Path;
@@ -80,7 +83,7 @@ use crate::types::{WikiConfig, WikiEntry};
 /// # 线程安全
 /// - 写入线程:`std::thread` 持有单一 `Connection`,通过 `mpsc` 接收写命令。
 /// - 读连接池:`Arc<Vec<Mutex<Connection>>>` 支持跨任务共享,
-///   每个查询在 `spawn_blocking` 中短暂持锁。
+///   每个连接均由 SQLite 只读模式打开,查询在 `spawn_blocking` 中短暂持锁。
 /// - 所有 async fn 满足 `Send + 'static` 约束(架构红线)。
 pub struct WikiStore {
     /// 有界写入命令发送端
@@ -263,7 +266,7 @@ impl WikiStore {
     ///
     /// 1. 打开初始化用连接,启用 WAL(若配置允许),创建 schema。
     /// 2. 启动专用写入线程,持有该初始化连接。
-    /// 3. 创建 `read_pool_size` 个只读连接,供并发查询使用。
+    /// 3. 创建 `read_pool_size` 个以 `SQLITE_OPEN_READ_ONLY` 打开的连接,供并发查询使用。
     pub fn open_with_config(config: WikiConfig) -> Result<Self, WikiError> {
         if config.write_queue_capacity == 0 {
             return Err(WikiError::InvalidInput(
@@ -349,17 +352,21 @@ impl WikiStore {
         let pool_size = config.read_pool_size.max(1);
         let mut read_conns = Vec::with_capacity(pool_size);
         for _ in 0..pool_size {
-            let conn = Connection::open(&config.db_path)?;
-            // 每个读连接也要显式启用 WAL 并应用相同 PRAGMA,
-            // 确保读写连接看到的 journal_mode 一致,WAL 文件自动检查点行为相同。
+            let conn = Connection::open_with_flags(
+                &config.db_path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | OpenFlags::SQLITE_OPEN_URI
+                    | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?;
             if config.wal_enabled {
-                conn.pragma_update(None, "journal_mode", "WAL")?;
+                // journal_mode 是数据库级设置，已由写线程在 schema 初始化前启用；
+                // 只读连接不再重设，避免在非 WAL 文件上触发不可写的模式切换。
+                // synchronous 与 wal_autocheckpoint 是连接级设置，只读连接可安全应用。
                 conn.pragma_update(None, "synchronous", "NORMAL")?;
                 conn.pragma_update(None, "wal_autocheckpoint", "1000")?;
             }
-            // WHY:读连接是公开查询边界；在 SQLite 层拒绝写入和 DDL，
-            // 避免调用方绕过唯一写线程。类型层的 &Connection 不是写保护，
-            // 因为 rusqlite 的 execute/prepare 等写方法同样只要求 &self。
+            // WHY:SQLITE_OPEN_READ_ONLY 是不可撤销的写边界；query_only 仅作纵深防御，
+            // 即使调用方执行 PRAGMA query_only=OFF，SQLite 仍以 SQLITE_READONLY 拒绝写/DDL。
             conn.execute_batch("PRAGMA query_only = ON;")?;
             read_conns.push(Mutex::new(conn));
         }
@@ -1279,8 +1286,10 @@ impl WikiStore {
     ///
     /// # 约束（§4.4 红线 2）
     /// 本方法为同步（锁内执行闭包）；async 上下文调用方必须用 `spawn_blocking`
-    /// 包裹本方法本身（CLI grep 命令即如此）。闭包只获得共享只读连接，
-    /// 底层连接已启用 `PRAGMA query_only`，不能执行写入或 DDL。
+    /// 包裹本方法本身（CLI grep 命令即如此）。闭包只获得共享连接，该连接由
+    /// `SQLITE_OPEN_READ_ONLY` 不可撤销地打开，并启用 `PRAGMA query_only` 作为
+    /// 纵深防御。即使调用方执行 `PRAGMA query_only=OFF`，SQLite 仍会以
+    /// `SQLITE_READONLY` 拒绝 INSERT/UPDATE/DELETE/DDL，无法绕过唯一写线程。
     pub fn with_read_conn_sync<F, R>(&self, f: F) -> Result<R, WikiError>
     where
         F: FnOnce(&Connection) -> Result<R, WikiError>,

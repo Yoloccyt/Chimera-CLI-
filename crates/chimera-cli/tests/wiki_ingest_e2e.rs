@@ -5,7 +5,7 @@ use std::process::Command;
 
 use nexus_contracts::task::TaskStatus;
 use nexus_contracts::{Quest, Task, ThinkingMode};
-use repo_wiki::{Layer, WikiStore};
+use repo_wiki::{Layer, WikiEntry, WikiStore};
 
 fn sample_quest() -> Quest {
     Quest {
@@ -30,6 +30,14 @@ fn run_wiki(db_path: &Path, args: &[&str]) -> std::process::Output {
         .env("CHIMERA_REPO_WIKI__DB_PATH", db_path)
         .output()
         .expect("执行 chimera wiki 失败")
+}
+
+fn run_grep(db_path: &Path, pattern: &str) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_chimera"))
+        .args(["grep", pattern, "--json"])
+        .env("CHIMERA_REPO_WIKI__DB_PATH", db_path)
+        .output()
+        .expect("执行 chimera grep 失败")
 }
 
 #[tokio::test]
@@ -82,4 +90,37 @@ async fn ingest_persists_generated_entries_and_iscm_anchors() {
     let stdout = String::from_utf8_lossy(&query.stdout);
     assert!(stdout.contains("quest-ingest"));
     assert!(stdout.contains("L9_Quest"));
+}
+
+#[tokio::test]
+async fn grep_smoke_returns_a_seeded_nonempty_knowledge_hit() {
+    let tmp = tempfile::tempdir().expect("创建临时目录失败");
+    let db_path = tmp.path().join("grep.db");
+    let store = WikiStore::open(&db_path).expect("打开 WikiStore 失败");
+    store
+        .insert(WikiEntry::new(
+            "grep-nonempty-seed",
+            "只读连接契约",
+            "nonemptygrepneedle 必须通过真实 CLI 检索返回非空命中",
+            vec!["grep-smoke".into()],
+            vec![0.5; 512],
+        ))
+        .await
+        .expect("写入 grep 冒烟夹具失败");
+    drop(store);
+
+    let output = run_grep(&db_path, "nonemptygrepneedle");
+    assert!(
+        output.status.success(),
+        "grep 应成功: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("grep --json 应输出合法 JSON");
+    assert_eq!(report["status"], "ok");
+    let hits = report["data"]["knowledge_hits"]
+        .as_array()
+        .expect("grep 报告应包含 knowledge_hits 数组");
+    assert_eq!(hits.len(), 1, "非空知识库不得返回空命中假绿: {report}");
+    assert_eq!(hits[0]["entry_id"], "grep-nonempty-seed");
 }
