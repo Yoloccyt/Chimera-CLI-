@@ -104,27 +104,6 @@ impl Drop for PendingDepth<'_> {
     }
 }
 
-/// 即使提交后的 effect/event 应用 panic，也保留当前命令的显式错误回执。
-struct PanicResponse<'a, T> {
-    respond: Option<tokio::sync::oneshot::Sender<Result<T, WikiError>>>,
-    metrics: &'a WriteQueueMetrics,
-    finished: bool,
-}
-
-impl<T> Drop for PanicResponse<'_, T> {
-    fn drop(&mut self) {
-        if !self.finished
-            && std::thread::panicking()
-            && self
-                .respond
-                .take()
-                .is_some_and(|respond| respond.send(Err(WikiError::WriterPanicked)).is_err())
-        {
-            self.metrics.cancelled.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-}
-
 fn write_channel_error(metrics: &WriteQueueMetrics) -> WikiError {
     if metrics.writer_failed() {
         WikiError::WriterPanicked
@@ -175,6 +154,15 @@ pub(crate) struct WriterState {
     pub hnsw_epoch: Arc<AtomicUsize>,
     pub bus: Arc<RwLock<Option<EventBus>>>,
     pub queue_metrics: Arc<WriteQueueMetrics>,
+    #[cfg(test)]
+    pub(super) completion_panic_phase: Option<CompletionPanicPhase>,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(super) enum CompletionPanicPhase {
+    Effect,
+    Event,
 }
 
 fn apply_count(entry_count: &AtomicUsize, delta: i64) {
@@ -191,6 +179,13 @@ fn apply_count(entry_count: &AtomicUsize, delta: i64) {
 
 impl WriterState {
     fn apply_effect(&self, effect: &super::model::WriteEffect) {
+        #[cfg(test)]
+        if matches!(
+            self.completion_panic_phase,
+            Some(CompletionPanicPhase::Effect)
+        ) {
+            panic!("injected post-commit effect panic");
+        }
         if effect.epoch_delta != 0 {
             self.hnsw_epoch
                 .fetch_add(effect.epoch_delta, Ordering::Relaxed);
@@ -210,6 +205,13 @@ impl WriterState {
     }
 
     fn publish_wiki_updated(&self, wiki_hash: &str, delta: u32) {
+        #[cfg(test)]
+        if matches!(
+            self.completion_panic_phase,
+            Some(CompletionPanicPhase::Event)
+        ) {
+            panic!("injected post-commit event panic");
+        }
         let Ok(bus) = self.bus.read() else { return };
         let Some(bus) = bus.as_ref() else { return };
         if let Err(error) = bus.publish_blocking(NexusEvent::WikiUpdated {
@@ -268,25 +270,22 @@ impl WriterState {
         respond: tokio::sync::oneshot::Sender<Result<T, WikiError>>,
         result: Result<Result<WriteOutcome<T>, WikiError>, Box<dyn std::any::Any + Send>>,
     ) -> bool {
-        let mut response = PanicResponse {
-            respond: Some(respond),
-            metrics: &self.queue_metrics,
-            finished: false,
-        };
+        let mut respond = Some(respond);
         match result {
             Ok(result) => {
                 let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    self.complete(&mut response.respond, result);
+                    self.complete(&mut respond, result);
                 }))
                 .is_err();
-                response.finished = true;
+                if panicked {
+                    // catch_unwind 已消费 panic，不能靠 Drop/thread::panicking 推断。
+                    // complete 在发送前 take，补发因此不会重复唤醒当前命令。
+                    self.complete_plain(&mut respond, Err(WikiError::WriterPanicked));
+                }
                 panicked
             }
             Err(_) => {
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    self.complete_plain(&mut response.respond, Err(WikiError::WriterPanicked));
-                }));
-                response.finished = true;
+                self.complete_plain(&mut respond, Err(WikiError::WriterPanicked));
                 true
             }
         }
@@ -297,25 +296,20 @@ impl WriterState {
         respond: tokio::sync::oneshot::Sender<Result<T, WikiError>>,
         result: Result<Result<T, WikiError>, Box<dyn std::any::Any + Send>>,
     ) -> bool {
-        let mut response = PanicResponse {
-            respond: Some(respond),
-            metrics: &self.queue_metrics,
-            finished: false,
-        };
+        let mut respond = Some(respond);
         match result {
             Ok(result) => {
                 let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    self.complete_plain(&mut response.respond, result);
+                    self.complete_plain(&mut respond, result);
                 }))
                 .is_err();
-                response.finished = true;
+                if panicked {
+                    self.complete_plain(&mut respond, Err(WikiError::WriterPanicked));
+                }
                 panicked
             }
             Err(_) => {
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    self.complete_plain(&mut response.respond, Err(WikiError::WriterPanicked));
-                }));
-                response.finished = true;
+                self.complete_plain(&mut respond, Err(WikiError::WriterPanicked));
                 true
             }
         }
@@ -455,6 +449,20 @@ fn execute_write(conn: &mut Connection, state: &WriterState, op: WriteOp) -> boo
             });
             state.complete_plain_caught(respond, result)
         }
+        #[cfg(test)]
+        WriteOp::PanicAfterCommit {
+            entry,
+            wiki_hash,
+            respond,
+        } => {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                super::writer_insert(conn, entry).map(|mut outcome| {
+                    outcome.effect.wiki_hash = Some(wiki_hash);
+                    outcome
+                })
+            }));
+            state.complete_caught(respond, result)
+        }
     }
 }
 
@@ -474,6 +482,91 @@ mod tests {
             hnsw_epoch: Arc::new(AtomicUsize::new(0)),
             bus: Arc::new(RwLock::new(None)),
             queue_metrics,
+            completion_panic_phase: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn post_commit_effect_and_event_panics_reach_waiter_and_fail_writer() {
+        for phase in [CompletionPanicPhase::Effect, CompletionPanicPhase::Event] {
+            let tmp = tempfile::tempdir().unwrap();
+            let db_path = tmp.path().join("post-commit-panic.db");
+            let conn = Connection::open(&db_path).unwrap();
+            super::super::init_schema(&conn).unwrap();
+            let queue_metrics = Arc::new(WriteQueueMetrics::default());
+            let (tx, rx) = mpsc::channel(1);
+            let state = WriterState {
+                completion_panic_phase: Some(phase),
+                ..writer_state(Arc::clone(&queue_metrics))
+            };
+            let entry_count = Arc::clone(&state.entry_count);
+            let hnsw_epoch = Arc::clone(&state.hnsw_epoch);
+            let writer = std::thread::spawn(move || run_writer(conn, rx, state));
+            let (respond, response) = oneshot::channel();
+            let entry = crate::types::WikiEntry::new(
+                "committed-before-panic",
+                "committed before panic",
+                "the transaction is durable before completion panics",
+                vec![],
+                vec![0.0; 512],
+            );
+            enqueue_write(
+                &tx,
+                &queue_metrics,
+                WriteOp::PanicAfterCommit {
+                    entry,
+                    wiki_hash: "post-commit-hash".into(),
+                    respond,
+                },
+            )
+            .await
+            .unwrap();
+
+            assert!(matches!(
+                tokio::time::timeout(Duration::from_secs(5), response)
+                    .await
+                    .expect("panic 后当前命令仍在等待回执")
+                    .expect("panic 后回执通道被丢弃"),
+                Err(WikiError::WriterPanicked)
+            ));
+            tokio::task::spawn_blocking(move || writer.join().unwrap())
+                .await
+                .unwrap();
+
+            // 独立连接证明 writer_insert 已真实提交，而不是在 SQL 阶段失败。
+            let committed = Connection::open(&db_path)
+                .unwrap()
+                .query_row(
+                    "SELECT COUNT(*) FROM entries WHERE entry_id = 'committed-before-panic'",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap();
+            assert_eq!(committed, 1, "panic 前的 SQLite 提交必须保留");
+            let expected_applied = matches!(phase, CompletionPanicPhase::Event);
+            assert_eq!(
+                entry_count.load(Ordering::Relaxed),
+                usize::from(expected_applied)
+            );
+            assert_eq!(
+                hnsw_epoch.load(Ordering::Relaxed),
+                usize::from(expected_applied)
+            );
+            let snapshot = queue_metrics.snapshot(1);
+            assert_eq!(snapshot.depth, 0);
+            assert_eq!(snapshot.started, 1);
+            assert_eq!(snapshot.writer_failures, 1);
+            assert_eq!(snapshot.cancelled, 0);
+            let (later_tx, _later_rx) = oneshot::channel();
+            assert!(matches!(
+                enqueue_write(
+                    &tx,
+                    &queue_metrics,
+                    WriteOp::Delete("later".into(), later_tx),
+                )
+                .await,
+                Err(WikiError::WriterPanicked)
+            ));
         }
     }
 

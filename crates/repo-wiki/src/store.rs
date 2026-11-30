@@ -330,6 +330,8 @@ impl WikiStore {
             hnsw_epoch: Arc::clone(&hnsw_epoch),
             bus: Arc::clone(&bus),
             queue_metrics: Arc::clone(&queue_metrics),
+            #[cfg(test)]
+            completion_panic_phase: None,
         });
         let (tx, rx) = mpsc::channel(config.write_queue_capacity);
         let state_for_writer = WriterState {
@@ -338,6 +340,8 @@ impl WikiStore {
             hnsw_epoch: Arc::clone(&hnsw_epoch),
             bus,
             queue_metrics,
+            #[cfg(test)]
+            completion_panic_phase: None,
         };
         let handle = std::thread::spawn(move || run_writer(writer_conn, rx, state_for_writer));
 

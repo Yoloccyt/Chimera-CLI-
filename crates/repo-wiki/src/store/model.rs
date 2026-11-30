@@ -109,6 +109,13 @@ pub(super) enum WriteOp {
         release: std::sync::Arc<std::sync::atomic::AtomicBool>,
         respond: oneshot::Sender<Result<(), WikiError>>,
     },
+    /// 真实提交后，在派生状态或事件应用阶段注入 panic。
+    #[cfg(test)]
+    PanicAfterCommit {
+        entry: WikiEntry,
+        wiki_hash: String,
+        respond: oneshot::Sender<Result<bool, WikiError>>,
+    },
 }
 
 impl WriteOp {
@@ -131,6 +138,8 @@ impl WriteOp {
             Self::InsertWithContradictionCheck { respond, .. } => send!(respond),
             #[cfg(test)]
             Self::Panic { respond, .. } => send!(respond),
+            #[cfg(test)]
+            Self::PanicAfterCommit { respond, .. } => send!(respond),
         }
     }
 }
