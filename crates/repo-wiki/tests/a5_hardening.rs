@@ -351,7 +351,8 @@ async fn a5_future_entries_schema_version_rolls_back_partial_migration() {
 #[tokio::test]
 async fn a5_sparse_materialization_is_bounded_and_uses_no_n_plus_one_queries() {
     let tmp = tempfile::tempdir().unwrap();
-    let store = open_store(&tmp.path().join("bounded.db"));
+    let path = tmp.path().join("bounded.db");
+    let store = open_store(&path);
     let entries = (0..MAX_SEARCH_LIMIT + 1)
         .map(|index| {
             WikiEntry::new(
@@ -366,21 +367,21 @@ async fn a5_sparse_materialization_is_bounded_and_uses_no_n_plus_one_queries() {
     store.insert_batch(entries).await.unwrap();
 
     let selects = Arc::new(AtomicUsize::new(0));
-    let materialized = store
-        .with_read_conn_sync({
-            let selects = Arc::clone(&selects);
-            move |conn| {
-                conn.authorizer(Some(move |context: rusqlite::hooks::AuthContext<'_>| {
-                    if matches!(context.action, AuthAction::Select) {
-                        selects.fetch_add(1, Ordering::SeqCst);
-                    }
-                    Authorization::Allow
-                }))
-                .unwrap();
-                repo_wiki::fts::search_fts(conn, "bulkneedle")
+    // authorizer 是连接级配置，rusqlite 要求 &mut Connection；
+    // 公共只读闭包不再暴露可变借用，因此直接验证同一 FTS 物化函数的查询预算。
+    let mut conn = rusqlite::Connection::open(&path).unwrap();
+    conn.authorizer(Some({
+        let selects = Arc::clone(&selects);
+        move |context: rusqlite::hooks::AuthContext<'_>| {
+            if matches!(context.action, AuthAction::Select) {
+                selects.fetch_add(1, Ordering::SeqCst);
             }
-        })
-        .unwrap();
+            Authorization::Allow
+        }
+    }))
+    .unwrap();
+    conn.execute_batch("PRAGMA query_only = ON;").unwrap();
+    let materialized = repo_wiki::fts::search_fts(&conn, "bulkneedle").unwrap();
     assert_eq!(materialized.len(), MAX_SEARCH_LIMIT);
     assert!(
         selects.load(Ordering::SeqCst) <= 64,

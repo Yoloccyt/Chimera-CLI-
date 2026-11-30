@@ -357,6 +357,10 @@ impl WikiStore {
                 conn.pragma_update(None, "synchronous", "NORMAL")?;
                 conn.pragma_update(None, "wal_autocheckpoint", "1000")?;
             }
+            // WHY:读连接是公开查询边界；在 SQLite 层拒绝写入和 DDL，
+            // 避免调用方绕过唯一写线程。类型层的 &Connection 不是写保护，
+            // 因为 rusqlite 的 execute/prepare 等写方法同样只要求 &self。
+            conn.execute_batch("PRAGMA query_only = ON;")?;
             read_conns.push(Mutex::new(conn));
         }
 
@@ -1275,18 +1279,19 @@ impl WikiStore {
     ///
     /// # 约束（§4.4 红线 2）
     /// 本方法为同步（锁内执行闭包）；async 上下文调用方必须用 `spawn_blocking`
-    /// 包裹本方法本身（CLI grep 命令即如此）。
+    /// 包裹本方法本身（CLI grep 命令即如此）。闭包只获得共享只读连接，
+    /// 底层连接已启用 `PRAGMA query_only`，不能执行写入或 DDL。
     pub fn with_read_conn_sync<F, R>(&self, f: F) -> Result<R, WikiError>
     where
-        F: FnOnce(&mut Connection) -> Result<R, WikiError>,
+        F: FnOnce(&Connection) -> Result<R, WikiError>,
     {
         let pool = Arc::clone(&self.read_conns);
         let len = pool.len();
         let idx = self.next_reader.fetch_add(1, Ordering::Relaxed) % len;
-        let mut conn = pool[idx]
+        let conn = pool[idx]
             .lock()
             .map_err(|e| WikiError::VectorIndexError(format!("mutex poisoned: {e}")))?;
-        f(&mut conn)
+        f(&conn)
     }
 }
 
