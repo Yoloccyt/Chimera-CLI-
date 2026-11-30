@@ -7,6 +7,8 @@
 //! - 惰性 HNSW 索引在写操作后脏重建
 
 #![allow(clippy::unwrap_used, clippy::expect_used, deprecated)] // test/bench code idiom; E-5 targets production code
+use std::time::Duration;
+
 use repo_wiki::{WikiEntry, WikiError, WikiStore};
 
 fn make_entry(id: &str, content: &str, embedding: Vec<f32>) -> WikiEntry {
@@ -132,6 +134,58 @@ async fn test_hybrid_query_dirty_rebuild_after_insert() {
         .unwrap();
     let r2 = store.hybrid_query("检索", Some(&v_a), 5).await.unwrap();
     assert!(r2.iter().any(|r| r.doc_id == "b"));
+}
+
+/// pool=1/2 下 sparse 与 dense 必须并行；dense 不能等待被占用的读连接。
+#[tokio::test]
+async fn test_hybrid_query_pool_sizes_and_parallel_channels() {
+    for pool_size in [1, 2] {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = WikiStore::open_with_config(
+            repo_wiki::WikiConfig::with_path(tmp.path().join("pool.db")).read_pool_size(pool_size),
+        )
+        .unwrap();
+        let v: Vec<f32> = (0..512)
+            .map(|i| if i % 2 == 0 { 1.0 } else { 0.0 })
+            .collect();
+        store
+            .insert(make_entry("seed", "parallel keyword", v.clone()))
+            .await
+            .unwrap();
+        store.hybrid_query("parallel", Some(&v), 5).await.unwrap();
+
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let blocker_store = store.clone();
+        let blocker = tokio::task::spawn_blocking(move || {
+            blocker_store.with_read_conn_sync(move |_| {
+                started_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                Ok(())
+            })
+        });
+        started_rx.await.unwrap();
+
+        let query_store = store.clone();
+        let query_v = v.clone();
+        let query = tokio::spawn(async move {
+            query_store
+                .hybrid_query("parallel", Some(&query_v), 5)
+                .await
+        });
+        // dense 通道必须能在 sparse 等待读连接时完成；串行实现会卡在此处。
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while store.metrics().dense_latency.snapshot().calls == 1 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("dense channel did not run in parallel with blocked sparse read");
+        release_tx.send(()).unwrap();
+        blocker.await.unwrap().unwrap();
+        let result = query.await.unwrap().unwrap();
+        assert!(result.iter().any(|hit| hit.doc_id == "seed"));
+    }
 }
 
 /// W0-F3 回归:并发写入与 dense 检索竞争时,任何一次写入的失效信号都不得丢失。

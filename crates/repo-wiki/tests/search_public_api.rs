@@ -5,7 +5,8 @@
 //! 权重/k 宽容度)、hybrid_search 等价性。
 
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test/bench code idiom; E-5 targets production code
-use repo_wiki::search::{hybrid_search, rrf_fuse, HybridSearchConfig};
+use repo_wiki::search::{hybrid_search, rrf_fuse, rrf_fuse_checked, HybridSearchConfig};
+use repo_wiki::WikiError;
 
 // --- 配置测试 ---
 
@@ -39,6 +40,38 @@ fn test_hybrid_search_config_serde_missing_fields() {
     let json = r#"{}"#;
     let config: HybridSearchConfig = serde_json::from_str(json).unwrap();
     assert_eq!(config, HybridSearchConfig::default());
+}
+
+// --- RRF 数值边界 ---
+
+#[test]
+fn test_rrf_rejects_non_finite_and_negative_weights() {
+    let dense = vec!["doc".to_string()];
+    let sparse = vec!["doc".to_string()];
+    for (dense_weight, sparse_weight) in [
+        (f32::NAN, 1.0),
+        (f32::INFINITY, 1.0),
+        (1.0, f32::NEG_INFINITY),
+        (-0.1, 1.0),
+        (1.0, -0.1),
+    ] {
+        let config = HybridSearchConfig::new(60, dense_weight, sparse_weight);
+        assert!(matches!(
+            rrf_fuse_checked(&dense, &sparse, &config, 1),
+            Err(WikiError::InvalidInput(_))
+        ));
+        assert!(rrf_fuse(&dense, &sparse, &config, 1).is_empty());
+    }
+}
+
+#[test]
+fn test_rrf_accepts_zero_and_finite_positive_weights() {
+    let dense = vec!["doc".to_string()];
+    let sparse = vec!["doc".to_string()];
+    let config = HybridSearchConfig::new(60, 0.0, 1.0);
+    let results = rrf_fuse_checked(&dense, &sparse, &config, 1).unwrap();
+    assert_eq!(results.len(), 1);
+    assert!(results[0].rrf_score.is_finite());
 }
 
 // --- rrf_fuse 核心算法测试 ---

@@ -332,6 +332,64 @@ pub fn search_like_ids(
     rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
 }
 
+/// FTS5 MATCH 在单条 SQL 中物化 Current 条目，避免 ID 与正文两次读取的快照漂移。
+pub(crate) fn search_fts_entries(
+    conn: &Connection,
+    query: &str,
+    limit: i64,
+    expected_dim: Option<usize>,
+) -> Result<Vec<WikiEntry>, WikiError> {
+    let limit = bounded_limit(limit);
+    let sanitized = sanitize_fts5_query(query);
+    if sanitized.is_empty() || limit == 0 {
+        return Ok(Vec::new());
+    }
+    let sql = format!(
+        "SELECT e.entry_id, e.title, e.content, e.tags, e.embedding, e.created_at, e.updated_at, e.temporal_meta
+         FROM {FTS_TABLE} f
+         JOIN entries e ON e.entry_id = f.entry_id
+         WHERE ({CURRENT_ONLY_PREDICATE}) AND {FTS_TABLE} MATCH ?1
+         ORDER BY rank, f.rowid LIMIT ?2;"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let entries = collect_entries(
+        stmt.query_map(params![sanitized, limit], EntryRow::from_row)?,
+        expected_dim,
+    )?;
+    Ok(entries)
+}
+
+/// LIKE 在单条 SQL 中物化 Current 条目，并保持字面子串匹配语义。
+pub(crate) fn search_like_entries(
+    conn: &Connection,
+    query: &str,
+    limit: i64,
+    expected_dim: Option<usize>,
+) -> Result<Vec<WikiEntry>, WikiError> {
+    let limit = bounded_limit(limit);
+    if limit == 0 || query.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let escaped = query
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    let pattern = format!("%{escaped}%");
+    let sql = format!(
+        "SELECT e.entry_id, e.title, e.content, e.tags, e.embedding, e.created_at, e.updated_at, e.temporal_meta
+         FROM entries e
+         WHERE ({CURRENT_ONLY_PREDICATE})
+           AND (e.title LIKE ?1 ESCAPE char(92) OR e.content LIKE ?1 ESCAPE char(92))
+         ORDER BY e.rowid LIMIT ?2;"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let entries = collect_entries(
+        stmt.query_map(params![pattern, limit], EntryRow::from_row)?,
+        expected_dim,
+    )?;
+    Ok(entries)
+}
+
 fn bounded_limit(limit: i64) -> i64 {
     if limit < 0 {
         MAX_SEARCH_LIMIT as i64
@@ -355,13 +413,13 @@ pub(crate) fn materialize_ids(
             "materialization ID count exceeds SQLite LIMIT".into(),
         ))
     })?;
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(&format!(
         "SELECT e.entry_id, e.title, e.content, e.tags, e.embedding, e.created_at, e.updated_at, e.temporal_meta
          FROM json_each(?1) requested
          JOIN entries e ON e.entry_id = requested.value
-         WHERE requested.key < ?2
-         ORDER BY requested.key LIMIT ?2;",
-    )?;
+         WHERE ({CURRENT_ONLY_PREDICATE}) AND requested.key < ?2
+         ORDER BY requested.key LIMIT ?2;"
+    ))?;
     let entries = collect_entries(
         stmt.query_map(params![requested, limit], EntryRow::from_row)?,
         expected_dim,
@@ -369,16 +427,14 @@ pub(crate) fn materialize_ids(
     Ok(entries)
 }
 
-/// 兼容物化 API:先取有界 ranked ID,再一次 SQL 回取。
+/// 兼容物化 API：FTS5 MATCH 直接物化有界 Current 结果。
 pub fn search_fts(conn: &Connection, query: &str) -> Result<Vec<WikiEntry>, WikiError> {
-    let ids = search_fts_ids(conn, query, MAX_SEARCH_LIMIT as i64)?;
-    materialize_ids(conn, &ids, None)
+    search_fts_entries(conn, query, MAX_SEARCH_LIMIT as i64, None)
 }
 
-/// 兼容物化 API:先取有界 ranked ID,再一次 SQL 回取。
+/// 兼容物化 API：LIKE 直接物化有界 Current 结果。
 pub fn search_like(conn: &Connection, query: &str) -> Result<Vec<WikiEntry>, WikiError> {
-    let ids = search_like_ids(conn, query, MAX_SEARCH_LIMIT as i64)?;
-    materialize_ids(conn, &ids, None)
+    search_like_entries(conn, query, MAX_SEARCH_LIMIT as i64, None)
 }
 
 #[cfg(test)]

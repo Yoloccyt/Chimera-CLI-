@@ -28,7 +28,7 @@ Historical 与 Transition 条目可经 FTS、LIKE 和 HNSW 默认召回，形成
 
 ## Migration and rollback
 
-`schema_meta.entries_schema_version`（当前 v4）、幂等回执表、temporal trigger 与 partial index 为加性迁移，每步一个事务。`temporal_meta=NULL` 继续视为 Current，历史数据不重写。迁移前备份主文件、WAL、SHM。回滚不得破坏已升级 schema 的写兼容。
+`schema_meta.entries_schema_version`（当前 v5；v5 追加 Current `(created_at, entry_id)` 分页 partial index）、幂等回执表、temporal trigger 与 partial index 为加性迁移，每步一个事务。`temporal_meta=NULL` 继续视为 Current，历史数据不重写。迁移前备份主文件、WAL、SHM。回滚不得破坏已升级 schema 的写兼容。
 
 ## Consequences
 

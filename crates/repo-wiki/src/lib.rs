@@ -8,7 +8,7 @@
 //!
 //! # 模块面状态(W1 波次登记,消除"可达≠被用"第三态)
 //!
-//! - LIVE: store / fts / search / vector::hnsw_store / knowledge_ports /
+//! - LIVE: store(/reads,/writes,/hnsw) / fts / search / vector::hnsw_store / knowledge_ports /
 //!   agent_grep / metrics / types / error / generator / contradiction + relation /
 //!   iscm(经 chimera wiki --ingest/--anchors 生产消费) /
 //!   skills(graph/lifecycle/loader,经 chimera wiki --skills 生产消费)
@@ -47,6 +47,9 @@
 //! - **W0-F3 HNSW 失效信号**(本次):脏布尔标记改 epoch 版本计数
 //!   (`hnsw_epoch`/`hnsw_built_epoch`)+ 重建单飞闸,修复重建收尾无条件
 //!   清脏与并发写竞争的 lost-update(dense 召回静默漏条目)。
+//! - **Task 4 HNSW 取消安全**(本次):先读取 Current 行快照并释放读连接，
+//!   再在阻塞线程建图；发布时与写提交共用短临界区校验 epoch，取消或期间写入
+//!   不得发布陈旧图。sparse/dense 并行，读模型有界且保持 Current 快照。
 //! - **W0-F4 幽灵事件生产者摘除**(本次):`AffinityUnknownField` 的
 //!   repo-wiki 生产者已删除——wiki 命中 doc_id(UUID/自定义串)与
 //!   `provider/model` 形态判定永不匹配,每次检索逐命中发布该事件属
@@ -125,7 +128,9 @@ pub use metrics::{
 };
 pub use relation::{EntryRelation, RelationKind};
 /// RAG 混合检索融合 — RRF 算法融合 HNSW dense 与 FTS5 sparse 结果(Task 3)
-pub use search::{hybrid_search, rrf_fuse, HybridSearchConfig, HybridSearchResult};
+pub use search::{
+    hybrid_search, rrf_fuse, rrf_fuse_checked, HybridSearchConfig, HybridSearchResult,
+};
 /// Phase 5 §10.5: Skill 生命周期管理器公开 API 重导出
 pub use skills::lifecycle::SkillLifecycleManager;
 /// Phase 6 §11.1: Skills 渐进加载器公开 API 重导出
@@ -151,7 +156,9 @@ pub mod prelude {
     pub use crate::metrics::WikiMetrics;
     pub use crate::relation::{EntryRelation, RelationKind};
     /// RAG 混合检索融合 — RRF 算法融合 HNSW dense 与 FTS5 sparse 结果(Task 3)
-    pub use crate::search::{hybrid_search, rrf_fuse, HybridSearchConfig, HybridSearchResult};
+    pub use crate::search::{
+        hybrid_search, rrf_fuse, rrf_fuse_checked, HybridSearchConfig, HybridSearchResult,
+    };
     pub use crate::store::{ArchiveReason, IngestSummary, WikiStore, WriteReceipt};
     pub use crate::types::{HnswConfig, WikiConfig, WikiEntry};
     /// HNSW 向量存储生产路径实现(P2-W8.1;W1-R1 后为唯一向量索引实现)

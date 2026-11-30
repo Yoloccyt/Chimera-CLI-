@@ -70,25 +70,34 @@ fn open_legacy(version: u32) -> (tempfile::TempDir, std::path::PathBuf) {
 }
 
 #[test]
-fn new_database_migrates_to_version_four() {
+fn new_database_migrates_to_version_five() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("wiki.db");
     let store = WikiStore::open(&path).unwrap();
     drop(store);
     let connection = Connection::open(path).unwrap();
     let adapter = WikiMigrationConnection::new(&connection);
-    assert_eq!(adapter.current_version().unwrap(), 4);
+    assert_eq!(adapter.current_version().unwrap(), 5);
+    let pagination_indexes: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master
+             WHERE type='index' AND name='idx_entries_current_created'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(pagination_indexes, 1);
 }
 
 #[test]
 fn legacy_v1_database_upgrades_without_data_loss() {
     let (_tmp, path) = open_legacy(1);
-    let store = WikiStore::open(&path).expect("v1 应升级到 v4");
+    let store = WikiStore::open(&path).expect("v1 应升级到 v5");
     drop(store);
 
     let connection = Connection::open(path).unwrap();
     let adapter = WikiMigrationConnection::new(&connection);
-    assert_eq!(adapter.current_version().unwrap(), 4);
+    assert_eq!(adapter.current_version().unwrap(), 5);
     let temporal_columns: i64 = connection
         .query_row(
             "SELECT COUNT(*) FROM pragma_table_info('entries') WHERE name='temporal_meta'",
@@ -108,23 +117,23 @@ fn legacy_v1_database_upgrades_without_data_loss() {
 }
 
 #[test]
-fn version_four_database_is_idempotent() {
+fn version_five_database_is_idempotent() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("wiki.db");
     drop(WikiStore::open(&path).unwrap());
-    drop(WikiStore::open(&path).expect("v4 应幂等打开"));
+    drop(WikiStore::open(&path).expect("v5 应幂等打开"));
     let connection = Connection::open(path).unwrap();
     assert_eq!(
         WikiMigrationConnection::new(&connection)
             .current_version()
             .unwrap(),
-        4
+        5
     );
 }
 
 #[test]
 fn future_schema_version_is_rejected() {
-    let (_tmp, path) = open_legacy(5);
+    let (_tmp, path) = open_legacy(6);
     assert!(WikiStore::open(&path).is_err());
 }
 
@@ -175,7 +184,7 @@ fn failed_migration_rolls_back_schema_and_version() {
 
 #[test]
 fn migration_table_is_continuous() {
-    assert_eq!(REPO_WIKI_MIGRATIONS.len(), 4);
+    assert_eq!(REPO_WIKI_MIGRATIONS.len(), 5);
     for (index, migration) in REPO_WIKI_MIGRATIONS.iter().enumerate() {
         assert_eq!(migration.version, index as u32 + 1);
     }

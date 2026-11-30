@@ -2,8 +2,9 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, deprecated)]
 
-use nexus_contracts::knowledge::WikiEntryId;
+use nexus_contracts::knowledge::{SearchLimit, WikiEntryId};
 use nexus_contracts::{TemporalMeta, TransitionType};
+use repo_wiki::store::MAX_SEARCH_LIMIT;
 use repo_wiki::{ArchiveReason, WikiConfig, WikiEntry, WikiError, WikiStore};
 use rusqlite::params;
 
@@ -373,6 +374,78 @@ async fn a3_corrupt_temporal_json_is_never_treated_as_current() {
             .await,
         Err(WikiError::CorruptEntry { entry_id, .. }) if entry_id == "current"
     ));
+}
+
+#[tokio::test]
+async fn a3_bulk_reads_are_current_only_bounded_and_pageable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = WikiStore::open_with_config(
+        WikiConfig::with_path(tmp.path().join("bulk-read.db")).read_pool_size(1),
+    )
+    .unwrap();
+    seed_states(&store).await;
+    let page_entries: Vec<WikiEntry> = (0..MAX_SEARCH_LIMIT + 2)
+        .map(|i| {
+            WikiEntry::new(
+                format!("page-{i:04}"),
+                format!("title-{i}"),
+                "current-only-keyword",
+                vec!["page".into()],
+                vec![1.0; 512],
+            )
+        })
+        .collect();
+    store.insert_batch(page_entries).await.unwrap();
+
+    let all = store.list_all().await.unwrap();
+    assert_eq!(all.len(), MAX_SEARCH_LIMIT);
+    assert!(all.iter().all(WikiEntry::is_current));
+
+    let tagged = store.list_by_tag("current-only".into()).await.unwrap();
+    assert_eq!(tagged.len(), 1);
+    assert_eq!(tagged[0].entry_id, "current");
+    let page = store
+        .list_by_tag_page("page".into(), 2, SearchLimit::new(3).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(page.len(), 3);
+    assert!(page.iter().all(|entry| entry.entry_id.starts_with("page-")));
+
+    let all_page = store
+        .list_all_page(1, SearchLimit::new(2).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(all_page.len(), 2);
+    assert!(all_page.iter().all(WikiEntry::is_current));
+
+    let ids = vec![
+        WikiEntryId::new("historical"),
+        WikiEntryId::new("current"),
+        WikiEntryId::new("transition"),
+        WikiEntryId::new("current"),
+    ];
+    let fetched = store.get_many(ids).await.unwrap();
+    assert_eq!(
+        fetched
+            .iter()
+            .map(|entry| entry.entry_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["current", "current"]
+    );
+    let fetched_page = store
+        .get_many_page(
+            vec![
+                WikiEntryId::new("historical"),
+                WikiEntryId::new("current"),
+                WikiEntryId::new("transition"),
+            ],
+            1,
+            SearchLimit::new(1).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fetched_page.len(), 1);
+    assert_eq!(fetched_page[0].entry_id, "current");
 }
 
 #[tokio::test]

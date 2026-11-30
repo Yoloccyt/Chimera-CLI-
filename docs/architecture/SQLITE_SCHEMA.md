@@ -20,7 +20,7 @@
 | `session_turns` | mca-gateway (L10, **GATED**) | `src/session.rs:133` | 复合 PK `(session_id, turn_index)` | MCA 会话轮次；仅 `--features mca` 装配 |
 | `thread_handles` | mca-gateway (L10, **GATED**) | `src/session.rs:140` | PK `session_id`（`provider` / `provider_thread_id` / `updated_at`） | provider 线程句柄续写面（ADR-292/294） |
 | `procedural_memory` | mlc-engine (L2) | `src/l3_procedural.rs:94`（`:116` 同文第二处） | PK `pattern_key` | L3 程序性记忆；值列存 JSON 以免频繁 ALTER |
-| `entries` | repo-wiki (L5) | `src/schema_migration.rs:102` | PK `entry_id` + `idx_entries_tags`(`:112`) + Current partial index(`:160`) + invalid temporal partial index(`:162`) | 知识条目主表；`schema_meta.entries_schema_version` 当前为 v4 |
+| `entries` | repo-wiki (L5) | `src/schema_migration.rs:102` | PK `entry_id` + `idx_entries_tags`(`:112`) + Current partial index(`:160`) + invalid temporal partial index(`:162`) + Current 分页 partial index(`:182`) | 知识条目主表；`schema_meta.entries_schema_version` 当前为 v5 |
 | `wiki_write_receipts` | repo-wiki (L5) | `src/schema_migration.rs:169` | PK `idempotency_key`；entry_id/request_digest/created/changed/reason | 幂等 UPSERT 事务回执；同键不同请求显式冲突 |
 | `anchors` | repo-wiki (L5) | `src/schema_migration.rs:113` | PK `anchor_id`（`idx_anchors_entity`/`idx_anchors_layer` `:122-123`） | 代码锚点 |
 | `entry_relations` | repo-wiki (L5) | `src/schema_migration.rs:124` | PK `relation_id`（`idx_relations_source/target` `:135-136`） | 条目关系边 |
@@ -57,7 +57,7 @@
 ## 4. 迁移框架与现状
 
 - **L1 通用契约**：`nexus_core::schema_migration::{Migration, MigrationConnection, run_migrations}` 提供后端无关的迁移注册表、严格连续版本校验、单事务执行、成功后写版本与失败回滚。L1 不依赖 rusqlite；具体连接适配留在 L3/L5。
-- **repo-wiki**：`REPO_WIKI_MIGRATIONS` 当前 v1–v4，版本镜像是 `schema_meta.entries_schema_version`。v1 建基础表，v2 补 `temporal_meta`，v3 安装 archived→Current 回归触发器与 Current/invalid partial index，v4 建幂等写回执表。FTS5 虚拟表在迁移成功后由 `init_fts_table` 独立初始化/修复，其版本与 digest 仍写 `schema_meta`。
+- **repo-wiki**：`REPO_WIKI_MIGRATIONS` 当前 v1–v5，版本镜像是 `schema_meta.entries_schema_version`。v1 建基础表，v2 补 `temporal_meta`，v3 安装 archived→Current 回归触发器与 Current/invalid partial index，v4 建幂等写回执表，v5 建 Current `(created_at, entry_id)` 分页 partial index。FTS5 虚拟表在迁移成功后由 `init_fts_table` 独立初始化/修复，其版本与 digest 仍写 `schema_meta`。
 - **session-store**：`SESSION_STORE_MIGRATIONS` 当前 v1，版本镜像为 `index_meta.schema_version`；v1 创建 `segments`/`events`/`index_meta`。
 - **兼容语义**：旧库版本不高于迁移表时只执行缺失步骤；数据库版本高于迁移表或版本文本非法时显式拒绝。任一步骤失败回滚 schema 与版本，禁止部分升级。
 - **易误认点**：`cmt-tiering` 已无 `migrator.rs`；`faae-router/src/routing_history.rs` 的 `schema_version` 是记录体格式版本，不是数据库 schema 版本。`index_meta.schema_version` 现在是真实迁移分支判据，不再是占位。

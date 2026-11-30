@@ -162,13 +162,13 @@ fn writer_ingest_entry(
         }
     }
 
-    let candidates = super::read_current_entries(tx, vector_dim)?;
+    let candidates = super::reads::read_current_entries(tx, vector_dim)?;
     let contradictions = ContradictionDetector::new().detect(&entry, &candidates);
     let target_ids: Vec<String> = contradictions
         .iter()
         .map(|relation| relation.target_id.clone())
         .collect();
-    let created = super::writer_insert_with_contradiction_check_in_tx(
+    let created = super::writes::writer_insert_with_contradiction_check_in_tx(
         tx,
         entry,
         &target_ids,
@@ -190,7 +190,7 @@ fn writer_ingest_anchor(conn: &Connection, anchor: &IscmAnchor) -> Result<bool, 
         .optional()?;
     match existing {
         None => {
-            super::writer_create_anchor(conn, anchor.clone())?;
+            super::writes::writer_create_anchor(conn, anchor.clone())?;
             Ok(true)
         }
         Some((anchor_id, is_dangling)) if is_dangling != 0 => {

@@ -196,21 +196,27 @@ async fn test_shadow_set_ghost_conflict_rate_under_1pct() {
         "矛盾关系总数应等于主题数"
     );
 
-    // === 阶段 3:召回(模拟 P3-W11.1 召回默认只取 Current) ===
+    // === 阶段 3:召回(Current-only list_all) ===
     let all_entries = store.list_all().await.unwrap();
-    let current_entries: Vec<&WikiEntry> = all_entries.iter().filter(|e| e.is_current()).collect();
-    let historical_entries: Vec<&WikiEntry> =
-        all_entries.iter().filter(|e| e.is_historical()).collect();
+    assert!(all_entries.iter().all(WikiEntry::is_current));
+    let current_entries: Vec<&WikiEntry> = all_entries.iter().collect();
 
     // === 阶段 4:统计幽灵冲突率 ===
     // 应归档数 = 100(所有 v1 应被标记 Historical)
     let should_archive = SHADOW_SET_TOPICS;
 
-    // 实际归档数 = Historical 条目中的 v1 数
-    let actual_archived = historical_entries
-        .iter()
-        .filter(|e| e.entry_id.ends_with("-v1"))
-        .count();
+    // list_all 只返回 Current；归档事实通过显式 get 核验，避免把读取过滤误当作未归档。
+    let mut actual_archived = 0usize;
+    for topic in 0..SHADOW_SET_TOPICS {
+        let entry = store
+            .get(format!("topic-{topic}-v1"))
+            .await
+            .unwrap()
+            .unwrap();
+        if entry.is_historical() {
+            actual_archived += 1;
+        }
+    }
 
     // 幽灵冲突数 = 残留 Current 的 v1(应被归档但未被归档)
     let ghost_conflicts = current_entries

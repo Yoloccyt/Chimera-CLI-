@@ -122,6 +122,23 @@ impl HybridSearchConfig {
             sparse_weight,
         }
     }
+
+    /// 校验融合权重；NaN、Infinity、负数与可溢出加法均在边界显式拒绝。
+    pub fn validate(&self) -> Result<(), crate::error::WikiError> {
+        for (name, weight) in [("dense", self.dense_weight), ("sparse", self.sparse_weight)] {
+            if !weight.is_finite() || weight < 0.0 {
+                return Err(crate::error::WikiError::InvalidInput(format!(
+                    "{name} RRF weight must be finite and non-negative"
+                )));
+            }
+        }
+        if !(self.dense_weight + self.sparse_weight).is_finite() {
+            return Err(crate::error::WikiError::InvalidInput(
+                "combined RRF weights overflow f32".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 // ============================================================
@@ -176,10 +193,19 @@ pub fn rrf_fuse(
     config: &HybridSearchConfig,
     top_k: usize,
 ) -> Vec<HybridSearchResult> {
-    // 边界:top_k = 0 直接返回空,避免 select_nth_unstable_by(0, ...) 的语义歧义
-    // 与无意义计算
+    rrf_fuse_checked(dense_results, sparse_results, config, top_k).unwrap_or_default()
+}
+
+/// 校验 RRF 配置后融合两路排名；非法权重显式失败，供 store 边界传播。
+pub fn rrf_fuse_checked(
+    dense_results: &[String],
+    sparse_results: &[String],
+    config: &HybridSearchConfig,
+    top_k: usize,
+) -> Result<Vec<HybridSearchResult>, crate::error::WikiError> {
+    config.validate()?;
     if top_k == 0 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
 
     let mut scores: HashMap<String, HybridSearchResult> = HashMap::new();
@@ -254,7 +280,7 @@ pub fn rrf_fuse(
             .then_with(|| a.doc_id.cmp(&b.doc_id))
     });
     results.truncate(k);
-    results
+    Ok(results)
 }
 
 /// 混合检索高层接口 — 接受已检索的两路 doc_id 列表,内部调用 `rrf_fuse` 融合

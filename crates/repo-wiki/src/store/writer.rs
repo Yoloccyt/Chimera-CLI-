@@ -1,7 +1,7 @@
 //! 专用写线程：串行提交 SQLite，并在同一提交点应用派生状态。
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
 use event_bus::EventBus;
@@ -152,6 +152,8 @@ pub(crate) struct WriterState {
     pub metrics: Arc<WikiMetrics>,
     pub entry_count: Arc<AtomicUsize>,
     pub hnsw_epoch: Arc<AtomicUsize>,
+    /// HNSW 发布与写提交共用的短临界区；建图与读快照不持有此锁。
+    pub hnsw_publish_lock: Arc<Mutex<()>>,
     /// Quest 生成器使用的持久化向量维度。
     pub vector_dim: usize,
     pub bus: Arc<RwLock<Option<EventBus>>>,
@@ -340,10 +342,21 @@ pub(crate) fn run_writer(mut conn: Connection, mut rx: Receiver<QueuedWrite>, st
         let wait_ns = u64::try_from(queued.enqueued_at.elapsed().as_nanos()).unwrap_or(u64::MAX);
         state.queue_metrics.record_wait(wait_ns);
         state.queue_metrics.started.fetch_add(1, Ordering::Relaxed);
+        // 写事务提交与 epoch 推进必须和 HNSW 发布互斥，避免提交后、epoch 前发布旧图。
+        let publish_guard = match state.hnsw_publish_lock.lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                state.queue_metrics.mark_writer_failed();
+                state.fail_op(queued.op);
+                state.fail_writer(&mut rx);
+                return;
+            }
+        };
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             execute_write(&mut conn, &state, queued.op)
         }))
         .unwrap_or(true);
+        drop(publish_guard);
         if panicked {
             state.fail_writer(&mut rx);
             return;
@@ -355,7 +368,7 @@ fn execute_write(conn: &mut Connection, state: &WriterState, op: WriteOp) -> boo
     match op {
         WriteOp::Insert(entry, wiki_hash, respond) => {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                super::writer_insert(conn, entry).map(|mut outcome| {
+                super::writes::writer_insert(conn, entry).map(|mut outcome| {
                     outcome.effect.wiki_hash = Some(wiki_hash);
                     outcome
                 })
@@ -364,7 +377,7 @@ fn execute_write(conn: &mut Connection, state: &WriterState, op: WriteOp) -> boo
         }
         WriteOp::UpsertCurrent(entry, key, wiki_hash, respond) => {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                super::writer_upsert_current(conn, entry, key).map(|mut outcome| {
+                super::writes::writer_upsert_current(conn, entry, key).map(|mut outcome| {
                     if !outcome.receipt.replayed {
                         outcome.effect.wiki_hash = Some(wiki_hash);
                     }
@@ -375,13 +388,13 @@ fn execute_write(conn: &mut Connection, state: &WriterState, op: WriteOp) -> boo
         }
         WriteOp::Delete(entry_id, respond) => {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                super::writer_delete(conn, entry_id)
+                super::writes::writer_delete(conn, entry_id)
             }));
             state.complete_caught(respond, result)
         }
         WriteOp::Archive(entry_id, reason, wiki_hash, respond) => {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                super::writer_archive(conn, entry_id, reason).map(|mut outcome| {
+                super::writes::writer_archive(conn, entry_id, reason).map(|mut outcome| {
                     outcome.effect.wiki_hash = Some(wiki_hash);
                     outcome
                 })
@@ -390,7 +403,7 @@ fn execute_write(conn: &mut Connection, state: &WriterState, op: WriteOp) -> boo
         }
         WriteOp::InsertBatch(entries, wiki_hash, respond) => {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                super::writer_insert_batch(conn, entries).map(|mut outcome| {
+                super::writes::writer_insert_batch(conn, entries).map(|mut outcome| {
                     outcome.effect.wiki_hash = Some(wiki_hash);
                     outcome
                 })
@@ -405,19 +418,19 @@ fn execute_write(conn: &mut Connection, state: &WriterState, op: WriteOp) -> boo
         }
         WriteOp::CreateAnchor { anchor, respond } => {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                super::writer_create_anchor(conn, anchor)
+                super::writes::writer_create_anchor(conn, anchor)
             }));
             state.complete_plain_caught(respond, result)
         }
         WriteOp::ResolveAnchor(anchor_id, respond) => {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                super::writer_resolve_anchor(conn, anchor_id)
+                super::writes::writer_resolve_anchor(conn, anchor_id)
             }));
             state.complete_plain_caught(respond, result)
         }
         WriteOp::MarkDangling(anchor_id, respond) => {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                super::writer_mark_dangling(conn, anchor_id)
+                super::writes::writer_mark_dangling(conn, anchor_id)
             }));
             state.complete_plain_caught(respond, result)
         }
@@ -429,11 +442,13 @@ fn execute_write(conn: &mut Connection, state: &WriterState, op: WriteOp) -> boo
             respond,
         } => {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                super::writer_insert_with_contradiction_check(conn, entry, target_ids, relations)
-                    .map(|mut outcome| {
-                        outcome.effect.wiki_hash = Some(wiki_hash);
-                        outcome
-                    })
+                super::writes::writer_insert_with_contradiction_check(
+                    conn, entry, target_ids, relations,
+                )
+                .map(|mut outcome| {
+                    outcome.effect.wiki_hash = Some(wiki_hash);
+                    outcome
+                })
             }));
             state.complete_caught(respond, result)
         }
@@ -464,7 +479,7 @@ fn execute_write(conn: &mut Connection, state: &WriterState, op: WriteOp) -> boo
             respond,
         } => {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                super::writer_insert(conn, entry).map(|mut outcome| {
+                super::writes::writer_insert(conn, entry).map(|mut outcome| {
                     outcome.effect.wiki_hash = Some(wiki_hash);
                     outcome
                 })
@@ -488,6 +503,7 @@ mod tests {
             metrics: Arc::new(WikiMetrics::new()),
             entry_count: Arc::new(AtomicUsize::new(0)),
             hnsw_epoch: Arc::new(AtomicUsize::new(0)),
+            hnsw_publish_lock: Arc::new(Mutex::new(())),
             vector_dim: 512,
             bus: Arc::new(RwLock::new(None)),
             queue_metrics,

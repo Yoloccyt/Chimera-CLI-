@@ -177,6 +177,13 @@ fn migrate_v4(connection: &dyn MigrationConnection) -> Result<(), NexusError> {
     )
 }
 
+fn migrate_v5(connection: &dyn MigrationConnection) -> Result<(), NexusError> {
+    connection.execute_batch(&format!(
+        "CREATE INDEX IF NOT EXISTS idx_entries_current_created ON entries(created_at, entry_id)
+         WHERE {CURRENT_ONLY_PREDICATE};"
+    ))
+}
+
 /// repo-wiki 当前迁移表。
 pub const REPO_WIKI_MIGRATIONS: &[Migration] = &[
     Migration {
@@ -198,5 +205,10 @@ pub const REPO_WIKI_MIGRATIONS: &[Migration] = &[
         version: 4,
         name: "wiki-write-receipts-v4",
         apply: migrate_v4,
+    },
+    Migration {
+        version: 5,
+        name: "current-created-pagination-v5",
+        apply: migrate_v5,
     },
 ];
