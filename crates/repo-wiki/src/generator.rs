@@ -3,7 +3,7 @@
 //! 对应架构层:L5 Knowledge
 //!
 //! # 职责
-//! 将 `nexus_contracts::domain::Quest` 中已完成的 Task 转化为 `WikiEntry`,
+//! 将 `nexus_contracts::domain::Quest` 摘要与已完成的 Task 转化为 `WikiEntry`,
 //! 实现知识沉淀(ISCM:跨层共享索引)。
 //!
 //! # 嵌入生成两条路径(WHY,P1-1)
@@ -68,48 +68,73 @@ impl WikiGenerator {
         }
     }
 
-    /// 关联函数入口(向后兼容):默认占位哈希路径
+    /// 关联函数入口:默认占位哈希路径
     ///
-    /// 等价于 `WikiGenerator::new().generate_from_quest(quest)`,
-    /// 历史调用方(quest-engine/chimera-mas 等)零改动。
+    /// 等价于 `WikiGenerator::new().generate_from_quest(quest)`,调用方式保持不变。
     pub fn from_quest_result(quest: &Quest) -> Vec<WikiEntry> {
         Self::new().generate_from_quest(quest)
     }
 
     /// 从 Quest 结果生成 Wiki 条目(实例方法,按注入编码器选择嵌入路径)
     ///
-    /// 为每个 `TaskStatus::Completed` 的 Task 生成一个 `WikiEntry`:
-    /// - `entry_id`:`{quest_id}::{task_id}`(保证全局唯一)
-    /// - `title`:Task description 前 50 字符(防止过长)
-    /// - `content`:Task description 全文
-    /// - `tags`:`["quest", quest_id]`(便于按 Quest 过滤)
+    /// 总是先生成一个 Quest 摘要条目(`entry_id = quest_id`),再为每个
+    /// `TaskStatus::Completed` 的 Task 生成一个条目:
+    /// - Quest 摘要:`title` 为 Quest 标题,`content` 汇总标题与已完成 Task 描述
+    /// - Task 条目:`entry_id = {quest_id}::{task_id}`,内容为 Task description 全文
+    /// - `tags`:均包含 `quest` 与 `quest_id`
     /// - `embedding`:NMC 语义路径(有编码器)或 SHA-256 占位(默认)
     pub fn generate_from_quest(&self, quest: &Quest) -> Vec<WikiEntry> {
         let now = Utc::now();
         let quest_tag = quest.quest_id.clone();
-
-        quest
+        let completed: Vec<_> = quest
             .tasks
             .iter()
             .filter(|task| task.status == TaskStatus::Completed)
-            .map(|task| {
-                let embedding = self.embed(&task.description);
-                let title = Self::truncate_title(&task.description, 50);
+            .collect();
+        let summary_content = Self::quest_summary_content(quest, &completed);
+        let mut entries = Vec::with_capacity(completed.len() + 1);
+        entries.push(WikiEntry {
+            entry_id: quest.quest_id.clone(),
+            title: Self::truncate_title(&quest.title, 50),
+            content: summary_content.clone(),
+            tags: vec!["quest".into(), quest_tag.clone()],
+            embedding: self.embed(&summary_content),
+            created_at: now,
+            updated_at: now,
+            temporal_meta: None,
+        });
 
-                WikiEntry {
-                    entry_id: format!("{}::{}", quest.quest_id, task.task_id),
-                    title,
-                    content: task.description.clone(),
-                    tags: vec!["quest".into(), quest_tag.clone()],
-                    embedding,
-                    created_at: now,
-                    updated_at: now,
-                    // P3-W11.2: 新生成条目默认无 temporal_meta(视为 Current,向后兼容)
-                    // WHY None: is_current() 对 None 返回 true,语义等价于 Current 状态
-                    temporal_meta: None,
-                }
-            })
-            .collect()
+        entries.extend(completed.into_iter().map(|task| {
+            let embedding = self.embed(&task.description);
+            let title = Self::truncate_title(&task.description, 50);
+
+            WikiEntry {
+                entry_id: format!("{}::{}", quest.quest_id, task.task_id),
+                title,
+                content: task.description.clone(),
+                tags: vec!["quest".into(), quest_tag.clone()],
+                embedding,
+                created_at: now,
+                updated_at: now,
+                // P3-W11.2: 新生成条目默认无 temporal_meta(视为 Current,向后兼容)
+                // WHY None: is_current() 对 None 返回 true,语义等价于 Current 状态
+                temporal_meta: None,
+            }
+        }));
+        entries
+    }
+
+    /// Quest 摘要只汇总已完成 Task,避免把尚未执行或失败的计划当作既成知识。
+    fn quest_summary_content(quest: &Quest, completed: &[&nexus_contracts::Task]) -> String {
+        if completed.is_empty() {
+            return quest.title.clone();
+        }
+        let mut content = quest.title.clone();
+        for task in completed {
+            content.push('\n');
+            content.push_str(&task.description);
+        }
+        content
     }
 
     /// 生成内容嵌入 — 编码器可用时走 NMC 语义路径,否则占位哈希
@@ -206,7 +231,7 @@ mod tests {
     }
 
     #[test]
-    fn test_from_quest_result_only_completed() {
+    fn test_from_quest_result_includes_summary_and_only_completed_tasks() {
         let quest = make_quest_with_tasks(vec![
             make_task("t-1", "任务一", TaskStatus::Completed),
             make_task("t-2", "任务二", TaskStatus::Pending),
@@ -214,20 +239,27 @@ mod tests {
         ]);
 
         let entries = WikiGenerator::from_quest_result(&quest);
-        assert_eq!(entries.len(), 2);
-        assert_eq!(entries[0].entry_id, "q-1::t-1");
-        assert_eq!(entries[1].entry_id, "q-1::t-3");
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].entry_id, "q-1");
+        assert_eq!(entries[1].entry_id, "q-1::t-1");
+        assert_eq!(entries[2].entry_id, "q-1::t-3");
+        assert!(entries[0].content.contains("测试 Quest"));
+        assert!(entries[0].content.contains("任务一"));
+        assert!(entries[0].content.contains("任务三"));
+        assert!(!entries[0].content.contains("任务二"));
     }
 
     #[test]
-    fn test_from_quest_result_no_completed() {
+    fn test_from_quest_result_no_completed_keeps_quest_summary() {
         let quest = make_quest_with_tasks(vec![
             make_task("t-1", "任务一", TaskStatus::Pending),
             make_task("t-2", "任务二", TaskStatus::Failed),
         ]);
 
         let entries = WikiGenerator::from_quest_result(&quest);
-        assert!(entries.is_empty());
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].entry_id, "q-1");
+        assert_eq!(entries[0].content, "测试 Quest");
     }
 
     #[test]
@@ -235,9 +267,11 @@ mod tests {
         let quest = make_quest_with_tasks(vec![make_task("t-1", "任务一", TaskStatus::Completed)]);
 
         let entries = WikiGenerator::from_quest_result(&quest);
-        assert_eq!(entries.len(), 1);
-        assert!(entries[0].tags.contains(&"quest".to_string()));
-        assert!(entries[0].tags.contains(&"q-1".to_string()));
+        assert_eq!(entries.len(), 2);
+        for entry in entries {
+            assert!(entry.tags.contains(&"quest".to_string()));
+            assert!(entry.tags.contains(&"q-1".to_string()));
+        }
     }
 
     #[test]
@@ -245,7 +279,9 @@ mod tests {
         let quest = make_quest_with_tasks(vec![make_task("t-1", "任务一", TaskStatus::Completed)]);
 
         let entries = WikiGenerator::from_quest_result(&quest);
-        assert_eq!(entries[0].embedding.len(), 512);
+        for entry in entries {
+            assert_eq!(entry.embedding.len(), 512);
+        }
     }
 
     #[test]
@@ -299,8 +335,8 @@ mod tests {
         )]);
 
         let entries = WikiGenerator::from_quest_result(&quest);
-        assert_eq!(entries[0].title, "实现 Wiki 存储层");
-        assert_eq!(entries[0].content, "实现 Wiki 存储层");
+        assert_eq!(entries[1].title, "实现 Wiki 存储层");
+        assert_eq!(entries[1].content, "实现 Wiki 存储层");
     }
 
     // === P1-1:NMC 语义编码路径测试 ===
@@ -339,8 +375,8 @@ mod tests {
 
         assert_eq!(generator.embed("维度契约").len(), 256);
         let entries = generator.generate_from_quest(&quest);
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].embedding.len(), 256);
+        assert_eq!(entries.len(), 2);
+        assert!(entries.iter().all(|entry| entry.embedding.len() == 256));
     }
 
     #[test]

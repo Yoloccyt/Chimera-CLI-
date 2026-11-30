@@ -152,6 +152,8 @@ pub(crate) struct WriterState {
     pub metrics: Arc<WikiMetrics>,
     pub entry_count: Arc<AtomicUsize>,
     pub hnsw_epoch: Arc<AtomicUsize>,
+    /// Quest 生成器使用的持久化向量维度。
+    pub vector_dim: usize,
     pub bus: Arc<RwLock<Option<EventBus>>>,
     pub queue_metrics: Arc<WriteQueueMetrics>,
     #[cfg(test)]
@@ -395,6 +397,16 @@ fn execute_write(conn: &mut Connection, state: &WriterState, op: WriteOp) -> boo
             }));
             state.complete_caught(respond, result)
         }
+        WriteOp::IngestQuest {
+            quest,
+            anchors,
+            respond,
+        } => {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                super::ingest::writer_ingest_quest(conn, &quest, anchors, state.vector_dim)
+            }));
+            state.complete_caught(respond, result)
+        }
         WriteOp::CreateAnchor { anchor, respond } => {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 super::writer_create_anchor(conn, anchor)
@@ -480,6 +492,7 @@ mod tests {
             metrics: Arc::new(WikiMetrics::new()),
             entry_count: Arc::new(AtomicUsize::new(0)),
             hnsw_epoch: Arc::new(AtomicUsize::new(0)),
+            vector_dim: 512,
             bus: Arc::new(RwLock::new(None)),
             queue_metrics,
             completion_panic_phase: None,

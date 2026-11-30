@@ -133,7 +133,7 @@ pub use skills::loader::{
     skill_metadata_from_graph, BodyProvider, LoadedSkill, LoaderStats, ProgressiveSkillLoader,
     SkillBody, SkillMetadata,
 };
-pub use store::{ArchiveReason, WikiStore, WriteQueueSnapshot, WriteReceipt};
+pub use store::{ArchiveReason, IngestSummary, WikiStore, WriteQueueSnapshot, WriteReceipt};
 pub use types::{HnswConfig, WikiConfig, WikiEntry};
 /// HNSW 向量存储生产路径实现(P2-W8.1;W1-R1 后为唯一向量索引实现)
 pub use vector::hnsw_store::HnswStore;
@@ -152,7 +152,7 @@ pub mod prelude {
     pub use crate::relation::{EntryRelation, RelationKind};
     /// RAG 混合检索融合 — RRF 算法融合 HNSW dense 与 FTS5 sparse 结果(Task 3)
     pub use crate::search::{hybrid_search, rrf_fuse, HybridSearchConfig, HybridSearchResult};
-    pub use crate::store::{ArchiveReason, WikiStore, WriteReceipt};
+    pub use crate::store::{ArchiveReason, IngestSummary, WikiStore, WriteReceipt};
     pub use crate::types::{HnswConfig, WikiConfig, WikiEntry};
     /// HNSW 向量存储生产路径实现(P2-W8.1;W1-R1 后为唯一向量索引实现)
     pub use crate::vector::hnsw_store::HnswStore;

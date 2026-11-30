@@ -40,6 +40,12 @@ fn run_grep(db_path: &Path, pattern: &str) -> std::process::Output {
         .expect("执行 chimera grep 失败")
 }
 
+fn summary(output: &std::process::Output) -> serde_json::Value {
+    let report: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("ingest --json 应输出合法 JSON");
+    report["data"].clone()
+}
+
 #[tokio::test]
 async fn ingest_persists_generated_entries_and_iscm_anchors() {
     let tmp = tempfile::tempdir().expect("创建临时目录失败");
@@ -58,8 +64,21 @@ async fn ingest_persists_generated_entries_and_iscm_anchors() {
         String::from_utf8_lossy(&ingest.stderr)
     );
 
+    let report = summary(&ingest);
+    assert_eq!(report["quest_id"], "quest-ingest");
+    assert_eq!(report["entries_written"], 2);
+    assert_eq!(report["anchors_written"], 2);
+
     let store = WikiStore::open(&db_path).expect("打开 WikiStore 失败");
-    assert_eq!(store.count().await.expect("统计条目失败"), 1);
+    assert_eq!(store.count().await.expect("统计条目失败"), 2);
+    let quest_entry = store
+        .get("quest-ingest".into())
+        .await
+        .expect("读取 Quest 摘要失败")
+        .expect("Quest 摘要应存在");
+    assert_eq!(quest_entry.title, "知识沉淀端到端");
+    assert!(quest_entry.tags.iter().any(|tag| tag == "quest-ingest"));
+
     let entry = store
         .get("quest-ingest::task-ingest".into())
         .await
@@ -75,7 +94,7 @@ async fn ingest_persists_generated_entries_and_iscm_anchors() {
     assert_eq!(anchors[0].layer, Layer::L9_Quest);
 
     let task_anchors = store
-        .list_anchors_by_entity("task-ingest".into())
+        .list_anchors_by_entity("quest-ingest::task-ingest".into())
         .await
         .expect("查询 Task 锚点失败");
     assert_eq!(task_anchors.len(), 1);
@@ -90,6 +109,108 @@ async fn ingest_persists_generated_entries_and_iscm_anchors() {
     let stdout = String::from_utf8_lossy(&query.stdout);
     assert!(stdout.contains("quest-ingest"));
     assert!(stdout.contains("L9_Quest"));
+}
+
+#[tokio::test]
+async fn repeated_ingest_is_idempotent_and_reports_zero_new_writes() {
+    let tmp = tempfile::tempdir().expect("创建临时目录失败");
+    let db_path = tmp.path().join("idempotent.db");
+    let quest_path = tmp.path().join("quest.json");
+    std::fs::write(&quest_path, serde_json::to_vec(&sample_quest()).unwrap())
+        .expect("写入 Quest JSON 失败");
+
+    let first = run_wiki(
+        &db_path,
+        &["--ingest", quest_path.to_str().unwrap(), "--json"],
+    );
+    assert!(first.status.success(), "首次 ingest 应成功");
+    assert_eq!(summary(&first)["entries_written"], 2);
+    assert_eq!(summary(&first)["anchors_written"], 2);
+
+    let store = WikiStore::open(&db_path).expect("打开 WikiStore 失败");
+    let before = store
+        .get("quest-ingest".into())
+        .await
+        .expect("读取摘要失败")
+        .expect("摘要应存在");
+    let second = run_wiki(
+        &db_path,
+        &["--ingest", quest_path.to_str().unwrap(), "--json"],
+    );
+    assert!(second.status.success(), "重复 ingest 应成功");
+    let report = summary(&second);
+    assert_eq!(report["entries_written"], 0);
+    assert_eq!(report["anchors_written"], 0);
+
+    let after = store
+        .get("quest-ingest".into())
+        .await
+        .expect("重复读取摘要失败")
+        .expect("摘要应仍存在");
+    assert_eq!(after, before, "重复 ingest 不得刷新时间戳或改写条目");
+    assert_eq!(store.count().await.expect("统计重复条目失败"), 2);
+    assert_eq!(
+        store
+            .list_anchors_by_layer(Layer::L9_Quest)
+            .await
+            .expect("读取 Quest 锚点失败")
+            .len(),
+        1
+    );
+    assert_eq!(
+        store
+            .list_anchors_by_layer(Layer::L7_Execution)
+            .await
+            .expect("读取 Task 锚点失败")
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn empty_quest_writes_summary_and_only_quest_anchor() {
+    let tmp = tempfile::tempdir().expect("创建临时目录失败");
+    let db_path = tmp.path().join("empty.db");
+    let quest = Quest {
+        quest_id: "quest-empty".into(),
+        title: "空 Quest 摘要".into(),
+        tasks: Vec::new(),
+        thinking_mode: ThinkingMode::Standard,
+        checkpoint_id: None,
+        priority: 128,
+    };
+    let quest_path = tmp.path().join("quest.json");
+    std::fs::write(&quest_path, serde_json::to_vec(&quest).unwrap()).expect("写入 Quest JSON 失败");
+
+    let ingest = run_wiki(
+        &db_path,
+        &["--ingest", quest_path.to_str().unwrap(), "--json"],
+    );
+    assert!(ingest.status.success(), "空 Quest ingest 应成功");
+    let report = summary(&ingest);
+    assert_eq!(report["entries_written"], 1);
+    assert_eq!(report["anchors_written"], 1);
+
+    let store = WikiStore::open(&db_path).expect("打开 WikiStore 失败");
+    assert_eq!(store.count().await.expect("统计空 Quest 条目失败"), 1);
+    assert!(store
+        .get("quest-empty".into())
+        .await
+        .expect("读取空 Quest 摘要失败")
+        .is_some());
+    assert_eq!(
+        store
+            .list_anchors_by_entity("quest-empty".into())
+            .await
+            .expect("读取空 Quest 锚点失败")
+            .len(),
+        1
+    );
+    assert!(store
+        .list_anchors_by_layer(Layer::L7_Execution)
+        .await
+        .expect("读取空 Quest Task 锚点失败")
+        .is_empty());
 }
 
 #[tokio::test]

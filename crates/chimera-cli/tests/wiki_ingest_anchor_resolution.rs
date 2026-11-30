@@ -27,6 +27,12 @@ fn sample_quest() -> Quest {
                 status: TaskStatus::Completed,
                 dependencies: Vec::new(),
             },
+            Task {
+                task_id: "task-pending".into(),
+                description: "尚未完成的任务不应建锚点".into(),
+                status: TaskStatus::Pending,
+                dependencies: Vec::new(),
+            },
         ],
         thinking_mode: ThinkingMode::Standard,
         checkpoint_id: None,
@@ -146,4 +152,40 @@ async fn injected_mid_ingest_write_failure_leaves_zero_entries_and_anchors() {
     let entries = store.count().await.expect("统计部分提交条目失败");
     let anchors = anchor_count(&store);
     assert_eq!((entries, anchors), (0, 0), "中途失败不得留下部分条目或锚点");
+}
+
+#[tokio::test]
+async fn injected_second_anchor_failure_rolls_back_entries_fts_and_first_anchor() {
+    let tmp = tempfile::tempdir().expect("创建临时目录失败");
+    let db_path = tmp.path().join("anchor-atomic.db");
+    drop(WikiStore::open(&db_path).expect("初始化数据库失败"));
+    let injector = rusqlite::Connection::open(&db_path).expect("打开故障注入连接失败");
+    injector
+        .execute_batch(
+            "CREATE TRIGGER fail_second_ingest_anchor
+             BEFORE INSERT ON anchors
+             WHEN NEW.entity_id = 'quest-anchor::task-second'
+             BEGIN SELECT RAISE(ABORT, 'injected anchor failure'); END;",
+        )
+        .expect("注入锚点写失败失败");
+
+    let quest = sample_quest();
+    let quest_path = write_quest(tmp.path(), &quest);
+    let output = run_ingest(&db_path, &quest_path);
+    assert!(!output.status.success(), "锚点故障注入必须使 ingest 失败");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("injected anchor failure"),
+        "失败必须由注入的锚点写错误触发，实际 stderr: {stderr}"
+    );
+
+    let store = WikiStore::open(&db_path).expect("打开提交结果失败");
+    assert_eq!(store.count().await.expect("统计部分提交条目失败"), 0);
+    assert_eq!(anchor_count(&store), 0);
+    let fts_count: i64 = store
+        .with_read_conn_sync(|conn| {
+            Ok(conn.query_row("SELECT COUNT(*) FROM entries_fts", [], |row| row.get(0))?)
+        })
+        .expect("统计 FTS 部分提交失败");
+    assert_eq!(fts_count, 0, "锚点失败必须同时回滚 FTS 索引");
 }

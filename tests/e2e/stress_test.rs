@@ -155,10 +155,10 @@ fn test_stress_1000_iterations() {
                 .get_quest(&quest.quest_id)
                 .expect("应能获取 Quest");
             let entries = WikiGenerator::from_quest_result(&final_quest);
-            // WHY insert_batch:每次迭代沉淀 3 条条目,打包为单次事务写入,
-            // 避免 3 次独立 insert 的事务提交、FTS5 索引同步与指标刷新开销。
+            // WHY insert_batch:每次迭代沉淀 4 条条目(Quest 摘要 + 3 个 Task),
+            // 打包为单次事务写入,避免逐条提交、FTS5 索引同步与指标刷新开销。
             store.insert_batch(entries).await.expect("Wiki batch insert 失败");
-            total_wiki_entries += 3;
+            total_wiki_entries += 4;
 
             // 显式 drop 管线与 engine,触发 Drop trait 释放资源
             drop(pipeline);
@@ -188,12 +188,12 @@ fn test_stress_1000_iterations() {
             TOTAL_ITERATIONS, total_success
         );
 
-        // === 验证 2:Wiki 条目累积正确(3 entries/iter × 1000 = 3000)===
+        // === 验证 2:Wiki 条目累积正确(4 entries/iter × 1000 = 4000)===
         assert_eq!(
             total_wiki_entries,
-            TOTAL_ITERATIONS * 3,
+            TOTAL_ITERATIONS * 4,
             "应生成 {} 个 Wiki 条目,实际 {}",
-            TOTAL_ITERATIONS * 3,
+            TOTAL_ITERATIONS * 4,
             total_wiki_entries
         );
 
@@ -202,9 +202,9 @@ fn test_stress_1000_iterations() {
         let store_count = store.count().await.expect("WikiStore count 失败");
         assert_eq!(
             store_count as usize,
-            TOTAL_ITERATIONS * 3,
+            TOTAL_ITERATIONS * 4,
             "WikiStore 应持久化 {} 条记录,实际 {}",
-            TOTAL_ITERATIONS * 3,
+            TOTAL_ITERATIONS * 4,
             store_count
         );
 

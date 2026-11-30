@@ -32,7 +32,7 @@ use nexus_contracts::Quest;
 use nexus_core::CLV;
 use repo_wiki::skills::graph::SkillGraph;
 use repo_wiki::skills::loader::{skill_metadata_from_graph, ProgressiveSkillLoader, SkillBody};
-use repo_wiki::{Layer, SkillLifecycleManager, WikiGenerator};
+use repo_wiki::{SkillLifecycleManager, WikiGenerator};
 
 use crate::config::ChimeraConfig;
 use crate::error::ChimeraCliError;
@@ -65,13 +65,6 @@ pub enum WikiMode {
         /// 正文加载上限。
         full_load: usize,
     },
-}
-
-#[derive(serde::Serialize)]
-struct IngestSummary {
-    quest_id: String,
-    entries_written: usize,
-    anchors_written: usize,
 }
 
 /// 执行 wiki 查询、沉淀或锚点审计命令。
@@ -153,56 +146,10 @@ async fn ingest(path: PathBuf, config: &ChimeraConfig, json: bool) -> Result<()>
 
     let db_path = expand_db_path(&config.repo_wiki.db_path)?;
     let store = crate::db_open::open_wiki_store(db_path).await?;
-    let entries = WikiGenerator::from_quest_result(&quest);
-    let entries_len = entries.len();
-    for entry in entries {
-        store
-            .insert_with_contradiction_check(entry)
-            .await
-            .map_err(|e| ChimeraCliError::EngineError(format!("Wiki 沉淀失败: {e}")))?;
-    }
-
-    let mut anchors_written = 0usize;
-    if store
-        .list_anchors_by_entity(quest.quest_id.clone())
+    let summary = store
+        .ingest_quest(&quest)
         .await
-        .map_err(|e| ChimeraCliError::EngineError(format!("Quest 锚点查询失败: {e}")))?
-        .is_empty()
-    {
-        store
-            .create_anchor(
-                Layer::L9_Quest,
-                "chimera-cli".into(),
-                quest.quest_id.clone(),
-            )
-            .await
-            .map_err(|e| ChimeraCliError::EngineError(format!("Quest 锚点写入失败: {e}")))?;
-        anchors_written += 1;
-    }
-    for task in &quest.tasks {
-        if store
-            .list_anchors_by_entity(task.task_id.clone())
-            .await
-            .map_err(|e| ChimeraCliError::EngineError(format!("Task 锚点查询失败: {e}")))?
-            .is_empty()
-        {
-            store
-                .create_anchor(
-                    Layer::L7_Execution,
-                    "chimera-cli".into(),
-                    task.task_id.clone(),
-                )
-                .await
-                .map_err(|e| ChimeraCliError::EngineError(format!("Task 锚点写入失败: {e}")))?;
-            anchors_written += 1;
-        }
-    }
-
-    let summary = IngestSummary {
-        quest_id: quest.quest_id,
-        entries_written: entries_len,
-        anchors_written,
-    };
+        .map_err(|e| ChimeraCliError::EngineError(format!("Wiki 沉淀失败: {e}")))?;
     if json {
         output::print_json(&summary)?;
     } else {

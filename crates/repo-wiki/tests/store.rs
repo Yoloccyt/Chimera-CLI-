@@ -252,7 +252,7 @@ async fn test_10_entries_generate_and_persist_under_2s() {
 
     // 生成 Wiki 条目
     let entries = WikiGenerator::from_quest_result(&quest);
-    assert_eq!(entries.len(), 10);
+    assert_eq!(entries.len(), 11, "10 个 Completed Task + 1 个 Quest 摘要");
 
     // 持久化到 SQLite
     for entry in &entries {
@@ -262,12 +262,12 @@ async fn test_10_entries_generate_and_persist_under_2s() {
     let elapsed = start.elapsed();
 
     // 验证全部持久化成功
-    assert_eq!(store.count().await.unwrap(), 10);
+    assert_eq!(store.count().await.unwrap(), 11);
 
     // 总耗时应 < 2s(实际通常 < 50ms)
     assert!(
         elapsed < Duration::from_secs(2),
-        "generate + persist 10 entries took {elapsed:?}, expected < 2s"
+        "generate + persist 11 entries took {elapsed:?}, expected < 2s"
     );
 }
 
@@ -280,7 +280,7 @@ fn test_placeholder_embedding_dimension() {
     let quest = make_quest_with_completed_tasks("q-embed", 3);
     let entries = WikiGenerator::from_quest_result(&quest);
 
-    assert_eq!(entries.len(), 3);
+    assert_eq!(entries.len(), 4, "3 个 Completed Task + 1 个 Quest 摘要");
     for entry in &entries {
         assert_eq!(
             entry.embedding.len(),
@@ -370,7 +370,7 @@ async fn test_end_to_end_pipeline() {
     // 1. 从 Quest 生成 Wiki 条目
     let quest = make_quest_with_completed_tasks("q-e2e", 5);
     let entries = WikiGenerator::from_quest_result(&quest);
-    assert_eq!(entries.len(), 5);
+    assert_eq!(entries.len(), 6, "5 个 Completed Task + 1 个 Quest 摘要");
 
     // 2. 持久化到 SQLite(dense 索引由 store 惰性构建)
     for entry in &entries {
@@ -379,10 +379,10 @@ async fn test_end_to_end_pipeline() {
 
     // 3. 按 tag 过滤(所有条目都应有 "quest" 和 "q-e2e" 标签)
     let quest_tagged = store.list_by_tag("quest".to_string()).await.unwrap();
-    assert_eq!(quest_tagged.len(), 5);
+    assert_eq!(quest_tagged.len(), 6);
 
     let qe2e_tagged = store.list_by_tag("q-e2e".to_string()).await.unwrap();
-    assert_eq!(qe2e_tagged.len(), 5);
+    assert_eq!(qe2e_tagged.len(), 6);
 
     // 4. 向量检索:用第一个条目的嵌入作为查询,应返回自身为 Top-1
     let query = entries[0].embedding.clone();
@@ -393,7 +393,7 @@ async fn test_end_to_end_pipeline() {
 
     // 5. 全文搜索
     let found = store.search_fulltext("任务".to_string()).await.unwrap();
-    assert_eq!(found.len(), 5);
+    assert_eq!(found.len(), 6);
 }
 
 // ============================================================
@@ -412,7 +412,8 @@ fn test_generator_empty_quest() {
     };
 
     let entries = WikiGenerator::from_quest_result(&quest);
-    assert!(entries.is_empty());
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].entry_id, "q-empty");
 }
 
 #[test]
@@ -440,7 +441,100 @@ fn test_generator_no_completed_tasks() {
     };
 
     let entries = WikiGenerator::from_quest_result(&quest);
-    assert!(entries.is_empty());
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].entry_id, "q-nocomplete");
+}
+
+// ============================================================
+// Quest 原子 ingest:摘要/Completed Task/FTS/锚点/回执
+// ============================================================
+
+#[tokio::test]
+async fn test_ingest_quest_receipts_fts_and_idempotent_effect() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bus = EventBus::new();
+    let mut events = bus.subscribe();
+    let store = WikiStore::open(&tmp.path().join("ingest.db"))
+        .unwrap()
+        .with_event_bus(bus);
+    let quest = make_quest_with_completed_tasks("q-ingest", 2);
+
+    let first = store.ingest_quest(&quest).await.unwrap();
+    assert_eq!(first.quest_id, "q-ingest");
+    assert_eq!(first.entries_written, 3, "Quest 摘要 + 2 个 Completed Task");
+    assert_eq!(first.anchors_written, 3);
+    assert_eq!(store.count().await.unwrap(), 3);
+    let fts_hits = store.search_fulltext("任务".into()).await.unwrap();
+    assert!(fts_hits
+        .iter()
+        .any(|entry| entry.entry_id == "q-ingest::t-0"));
+    match events.recv().await.unwrap() {
+        NexusEvent::WikiUpdated { delta, .. } => assert_eq!(delta, 3),
+        other => panic!("expected WikiUpdated, got {other:?}"),
+    }
+
+    let before = store.get("q-ingest".into()).await.unwrap().unwrap();
+    let second = store.ingest_quest(&quest).await.unwrap();
+    assert_eq!(second.entries_written, 0);
+    assert_eq!(second.anchors_written, 0);
+    assert_eq!(store.get("q-ingest".into()).await.unwrap().unwrap(), before);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), events.recv())
+            .await
+            .is_err(),
+        "幂等 ingest 不得重复发布 WikiUpdated"
+    );
+}
+
+#[tokio::test]
+async fn test_ingest_quest_uses_configured_vector_dimension() {
+    let tmp = tempfile::tempdir().unwrap();
+    let config = repo_wiki::WikiConfig::with_path(tmp.path().join("ingest-dim.db")).vector_dim(256);
+    let store = WikiStore::open_with_config(config).unwrap();
+    let quest = make_quest_with_completed_tasks("q-ingest-dim", 1);
+
+    let summary = store.ingest_quest(&quest).await.unwrap();
+    assert_eq!(summary.entries_written, 2);
+    for entry_id in ["q-ingest-dim", "q-ingest-dim::t-0"] {
+        let entry = store
+            .get(entry_id.into())
+            .await
+            .unwrap()
+            .expect("ingest 条目应存在");
+        assert_eq!(entry.embedding.len(), 256);
+    }
+}
+
+#[tokio::test]
+async fn test_ingest_quest_anchor_failure_rolls_back_entries_and_fts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("ingest-rollback.db");
+    let store = WikiStore::open(&path).unwrap();
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER fail_ingest_anchor
+             BEFORE INSERT ON anchors
+             WHEN NEW.entity_id = 'q-rollback::t-1'
+             BEGIN SELECT RAISE(ABORT, 'injected ingest anchor failure'); END;",
+        )
+        .unwrap();
+    let quest = make_quest_with_completed_tasks("q-rollback", 2);
+
+    let error = store.ingest_quest(&quest).await.unwrap_err();
+    assert!(error.to_string().contains("injected ingest anchor failure"));
+    assert_eq!(store.count().await.unwrap(), 0);
+    assert!(store
+        .list_anchors_by_layer(repo_wiki::Layer::L9_Quest)
+        .await
+        .unwrap()
+        .is_empty());
+    let fts_count: i64 = store
+        .with_read_conn_sync(|conn| {
+            Ok(conn.query_row("SELECT COUNT(*) FROM entries_fts", [], |row| row.get(0))?)
+        })
+        .unwrap();
+    assert_eq!(fts_count, 0);
 }
 
 // ============================================================

@@ -1,0 +1,181 @@
+//! Quest 原子沉淀：条目、FTS、锚点与业务回执在同一写事务内提交。
+
+use std::collections::BTreeSet;
+
+use nexus_contracts::{Quest, TaskStatus};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use serde::{Deserialize, Serialize};
+
+use crate::error::WikiError;
+use crate::generator::WikiGenerator;
+use crate::iscm::{IscmAnchor, Layer};
+use crate::row::EntryRow;
+use crate::types::WikiEntry;
+
+use super::model::{WriteEffect, WriteOutcome};
+
+const INGEST_ANCHOR_CRATE: &str = "chimera-cli";
+
+/// Quest 原子沉淀回执；计数只包含本次真实新增或更新的条目与锚点。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IngestSummary {
+    /// 被沉淀的 Quest ID，同时也是 Quest 摘要条目的 `entry_id`。
+    pub quest_id: String,
+    /// 本次真实新增或更新的 Quest 摘要与 Completed Task 条目数。
+    pub entries_written: usize,
+    /// 本次真实新增或恢复的 Quest/Completed Task 锚点数。
+    pub anchors_written: usize,
+}
+
+/// 在入队前校验领域边界，避免空 ID 或重复 Task ID 产生歧义条目与锚点。
+pub(super) fn validate_quest(quest: &Quest) -> Result<(), WikiError> {
+    if quest.quest_id.trim().is_empty() {
+        return Err(WikiError::InvalidInput("quest id must not be empty".into()));
+    }
+    let mut task_ids = BTreeSet::new();
+    for task in &quest.tasks {
+        if task.task_id.trim().is_empty() {
+            return Err(WikiError::InvalidInput("task id must not be empty".into()));
+        }
+        if !task_ids.insert(task.task_id.as_str()) {
+            return Err(WikiError::InvalidInput(format!(
+                "duplicate task id '{}' in quest '{}'",
+                task.task_id, quest.quest_id
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// 锚点 `entity_id` 与条目 ID 使用同一命名空间；未完成 Task 不产生锚点。
+pub(super) fn quest_anchors(quest: &Quest) -> Vec<IscmAnchor> {
+    let mut anchors = Vec::with_capacity(
+        quest
+            .tasks
+            .iter()
+            .filter(|task| task.status == TaskStatus::Completed)
+            .count()
+            + 1,
+    );
+    anchors.push(IscmAnchor::new(
+        Layer::L9_Quest,
+        INGEST_ANCHOR_CRATE,
+        quest.quest_id.clone(),
+    ));
+    anchors.extend(
+        quest
+            .tasks
+            .iter()
+            .filter(|task| task.status == TaskStatus::Completed)
+            .map(|task| {
+                IscmAnchor::new(
+                    Layer::L7_Execution,
+                    INGEST_ANCHOR_CRATE,
+                    format!("{}::{}", quest.quest_id, task.task_id),
+                )
+            }),
+    );
+    anchors
+}
+
+/// 写线程专用：一个 IngestQuest 命令对应一个 SQLite 事务。
+pub(super) fn writer_ingest_quest(
+    conn: &mut Connection,
+    quest: &Quest,
+    anchors: Vec<IscmAnchor>,
+    vector_dim: usize,
+) -> Result<WriteOutcome<IngestSummary>, WikiError> {
+    let entries = WikiGenerator::new()
+        .with_vector_dim(vector_dim)
+        .generate_from_quest(quest);
+    for entry in &entries {
+        super::validate_entry_for_write(entry, vector_dim)?;
+    }
+    let wiki_hash =
+        super::WikiStore::wiki_update_hash(entries.iter().map(|entry| entry.entry_id.as_str()));
+
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut entries_written = 0usize;
+    let mut entries_created = 0usize;
+    for entry in entries {
+        let (created, changed) = writer_ingest_entry(&tx, &entry)?;
+        if changed {
+            entries_written += 1;
+            entries_created += usize::from(created);
+        }
+    }
+
+    let mut anchors_written = 0usize;
+    for anchor in anchors {
+        anchors_written += usize::from(writer_ingest_anchor(&tx, &anchor)?);
+    }
+    tx.commit()?;
+
+    let entries_changed = entries_written != 0;
+    Ok(WriteOutcome {
+        receipt: IngestSummary {
+            quest_id: quest.quest_id.clone(),
+            entries_written,
+            anchors_written,
+        },
+        effect: WriteEffect {
+            epoch_delta: usize::from(entries_changed),
+            count_delta: i64::try_from(entries_created).unwrap_or(i64::MAX),
+            wiki_hash: entries_changed.then_some(wiki_hash),
+        },
+    })
+}
+
+/// 相同领域内容重复 ingest 时跳过写入，避免刷新时间戳、FTS 与派生状态。
+fn writer_ingest_entry(conn: &Connection, entry: &WikiEntry) -> Result<(bool, bool), WikiError> {
+    let incoming = EntryRow::from_entry(entry)?;
+    let existing = conn
+        .query_row(
+            "SELECT entry_id, title, content, tags, embedding, created_at, updated_at, temporal_meta
+             FROM entries WHERE entry_id = ?1;",
+            [&entry.entry_id],
+            EntryRow::from_row,
+        )
+        .optional()?;
+    let Some(existing) = existing else {
+        super::writer_insert_core(conn, entry.clone())?;
+        return Ok((true, true));
+    };
+    if existing.title == incoming.title
+        && existing.content == incoming.content
+        && existing.tags_json == incoming.tags_json
+        && existing.embedding_blob == incoming.embedding_blob
+        && existing.temporal_meta_json == incoming.temporal_meta_json
+    {
+        return Ok((false, false));
+    }
+    super::writer_insert_core(conn, entry.clone())?;
+    Ok((false, true))
+}
+
+/// 无 schema 变更的幂等锚点写入；已悬空锚点在条目恢复时同步复活。
+fn writer_ingest_anchor(conn: &Connection, anchor: &IscmAnchor) -> Result<bool, WikiError> {
+    let existing: Option<(String, i64)> = conn
+        .query_row(
+            "SELECT anchor_id, is_dangling FROM anchors
+             WHERE layer = ?1 AND crate_name = ?2 AND entity_id = ?3
+             ORDER BY created_at ASC LIMIT 1;",
+            params![anchor.layer.as_str(), anchor.crate_name, anchor.entity_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    match existing {
+        None => {
+            super::writer_create_anchor(conn, anchor.clone())?;
+            Ok(true)
+        }
+        Some((anchor_id, is_dangling)) if is_dangling != 0 => {
+            conn.execute(
+                "UPDATE anchors SET is_dangling = 0, updated_at = ?1 WHERE anchor_id = ?2;",
+                params![anchor.updated_at.to_rfc3339(), anchor_id],
+            )?;
+            Ok(true)
+        }
+        Some(_) => Ok(false),
+    }
+}

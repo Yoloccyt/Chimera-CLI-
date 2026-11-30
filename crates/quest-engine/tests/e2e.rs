@@ -130,8 +130,8 @@ async fn test_e2e_full_pipeline_happy_path() {
     let entries = WikiGenerator::from_quest_result(&quest);
     let wiki_elapsed = wiki_start.elapsed();
 
-    // 验证:3 个已完成 Task 生成 3 个 Wiki 条目
-    assert_eq!(entries.len(), 3, "应生成 3 个 Wiki 条目");
+    // 验证:3 个已完成 Task + 1 个 Quest 摘要生成 4 个 Wiki 条目
+    assert_eq!(entries.len(), 4, "应生成 4 个 Wiki 条目");
 
     // 性能基准:Wiki 生成 < 2s
     assert!(
@@ -146,7 +146,7 @@ async fn test_e2e_full_pipeline_happy_path() {
             .upsert(&entry.entry_id, &entry.embedding, ())
             .unwrap();
     }
-    assert_eq!(store.count().await.unwrap(), 3, "WikiStore 应有 3 条记录");
+    assert_eq!(store.count().await.unwrap(), 4, "WikiStore 应有 4 条记录");
 
     // ========== 阶段 5:向量检索性能基准 ==========
     let query = entries[0].embedding.clone();
@@ -307,7 +307,7 @@ async fn test_e2e_wiki_generation_and_retrieval() {
     // 重新从 engine 获取最新 Quest(Task 状态已更新为 Completed)
     let quest = engine.get_quest(&quest.quest_id).unwrap();
     let entries = WikiGenerator::from_quest_result(&quest);
-    assert_eq!(entries.len(), 3, "应生成 3 个 Wiki 条目");
+    assert_eq!(entries.len(), 4, "应生成 4 个 Wiki 条目");
 
     // 阶段 3:持久化
     let store = WikiStore::open(&tmp.path().join("wiki.db")).unwrap();
@@ -324,11 +324,11 @@ async fn test_e2e_wiki_generation_and_retrieval() {
     // 阶段 4:按 tag 检索(WikiGenerator 生成的条目含 "quest" 与 quest_id 两个 tag)
     // WHY .to_string() + .await:list_by_tag 按值接收 String 且为 async fn
     let by_tag = store.list_by_tag("quest".to_string()).await.unwrap();
-    assert_eq!(by_tag.len(), 3, "按 'quest' tag 应检索到 3 条");
+    assert_eq!(by_tag.len(), 4, "按 'quest' tag 应检索到 4 条");
 
     // WHY .clone():quest.quest_id 后续可能复用,避免移走所有权
     let by_quest_tag = store.list_by_tag(quest.quest_id.clone()).await.unwrap();
-    assert_eq!(by_quest_tag.len(), 3, "按 quest_id tag 应检索到 3 条");
+    assert_eq!(by_quest_tag.len(), 4, "按 quest_id tag 应检索到 4 条");
 
     // 阶段 5:全文检索
     let by_text = store.search_fulltext("分析".to_string()).await.unwrap();
@@ -513,7 +513,7 @@ async fn test_e2e_performance_benchmarks() {
     }
     assert_eq!(
         store.count().await.unwrap(),
-        3,
-        "WikiStore 应持久化 3 条记录"
+        4,
+        "WikiStore 应持久化 4 条记录"
     );
 }

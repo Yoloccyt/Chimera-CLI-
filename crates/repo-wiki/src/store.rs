@@ -33,9 +33,11 @@
 //! );
 //! ```
 
+mod ingest;
 mod model;
 mod writer;
 
+pub use ingest::IngestSummary;
 pub use model::{ArchiveReason, WriteReceipt};
 pub use writer::WriteQueueSnapshot;
 
@@ -47,7 +49,7 @@ use nexus_contracts::{
         EmbeddingSpec, EncoderId, IdempotencyKey, KnowledgeHit, KnowledgeQuery, QueryEmbedding,
         SearchLimit, WikiEntryId,
     },
-    TemporalMeta, TransitionType, VectorStore,
+    Quest, TemporalMeta, TransitionType, VectorStore,
 };
 use rusqlite::{
     params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
@@ -331,6 +333,7 @@ impl WikiStore {
             metrics: Arc::clone(&metrics),
             entry_count: Arc::clone(&entry_count),
             hnsw_epoch: Arc::clone(&hnsw_epoch),
+            vector_dim: config.vector_dim,
             bus: Arc::clone(&bus),
             queue_metrics: Arc::clone(&queue_metrics),
             #[cfg(test)]
@@ -341,6 +344,7 @@ impl WikiStore {
             metrics: Arc::clone(&metrics),
             entry_count: Arc::clone(&entry_count),
             hnsw_epoch: Arc::clone(&hnsw_epoch),
+            vector_dim: config.vector_dim,
             bus,
             queue_metrics,
             #[cfg(test)]
@@ -518,6 +522,27 @@ impl WikiStore {
         rx.await
             .map_err(|_| WikiError::WriteChannelClosed)?
             .map(|_| ())
+    }
+
+    /// 原子沉淀一个 Quest：摘要、Completed Task 条目、FTS、锚点与回执同事务提交。
+    ///
+    /// 重复提交相同 Quest 时，领域内容未变化的条目与锚点不会重写，返回的
+    /// `entries_written`/`anchors_written` 均为 0；任一步 SQL 失败都会全部回滚。
+    pub async fn ingest_quest(&self, quest: &Quest) -> Result<IngestSummary, WikiError> {
+        ingest::validate_quest(quest)?;
+        let anchors = ingest::quest_anchors(quest);
+        let (tx, rx) = oneshot::channel();
+        enqueue_write(
+            &self.write_tx,
+            &self.writer_state.queue_metrics,
+            WriteOp::IngestQuest {
+                quest: quest.clone(),
+                anchors,
+                respond: tx,
+            },
+        )
+        .await?;
+        rx.await.map_err(|_| WikiError::WriteChannelClosed)?
     }
 
     /// 带矛盾检测的插入(P3-W11.2 D12 修复)

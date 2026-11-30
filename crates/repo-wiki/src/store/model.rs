@@ -1,10 +1,11 @@
 //! 写线程命令与提交回执模型。
 
-use nexus_contracts::knowledge::IdempotencyKey;
+use nexus_contracts::{knowledge::IdempotencyKey, Quest};
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
+use super::ingest::IngestSummary;
 use crate::error::WikiError;
 use crate::iscm::IscmAnchor;
 use crate::types::WikiEntry;
@@ -84,6 +85,15 @@ pub(super) enum WriteOp {
         String,
         oneshot::Sender<Result<usize, WikiError>>,
     ),
+    /// Quest 原子沉淀：条目、FTS、锚点与回执在同一事务提交。
+    IngestQuest {
+        /// 领域输入；写线程按配置维度生成摘要与 Completed Task 条目。
+        quest: Quest,
+        /// 与条目 ID 对齐的 Quest/Completed Task 锚点。
+        anchors: Vec<IscmAnchor>,
+        /// 提交后才送达的业务回执。
+        respond: oneshot::Sender<Result<IngestSummary, WikiError>>,
+    },
     /// 创建 ISCM 锚点。
     CreateAnchor {
         anchor: IscmAnchor,
@@ -132,6 +142,7 @@ impl WriteOp {
             Self::Delete(_, respond) => send!(respond),
             Self::Archive(_, _, _, respond) => send!(respond),
             Self::InsertBatch(_, _, respond) => send!(respond),
+            Self::IngestQuest { respond, .. } => send!(respond),
             Self::CreateAnchor { respond, .. } => send!(respond),
             Self::ResolveAnchor(_, respond) => send!(respond),
             Self::MarkDangling(_, respond) => send!(respond),
