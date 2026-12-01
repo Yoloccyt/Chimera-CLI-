@@ -67,6 +67,17 @@ pub struct WikiConfig {
     /// 默认值,不破坏现有持久化数据与测试。
     #[serde(default)]
     pub hybrid_search: HybridSearchConfig,
+
+    /// 写队列容量(L5 重构计划 Task 1,D-04 有界写通道;默认 1024)
+    ///
+    /// WHY:旧实现用无界 `std::sync::mpsc`,写入快于写线程消费时命令无限
+    /// 堆积,内存不可控。有界队列 + 满显式拒绝(`WikiError::WriteQueueFull`)
+    /// 把背压变成可观测、可调的错误信号。
+    ///
+    /// WHY 默认值 1024:初版估值(写线程单事务微秒级,1024 深度足以吸收
+    /// 突发),**待基准校准(Task 12 收口时定稿)**。
+    #[serde(default = "default_write_queue_capacity")]
+    pub write_queue_capacity: usize,
 }
 
 /// 默认读连接池大小 — 与 `WikiConfig::default` 保持一致
@@ -77,6 +88,11 @@ const fn default_read_pool_size() -> usize {
 /// 默认 FTS5 启用状态 — 与 `WikiConfig::default` 保持一致
 const fn default_fts_enabled() -> bool {
     true
+}
+
+/// 默认写队列容量 — 初版估值,待基准校准(Task 12 收口时定稿)
+const fn default_write_queue_capacity() -> usize {
+    1024
 }
 
 /// HNSW 索引参数配置 — 控制 ANN 检索的精度/速度/内存权衡
@@ -172,6 +188,7 @@ impl Default for WikiConfig {
             fts_enabled: default_fts_enabled(),
             hnsw: HnswConfig::default(),
             hybrid_search: HybridSearchConfig::default(),
+            write_queue_capacity: default_write_queue_capacity(),
         }
     }
 }
@@ -203,6 +220,23 @@ mod tests {
         assert_eq!(config.vector_dim, 512);
         assert!(config.wal_enabled);
         assert_eq!(config.read_pool_size, 2);
+    }
+
+    #[test]
+    fn test_write_queue_capacity_default_and_backward_compat() {
+        // 默认值 1024(初版估值,待基准校准;Task 12 收口时定稿)
+        assert_eq!(WikiConfig::default().write_queue_capacity, 1024);
+        assert_eq!(WikiConfig::with_path("wiki.db").write_queue_capacity, 1024);
+        // 旧配置文件(无 write_queue_capacity 段)反序列化为默认值
+        let old_json = r#"{
+            "db_path": "wiki.db",
+            "vector_dim": 512,
+            "wal_enabled": true,
+            "read_pool_size": 2,
+            "fts_enabled": true
+        }"#;
+        let config: WikiConfig = serde_json::from_str(old_json).unwrap();
+        assert_eq!(config.write_queue_capacity, 1024);
     }
 
     #[test]

@@ -172,6 +172,22 @@ pub struct WikiMetrics {
     pub rebuilds: RebuildMetrics,
     /// 读取时确认损坏的行事件数；同一行重复读取会重复计数。
     pub corrupt_rows: AtomicU64,
+    /// 写队列当前深度(有界通道入队成功后刷新;瞬时观测值,非事务快照)。
+    ///
+    /// WHY(D-04):旧无界通道的堆积不可见;有界化后深度是最直接的
+    /// 「写线程是否跟得上」信号,满前可预警。
+    pub write_queue_depth: Gauge,
+    /// 写操作入队耗时(`try_send` 路径,含满拒绝分支)。
+    ///
+    /// WHY:背压行为必须可观测(Task 1 背压语义);调用数与耗时
+    /// 暴露入队侧开销,满拒绝时同样记录一次。
+    pub write_enqueue: LatencyMetrics,
+    /// 队列满拒绝次数 — 显式背压(`WikiError::WriteQueueFull`)触发计数。
+    pub write_queue_full: AtomicU64,
+    /// 回执丢失(已提交未送达)次数 — 调用方 future 在写线程发送
+    /// oneshot 前被取消时 +1。D-01 取消窗口的可观测计数器:
+    /// 提交与派生状态已由写线程保证一致,仅结果未送达。
+    pub write_receipt_dropped: AtomicU64,
 }
 
 impl WikiMetrics {

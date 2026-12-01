@@ -20,6 +20,7 @@ impl WikiConfig {
             fts_enabled: true,
             hnsw: HnswConfig::default(),
             hybrid_search: HybridSearchConfig::default(),
+            write_queue_capacity: 1024,
         }
     }
 
@@ -90,6 +91,15 @@ impl WikiConfig {
         self.hybrid_search = config;
         self
     }
+
+    /// 设置写队列容量(builder 风格;Task 1,D-04 有界写通道)
+    ///
+    /// 默认 1024(初版估值,待基准校准,Task 12 收口时定稿)。
+    /// 队列满时写操作显式失败(`WikiError::WriteQueueFull`),不无限堆积。
+    pub fn write_queue_capacity(mut self, capacity: usize) -> Self {
+        self.write_queue_capacity = capacity;
+        self
+    }
 }
 
 #[cfg(test)]
@@ -123,6 +133,8 @@ mod tests {
         // Task 3: 默认混合检索配置
         assert_eq!(config.hybrid_search, HybridSearchConfig::default());
         assert_eq!(config.hybrid_search.rrf_k, 60);
+        // Task 1: 默认写队列容量(有界写通道,D-04)
+        assert_eq!(config.write_queue_capacity, 1024);
     }
 
     #[test]

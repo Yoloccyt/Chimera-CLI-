@@ -77,6 +77,7 @@ fn test_open_memory_db_rejected() {
         fts_enabled: false,
         hnsw: repo_wiki::HnswConfig::default(),
         hybrid_search: repo_wiki::search::HybridSearchConfig::default(),
+        write_queue_capacity: 1024,
     };
     match WikiStore::open_with_config(config) {
         Err(err) => assert!(err.to_string().contains(":memory:")),

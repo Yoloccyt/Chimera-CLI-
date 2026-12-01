@@ -104,6 +104,17 @@ pub enum WikiError {
     #[error("write channel closed")]
     WriteChannelClosed,
 
+    /// 写队列已满 — 有界写队列(D-04)的显式背压信号,调用方可退避重试
+    ///
+    /// WHY 与 `WriteChannelClosed` 分开:队列满是可恢复的瞬态背压(写线程
+    /// 仍在消费),通道关闭是终态;两者对调用方的处置策略不同,错误文本
+    /// 必须可区分。配套观测:`WikiMetrics::write_queue_full` 计数。
+    #[error("write queue full (capacity {capacity}); back off and retry")]
+    WriteQueueFull {
+        /// 有界写队列的容量上限(`WikiConfig::write_queue_capacity`)
+        capacity: usize,
+    },
+
     /// 检索输入超过 Unicode 字符上限。
     #[error("search query too long: {actual} chars (max {max})")]
     SearchInputTooLong {
