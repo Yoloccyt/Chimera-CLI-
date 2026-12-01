@@ -49,13 +49,19 @@ struct MockCollector {
 
 impl MockCollector {
     const fn skipped() -> Self {
-        Self { verdict: Verdict::Skipped }
+        Self {
+            verdict: Verdict::Skipped,
+        }
     }
     const fn violated() -> Self {
-        Self { verdict: Verdict::Violated }
+        Self {
+            verdict: Verdict::Violated,
+        }
     }
     const fn satisfied() -> Self {
-        Self { verdict: Verdict::Satisfied }
+        Self {
+            verdict: Verdict::Satisfied,
+        }
     }
 }
 
@@ -109,7 +115,13 @@ async fn skipped_evidence_is_rejected_without_state_drift() {
     let signals: SignalCounts = engine.signal_counts();
     let mut breaker = ShadowModeCircuitBreaker::new();
 
-    let result = guarded_step(&mut engine, &MockCollector::skipped(), &mut breaker, Some(&bus)).await;
+    let result = guarded_step(
+        &mut engine,
+        &MockCollector::skipped(),
+        &mut breaker,
+        Some(&bus),
+    )
+    .await;
 
     assert!(
         matches!(result, Err(GsoeError::FormalVerificationRejected { .. })),
@@ -151,7 +163,13 @@ async fn violated_evidence_is_rejected_without_state_drift() {
     let signals: SignalCounts = engine.signal_counts();
     let mut breaker = ShadowModeCircuitBreaker::new();
 
-    let result = guarded_step(&mut engine, &MockCollector::violated(), &mut breaker, Some(&bus)).await;
+    let result = guarded_step(
+        &mut engine,
+        &MockCollector::violated(),
+        &mut breaker,
+        Some(&bus),
+    )
+    .await;
 
     assert!(
         matches!(result, Err(GsoeError::FormalVerificationRejected { .. })),
@@ -159,7 +177,11 @@ async fn violated_evidence_is_rejected_without_state_drift() {
     );
     assert_eq!(engine.generation(), 0, "拒绝提交不得推进世代");
     assert_eq!(engine.current_policy(), &policy, "拒绝提交不得变更策略");
-    assert_eq!(engine.signal_counts(), signals, "拒绝提交不得消费待处理信号");
+    assert_eq!(
+        engine.signal_counts(),
+        signals,
+        "拒绝提交不得消费待处理信号"
+    );
     let mut events = Vec::new();
     while let Ok(Some(event)) = rx.try_recv() {
         events.push(event);
@@ -226,7 +248,9 @@ async fn cancelled_commit_future_is_all_or_nothing() {
         });
         task.abort();
         assert!(
-            task.await.expect_err("abort 后任务必须以取消错误完成").is_cancelled(),
+            task.await
+                .expect_err("abort 后任务必须以取消错误完成")
+                .is_cancelled(),
             "abort 必须呈现为 cancelled JoinError"
         );
         // 引擎已随任务销毁；可观察面只剩总线：取消不得发布任何事件
@@ -244,9 +268,14 @@ async fn cancelled_commit_future_is_all_or_nothing() {
         let mut engine = GsoeEvolutionEngine::with_event_bus(GsoeConfig::default(), bus.clone());
         let mut breaker = ShadowModeCircuitBreaker::new();
 
-        let result = guarded_step(&mut engine, &MockCollector::satisfied(), &mut breaker, Some(&bus))
-            .await
-            .expect("完整提交应成功");
+        let result = guarded_step(
+            &mut engine,
+            &MockCollector::satisfied(),
+            &mut breaker,
+            Some(&bus),
+        )
+        .await
+        .expect("完整提交应成功");
         assert_eq!(result.generation, 1, "完整提交必须推进世代");
         assert_eq!(engine.generation(), 1);
         match rx.try_recv() {
