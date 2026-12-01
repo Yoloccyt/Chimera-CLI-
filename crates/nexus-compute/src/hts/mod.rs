@@ -65,7 +65,7 @@ pub enum ThresholdSource {
     ConservativeDefault,
 }
 
-/// HTS 动态阈值表 — 按 [`TaskKind`] 十类登记阈值与块大小（手册 §8.4 + ADR-196 C1 拆位）
+/// HTS 动态阈值表 — 按 [`TaskKind`] 十一类登记阈值与块大小（手册 §8.4 十类 + ADR-196 C1 拆位 + IoBound）
 ///
 /// # 存储
 /// `[Entry; TaskKind::COUNT]` 定长数组（长度由 [`TaskKind::ALL`] 单源派生,非硬编码）:
@@ -85,7 +85,7 @@ pub enum ThresholdSource {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HtsTable {
     /// 全登记类表项,索引与 [`kind_index`] 一致（Clv=0, Osa=1, Knn=2, Gsoe=3, Csc=4, Gen=5,
-    /// Hcw=6, Nmc=7, Expert=8, Decay=9）— 长度由 `TaskKind::COUNT` 单源绑定
+    /// Hcw=6, Nmc=7, Expert=8, Decay=9, IoBound=10）— 长度由 `TaskKind::COUNT` 单源绑定
     entries: [Entry; TaskKind::COUNT],
 }
 
@@ -115,7 +115,9 @@ impl HtsTable {
     ///
     /// 来源标注（诚实数据红线,ADR-103）:七类为 S9 离线测定预填
     /// （`measured_at = 0`,未 W1 复测不作已校准结论）;Generic/ExpertScore/DecayBatch
-    /// 三类为保守默认（10,000,未测定兜底）。
+    /// 三类为保守默认（10,000,未测定兜底）;IoBound（x-23 Task 8）的阈值/chunk 登记 1
+    /// 仅为表项完备——IO 判定先于阈值切割（decide 第一分支）,值不参与路由,
+    /// 故标 `ConservativeDefault` 而非冒充测定值。
     #[must_use]
     pub(crate) const fn default_entry(kind: TaskKind) -> Entry {
         match kind {
@@ -179,6 +181,14 @@ impl HtsTable {
                 chunk: 64,
                 source: ThresholdSource::ConservativeDefault,
             },
+            // IoBound（x-23 Task 8 登记的 IO 型,L5 工作流 DAG IO 节点）:
+            // IO 判定先于阈值切割（decide 第一分支）,threshold/chunk 不参与路由,
+            // 登记 1/1 仅为表项完备;ConservativeDefault = 无测定语义,非手册 §8.4 行
+            TaskKind::IoBound => Entry {
+                threshold: 1,
+                chunk: 1,
+                source: ThresholdSource::ConservativeDefault,
+            },
         }
     }
 
@@ -216,7 +226,7 @@ impl HtsTable {
 
 /// [`TaskKind`] → 数组索引 — 与 [`HtsTable`] 的 `entries` 布局唯一对应
 ///
-/// WHY 不用 HashMap:十类登记可穷举 match,索引 O(1) 且零哈希开销;
+/// WHY 不用 HashMap:十一类登记可穷举 match,索引 O(1) 且零哈希开销;
 /// match 穷举性在 [`TaskKind`] 新增变体时编译报错（新增登记位漏改由编译期兜底）。
 #[must_use]
 pub(crate) const fn kind_index(kind: TaskKind) -> usize {
@@ -231,6 +241,7 @@ pub(crate) const fn kind_index(kind: TaskKind) -> usize {
         TaskKind::NmcEncode => 7,
         TaskKind::ExpertScore => 8,
         TaskKind::DecayBatch => 9,
+        TaskKind::IoBound => 10,
     }
 }
 
@@ -272,6 +283,8 @@ mod tests {
             (TaskKind::NmcEncode, 1_000, 64),
             (TaskKind::ExpertScore, 10_000, 64),
             (TaskKind::DecayBatch, 10_000, 64),
+            // x-23 Task 8:IO 型完备性登记（1/1,不参与路由,非手册 §8.4 行）
+            (TaskKind::IoBound, 1, 1),
         ];
         for (kind, want_threshold, want_chunk) in expect {
             let e = table.get(kind);
@@ -330,6 +343,8 @@ mod tests {
             TaskKind::Generic,
             TaskKind::ExpertScore,
             TaskKind::DecayBatch,
+            // x-23 Task 8:IoBound 阈值不参与路由,登记值无测定语义,同列保守默认
+            TaskKind::IoBound,
         ] {
             assert_eq!(
                 table.get(kind).source,

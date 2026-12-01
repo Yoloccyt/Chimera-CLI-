@@ -1,8 +1,9 @@
-//! 三态派发计划的公开契约 — `TaskKind` 登记表完整性 + `route` 的 Inline/Rayon 切割
+//! 三态派发计划的公开契约 — `TaskKind` 登记表完整性 + `route` 的三态切割
 //!
 //! `bridge::decide` 是 `pub(crate)` 纯函数,集成测试只能经公开 `ComputeBridge::route`
-//! 观测三态。Async 分支在当前登记面不可达（十类全为 CPU 型,手册 §8.4）,
-//! 本文件以 `is_io_bound()` 契约 + `route` 永不返回 Async 双向锁定这一事实。
+//! 观测三态。x-23 Task 8 起 `TaskKind::IoBound` 已登记（L5 工作流 DAG 的 IO 节点,
+//! `nexus-contracts` workflow_contract 契约 `ResourceClass::Io` 的映射目标）,
+//! Async 分支对真实负载可达——本文件锁定「仅 IoBound 落 Async,其余十类永不」。
 //!
 //! 只读纪律:本文件**不调用** `update_threshold`,全局单例表保持出厂值,
 //! 以免与同二进制的其他用例互相干扰（集成测试并行执行）。
@@ -19,7 +20,11 @@ fn task_kind_all_is_complete_and_duplicate_free() {
         TaskKind::COUNT,
         "ALL 长度必须等于 COUNT（编译期绑定）"
     );
-    assert_eq!(TaskKind::COUNT, 10, "手册 §8.4 十类登记");
+    assert_eq!(
+        TaskKind::COUNT,
+        11,
+        "手册 §8.4 十类 + IoBound（x-23 Task 8）"
+    );
     for (i, a) in TaskKind::ALL.iter().enumerate() {
         for (j, b) in TaskKind::ALL.iter().enumerate() {
             assert_eq!(i == j, a == b, "ALL[{i}] 与 ALL[{j}] 重复或比较失真");
@@ -30,8 +35,14 @@ fn task_kind_all_is_complete_and_duplicate_free() {
 #[test]
 fn route_is_inline_strictly_below_threshold_and_rayon_from_threshold() {
     // 契约:阈值是干净切割点（off-by-one 由 n−1 / n 双侧锁定）
+    // IoBound 为 IO 型（is_io_bound == true）,任意规模直投 Async,
+    // 阈值切割仅对 CPU 型有语义——跳过（其断言见
+    // `dispatch_async_is_reserved_or_reachable`）。
     let b = bridge();
     for kind in TaskKind::ALL {
+        if kind.is_io_bound() {
+            continue;
+        }
         let threshold = b.threshold_of(kind);
         assert_eq!(
             b.route(kind, 0),
@@ -57,54 +68,53 @@ fn route_is_inline_strictly_below_threshold_and_rayon_from_threshold() {
 }
 
 #[test]
-fn route_never_dispatches_registered_kinds_to_async() {
-    // 契约:十类均为 CPU 计算型 → Async 分支在公开 API 不可达
-    // （IO 类任务登记时 `is_io_bound` 返回 true 才会触发,本文件锁定当前事实）
+fn route_dispatches_only_io_bound_to_async() {
+    // 契约（x-23 Task 8 后）:唯一 IO 型登记位 IoBound 在任意规模直投 Async;
+    // 其余十类 CPU 型（手册 §8.4）永不落 Async（IO 不上 rayon 的对偶约束）。
     let b = bridge();
     for kind in TaskKind::ALL {
+        if kind == TaskKind::IoBound {
+            continue;
+        }
         assert!(
             !kind.is_io_bound(),
-            "{kind:?} 当前登记应为 CPU 型（手册 §8.4）"
+            "{kind:?} 应为 CPU 型（手册 §8.4）——若新增 IO 型,同步更新本测试与治理台账"
         );
         assert_ne!(
             b.route(kind, usize::MAX),
             DispatchPlan::Async,
-            "{kind:?}: 任意规模都不得落到 Async（IO 不上 rayon 的对偶约束）"
+            "{kind:?}: 任意规模都不得落到 Async"
         );
     }
 }
 
 #[test]
-fn dispatch_async_is_reserved_or_reachable() {
-    // 裁决（L1-H-3 b）:TaskKind 十类全为 CPU 型（无 IO / 网络 / 磁盘语义）⇒
-    // `is_io_bound()` 恒 false ⇒ `DispatchPlan::Async` 是**预留变体**
-    // （已标 `#[doc(hidden)]`），公开 `route` 对任何登记类型、任何规模都不可达。
-    //
-    // WHY 需要这个测试:`Async` 属死面但不得删除（会破坏下游 match 穷尽性）,
-    // 于是「它不可达」这一事实若只写在注释里就会静默漂移。本测试把裁决变成可
-    // 失败断言:若未来新增 IO 型变体,此处先红,提示同批解除 `Async` 的
-    // `#[doc(hidden)]` 与 `scripts/l1_dead_surface_freeze.txt` 的预留登记。
+fn dispatch_async_is_reachable_via_io_bound() {
+    // 裁决（x-23 Task 8,关 C-05）:`TaskKind::IoBound`（L5 工作流 DAG 的 IO 节点）
+    // 已登记 ⇒ `is_io_bound()` 对唯一变体返回 true ⇒ `DispatchPlan::Async` 对真实
+    // 负载可达。本测试把「可达且仅经 IoBound 可达」变成可失败断言:若未来新增
+    // IO 型变体或误删 IoBound,此处先红,提示同批审视路由与治理台账。
     let io_bound: Vec<TaskKind> = TaskKind::ALL
         .iter()
         .copied()
         .filter(|kind| kind.is_io_bound())
         .collect();
-    assert!(
-        io_bound.is_empty(),
-        "当前裁决假定无 IO 型 TaskKind;新增后须同步解除 Async 的 doc(hidden) 与冻结登记: {io_bound:?}"
+    assert_eq!(
+        io_bound,
+        vec![TaskKind::IoBound],
+        "IO 型登记位必须恰为 [IoBound];新增 IO 型须同批审视 Async 路由语义: {io_bound:?}"
     );
 
     let b = bridge();
-    for kind in TaskKind::ALL {
-        for n in [0usize, 1, 10_000, usize::MAX] {
-            assert_ne!(
-                b.route(kind, n),
-                DispatchPlan::Async,
-                "{kind:?} 在 n={n} 时不得落到预留的 Async 态"
-            );
-        }
+    // IoBound 在任意规模（含 0 与 usize::MAX）恒判 Async——判定序第一分支,阈值不参与
+    for n in [0usize, 1, 10_000, usize::MAX] {
+        assert_eq!(
+            b.route(TaskKind::IoBound, n),
+            DispatchPlan::Async,
+            "IoBound 在 n={n} 时必须 Async"
+        );
     }
-    // 变体本身必须仍存在且可比较（预留 ≠ 删除:下游比较/matches 不被破坏）
+    // 变体本身必须仍存在且可比较（下游比较/matches 不被破坏）
     assert_eq!(DispatchPlan::Async, DispatchPlan::Async);
 }
 

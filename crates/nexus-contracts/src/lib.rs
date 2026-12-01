@@ -305,6 +305,11 @@ pub use spec::tool_result;
 /// 调度契约 — mas-sched 控制面类型先移 L0（P3-T2 补,ADR-033 先例）
 pub use spec::scheduler_contract;
 
+/// 工作流 DAG 契约 — L5 领域工作流 × 共享 DAG 内核的 L0 类型接缝
+/// （x-23 Task 8，关 C-05；值级面有意不进 `l0_surface!` 宏——`RetryPolicy` 与
+/// harness_spec 族同名，沿组路径 + 根模块面发布）
+pub use spec::workflow_contract;
+
 /// 事件元数据契约 — L0 共享的事件追踪元信息(Task 3.10,ADR-033 扩展)
 pub use core_domain::event_metadata;
 
