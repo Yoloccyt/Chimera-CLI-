@@ -14,6 +14,7 @@ use uuid::Uuid;
 use crate::error::WikiError;
 use crate::iscm::IscmAnchor;
 use crate::relation::EntryRelation;
+use crate::store::ingest::IngestSummary;
 use crate::store::{ArchiveReason, WriteReceipt};
 use crate::types::WikiEntry;
 
@@ -159,5 +160,24 @@ pub(crate) enum WriteOp {
         wiki_hash: String,
         /// bool 回执:新条目是否真实新增
         respond: oneshot::Sender<Result<bool, WikiError>>,
+    },
+    /// Quest 原子沉淀(L5 重构计划 Task 3 / §3.6;D-03 关闭点)—
+    /// 单事务写入全部 ingest 条目(触发器同步 FTS5)与全部锚点,失败全回滚。
+    ///
+    /// 条目由调用方经 `WikiGenerator::generate_ingest_entries` 预生成
+    /// (嵌入生成是纯 CPU,不占写线程);锚点载荷已按「entity 已存在锚点则
+    /// 剔除」做门面预检,写线程在写锁内复验(消除预检到提交间的 TOCTOU)。
+    IngestQuest {
+        /// 被沉淀的 Quest ID(回执载荷)
+        quest_id: String,
+        /// ingest 计划条目(摘要条目 + Completed Task 条目)
+        entries: Vec<WikiEntry>,
+        /// 待创建锚点(Quest 锚点 entity_id = quest_id;Task 锚点
+        /// entity_id = `{quest_id}::{task_id}`,解析到任务条目)
+        anchors: Vec<IscmAnchor>,
+        /// 变更集指纹(调用方预计算)
+        wiki_hash: String,
+        /// ingest 回执:本次真实写入的条目数与锚点数
+        respond: oneshot::Sender<Result<IngestSummary, WikiError>>,
     },
 }

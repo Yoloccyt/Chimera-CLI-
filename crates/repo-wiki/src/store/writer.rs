@@ -44,6 +44,7 @@ use crate::iscm::IscmAnchor;
 use crate::metrics::WikiMetrics;
 use crate::relation::EntryRelation;
 use crate::row::EntryRow;
+use crate::store::ingest::IngestSummary;
 use crate::store::model::{WriteEffect, WriteOp, WriteOutcome};
 use crate::store::{validate_idempotency_key, ArchiveReason, WriteReceipt};
 use crate::types::WikiEntry;
@@ -155,6 +156,20 @@ pub(crate) fn run_writer(
                     writer_insert_with_contradiction_check(
                         &mut conn, entry, target_ids, relations, wiki_hash,
                     ),
+                    &ctx,
+                );
+            }
+            // Task 3 / §3.6: Quest 原子沉淀 — 条目 + FTS5 + 锚点单事务
+            WriteOp::IngestQuest {
+                quest_id,
+                entries,
+                anchors,
+                wiki_hash,
+                respond,
+            } => {
+                deliver(
+                    respond,
+                    writer_ingest_quest(&mut conn, quest_id, entries, anchors, wiki_hash),
                     &ctx,
                 );
             }
@@ -784,6 +799,87 @@ fn writer_insert_batch(
             wiki_hash,
             publish: true,
             event_delta: newly_inserted as u32,
+        },
+    ))
+}
+
+/// 写入线程:Quest 原子沉淀(Task 3 / §3.6)— 条目 + FTS5 + 锚点单事务
+///
+/// 操作序列(单一 IMMEDIATE 事务,任一步失败整体回滚):
+/// 1. 逐条 UPSERT ingest 条目(摘要 + Completed Task;触发器同步 FTS5)
+/// 2. 逐个创建锚点 — **写锁内复验** entity 是否已有锚点行:门面预检到本事务
+///    提交之间可能有并发 ingest 抢先创建同名锚点,复验消除该 TOCTOU
+///    (anchors 表 entity_id 只有非唯一索引,幂等必须由应用层保证)
+///
+/// WHY 先条目后锚点:`resolve_anchor` 按 entity_id 精确解析 entries 行,
+/// 锚点先于条目提交会留下「锚点存在但解析必悬空」的中间态(虽然同事务内
+/// 不可见,但顺序表达依赖方向更利于阅读与后续维护)。
+///
+/// 锚点对齐(§3.6):Quest 锚点 `entity_id = quest_id` → 摘要条目
+/// (`entry_id = quest_id`);Task 锚点 `entity_id = {quest_id}::{task_id}`
+/// → 任务条目。本函数不重建锚点载荷,只信任门面构造好的对齐关系。
+///
+/// 返回 `IngestSummary`:本次**真实写入**的条目数(UPSERT 命中不计)与
+/// 锚点数(复验已存在跳过不计)——重复 ingest 同 Quest 返回全零计数。
+fn writer_ingest_quest(
+    conn: &mut Connection,
+    quest_id: String,
+    entries: Vec<WikiEntry>,
+    anchors: Vec<IscmAnchor>,
+    wiki_hash: String,
+) -> Result<WriteOutcome<IngestSummary>, WikiError> {
+    // WHY Immediate:条目写入与锚点存在性复验必须持锁串行,否则两个并发
+    // ingest 可互相穿透预检,各建一条同 entity 锚点(幂等破窗)。
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+    let mut entries_written = 0usize;
+    for entry in entries {
+        if writer_insert_core(&tx, entry)? {
+            entries_written += 1;
+        }
+    }
+
+    let mut anchors_written = 0usize;
+    for anchor in anchors {
+        // 写锁内复验:entity 已有锚点行则跳过(幂等,不报错)
+        let existing: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM anchors WHERE entity_id = ?1;",
+            params![&anchor.entity_id],
+            |row| row.get(0),
+        )?;
+        if existing > 0 {
+            continue;
+        }
+        tx.execute(
+            "INSERT INTO anchors
+                (anchor_id, layer, crate_name, entity_id, created_at, updated_at, is_dangling)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7);",
+            params![
+                anchor.anchor_id.to_string(),
+                anchor.layer.as_str(),
+                anchor.crate_name,
+                anchor.entity_id,
+                anchor.created_at.to_rfc3339(),
+                anchor.updated_at.to_rfc3339(),
+                anchor.is_dangling as i64,
+            ],
+        )?;
+        anchors_written += 1;
+    }
+
+    tx.commit()?;
+    Ok(WriteOutcome::new(
+        IngestSummary {
+            quest_id,
+            entries_written,
+            anchors_written,
+        },
+        WriteEffect {
+            epoch_delta: 1,
+            count_delta: entries_written as i64,
+            wiki_hash,
+            publish: true,
+            event_delta: entries_written as u32,
         },
     ))
 }

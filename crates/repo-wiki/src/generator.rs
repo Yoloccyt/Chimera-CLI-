@@ -85,6 +85,49 @@ impl WikiGenerator {
     /// - `tags`:`["quest", quest_id]`(便于按 Quest 过滤)
     /// - `embedding`:NMC 语义路径(有编码器)或 SHA-256 占位(默认)
     pub fn generate_from_quest(&self, quest: &Quest) -> Vec<WikiEntry> {
+        self.generate_task_entries(quest)
+    }
+
+    /// 生成 ingest 计划条目(L5 重构计划 §3.6,`WikiStore::ingest_quest` 专用)
+    ///
+    /// 在任务条目之外**前置一个确定性 Quest 摘要条目**:
+    /// - `entry_id` = `quest_id`(摘要条目即 Quest 实体的知识落点)
+    /// - `title` = Quest title(截断到 50 字符);`content` = Quest title 全文
+    /// - `tags` = `["quest", quest_id]`
+    ///
+    /// WHY 摘要条目:Quest 锚点 `entity_id = quest_id`,`resolve_anchor` 按
+    /// entry_id 精确解析 ⇒ 锚点要可解析,必须有 `entry_id = quest_id` 的条目
+    /// 承载(D-03 的根因正是条目 ID 与锚点 entity_id 错配)。摘要条目使
+    /// 「Quest 实体 → 知识条目」成为一等公民,任务条目则按
+    /// `{quest_id}::{task_id}` 承接 Task 锚点。
+    ///
+    /// 与 `generate_from_quest` 的关系:本方法**不替代**它——后者保持
+    /// 「只产任务条目」的历史语义(repo-wiki/quest-engine 既有调用方与测试
+    /// 依赖该语义),ingest 路径单独走本方法。
+    pub fn generate_ingest_entries(&self, quest: &Quest) -> Vec<WikiEntry> {
+        let now = Utc::now();
+        let summary = WikiEntry {
+            entry_id: quest.quest_id.clone(),
+            title: Self::truncate_title(&quest.title, 50),
+            content: quest.title.clone(),
+            tags: vec!["quest".into(), quest.quest_id.clone()],
+            embedding: self.embed(&quest.title),
+            created_at: now,
+            updated_at: now,
+            // WHY None: 与任务条目同口径,视为 Current(is_current() 对 None 为 true)
+            temporal_meta: None,
+        };
+
+        let task_entries = self.generate_task_entries(quest);
+        let mut entries = Vec::with_capacity(1 + task_entries.len());
+        entries.push(summary);
+        entries.extend(task_entries);
+        entries
+    }
+
+    /// 为每个 `TaskStatus::Completed` 的 Task 生成一个任务条目
+    /// (`generate_from_quest` / `generate_ingest_entries` 共享的任务条目内核)
+    fn generate_task_entries(&self, quest: &Quest) -> Vec<WikiEntry> {
         let now = Utc::now();
         let quest_tag = quest.quest_id.clone();
 
@@ -363,5 +406,49 @@ mod tests {
         let embedding = generator.embed("hello");
         assert_eq!(embedding.len(), 512);
         assert_eq!(embedding, WikiGenerator::placeholder_embedding("hello"));
+    }
+
+    // === §3.6:ingest 计划条目(摘要条目 + Completed Task 条目)===
+
+    /// 摘要条目居首且 entry_id = quest_id,任务条目保持 `{quest_id}::{task_id}`
+    #[test]
+    fn test_generate_ingest_entries_summary_first() {
+        let quest = make_quest_with_tasks(vec![
+            make_task("t-1", "任务一", TaskStatus::Completed),
+            make_task("t-2", "任务二", TaskStatus::Pending),
+            make_task("t-3", "任务三", TaskStatus::Completed),
+        ]);
+
+        let entries = WikiGenerator::new().generate_ingest_entries(&quest);
+        assert_eq!(entries.len(), 3, "1 摘要 + 2 Completed 任务条目");
+        assert_eq!(entries[0].entry_id, "q-1");
+        assert_eq!(entries[1].entry_id, "q-1::t-1");
+        assert_eq!(entries[2].entry_id, "q-1::t-3");
+        // 非 Completed Task 不产条目(Pending 的 t-2 缺席)
+        assert!(!entries.iter().any(|e| e.entry_id == "q-1::t-2"));
+    }
+
+    /// 空 Quest 仍生成摘要条目(Quest 锚点需要 entry_id = quest_id 的落点)
+    #[test]
+    fn test_generate_ingest_entries_empty_quest_summary_only() {
+        let quest = make_quest_with_tasks(vec![]);
+        let entries = WikiGenerator::new().generate_ingest_entries(&quest);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].entry_id, "q-1");
+    }
+
+    /// 确定性:同一 Quest 两次生成的条目 ID 与嵌入完全一致(幂等 ingest 的前提)
+    #[test]
+    fn test_generate_ingest_entries_deterministic() {
+        let quest = make_quest_with_tasks(vec![make_task("t-1", "任务一", TaskStatus::Completed)]);
+        let generator = WikiGenerator::new();
+
+        let first = generator.generate_ingest_entries(&quest);
+        let second = generator.generate_ingest_entries(&quest);
+        assert_eq!(first.len(), second.len());
+        for (a, b) in first.iter().zip(second.iter()) {
+            assert_eq!(a.entry_id, b.entry_id);
+            assert_eq!(a.embedding, b.embedding);
+        }
     }
 }

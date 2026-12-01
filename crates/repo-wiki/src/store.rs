@@ -69,6 +69,7 @@ use crate::store::model::WriteOp;
 use crate::store::writer::{run_writer, WriterContext};
 use crate::types::{WikiConfig, WikiEntry};
 
+mod ingest;
 mod model;
 mod writer;
 
@@ -208,6 +209,8 @@ impl Drop for WikiStore {
     }
 }
 
+/// Quest 原子沉淀回执(Task 3 / §3.6)— 真实写入的条目数与锚点数。
+pub use ingest::IngestSummary;
 /// 单次稀疏检索的默认物化上限；与 L0 知识契约共享同一常量。
 pub use nexus_contracts::knowledge::MAX_SEARCH_LIMIT;
 /// 稀疏查询输入上限(Unicode 标量值)。
