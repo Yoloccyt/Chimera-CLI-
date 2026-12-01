@@ -366,21 +366,25 @@ async fn a5_sparse_materialization_is_bounded_and_uses_no_n_plus_one_queries() {
     store.insert_batch(entries).await.unwrap();
 
     let selects = Arc::new(AtomicUsize::new(0));
-    let materialized = store
-        .with_read_conn_sync({
+    // rusqlite 0.41 的 authorizer 需要 &mut Connection,而 D-02 关闭后 store 公开
+    // 读连接只交付 &Connection(query_only=ON),不再能提供 &mut——测试改为直连
+    // 库文件设置 authorizer,拦截行为断言不变;authorizer 与 query_only 是
+    // 互补双层,只读契约由 read_only_connection_contract 契约测试守护。
+    let path = tmp.path().join("bounded.db");
+    let materialized = {
+        let mut conn = rusqlite::Connection::open(&path).unwrap();
+        conn.authorizer(Some({
             let selects = Arc::clone(&selects);
-            move |conn| {
-                conn.authorizer(Some(move |context: rusqlite::hooks::AuthContext<'_>| {
-                    if matches!(context.action, AuthAction::Select) {
-                        selects.fetch_add(1, Ordering::SeqCst);
-                    }
-                    Authorization::Allow
-                }))
-                .unwrap();
-                repo_wiki::fts::search_fts(conn, "bulkneedle")
+            move |context: rusqlite::hooks::AuthContext<'_>| {
+                if matches!(context.action, AuthAction::Select) {
+                    selects.fetch_add(1, Ordering::SeqCst);
+                }
+                Authorization::Allow
             }
-        })
+        }))
         .unwrap();
+        repo_wiki::fts::search_fts(&conn, "bulkneedle").unwrap()
+    };
     assert_eq!(materialized.len(), MAX_SEARCH_LIMIT);
     assert!(
         selects.load(Ordering::SeqCst) <= 64,

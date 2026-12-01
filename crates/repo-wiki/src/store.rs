@@ -381,6 +381,11 @@ impl WikiStore {
                 conn.pragma_update(None, "synchronous", "NORMAL")?;
                 conn.pragma_update(None, "wal_autocheckpoint", "1000")?;
             }
+            // 只读边界(D-02 关闭,L5 Task 2 / ADR-349):读池连接打开即钉死
+            // query_only=ON,从 SQLite 引擎层拒绝一切写/DDL——即使未来某个公开
+            // 读 API 误传可写闭包,也无法篡改持久态。写线程持有的写连接
+            // 不得设置本 PRAGMA(写会全挂);迁移走写连接的独立可写路径,不受影响。
+            conn.pragma_update(None, "query_only", true)?;
             read_conns.push(Mutex::new(conn));
         }
 
@@ -1320,20 +1325,30 @@ impl WikiStore {
 
     /// 同步读连接访问（Milestone B-5）— 供同步库 API（如 AgentGrep::search）
     ///
+    /// 只读契约（D-02 关闭,L5 Task 2 / ADR-349）：交付给闭包的是
+    /// `&Connection` 且连接处于 `PRAGMA query_only=ON` 状态,INSERT /
+    /// UPDATE / DELETE / DDL 一律被 SQLite 拒绝。公开 API 不再暴露任何
+    /// `&mut Connection` 可写读连接路径;合法写需求一律经有界写队列
+    /// （`enqueue`）进入专用写线程。
+    ///
     /// # 约束（§4.4 红线 2）
     /// 本方法为同步（锁内执行闭包）；async 上下文调用方必须用 `spawn_blocking`
     /// 包裹本方法本身（CLI grep 命令即如此）。
     pub fn with_read_conn_sync<F, R>(&self, f: F) -> Result<R, WikiError>
     where
-        F: FnOnce(&mut Connection) -> Result<R, WikiError>,
+        F: FnOnce(&Connection) -> Result<R, WikiError>,
     {
         let pool = Arc::clone(&self.read_conns);
         let len = pool.len();
         let idx = self.next_reader.fetch_add(1, Ordering::Relaxed) % len;
-        let mut conn = pool[idx]
+        let conn = pool[idx]
             .lock()
             .map_err(|e| WikiError::VectorIndexError(format!("mutex poisoned: {e}")))?;
-        f(&mut conn)
+        // 入口双保险(D-02):读池创建时已钉死 query_only=ON,此处每次进入
+        // 同步读路径再设置一次——若连接曾被池外逻辑重置(如未来维护者重开
+        // 替换池内连接),入口仍能保证只读契约不被静默削弱。
+        conn.pragma_update(None, "query_only", true)?;
+        f(&conn)
     }
 }
 
