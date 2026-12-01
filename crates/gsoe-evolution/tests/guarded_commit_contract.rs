@@ -18,8 +18,10 @@
 //!   `EventBus::publish` 为 `#[allow(clippy::unused_async)]` 纯同步投递，
 //!   `commit_evolution` 内状态变更到返回之间不存在真实挂起点，一次 poll
 //!   即完成。故取消语义以「取消早于启动 / 完整提交」两臂固化 all-or-nothing
-//!   结构锁；若未来 publish 引入真实 await（如跨进程投递），窗口自然复活，
-//!   本测试即转为红灯哨兵。
+//!   结构锁。注意：三个臂没有一个执行「poll 越过首个 await 后取消」——
+//!   若未来 publish 引入真实 await（如跨进程投递）使取消窗口复活，本测试
+//!   **不会**自动转为红灯报警；届时须补「poll 越过首个 await 后取消」臂
+//!   （repo-wiki 写取消契约测试的 `Waker::noop` 手动 poll 技术可直接迁移）。
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
@@ -192,7 +194,9 @@ async fn cancelled_commit_future_is_all_or_nothing() {
         let commit_fut = engine.commit(proposal, evidence, &mut breaker, Some(&bus));
         drop(commit_fut);
         assert_eq!(engine.generation(), 0, "取消的提交不得推进世代");
-        while let Ok(Some(event)) = rx.try_recv() {
+        // 臂 1 的 subscribe 在引擎构造之前，广播接收者覆盖全部可能发布时点；
+        // 取消臂预期零事件，单发探测足够（任一事件即违契约，直接 panic）。
+        if let Ok(Some(event)) = rx.try_recv() {
             panic!("取消的提交不得发布任何事件: {event:?}");
         }
     }
@@ -200,6 +204,9 @@ async fn cancelled_commit_future_is_all_or_nothing() {
     // 臂 2：spawn 后、任务被 poll 之前 abort（任务从未运行，不得有可观察副作用）。
     {
         let bus = EventBus::new();
+        // subscribe 必须先于 spawn：tokio broadcast 新接收者看不到订阅前的消息，
+        // 放在 abort 之后订阅会让「取消不得发布事件」检查恒不可达（评审 Important-2）。
+        let mut rx = bus.subscribe();
         let task = tokio::spawn({
             let bus = bus.clone();
             async move {
@@ -222,9 +229,9 @@ async fn cancelled_commit_future_is_all_or_nothing() {
             task.await.expect_err("abort 后任务必须以取消错误完成").is_cancelled(),
             "abort 必须呈现为 cancelled JoinError"
         );
-        // 引擎已随任务销毁；可观察面只剩总线：取消不得发布任何事件。
-        let mut rx = bus.subscribe();
-        while let Ok(Some(event)) = rx.try_recv() {
+        // 引擎已随任务销毁；可观察面只剩总线：取消不得发布任何事件
+        // （subscribe 已先于 spawn 建立，覆盖任务全部可能发布时点）。
+        if let Ok(Some(event)) = rx.try_recv() {
             panic!("取消的提交不得发布任何事件: {event:?}");
         }
     }
