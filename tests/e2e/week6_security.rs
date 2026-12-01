@@ -382,9 +382,11 @@ async fn test_security_quest_created_does_not_break_gsoe() {
     let _ = pipeline.bus.publish(event).await;
 
     // GSOE 进化应正常工作(不受 QuestCreated 影响)
+    let collector = setup::AllSatisfiedEvidenceCollector;
+    let mut breaker = decay_engine::ShadowModeCircuitBreaker::new();
     let result = pipeline
         .evolution
-        .evolve_once()
+        .evolve_once_guarded(&collector, &mut breaker, Some(&pipeline.bus))
         .await
         .expect("GSOE 进化不应受 QuestCreated 影响");
     assert_eq!(result.generation, 1, "进化世代应正常");

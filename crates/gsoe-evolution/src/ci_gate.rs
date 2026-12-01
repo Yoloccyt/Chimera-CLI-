@@ -434,6 +434,26 @@ impl CandidateCiEvidence {
         Ok(Self { binding })
     }
 
+    /// AEGIS Critic 内部构造：以**本地物化的候选绑定** + CI 通过裁决生成证据。
+    ///
+    /// WHY 独立于 `from_ci_result`(D-19 证据链):Critic 在调用 gate 前已自行
+    /// 物化绑定(`CandidateBinding::materialize`,真实隔离产物 + 工作树指纹),
+    /// 且真实 `CargoCiGate` 在非 subprocess 档的 passed 结果**不携带**
+    /// `candidate_binding`——若只认结果内嵌绑定,AEGIS 接受候选的证据链会
+    /// 系统断裂。此处以本地绑定为准(二者本为同一对象),同样拒绝未通过/带
+    /// 失败的裁决;绑定真实性由物化路径保证,不由调用方口头声明。
+    pub(crate) fn from_materialized_binding(
+        result: &CiGateResult,
+        binding: CandidateBinding,
+    ) -> Result<Self, CiGateError> {
+        if !result.passed || !result.failures.is_empty() {
+            return Err(CiGateError::InvalidCandidate {
+                reason: "CI 未通过，不能作为候选提升证据".to_string(),
+            });
+        }
+        Ok(Self { binding })
+    }
+
     /// 注册表单测使用已校验绑定，不启动嵌套 cargo；该入口不会编译进生产库。
     #[cfg(test)]
     pub(crate) async fn from_test_binding(

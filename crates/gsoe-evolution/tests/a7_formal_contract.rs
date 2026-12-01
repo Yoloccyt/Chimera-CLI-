@@ -27,7 +27,7 @@ fn evidence(binding: EvidenceBinding, violated: bool) -> FormalEvidence {
 
 #[tokio::test]
 async fn candidate_a_evidence_cannot_commit_candidate_b() {
-    let mut engine = GsoeEvolutionEngine::new(GsoeConfig::default());
+    let mut engine = GsoeEvolutionEngine::try_new(GsoeConfig::default()).unwrap();
     let candidate_a = engine.propose().expect("candidate A");
     let evidence_a = evidence(candidate_a.binding().clone(), false);
     let candidate_b = engine.propose().expect("candidate B");

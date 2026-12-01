@@ -207,6 +207,33 @@ impl EvolutionOrchestrator {
         Ok(self.spec_registry.register(spec)?)
     }
 
+    /// 登记 AEGIS 接受的候选并设为 A/B 候选(**不自动 promote**,D-19)。
+    ///
+    /// # 流程
+    /// 1. 基线 spec 未登记时先登记(确立 active);已登记(`VersionConflict`)
+    ///    视为 active 已确立,继续后续步骤——CLI 侧基线可能经
+    ///    `register_descriptor` 先行登记过;
+    /// 2. 候选 spec 登记(谱系 append-only);
+    /// 3. `set_candidate` 绑定 Critic 携带的物化 CI 证据(A/B 测试入口)。
+    ///
+    /// # 返回
+    /// 候选版本号。active 版本保持不变,promote 须经独立治理步骤。
+    pub fn register_aegis_candidate(
+        &mut self,
+        base: &nexus_contracts::HarnessSpec,
+        candidate: gsoe_evolution::AcceptedCandidate,
+    ) -> Result<u32> {
+        match self.spec_registry.register(base.clone()) {
+            Ok(_) | Err(gsoe_evolution::SpecRegistryError::VersionConflict { .. }) => {}
+            Err(error) => return Err(error.into()),
+        }
+        let name = candidate.spec.meta.name.clone();
+        let version = self.spec_registry.register(candidate.spec)?;
+        self.spec_registry
+            .set_candidate(&name, version, candidate.evidence)?;
+        Ok(version)
+    }
+
     /// 记录一次 CI 回归,返回是否达到通道 B 否决证据阈值。
     pub fn record_ci_regression(&mut self) -> bool {
         self.significance.record_regression();
@@ -219,10 +246,13 @@ impl EvolutionOrchestrator {
     }
 
     /// 评估并保留历史最佳 checkpoint。
+    ///
+    /// D-14:非有限(NaN/∞)分数由 CheckpointPreserver 显式拒绝
+    /// (`GsoeError::ConfigError`),不得静默保留旧最佳。
     pub fn preserve_checkpoint(
         &mut self,
         checkpoint: gsoe_evolution::Checkpoint,
-    ) -> gsoe_evolution::PreserveDecision {
+    ) -> Result<gsoe_evolution::PreserveDecision, gsoe_evolution::error::GsoeError> {
         self.checkpoint_preserver.evaluate(&checkpoint)
     }
 
@@ -1664,7 +1694,7 @@ mod r2_breaker_bus_tests {
             .is_some_and(VerificationResult::is_skipped)));
 
         let mut orchestrator = EvolutionOrchestrator::new(
-            GsoeEvolutionEngine::new(GsoeConfig::default()),
+            GsoeEvolutionEngine::try_new(GsoeConfig::default()).unwrap(),
             ShadowModeCircuitBreaker::with_event_bus(bus),
             EventBus::new(),
             Arc::new(collector),

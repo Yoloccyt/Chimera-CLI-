@@ -24,11 +24,18 @@
 //! - **违反处置**:自动回滚 + `NexusEvent::R2FreezeViolation` Critical 告警 + 事故复盘(ADR-042 决策 4)
 //! - **关联 ADR**:[ADR-032 决策 4](docs/architecture/ADR-032-dual-channel-evaluator.md)(验证器层级跃迁路径)
 //!
-//! 本文件的 `evolve_once()` 是 L3 进化主路径(基于执行反馈),不在冻结范围。
+//! 本文件的 `evolve_once_guarded()` 是 L3 进化主路径(基于执行反馈),不在冻结范围。
 //! R2 路径(GSOE×AutoDPO 约束 RL)在 FormalVerifier 落地前完全不存在于运行时。
+//!
+//! # 唯一安全提交(D-05/D-06)
+//!
+//! 公共进化入口唯一:`evolve_once_guarded`(propose → collect → 门禁 + 熔断器
+//! → 同步提交)。不存在绕过 formal gate / breaker 的公共路径;提交阶段同步化,
+//! 状态提交与事件发布间零 await(见 `engine/commit.rs`)。
 
 use crate::config::GsoeConfig;
 use crate::error::GsoeError;
+use crate::formal_gate::FormalEvidenceCollector;
 use crate::policy::fitness::evaluate_population;
 use crate::policy::grpo::{compute_advantage, sample_rollouts};
 use crate::policy::mutation::{apply_mutation, mutate};
@@ -43,16 +50,20 @@ use nexus_events::NexusEvent;
 use sha2::Digest;
 use tracing::debug;
 
+// D-06:提交阶段(状态提交 + publish_blocking 事件发布,零 await)
+mod commit;
+
 /// GSOE 进化引擎 — GRPO 风格的在线强化学习驱动器
 ///
 /// 维护当前进化策略、世代计数器与可选的 EventBus 连接。
-/// 每次调用 `evolve_once` 执行一轮完整的"采样-评估-选择-变异"循环。
+/// 每次调用 `evolve_once_guarded` 执行一轮完整的
+/// "采样-评估-选择-变异-门禁-提交"循环。
 pub struct GsoeEvolutionEngine {
     /// 当前进化策略
     current_policy: EvolutionPolicy,
     /// 引擎配置
     config: GsoeConfig,
-    /// 当前世代数(从 0 开始,每次 evolve_once 后 +1)
+    /// 当前世代数(从 0 开始,每次成功提交后 +1)
     generation: u64,
     /// 可选的 EventBus 连接(用于发布 GsoePolicyUpdated 事件)
     event_bus: Option<EventBus>,
@@ -100,13 +111,15 @@ impl EvolutionProposal {
 }
 
 impl GsoeEvolutionEngine {
-    /// 构造进化引擎(无 EventBus 连接)
-    pub fn new(config: GsoeConfig) -> Self {
-        let policy = config.to_initial_policy().unwrap_or_else(|_| {
-            // 配置非法时回退到 Default(防御性:配置应已在外部校验)
-            EvolutionPolicy::default()
-        });
-        Self {
+    /// 构造进化引擎(无 EventBus 连接),非法配置显式失败
+    ///
+    /// D-14:配置校验失败返回 `ConfigError`/`InvalidPolicy`,不再静默回退
+    /// `EvolutionPolicy::default()`——"构造成功但拿着默认策略"会把配置错误
+    /// 伪装成正常进化。
+    pub fn try_new(config: GsoeConfig) -> Result<Self, GsoeError> {
+        config.validate()?;
+        let policy = config.to_initial_policy()?;
+        Ok(Self {
             current_policy: policy,
             config,
             generation: 0,
@@ -115,14 +128,24 @@ impl GsoeEvolutionEngine {
             pending_red_team_count: 0,
             pending_proposal: None,
             proposal_sequence: 0,
-        }
+        })
     }
 
     /// 构造进化引擎(带 EventBus 连接)
+    ///
+    /// # Panics
+    /// 配置校验失败时 panic(fail-closed)。本便捷构造器保持 `-> Self` 签名
+    /// (既有装配/测试调用面),因此无法传播 `Result`;非法配置属程序员错误,
+    /// 必须 fail-loud 暴露,而不是静默回退——需要错误传播语义的调用方改用
+    /// [`try_new`](Self::try_new)。不用 `.expect()` 以规避 expect_used lint。
     pub fn with_event_bus(config: GsoeConfig, bus: EventBus) -> Self {
-        let mut engine = Self::new(config);
-        engine.event_bus = Some(bus);
-        engine
+        match Self::try_new(config) {
+            Ok(mut engine) => {
+                engine.event_bus = Some(bus);
+                engine
+            }
+            Err(error) => panic!("GsoeConfig 校验失败,拒绝构造进化引擎(fail-closed): {error}"),
+        }
     }
 
     /// 获取当前进化策略引用
@@ -173,6 +196,10 @@ impl GsoeEvolutionEngine {
     }
 
     /// 校验 token 与证据绑定后，先观察 breaker 再执行 gate，许可才提交。
+    ///
+    /// 成功路径调用同步的 `commit_evolution`(见 engine/commit.rs,状态提交与
+    /// 事件发布间零 await);拒绝路径在**任何状态变更之前**发布 Critical 审计
+    /// 事件,取消只会丢失留痕、不会留下半提交状态。
     pub async fn commit(
         &mut self,
         proposal: EvolutionProposal,
@@ -196,7 +223,7 @@ impl GsoeEvolutionEngine {
             self.publish_breaker_trip(&reason, event_bus).await;
             return Err(GsoeError::ShadowModeCircuitBroken { cause: reason });
         }
-        let result = self.commit_evolution(proposal).await;
+        let result = self.commit_evolution(proposal);
         self.pending_proposal = None;
         Ok(result)
     }
@@ -268,7 +295,7 @@ impl GsoeEvolutionEngine {
     /// 处理议会共识信号 — 作为进化奖励加成
     ///
     /// 收到 ConsensusReached 事件时调用,记录信号数量,
-    /// 下次 evolve_once 时将 consensus_count * 0.1 加到 reward 基线。
+    /// 下次进化时将 consensus_count * 0.1 加到 reward 基线。
     pub fn handle_consensus_reached(&mut self) {
         self.pending_consensus_count = self.pending_consensus_count.saturating_add(1);
         debug!(
@@ -280,7 +307,7 @@ impl GsoeEvolutionEngine {
     /// 处理红队审计信号 — 作为对抗进化触发器
     ///
     /// 收到 RedTeamAudit 事件时调用,记录信号数量,
-    /// 下次 evolve_once 时临时提升 mutation_rate(对抗进化)。
+    /// 下次进化时临时提升 mutation_rate(对抗进化)。
     pub fn handle_red_team_audit(&mut self) {
         self.pending_red_team_count = self.pending_red_team_count.saturating_add(1);
         debug!(
@@ -331,6 +358,16 @@ impl GsoeEvolutionEngine {
         // 步骤 4:基于精英生成新策略
         let new_policy = self.generate_new_policy(&elite_reports)?;
 
+        // D-14 propose 边界:候选策略二次显式校验。策略字段公开可写,变异/
+        // 注入路径不能只依赖构造器;与组合根 RuntimeFormalEvidenceCollector
+        // 的采集边界同语义,NaN/越界候选在成为 proposal 之前即被拒绝。
+        EvolutionPolicy::new(
+            new_policy.mutation_rate,
+            new_policy.selection_pressure,
+            new_policy.elite_ratio,
+            new_policy.rollout_count,
+        )?;
+
         // 步骤 5:计算改进幅度
         // improvement = elite 平均适应度 - 种群平均适应度
         // (elite 代表新策略方向,种群代表旧策略水平)
@@ -342,56 +379,20 @@ impl GsoeEvolutionEngine {
         })
     }
 
-    /// 提交阶段(步骤 6-7b):状态变更 + 事件发布
+    /// 执行单轮进化 — **唯一公共进化入口**(D-05)
     ///
-    /// 只有调用方确认候选可提交(裸进化路径,或 formal gate + 熔断器双双许可)
-    /// 后才执行。此处消费待处理信号:信号在 propose 的采样阶段已被使用,
-    /// 提交即消费;若候选在门禁处被否决,信号不被清除、留给下一轮进化
-    /// (未被成功消费的信号不应丢失——W0-F1 修复附带的语义收紧)。
-    async fn commit_evolution(&mut self, candidate: EvolutionProposal) -> EvolutionResult {
-        let new_policy = candidate.new_policy;
-        let improvement = candidate.improvement;
-
-        // 步骤 6:更新状态
-        self.generation = self.generation.saturating_add(1);
-        let old_policy = self.current_policy.clone();
-        self.current_policy = new_policy.clone();
-
-        // 清除待处理信号(已在本轮进化中消费)
-        self.pending_consensus_count = 0;
-        self.pending_red_team_count = 0;
-
-        // 步骤 7:发布事件
-        self.publish_evolution_event(&new_policy, improvement).await;
-
-        // 步骤 7b:发布进化触发事件(WS-4B 幽灵事件生产者)。
-        // WHY 置于 GsoePolicyUpdated 之后:evolution 演化顺序语义上"策略更新"是主事件,
-        // 触发通知为补充观测面,且保持既有 test_evolve_once_publishes_event 首事件契约。
-        self.publish_evolution_triggered().await;
-
-        debug!(
-            generation = self.generation,
-            improvement,
-            old_mr = old_policy.mutation_rate,
-            new_mr = new_policy.mutation_rate,
-            "进化完成"
-        );
-
-        EvolutionResult {
-            new_policy,
-            improvement,
-            generation: self.generation,
-        }
-    }
-
-    /// 执行单轮进化
-    ///
-    /// 完整流程:propose_evolution(纯计算)→ commit_evolution(提交+事件)
-    pub async fn evolve_once(&mut self) -> Result<EvolutionResult, GsoeError> {
+    /// 完整流程:propose(纯计算)→ collector.collect(证据采集)→ commit
+    /// (绑定校验 → breaker 观测 → Strict 门禁裁决 → 同步提交 + 事件)。
+    /// 不存在绕过 formal gate / breaker 的公共路径。
+    pub async fn evolve_once_guarded(
+        &mut self,
+        collector: &dyn FormalEvidenceCollector,
+        breaker: &mut decay_engine::ShadowModeCircuitBreaker,
+        event_bus: Option<&EventBus>,
+    ) -> Result<EvolutionResult, GsoeError> {
         let proposal = self.propose()?;
-        let result = self.commit_evolution(proposal).await;
-        self.pending_proposal = None;
-        Ok(result)
+        let evidence = collector.collect(proposal.binding(), proposal.new_policy())?;
+        self.commit(proposal, evidence, breaker, event_bus).await
     }
 
     /// 带信号加成的采样
@@ -445,41 +446,6 @@ impl GsoeEvolutionEngine {
         new_policy.rollout_count = self.current_policy.rollout_count;
 
         Ok(new_policy)
-    }
-
-    /// 发布 GsoePolicyUpdated 事件(若已连接 EventBus)
-    async fn publish_evolution_event(&self, new_policy: &EvolutionPolicy, improvement: f32) {
-        if let Some(bus) = &self.event_bus {
-            let event = NexusEvent::GsoePolicyUpdated {
-                metadata: EventMetadata::new("gsoe-evolution"),
-                generation: self.generation,
-                improvement,
-                new_mutation_rate: new_policy.mutation_rate,
-                new_selection_pressure: new_policy.selection_pressure,
-            };
-            // WHY:publish 失败不应阻断进化流程,仅记录日志
-            if let Err(e) = bus.publish(event).await {
-                tracing::warn!(error = %e, "发布 GsoePolicyUpdated 事件失败");
-            }
-        }
-    }
-
-    /// 发布 EvolutionTriggered 事件 — 进化触发通知(WS-4B 幽灵事件生产者)
-    ///
-    /// `generation` 为下一进化步的世代号(当前已完代 + 1),`fitness` 置 0.0 占位
-    /// (该通知在策略更新完成后续发,不携带采样前适应度)。Normal 级观测事件,
-    /// 发布失败仅 warn 不阻断进化流程(与既有发布模式一致)。
-    async fn publish_evolution_triggered(&self) {
-        if let Some(bus) = &self.event_bus {
-            let event = NexusEvent::EvolutionTriggered {
-                metadata: EventMetadata::new("gsoe-evolution"),
-                generation: self.generation.saturating_add(1),
-                fitness: 0.0,
-            };
-            if let Err(e) = bus.publish(event).await {
-                tracing::warn!(error = %e, "发布 EvolutionTriggered 事件失败");
-            }
-        }
     }
 
     /// 计算适应度报告列表的平均 fitness_score
@@ -538,6 +504,60 @@ mod tests {
     use super::*;
     use nexus_contracts::spec::formal_props::{FormalPropertyId, VerificationResult};
 
+    /// 测试夹具:全 Satisfied 证据采集器(模拟组合根 collector 的完整通过形态)。
+    struct SatisfiedCollector;
+
+    impl FormalEvidenceCollector for SatisfiedCollector {
+        fn collect(
+            &self,
+            binding: &EvidenceBinding,
+            _candidate: &EvolutionPolicy,
+        ) -> Result<FormalEvidence, GsoeError> {
+            Ok(FormalEvidence::from_results(
+                binding.clone(),
+                FormalPropertyId::ALL.into_iter().map(|property| {
+                    (
+                        property,
+                        VerificationResult::Satisfied { samples_tested: 8 },
+                    )
+                }),
+            ))
+        }
+    }
+
+    /// 测试夹具:全 Skipped 证据采集器(门禁 fail-closed 拒绝形态)。
+    struct SkippedCollector;
+
+    impl FormalEvidenceCollector for SkippedCollector {
+        fn collect(
+            &self,
+            binding: &EvidenceBinding,
+            _candidate: &EvolutionPolicy,
+        ) -> Result<FormalEvidence, GsoeError> {
+            Ok(FormalEvidence::from_results(
+                binding.clone(),
+                FormalPropertyId::ALL.into_iter().map(|property| {
+                    (
+                        property,
+                        VerificationResult::Skipped {
+                            reason: "测试夹具:观测管道未接入".to_string(),
+                        },
+                    )
+                }),
+            ))
+        }
+    }
+
+    /// 便捷驱动:以全通过证据跑一轮 guarded 进化。
+    async fn evolve_guarded(
+        engine: &mut GsoeEvolutionEngine,
+    ) -> Result<EvolutionResult, GsoeError> {
+        let mut breaker = decay_engine::ShadowModeCircuitBreaker::new();
+        engine
+            .evolve_once_guarded(&SatisfiedCollector, &mut breaker, None)
+            .await
+    }
+
     fn formal_evidence(proposal: &EvolutionProposal, violated: bool) -> FormalEvidence {
         FormalEvidence::from_results(
             proposal.binding().clone(),
@@ -558,11 +578,37 @@ mod tests {
     }
 
     #[test]
-    fn test_engine_new_initializes_correctly() {
-        let engine = GsoeEvolutionEngine::new(GsoeConfig::default());
+    fn test_engine_try_new_initializes_correctly() {
+        let engine =
+            GsoeEvolutionEngine::try_new(GsoeConfig::default()).expect("合法配置应构造成功");
         assert_eq!(engine.generation(), 0);
         assert_eq!(engine.current_policy().mutation_rate, 0.1);
         assert_eq!(engine.current_policy().rollout_count, 8);
+    }
+
+    #[test]
+    fn test_try_new_rejects_invalid_config_without_fallback() {
+        // D-14:非法配置显式失败,不再静默回退 EvolutionPolicy::default()。
+        let config = GsoeConfig {
+            default_selection_pressure: f32::NAN,
+            ..Default::default()
+        };
+        assert!(matches!(
+            GsoeEvolutionEngine::try_new(config),
+            Err(GsoeError::ConfigError { .. })
+        ));
+
+        let config = GsoeConfig {
+            default_rollout_count: crate::config::MAX_ROLLOUT_COUNT + 1,
+            ..Default::default()
+        };
+        assert!(GsoeEvolutionEngine::try_new(config).is_err());
+
+        let config = GsoeConfig {
+            default_mutation_rate: 2.0,
+            ..Default::default()
+        };
+        assert!(GsoeEvolutionEngine::try_new(config).is_err());
     }
 
     #[test]
@@ -574,7 +620,7 @@ mod tests {
 
     #[test]
     fn test_handle_consensus_reached_increments() {
-        let mut engine = GsoeEvolutionEngine::new(GsoeConfig::default());
+        let mut engine = GsoeEvolutionEngine::try_new(GsoeConfig::default()).unwrap();
         assert_eq!(engine.pending_consensus_count, 0);
         engine.handle_consensus_reached();
         engine.handle_consensus_reached();
@@ -583,7 +629,7 @@ mod tests {
 
     #[test]
     fn test_handle_red_team_audit_increments() {
-        let mut engine = GsoeEvolutionEngine::new(GsoeConfig::default());
+        let mut engine = GsoeEvolutionEngine::try_new(GsoeConfig::default()).unwrap();
         assert_eq!(engine.pending_red_team_count, 0);
         engine.handle_red_team_audit();
         assert_eq!(engine.pending_red_team_count, 1);
@@ -591,7 +637,7 @@ mod tests {
 
     #[test]
     fn test_signal_counters_saturate() {
-        let mut engine = GsoeEvolutionEngine::new(GsoeConfig::default());
+        let mut engine = GsoeEvolutionEngine::try_new(GsoeConfig::default()).unwrap();
         engine.pending_consensus_count = u32::MAX;
         engine.pending_red_team_count = u32::MAX;
         engine.handle_consensus_reached();
@@ -606,9 +652,9 @@ mod tests {
             max_generation: u64::MAX,
             ..Default::default()
         };
-        let mut engine = GsoeEvolutionEngine::new(config);
+        let mut engine = GsoeEvolutionEngine::try_new(config).unwrap();
         engine.generation = u64::MAX - 1;
-        let result = engine.evolve_once().await.unwrap();
+        let result = evolve_guarded(&mut engine).await.unwrap();
         assert_eq!(result.generation, u64::MAX);
         assert_eq!(engine.generation(), u64::MAX);
     }
@@ -672,37 +718,59 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_evolve_once_basic() {
-        let mut engine = GsoeEvolutionEngine::new(GsoeConfig::default());
-        let result = engine.evolve_once().await.unwrap();
+    async fn test_evolve_once_guarded_basic() {
+        let mut engine = GsoeEvolutionEngine::try_new(GsoeConfig::default()).unwrap();
+        let result = evolve_guarded(&mut engine).await.unwrap();
         assert_eq!(result.generation, 1);
         assert_eq!(engine.generation(), 1);
     }
 
     #[tokio::test]
-    async fn test_evolve_once_multiple_generations() {
-        let mut engine = GsoeEvolutionEngine::new(GsoeConfig::default());
+    async fn test_evolve_once_guarded_rejects_skipped_evidence() {
+        // D-05:guarded 入口在 Skipped 证据下必须 fail-closed,且零状态污染。
+        let mut engine = GsoeEvolutionEngine::try_new(GsoeConfig::default()).unwrap();
+        engine.handle_consensus_reached();
+        let policy = engine.current_policy().clone();
+        let signals = engine.signal_counts();
+        let mut breaker = decay_engine::ShadowModeCircuitBreaker::new();
+
+        let result = engine
+            .evolve_once_guarded(&SkippedCollector, &mut breaker, None)
+            .await;
+
+        assert!(matches!(
+            result,
+            Err(GsoeError::FormalVerificationRejected { .. })
+        ));
+        assert_eq!(engine.generation(), 0, "拒绝提交不得推进世代");
+        assert_eq!(engine.current_policy(), &policy, "拒绝提交不得变更策略");
+        assert_eq!(engine.signal_counts(), signals, "拒绝提交不得消费信号");
+    }
+
+    #[tokio::test]
+    async fn test_evolve_once_guarded_multiple_generations() {
+        let mut engine = GsoeEvolutionEngine::try_new(GsoeConfig::default()).unwrap();
         for i in 1..=5 {
-            let result = engine.evolve_once().await.unwrap();
+            let result = evolve_guarded(&mut engine).await.unwrap();
             assert_eq!(result.generation, i);
         }
         assert_eq!(engine.generation(), 5);
     }
 
     #[tokio::test]
-    async fn test_evolve_once_max_generation_reached() {
+    async fn test_evolve_once_guarded_max_generation_reached() {
         let config = GsoeConfig {
             max_generation: 2,
             ..Default::default()
         };
-        let mut engine = GsoeEvolutionEngine::new(config);
+        let mut engine = GsoeEvolutionEngine::try_new(config).unwrap();
 
         // 前两轮应成功
-        engine.evolve_once().await.unwrap();
-        engine.evolve_once().await.unwrap();
+        evolve_guarded(&mut engine).await.unwrap();
+        evolve_guarded(&mut engine).await.unwrap();
 
         // 第三轮应返回 MaxGenerationReached
-        let result = engine.evolve_once().await;
+        let result = evolve_guarded(&mut engine).await;
         assert!(matches!(
             result,
             Err(GsoeError::MaxGenerationReached { .. })
@@ -710,12 +778,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_evolve_once_publishes_event() {
+    async fn test_evolve_once_guarded_publishes_event() {
         let bus = EventBus::new();
         let mut rx = bus.subscribe();
         let mut engine = GsoeEvolutionEngine::with_event_bus(GsoeConfig::default(), bus);
 
-        engine.evolve_once().await.unwrap();
+        evolve_guarded(&mut engine).await.unwrap();
 
         // 应收到 GsoePolicyUpdated 事件
         let event = rx
@@ -740,20 +808,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_evolve_once_no_event_bus_succeeds() {
+    async fn test_evolve_once_guarded_no_event_bus_succeeds() {
         // 无 EventBus 时进化仍应正常工作
-        let mut engine = GsoeEvolutionEngine::new(GsoeConfig::default());
-        let result = engine.evolve_once().await.unwrap();
+        let mut engine = GsoeEvolutionEngine::try_new(GsoeConfig::default()).unwrap();
+        let result = evolve_guarded(&mut engine).await.unwrap();
         assert_eq!(result.generation, 1);
     }
 
     #[tokio::test]
-    async fn test_evolve_once_with_consensus_signal() {
-        let mut engine = GsoeEvolutionEngine::new(GsoeConfig::default());
+    async fn test_evolve_once_guarded_with_consensus_signal() {
+        let mut engine = GsoeEvolutionEngine::try_new(GsoeConfig::default()).unwrap();
         engine.handle_consensus_reached();
         engine.handle_consensus_reached();
 
-        let result = engine.evolve_once().await.unwrap();
+        let result = evolve_guarded(&mut engine).await.unwrap();
         assert_eq!(result.generation, 1);
         // 信号应在进化后被清除
         assert_eq!(engine.pending_consensus_count, 0);
@@ -761,7 +829,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_commit_rejects_violation_after_observing_breaker() {
-        let mut engine = GsoeEvolutionEngine::new(GsoeConfig::default());
+        let mut engine = GsoeEvolutionEngine::try_new(GsoeConfig::default()).unwrap();
         let mut breaker = decay_engine::ShadowModeCircuitBreaker::new();
         let proposal = engine.propose().expect("proposal");
 
@@ -784,7 +852,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_commit_passes_all_satisfied() {
-        let mut engine = GsoeEvolutionEngine::new(GsoeConfig::default());
+        let mut engine = GsoeEvolutionEngine::try_new(GsoeConfig::default()).unwrap();
         let mut breaker = decay_engine::ShadowModeCircuitBreaker::new();
         let proposal = engine.propose().expect("proposal");
 
@@ -808,7 +876,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_commit_honors_pre_tripped_breaker() {
-        let mut engine = GsoeEvolutionEngine::new(GsoeConfig::default());
+        let mut engine = GsoeEvolutionEngine::try_new(GsoeConfig::default()).unwrap();
         let mut breaker = decay_engine::ShadowModeCircuitBreaker::new();
         let tripped = breaker.observe(&[VerificationResult::Violated {
             counterexample: "预先跳闸".into(),
@@ -834,23 +902,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_evolve_once_with_red_team_signal() {
-        let mut engine = GsoeEvolutionEngine::new(GsoeConfig::default());
+    async fn test_evolve_once_guarded_with_red_team_signal() {
+        let mut engine = GsoeEvolutionEngine::try_new(GsoeConfig::default()).unwrap();
         engine.handle_red_team_audit();
 
-        let result = engine.evolve_once().await.unwrap();
+        let result = evolve_guarded(&mut engine).await.unwrap();
         assert_eq!(result.generation, 1);
         // 信号应在进化后被清除
         assert_eq!(engine.pending_red_team_count, 0);
     }
 
     #[tokio::test]
-    async fn test_evolve_once_event_source_is_gsoe() {
+    async fn test_evolve_once_guarded_event_source_is_gsoe() {
         let bus = EventBus::new();
         let mut rx = bus.subscribe();
         let mut engine = GsoeEvolutionEngine::with_event_bus(GsoeConfig::default(), bus);
 
-        engine.evolve_once().await.unwrap();
+        evolve_guarded(&mut engine).await.unwrap();
 
         let event = rx
             .recv_timeout(std::time::Duration::from_secs(1))
@@ -865,12 +933,12 @@ mod tests {
 
     /// WS-4B:EvolutionTriggered 幽灵事件生产者验证 — 进化步骤执行后发布
     #[tokio::test]
-    async fn test_evolve_once_publishes_evolution_triggered() {
+    async fn test_evolve_once_guarded_publishes_evolution_triggered() {
         let bus = EventBus::new();
         let mut rx = bus.subscribe();
         let mut engine = GsoeEvolutionEngine::with_event_bus(GsoeConfig::default(), bus);
 
-        engine.evolve_once().await.unwrap();
+        evolve_guarded(&mut engine).await.unwrap();
 
         // 首事件为既有主事件(GsoePolicyUpdated,契约保持),第二个事件为触发通知
         let first = rx

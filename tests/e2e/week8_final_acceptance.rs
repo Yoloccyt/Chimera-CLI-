@@ -257,7 +257,7 @@ fn test_week6_multimodal_evolution() {
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime 创建失败");
     rt.block_on(async {
         // 复用 Week7 管线(含 NMC/SSRA/GSOE/CHTC/LSCT 5 个 crate)
-        // WHY mut:GSOE 的 handle_consensus_reached/evolve_once 需要可变借用
+        // WHY mut:GSOE 的 handle_consensus_reached/evolve_once_guarded 需要可变借用
         let mut pipeline = setup::setup_week7_pipeline().expect("Week7 管线装配失败");
 
         // L2 Memory:NMC 多模态编码
@@ -276,9 +276,11 @@ fn test_week6_multimodal_evolution() {
 
         // L5 Knowledge:GSOE 在线进化
         pipeline.evolution.handle_consensus_reached();
+        let collector = setup::AllSatisfiedEvidenceCollector;
+        let mut breaker = decay_engine::ShadowModeCircuitBreaker::new();
         let evo = pipeline
             .evolution
-            .evolve_once()
+            .evolve_once_guarded(&collector, &mut breaker, Some(&pipeline.bus))
             .await
             .expect("GSOE 进化失败");
         assert_eq!(evo.generation, 1, "GSOE 首次进化世代应为 1");

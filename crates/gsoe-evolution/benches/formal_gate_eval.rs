@@ -17,7 +17,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test/bench/example code idiom; E-5 targets production code
 use criterion::{black_box, criterion_group, criterion_main, Criterion};
-use gsoe_evolution::aegis::AegisCritic;
+use gsoe_evolution::aegis::{AegisCritic, AegisCriticConfig};
 use gsoe_evolution::formal_gate::FormalVerifierGate;
 use nexus_contracts::formal_props::{
     CandidateDigest, EvidenceBinding, FormalEvidence, FormalPropertyId, ProposalId, SignalCounts,
@@ -59,7 +59,7 @@ fn bench_evaluate(c: &mut Criterion) {
 ///
 /// SLO: < 1µs（纯计算，无 I/O）
 fn bench_m0_critic_guard(c: &mut Criterion) {
-    let critic = AegisCritic::with_config(true, 2.0);
+    let critic = AegisCritic::with_config(AegisCriticConfig::m0(true, 2.0));
 
     let base = HarnessSpec {
         meta: HarnessMeta {

@@ -20,7 +20,7 @@ use nexus_contracts::spec::formal_props::{FormalEvidence, FormalPropertyId, Veri
 /// 避免误导性的"装配需要 bus"假设。
 fn build_orchestrator() -> (GsoeEvolutionEngine, decay_engine::ShadowModeCircuitBreaker) {
     (
-        GsoeEvolutionEngine::new(GsoeConfig::default()),
+        GsoeEvolutionEngine::try_new(GsoeConfig::default()).expect("默认配置应构造成功"),
         decay_engine::ShadowModeCircuitBreaker::new(),
     )
 }

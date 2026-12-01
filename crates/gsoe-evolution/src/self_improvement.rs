@@ -268,9 +268,10 @@ impl SelfImprovementPipeline {
                 .await
             {
                 Ok(verdict) => {
-                    // accepted 是 Critic 直接裁决的 HarnessSpec(≤1 个)
+                    // accepted 是 Critic 直接裁决的候选(≤1 个);流水线内部
+                    // 迭代只需 spec,evidence 归登记路径消费
                     if let Some(improved) = verdict.accepted {
-                        current = improved;
+                        current = improved.spec;
                     }
                 }
                 Err(err) => {

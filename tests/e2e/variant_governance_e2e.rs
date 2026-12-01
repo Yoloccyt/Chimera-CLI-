@@ -86,7 +86,12 @@ async fn e2e_variant_governance_full_approval_path() {
         )
         .await
         .expect("流水线不应报错");
-    let variant_spec = verdict.accepted.expect("timeout 主导失败应产出变体");
+    // D-19:accepted 现携带物化绑定证据(AcceptedCandidate);本测试 Stage D
+    // 另行构造真实 CI 证据链,此处只取 spec 走议会审议与谱系登记。
+    let variant_spec = verdict
+        .accepted
+        .expect("timeout 主导失败应产出变体")
+        .spec;
     assert_eq!(variant_spec.meta.version, 2);
 
     // === Stage B: Parliament 三角色审议 ===

@@ -45,7 +45,9 @@ async fn orchestrator_wires_all_gated_stages_and_keeps_strict_gate_closed() {
     assert!(orchestrator.record_ci_regression());
 
     assert_eq!(
-        orchestrator.preserve_checkpoint(Checkpoint::new("evolve", 0.8, "candidate-1")),
+        orchestrator
+            .preserve_checkpoint(Checkpoint::new("evolve", 0.8, "candidate-1"))
+            .expect("有限分数 checkpoint 应评估成功"),
         PreserveDecision::KeepAsBest
     );
 

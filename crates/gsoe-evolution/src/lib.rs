@@ -52,11 +52,18 @@
 //!
 //! # 快速示例
 //! ```no_run
+//! use gsoe_evolution::formal_gate::FormalEvidenceCollector;
 //! use gsoe_evolution::{GsoeEvolutionEngine, GsoeConfig};
 //!
 //! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
-//! let mut engine = GsoeEvolutionEngine::new(GsoeConfig::default());
-//! let result = engine.evolve_once().await?;
+//! // 唯一公共进化入口:evolve_once_guarded(propose → collect → 门禁+熔断器 → 同步提交)
+//! let mut engine = GsoeEvolutionEngine::try_new(GsoeConfig::default())?;
+//! // 组合根注入的形式化证据采集器(生产见 chimera-cli composition.rs)
+//! # let collector: &dyn FormalEvidenceCollector = todo!();
+//! let mut breaker = decay_engine::ShadowModeCircuitBreaker::new();
+//! let result = engine
+//!     .evolve_once_guarded(collector, &mut breaker, None)
+//!     .await?;
 //! println!("世代 {} 改进 {:.4}", result.generation, result.improvement);
 //! # Ok(())
 //! # }
@@ -141,9 +148,9 @@ pub use decay_engine::r2_governance::unfreeze_scope;
 // === 关键类型重导出,简化外部导入 ===
 // polish-v2.7 Phase 2: AEGIS-lite 公开 API 重导出
 pub use aegis::{
-    AdaptationDirection, AdaptationPlan, AdaptationPlanner, AegisCritic, AegisPipeline,
-    CriticVerdict, DigestedTrajectories, FailurePattern, RejectedCandidate, SpecCandidate,
-    SpecEvolver, TrajectoryDigester, TrajectoryOutcome,
+    AcceptedCandidate, AdaptationDirection, AdaptationPlan, AdaptationPlanner, AegisCritic,
+    AegisCriticConfig, AegisPipeline, CriticVerdict, DigestedTrajectories, FailurePattern,
+    RejectedCandidate, SpecCandidate, SpecEvolver, TrajectoryDigester, TrajectoryOutcome,
 };
 // P1-3(计划 Task 4): CheckpointPreserver 公开 API 重导出
 pub use checkpoint_preserver::{
@@ -156,6 +163,8 @@ pub use ci_gate::{
 };
 // R2 解冻阶段③ 前置 2:FormalVerifierGate 公开 API 重导出
 pub use config::GsoeConfig;
+// D-14 数值边界:采样数硬上限随配置面一同公开(配置/策略双边界共用)
+pub use config::MAX_ROLLOUT_COUNT;
 pub use engine::{EvolutionProposal, GsoeEvolutionEngine};
 pub use error::GsoeError;
 pub use formal_gate::{

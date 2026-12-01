@@ -94,7 +94,7 @@ struct EvolutionSummary {
     epts_paused: Option<bool>,
     rtl_rows: usize,
     operator_result: Option<String>,
-    aegis_accepted: usize,
+    aegis_candidate_registered: usize,
     improvement_iterations: Option<u32>,
     steps_completed: u32,
 }
@@ -132,13 +132,19 @@ pub async fn execute(
         });
     }
 
-    let checkpoint_decision = request.checkpoint.as_ref().map(|checkpoint| {
-        describe_preserve_decision(orchestrator.preserve_checkpoint(Checkpoint::new(
-            checkpoint.task_type.clone(),
-            checkpoint.score,
-            checkpoint.metadata.clone(),
-        )))
-    });
+    // D-14:NaN/∞ checkpoint 分数由 preserver 显式拒绝,错误原样上抛不降级。
+    let checkpoint_decision = if let Some(checkpoint) = &request.checkpoint {
+        let decision = orchestrator
+            .preserve_checkpoint(Checkpoint::new(
+                checkpoint.task_type.clone(),
+                checkpoint.score,
+                checkpoint.metadata.clone(),
+            ))
+            .map_err(|e| ChimeraCliError::EngineError(format!("checkpoint 评估失败: {e}")))?;
+        Some(describe_preserve_decision(decision))
+    } else {
+        None
+    };
 
     let epts_paused = if let Some(epts) = &request.epts {
         let trajectories: Vec<(&str, &str, &str)> = epts
@@ -207,17 +213,24 @@ pub async fn execute(
         None
     };
 
-    let aegis_accepted = if let Some(spec) = request.base_spec.clone().or_else(|| {
+    // D-19:AEGIS 接受的候选带物化 CI 证据;登记后仅设 A/B 候选,不自动 promote。
+    // 汇总字段语义同步更名(accepted ≠ active,旧名把"候选登记"误报为"已激活")。
+    let aegis_candidate_registered = if let Some(spec) = request.base_spec.clone().or_else(|| {
         request
             .descriptor
             .as_ref()
             .and_then(|descriptor| gsoe_evolution::MetaAgentAdapter::adapt(descriptor).ok())
     }) {
         let verdict = orchestrator
-            .run_aegis(&request.trajectories, spec, &ci_gate, &workspace_root)
+            .run_aegis(
+                &request.trajectories,
+                spec.clone(),
+                &ci_gate,
+                &workspace_root,
+            )
             .await?;
         if let Some(candidate) = verdict.accepted {
-            orchestrator.register_spec(candidate)?;
+            orchestrator.register_aegis_candidate(&spec, candidate)?;
             1
         } else {
             0
@@ -239,7 +252,7 @@ pub async fn execute(
         epts_paused,
         rtl_rows,
         operator_result,
-        aegis_accepted,
+        aegis_candidate_registered,
         improvement_iterations,
         steps_completed,
     };
@@ -247,14 +260,14 @@ pub async fn execute(
         output::print_json(&summary)?;
     } else {
         output::print_info(&format!(
-            "进化编排完成: spec={registered_version:?}, ci_veto={ci_veto_after:?}, checkpoint={checkpoint_decision:?}, epts_paused={epts_paused:?}, rtl_rows={rtl_rows}, operator={operator_result:?}, aegis_accepted={aegis_accepted}, improvement_iterations={improvement_iterations:?}, steps={steps_completed}",
+            "进化编排完成: spec={registered_version:?}, ci_veto={ci_veto_after:?}, checkpoint={checkpoint_decision:?}, epts_paused={epts_paused:?}, rtl_rows={rtl_rows}, operator={operator_result:?}, aegis_candidate_registered={aegis_candidate_registered}, improvement_iterations={improvement_iterations:?}, steps={steps_completed}",
             registered_version = summary.registered_version,
             ci_veto_after = summary.ci_veto_after,
             checkpoint_decision = summary.checkpoint_decision,
             epts_paused = summary.epts_paused,
             rtl_rows = summary.rtl_rows,
             operator_result = summary.operator_result,
-            aegis_accepted = summary.aegis_accepted,
+            aegis_candidate_registered = summary.aegis_candidate_registered,
             improvement_iterations = summary.improvement_iterations,
             steps_completed = summary.steps_completed,
         ));

@@ -54,9 +54,19 @@ impl EvolutionPolicy {
                 reason: format!("elite_ratio={elite_ratio} 超出 [0.0, 1.0]"),
             });
         }
+        // WHY 双边界:下界是 GRPO 组内优势的统计前提;上界是内存放大防护
+        // (D-14),与 `GsoeConfig::validate` 共用同一上限,两条入口一致 fail-closed。
         if rollout_count < 2 {
             return Err(crate::error::GsoeError::InvalidPolicy {
                 reason: format!("rollout_count={rollout_count} 至少为 2(GRPO 组内优势需要)"),
+            });
+        }
+        if rollout_count > crate::config::MAX_ROLLOUT_COUNT {
+            return Err(crate::error::GsoeError::InvalidPolicy {
+                reason: format!(
+                    "rollout_count={rollout_count} 超过上限 {}(内存边界)",
+                    crate::config::MAX_ROLLOUT_COUNT
+                ),
             });
         }
         Ok(Self {
@@ -203,6 +213,21 @@ mod tests {
                 crate::error::GsoeError::InvalidPolicy { .. }
             ));
         }
+    }
+
+    #[test]
+    fn test_evolution_policy_rejects_rollout_over_max() {
+        // D-14:策略边界与配置边界共用 MAX_ROLLOUT_COUNT 上限。
+        let error =
+            EvolutionPolicy::new(0.1, 1.5, 0.2, crate::config::MAX_ROLLOUT_COUNT + 1).unwrap_err();
+        assert!(matches!(
+            error,
+            crate::error::GsoeError::InvalidPolicy { .. }
+        ));
+        assert!(
+            EvolutionPolicy::new(0.1, 1.5, 0.2, crate::config::MAX_ROLLOUT_COUNT).is_ok(),
+            "恰好等于上限的采样数应允许"
+        );
     }
 
     #[test]

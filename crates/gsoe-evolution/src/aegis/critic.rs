@@ -16,6 +16,7 @@ use nexus_contracts::formal_props::VerificationResult;
 use nexus_contracts::HarnessSpec;
 use tracing::info;
 
+use crate::ci_gate::CandidateCiEvidence;
 use crate::formal::critic_monotonicity::CriticMonotonicityChecker;
 
 use super::evolver::SpecCandidate;
@@ -42,11 +43,24 @@ pub struct RejectedCandidate {
     pub reason: String,
 }
 
+/// 被接受的候选 — Critic 裁决的接受臂产出(D-19)
+///
+/// 携带候选 spec 与**物化绑定的 CI 通过证据**。证据只能在 Critic 内部经
+/// `CandidateBinding::materialize` 真实物化后生成,调用方(如 CLI 组合根)
+/// 凭它走 `SpecRegistry::set_candidate` 灰度,不得自动 promote。
+#[derive(Debug, Clone)]
+pub struct AcceptedCandidate {
+    /// 被接受的 HarnessSpec 变体(单 lineage 更新,≤1 个)
+    pub spec: HarnessSpec,
+    /// 候选 CI 通过证据(真实隔离产物 + 工作树指纹绑定)
+    pub evidence: CandidateCiEvidence,
+}
+
 /// Critic 裁决 — 流水线最终输出
 #[derive(Debug, Clone)]
 pub struct CriticVerdict {
-    /// 被接受的变体(≤1 个,单 lineage 更新)
-    pub accepted: Option<HarnessSpec>,
+    /// 被接受的变体(≤1 个,单 lineage 更新);携带 CI 证据供候选灰度登记
+    pub accepted: Option<AcceptedCandidate>,
     /// 被拒绝的候选清单(含拒绝原因)
     pub rejected: Vec<RejectedCandidate>,
 }
@@ -57,6 +71,59 @@ impl CriticVerdict {
         Self {
             accepted: None,
             rejected: Vec::new(),
+        }
+    }
+}
+
+/// AEGIS Critic 局部配置(Task 5 配置开关归位)
+///
+/// 承载 M0 形式化验证守卫开关与反奖励黑客 tolerance。该开关自
+/// `GsoeConfig` 移除后归本结构局部管理——引擎侧不存在"看着能关实际
+/// 不生效"的 formal 开关(D-05 关联债务清理)。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AegisCriticConfig {
+    /// 是否启用 M0 守卫(Critic 单调性 + 反奖励黑客 + 有界性验证)
+    pub enable_formal_verification: bool,
+    /// 反奖励黑客 tolerance(评分增量/适应度增量 上限,> 0 且有限)
+    pub reward_hacking_tolerance: f64,
+}
+
+impl AegisCriticConfig {
+    /// 默认反奖励黑客 tolerance(评分提升 ≤ 2× 适应度提升)
+    pub const DEFAULT_TOLERANCE: f64 = 2.0;
+
+    /// 按 M0 开关与 tolerance 构造配置
+    #[must_use]
+    pub const fn m0(enable_formal_verification: bool, reward_hacking_tolerance: f64) -> Self {
+        Self {
+            enable_formal_verification,
+            reward_hacking_tolerance,
+        }
+    }
+
+    /// 测试形态:关闭 M0 守卫(等价迁移旧 `GsoeConfig.enable_formal_verification=false` 用法)
+    #[must_use]
+    pub const fn testing_disabled() -> Self {
+        Self {
+            enable_formal_verification: false,
+            ..Self::new()
+        }
+    }
+}
+
+impl Default for AegisCriticConfig {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AegisCriticConfig {
+    /// 默认配置:M0 启用(fail-closed 安全原则)+ 默认 tolerance
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            enable_formal_verification: true,
+            reward_hacking_tolerance: Self::DEFAULT_TOLERANCE,
         }
     }
 }
@@ -75,8 +142,8 @@ impl CriticVerdict {
 pub struct AegisCritic {
     /// M0 形式化验证器（单调性 + 反奖励黑客 + 有界性）
     m0_checker: CriticMonotonicityChecker,
-    /// 是否启用 M0 守卫（由 GsoeConfig.enable_formal_verification 控制）
-    enable_formal_verification: bool,
+    /// 局部配置（M0 守卫开关 + 反奖励黑客 tolerance）
+    config: AegisCriticConfig,
     /// 已接受候选的复合分数历史（用于单调性验证）
     score_history: Vec<f64>,
     /// 已接受候选的适应度历史（与 score_history 一一对应，用于单调性验证的 fitness 序列）
@@ -85,8 +152,6 @@ pub struct AegisCritic {
     /// 它们代表不同语义: fitness 是"客观质量"，score 是"评分"。
     /// 分离可检测"适应度下降但评分上升"的奖励黑客行为。
     fitness_history: Vec<f64>,
-    /// 反奖励黑客 tolerance（评分增量/适应度增量 上限）
-    reward_hacking_tolerance: f64,
 }
 
 impl Default for AegisCritic {
@@ -98,31 +163,23 @@ impl Default for AegisCritic {
 impl AegisCritic {
     /// 创建审查器（默认启用 M0 守卫）
     pub fn new() -> Self {
-        Self {
-            m0_checker: CriticMonotonicityChecker::new(),
-            enable_formal_verification: true,
-            score_history: Vec::new(),
-            fitness_history: Vec::new(),
-            reward_hacking_tolerance: 2.0, // 默认 tolerance: 评分提升 ≤ 2× 适应度提升
-        }
+        Self::with_config(AegisCriticConfig::new())
     }
 
-    /// 创建审查器并指定 M0 守卫配置
+    /// 创建审查器并指定局部配置
     ///
     /// # 参数
-    /// - `enable_formal_verification`: 是否启用 M0 形式化验证守卫
-    /// - `reward_hacking_tolerance`: 反奖励黑客 tolerance（> 0）
+    /// - `config`: M0 守卫开关 + 反奖励黑客 tolerance
     ///
     /// # 使用场景
-    /// - 测试环境: `with_config(false, 2.0)` 关闭 M0 守卫
-    /// - 严格模式: `with_config(true, 1.0)` 不允许任何评分放大
-    pub fn with_config(enable_formal_verification: bool, reward_hacking_tolerance: f64) -> Self {
+    /// - 测试环境: `with_config(AegisCriticConfig::testing_disabled())` 关闭 M0 守卫
+    /// - 严格模式: `with_config(AegisCriticConfig::m0(true, 1.0))` 不允许任何评分放大
+    pub fn with_config(config: AegisCriticConfig) -> Self {
         Self {
             m0_checker: CriticMonotonicityChecker::new(),
-            enable_formal_verification,
+            config,
             score_history: Vec::new(),
             fitness_history: Vec::new(),
-            reward_hacking_tolerance,
         }
     }
 
@@ -196,15 +253,32 @@ impl AegisCritic {
                 })?;
 
             if ci_result.passed {
-                // 记录接受分数到历史（M0 守卫下次验证使用）
-                self.record_accepted(&candidate.spec);
-                info!(
-                    spec = %candidate.spec.meta.name,
-                    version = candidate.spec.meta.version,
-                    rationale = %candidate.rationale,
-                    "AEGIS Critic 接受变体候选"
-                );
-                verdict.accepted = Some(candidate.spec);
+                // D-19:接受臂必须携带物化绑定的 CI 通过证据。以 Critic 本地物化
+                // 绑定为准(CiGate 非 subprocess 档的 passed 结果不内嵌绑定);
+                // 证据构造只在 CI 通过且无失败时成功,Err 臂为 fail-closed 防御位。
+                match CandidateCiEvidence::from_materialized_binding(&ci_result, binding) {
+                    Ok(evidence) => {
+                        // 记录接受分数到历史（M0 守卫下次验证使用）
+                        self.record_accepted(&candidate.spec);
+                        info!(
+                            spec = %candidate.spec.meta.name,
+                            version = candidate.spec.meta.version,
+                            rationale = %candidate.rationale,
+                            "AEGIS Critic 接受变体候选"
+                        );
+                        verdict.accepted = Some(AcceptedCandidate {
+                            spec: candidate.spec,
+                            evidence,
+                        });
+                    }
+                    Err(error) => {
+                        verdict.rejected.push(RejectedCandidate {
+                            spec_name: name,
+                            version,
+                            reason: format!("候选 CI 证据绑定失败: {error}"),
+                        });
+                    }
+                }
             } else {
                 let failures: Vec<String> = ci_result
                     .failures
@@ -237,7 +311,7 @@ impl AegisCritic {
         candidate: &HarnessSpec,
         base_spec: &HarnessSpec,
     ) -> Result<(), GsoeError> {
-        if !self.enable_formal_verification {
+        if !self.config.enable_formal_verification {
             return Ok(());
         }
 
@@ -279,7 +353,7 @@ impl AegisCritic {
         let hack_result = self.m0_checker.verify_no_reward_hacking(
             &fitness_seq,
             &score_seq,
-            self.reward_hacking_tolerance,
+            self.config.reward_hacking_tolerance,
         );
         if let VerificationResult::Violated { counterexample, .. } = &hack_result {
             return Err(GsoeError::FormalVerificationFailed {
@@ -425,7 +499,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_critic_accepts_bounded_candidate_passing_ci() {
-        let mut critic = AegisCritic::with_config(true, 2.0); // M0 启用
+        let mut critic = AegisCritic::with_config(AegisCriticConfig::m0(true, 2.0)); // M0 启用
         let gate = MockCiGate::with_passing_result();
         let verdict = select_in_workspace(
             &mut critic,
@@ -472,7 +546,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_critic_rejects_on_ci_gate_failure() {
-        let mut critic = AegisCritic::with_config(false, 2.0); // M0 关闭: 测试 CiGate 失败路径
+        let mut critic = AegisCritic::with_config(AegisCriticConfig::m0(false, 2.0)); // M0 关闭: 测试 CiGate 失败路径
         let gate = MockCiGate::with_failing_result(vec![CiFailure::new(
             CiFailureKind::TestFailed,
             "smoke test broke",
@@ -490,7 +564,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_critic_single_lineage_update() {
-        let mut critic = AegisCritic::with_config(false, 2.0); // M0 关闭: 测试单 lineage 约束
+        let mut critic = AegisCritic::with_config(AegisCriticConfig::m0(false, 2.0)); // M0 关闭: 测试单 lineage 约束
         let gate = MockCiGate::with_passing_result();
         // 两个合法候选:仅首个晋级,次个因单 lineage 约束被拒
         let verdict = select_in_workspace(
@@ -511,7 +585,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_m0_guard_accepts_improving_candidate() {
-        let mut critic = AegisCritic::with_config(true, 2.0);
+        let mut critic = AegisCritic::with_config(AegisCriticConfig::m0(true, 2.0));
         let gate = MockCiGate::with_passing_result();
 
         // 基线: max_attempts=5, 分数=1/(1+0.25)=0.8
@@ -530,7 +604,7 @@ mod tests {
     async fn test_m0_guard_accepts_consistent_worsening() {
         // M0 守卫验证的是"分数-适应度"关系的一致性，而非候选质量。
         // 当适应度和分数同步下降时（一致性行为），M0 应允许通过。
-        let mut critic = AegisCritic::with_config(true, 2.0);
+        let mut critic = AegisCritic::with_config(AegisCriticConfig::m0(true, 2.0));
         let gate = MockCiGate::with_passing_result();
 
         // 基线: max_attempts=5, fitness=0.75, score=0.8
@@ -551,7 +625,7 @@ mod tests {
         // 使用严格 tolerance=0.5: 评分提升不能超过适应度提升的 0.5 倍
         // 从 max_attempts=5 (fitness=0.75, score=0.8) 到 max_attempts=1 (fitness=0.95, score=0.952)
         // Δfitness=0.2, Δscore=0.152, tolerance=0.5 → 0.152 > 0.5×0.2=0.1 → 违反!
-        let mut critic = AegisCritic::with_config(true, 0.5);
+        let mut critic = AegisCritic::with_config(AegisCriticConfig::m0(true, 0.5));
         let gate = MockCiGate::with_passing_result();
 
         let base = base_spec(); // max_attempts=5
@@ -571,7 +645,7 @@ mod tests {
     #[tokio::test]
     async fn test_m0_guard_disabled_allows_any_candidate() {
         // 关闭 M0 守卫后，即使退步候选也能通过（回到原始行为）
-        let mut critic = AegisCritic::with_config(false, 2.0);
+        let mut critic = AegisCritic::with_config(AegisCriticConfig::m0(false, 2.0));
         let gate = MockCiGate::with_passing_result();
 
         let base = base_spec();
@@ -587,7 +661,7 @@ mod tests {
     #[tokio::test]
     async fn test_m0_guard_tracks_history_across_multiple_selections() {
         // 使用严格 tolerance=0.5 测试历史序列中的反奖励黑客检测
-        let mut critic = AegisCritic::with_config(true, 0.5);
+        let mut critic = AegisCritic::with_config(AegisCriticConfig::m0(true, 0.5));
         let gate = MockCiGate::with_passing_result();
 
         let base = base_spec(); // max_attempts=5, fitness=0.75, score=0.8
@@ -600,7 +674,7 @@ mod tests {
         assert_eq!(critic.score_history_len(), 0, "被拒不应记录历史");
 
         // 第二轮: 使用宽松 tolerance=2.0 接受一个候选
-        let mut critic = AegisCritic::with_config(true, 2.0);
+        let mut critic = AegisCritic::with_config(AegisCriticConfig::m0(true, 2.0));
         let c2 = candidate_with(3, 1000);
         let v2 = select_in_workspace(&mut critic, vec![c2], &base, &gate).await;
         assert!(v2.accepted.is_some(), "宽松 tolerance 下候选应通过");
@@ -619,7 +693,7 @@ mod tests {
     #[tokio::test]
     async fn test_m0_guard_detects_reward_hacking() {
         // 使用严格 tolerance=0.5: 评分提升不能超过适应度提升的 0.5 倍
-        let mut critic = AegisCritic::with_config(true, 0.5);
+        let mut critic = AegisCritic::with_config(AegisCriticConfig::m0(true, 0.5));
         let gate = MockCiGate::with_passing_result();
 
         // 基线: max_attempts=5, fitness=0.75, score=0.8

@@ -42,7 +42,9 @@ pub mod digester;
 pub mod evolver;
 pub mod planner;
 
-pub use critic::{AegisCritic, CriticVerdict, RejectedCandidate};
+pub use critic::{
+    AcceptedCandidate, AegisCritic, AegisCriticConfig, CriticVerdict, RejectedCandidate,
+};
 pub use digester::{DigestedTrajectories, FailurePattern, TrajectoryDigester};
 pub use evolver::{SpecCandidate, SpecEvolver};
 pub use planner::{AdaptationDirection, AdaptationPlan, AdaptationPlanner};
@@ -232,10 +234,10 @@ mod tests {
             .expect("流水线不应报错");
         let accepted = verdict.accepted.expect("timeout 主导失败应产出变体");
         // 变体版本递增且 parent 指向基线
-        assert_eq!(accepted.meta.version, 2);
-        assert_eq!(accepted.meta.parent, Some(1));
+        assert_eq!(accepted.spec.meta.version, 2);
+        assert_eq!(accepted.spec.meta.parent, Some(1));
         // 放宽重试:max_attempts 高于基线
-        assert!(accepted.retry.max_attempts > RetryPolicy::default().max_attempts);
+        assert!(accepted.spec.retry.max_attempts > RetryPolicy::default().max_attempts);
     }
 
     #[tokio::test]

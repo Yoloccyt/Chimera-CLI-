@@ -41,9 +41,17 @@ pub fn mutate_with_direction(
     let seed = hash_seed(&policy.mutation_rate.to_le_bytes())
         .wrapping_add(hash_seed(&policy.selection_pressure.to_le_bytes()));
 
-    // 模型方向引导（注入且方向非零时生效）
+    // 模型方向引导(注入且方向非零时生效)
     if let Some(m) = invoker {
         let direction = m.mutate_direction(seed);
+        // D-14:非有限方向必须显式拒绝——NaN 会经 `rate * direction` 污染 magnitude,
+        // 再经 apply_mutation 的 clamp 存活进策略(f32::clamp 对 NaN 返回 NaN),
+        // 最终把 NaN 写进引擎状态,提案/事件数值面全线失真。
+        if !direction.is_finite() {
+            return Err(GsoeError::MutationFailed {
+                reason: format!("mutate_direction 返回非有限值: {direction}"),
+            });
+        }
         if direction != 0.0 {
             return Ok(MutationCandidate {
                 policy_id: format!("policy-{}", seed % 10000),
@@ -160,6 +168,26 @@ mod tests {
         let candidate = mutate(&policy, 0.1).unwrap();
         assert_eq!(candidate.mutation_type, MutationType::Elite);
         assert_eq!(candidate.magnitude, 0.0);
+    }
+
+    #[test]
+    fn test_mutate_rejects_non_finite_direction() {
+        // D-14:NaN/∞ 变异方向必须显式拒绝,不得污染 magnitude 进入策略。
+        struct NanInvoker;
+        impl crate::policy::model::PolicyModelInvoker for NanInvoker {
+            fn logits(&self, _seed: u64, dim: usize) -> Vec<f32> {
+                vec![0.0; dim]
+            }
+            fn judge_fitness(&self, _reward: f32, _action_count: usize) -> f32 {
+                0.5
+            }
+            fn mutate_direction(&self, _seed: u64) -> f32 {
+                f32::NAN
+            }
+        }
+        let policy = make_policy();
+        let error = mutate_with_direction(&policy, 0.1, Some(&NanInvoker)).unwrap_err();
+        assert!(matches!(error, GsoeError::MutationFailed { .. }));
     }
 
     #[test]
