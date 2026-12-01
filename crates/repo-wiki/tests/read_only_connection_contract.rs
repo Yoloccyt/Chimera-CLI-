@@ -37,21 +37,14 @@ fn open_store(tmp: &tempfile::TempDir) -> WikiStore {
 
 /// 在读连接上执行一条写语句。Ok = 违反只读契约（当前实现），Err = 期望语义。
 fn attempt_write(store: &WikiStore, sql: &str) -> Result<(), WikiError> {
-    store.with_read_conn_sync(|conn| {
-        conn.execute(sql, [])
-            .map(|_| ())
-            .map_err(WikiError::from)
-    })
+    store.with_read_conn_sync(|conn| conn.execute(sql, []).map(|_| ()).map_err(WikiError::from))
 }
 
 #[tokio::test]
 async fn read_only_connection_rejects_insert_update_delete_and_ddl() {
     let tmp = tempfile::tempdir().expect("创建临时目录失败");
     let store = open_store(&tmp);
-    store
-        .insert(entry("ro-1"))
-        .await
-        .expect("写入种子条目失败");
+    store.insert(entry("ro-1")).await.expect("写入种子条目失败");
 
     let insert = attempt_write(
         &store,
@@ -59,7 +52,10 @@ async fn read_only_connection_rejects_insert_update_delete_and_ddl() {
          VALUES ('ro-evil', 'evil', 'evil', '[]', X'00000000000000000000000000000000',
                  '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');",
     );
-    let update = attempt_write(&store, "UPDATE entries SET title = 'hacked' WHERE entry_id = 'ro-1';");
+    let update = attempt_write(
+        &store,
+        "UPDATE entries SET title = 'hacked' WHERE entry_id = 'ro-1';",
+    );
     let delete = attempt_write(&store, "DELETE FROM entries WHERE entry_id = 'ro-1';");
     let ddl = attempt_write(&store, "CREATE TABLE ro_ddl (x INTEGER);");
 
