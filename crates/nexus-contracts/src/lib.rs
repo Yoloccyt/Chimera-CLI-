@@ -307,7 +307,8 @@ pub use spec::scheduler_contract;
 
 /// 工作流 DAG 契约 — L5 领域工作流 × 共享 DAG 内核的 L0 类型接缝
 /// （x-23 Task 8，关 C-05；值级面有意不进 `l0_surface!` 宏——`RetryPolicy` 与
-/// harness_spec 族同名，沿组路径 + 根模块面发布）
+/// harness_spec 族同名不同形：本侧为 initial/max 双界 Duration 模型（计划 §3.2
+/// 权威），harness 侧为 backoff_ms + exponential 开关，沿根模块面发布避免歧义）
 pub use spec::workflow_contract;
 
 /// 事件元数据契约 — L0 共享的事件追踪元信息(Task 3.10,ADR-033 扩展)

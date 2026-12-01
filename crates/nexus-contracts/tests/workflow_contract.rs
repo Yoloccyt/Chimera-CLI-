@@ -2,67 +2,79 @@
 //!
 //! # 锁什么
 //! 1. **serde 往返**（ADR-004 口径：JSON + MessagePack 双通道）——全部线型载荷
-//!    （ID newtype / 枚举 / 快照 / 错误）可编解码且逐字段等价;
-//! 2. **纯类型性质**——ID 透明 newtype 语义、枚举 snake_case 线名、默认值与
-//!    serde `default` 兜底、`WorkflowSubmission::shape_error` 形状判定;
+//!    （ID newtype / 枚举 / 规格 / 快照 / 错误）可编解码且逐字段等价;
+//!    `WorkflowContext` 为刻意的 serde 边界（Instant/AtomicBool 无线型,计划 §3.2
+//!    Serialize 边界裁决）,本文件以构造/取消旗标语义测试代替;
+//! 2. **纯类型性质**——ID 透明 newtype 语义、枚举 snake_case 线名、
+//!    `WorkflowTask` 双入口默认拒绝语义、`WorkflowSubmission` 双键控形状;
 //! 3. **对象安全**——`WorkflowPort` / `WorkflowTask` 的 `Arc<dyn …>` 可用性
 //!    编译断言 + 经 dyn 虚表真实调用（stub 实现）;
-//! 4. **错误 Display**——`WorkflowError` 每个变体的 thiserror 消息面。
+//! 4. **错误分类**——`WorkflowError` 六变体的 thiserror 消息面与重试分类语义。
 //!
 //! 图结构校验（环/悬空边/重复 ID）与调度内核不在本契约——x-23 Task 9
 //! （共享 DAG 内核）的论域,本文件不越界预锁。
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test code idiom; E-5 targets production code
 
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use nexus_contracts::workflow_contract::{
-    DagId, DagSpec, NodeId, NodeSpec, ResourceBudget, ResourceClass, WorkflowContext,
-    WorkflowError, WorkflowKind, WorkflowNodeSnapshot, WorkflowNodeState, WorkflowOutput,
-    WorkflowPort, WorkflowRunId, WorkflowRunState::*, WorkflowSnapshot, WorkflowSubmission,
-    WorkflowTask,
+    BoxFuture, DagId, DagSpec, NodeId, NodeSpec, ResourceBudget, ResourceClass, RetryPolicy,
+    WorkflowContext, WorkflowError, WorkflowKind, WorkflowNodeSnapshot, WorkflowNodeState,
+    WorkflowOutput, WorkflowPort, WorkflowRunId, WorkflowRunState, WorkflowSnapshot,
+    WorkflowSubmission, WorkflowTask,
 };
 use nexus_contracts::TaskPriority;
 
 /// 构造一个覆盖全字段的样例 DAG（线性依赖 a→b→c,混合资源类别）
 fn sample_dag() -> DagSpec {
+    let budget = ResourceBudget {
+        max_items: 1_000,
+        max_bytes: 64 * 1024,
+        max_duration: Duration::from_secs(30),
+    };
+    let retry = RetryPolicy {
+        max_attempts: 3,
+        initial_backoff: Duration::from_millis(100),
+        max_backoff: Duration::from_secs(2),
+    };
+    let node =
+        |id: &str, kind: WorkflowKind, deps: Vec<NodeId>, resource: ResourceClass| NodeSpec {
+            id: NodeId::new(id),
+            kind,
+            dependencies: deps,
+            priority: TaskPriority::High,
+            resource,
+            budget: budget.clone(),
+            retry: retry.clone(),
+            input_digest: format!("digest-{id}"),
+        };
     DagSpec {
-        dag_id: DagId::new("dag-x"),
+        id: DagId::new("dag-x"),
         nodes: vec![
-            NodeSpec {
-                id: NodeId::new("a"),
-                kind: WorkflowKind::WikiIngest,
-                deps: vec![],
-                resource: ResourceClass::Io,
-                retry: Default::default(),
-            },
-            NodeSpec {
-                id: NodeId::new("b"),
-                kind: WorkflowKind::WikiSearch,
-                deps: vec![NodeId::new("a")],
-                resource: ResourceClass::Cpu,
-                retry: Default::default(),
-            },
-            NodeSpec {
-                id: NodeId::new("c"),
-                kind: WorkflowKind::FitnessEvaluate,
-                deps: vec![NodeId::new("b")],
-                resource: ResourceClass::Cpu,
-                retry: Default::default(),
-            },
+            node("a", WorkflowKind::WikiIngest, vec![], ResourceClass::Io),
+            node(
+                "b",
+                WorkflowKind::WikiIndexRebuild,
+                vec![NodeId::new("a")],
+                ResourceClass::DbWrite,
+            ),
+            node(
+                "c",
+                WorkflowKind::FitnessEvaluate,
+                vec![NodeId::new("b")],
+                ResourceClass::Cpu,
+            ),
         ],
-        budget: ResourceBudget {
-            max_concurrent: 4,
-            wall_clock_ms: Some(60_000),
-        },
-        priority: TaskPriority::High,
     }
 }
 
 fn sample_snapshot() -> WorkflowSnapshot {
     WorkflowSnapshot {
         run_id: WorkflowRunId::new("run-1"),
-        dag_id: DagId::new("dag-x"),
-        state: Failed,
+        state: WorkflowRunState::Failed,
         nodes: vec![
             WorkflowNodeSnapshot {
                 node_id: NodeId::new("a"),
@@ -72,16 +84,13 @@ fn sample_snapshot() -> WorkflowSnapshot {
             },
             WorkflowNodeSnapshot {
                 node_id: NodeId::new("b"),
-                state: WorkflowNodeState::Failed,
-                attempts: 3,
-                error: Some(WorkflowError::NodeFailed(
-                    NodeId::new("b"),
-                    "boom".to_string(),
-                )),
+                state: WorkflowNodeState::RetryWait,
+                attempts: 2,
+                error: Some("transient: lock busy".to_string()),
             },
         ],
-        elapsed_ms: 42,
-        error: Some(WorkflowError::UnknownRun(WorkflowRunId::new("run-0"))),
+        started_at: Some("2026-12-02T00:00:00Z".to_string()),
+        finished_at: None,
     }
 }
 
@@ -108,7 +117,7 @@ fn id_newtype_transparent_and_owned_semantics() {
     let run = WorkflowRunId::new("r1");
     assert_eq!(serde_json::to_string(&run).expect("编码"), "\"r1\"");
 
-    // 值语义:相等按内容,Hash 可用于 registry 键
+    // 值语义:相等按内容,Hash 可用于 registry / HashMap 键
     assert_eq!(DagId::new("d1"), dag);
     assert_ne!(DagId::new("d1"), DagId::new("d2"));
     let mut set = std::collections::HashSet::new();
@@ -124,47 +133,53 @@ fn id_newtype_transparent_and_owned_semantics() {
 #[test]
 fn enums_serde_snake_case_wire_names() {
     // 枚举线名 = snake_case（与 tool_plan / knowledge 等 L0 契约同口径）
-    let cases: &[(WorkflowKind, &str)] = &[
+    let kinds: &[(WorkflowKind, &str)] = &[
         (WorkflowKind::WikiIngest, "\"wiki_ingest\""),
+        (WorkflowKind::WikiIndexRebuild, "\"wiki_index_rebuild\""),
         (WorkflowKind::WikiSearch, "\"wiki_search\""),
         (WorkflowKind::SkillLoad, "\"skill_load\""),
         (WorkflowKind::SpecValidate, "\"spec_validate\""),
         (WorkflowKind::CiEvaluate, "\"ci_evaluate\""),
         (WorkflowKind::FitnessEvaluate, "\"fitness_evaluate\""),
     ];
-    for (kind, want) in cases {
+    for (kind, want) in kinds {
         assert_eq!(
             serde_json::to_string(kind).expect("编码"),
             *want,
             "WorkflowKind 线名漂移"
         );
     }
-    assert_eq!(
-        serde_json::to_string(&ResourceClass::Io).expect("编码"),
-        "\"io\""
-    );
-    assert_eq!(
-        serde_json::to_string(&ResourceClass::Cpu).expect("编码"),
-        "\"cpu\""
-    );
-    // 运行/节点状态机的全部终态与线名锁定（Interrupted 为重启遗留标记,计划 Assumption 4）
+    // ResourceClass 五类（计划 §3.2 权威形状）
+    for (rc, want) in [
+        (ResourceClass::DbRead, "\"db_read\""),
+        (ResourceClass::DbWrite, "\"db_write\""),
+        (ResourceClass::Cpu, "\"cpu\""),
+        (ResourceClass::Io, "\"io\""),
+        (ResourceClass::Subprocess, "\"subprocess\""),
+    ] {
+        assert_eq!(serde_json::to_string(&rc).expect("编码"), want);
+    }
+    // 运行状态机六态（Partial 为部分成功终态,Interrupted 为重启遗留标记）
     for (state, want) in [
-        (Pending, "\"pending\""),
-        (Running, "\"running\""),
-        (Succeeded, "\"succeeded\""),
-        (Failed, "\"failed\""),
-        (Cancelled, "\"cancelled\""),
-        (Interrupted, "\"interrupted\""),
+        (WorkflowRunState::Running, "\"running\""),
+        (WorkflowRunState::Succeeded, "\"succeeded\""),
+        (WorkflowRunState::Partial, "\"partial\""),
+        (WorkflowRunState::Failed, "\"failed\""),
+        (WorkflowRunState::Cancelled, "\"cancelled\""),
+        (WorkflowRunState::Interrupted, "\"interrupted\""),
     ] {
         assert_eq!(serde_json::to_string(&state).expect("编码"), want);
     }
+    // 节点状态机八态（Ready/RetryWait 为调度中间态）
     for (state, want) in [
         (WorkflowNodeState::Pending, "\"pending\""),
+        (WorkflowNodeState::Ready, "\"ready\""),
         (WorkflowNodeState::Running, "\"running\""),
+        (WorkflowNodeState::RetryWait, "\"retry_wait\""),
         (WorkflowNodeState::Succeeded, "\"succeeded\""),
         (WorkflowNodeState::Failed, "\"failed\""),
-        (WorkflowNodeState::Cancelled, "\"cancelled\""),
         (WorkflowNodeState::Skipped, "\"skipped\""),
+        (WorkflowNodeState::Cancelled, "\"cancelled\""),
     ] {
         assert_eq!(serde_json::to_string(&state).expect("编码"), want);
     }
@@ -176,253 +191,228 @@ fn dag_spec_full_serde_roundtrip() {
 }
 
 #[test]
-fn dag_spec_serde_defaults_fill_gaps() {
-    // 缺省字段（budget / priority / deps / retry）反序列化时按契约默认兜底
-    let json = r#"{"dag_id":"dag-y","nodes":[{"id":"a","kind":"wiki_ingest","resource":"cpu"}]}"#;
-    let dag: DagSpec = serde_json::from_str(json).expect("缺省字段须可解码");
-    assert_eq!(dag.budget, ResourceBudget::default());
-    assert_eq!(dag.budget.max_concurrent, 8, "max_concurrent 默认 8");
-    assert_eq!(dag.budget.wall_clock_ms, None);
-    assert_eq!(dag.priority, TaskPriority::Medium, "priority 默认 Medium");
-    assert!(dag.nodes[0].deps.is_empty(), "deps 默认空");
-    assert_eq!(
-        dag.nodes[0].retry,
-        nexus_contracts::workflow_contract::RetryPolicy::default()
-    );
-}
-
-#[test]
-fn retry_policy_is_harness_spec_type_reused() {
-    // Ω6-Reuse 锁:workflow_contract::RetryPolicy 是 harness_spec::RetryPolicy 的
-    // 再导出（同一类型,非平行定义）——类型等价由赋值编译断言
-    let reused: nexus_contracts::workflow_contract::RetryPolicy =
-        nexus_contracts::harness_spec::RetryPolicy::default();
-    assert_eq!(reused.max_attempts, 5);
-    // 两个路径 serde 线型一致（同一类型的双路径,无双真值源）
-    let via_wf = serde_json::to_string(&reused).expect("编码");
-    let via_hs = serde_json::to_string(&nexus_contracts::harness_spec::RetryPolicy::default())
-        .expect("编码");
-    assert_eq!(via_wf, via_hs);
-}
-
-#[test]
-fn snapshot_and_context_roundtrip() {
+fn snapshot_output_and_error_roundtrip() {
     assert_roundtrip(&sample_snapshot());
-    let ctx = WorkflowContext {
-        run_id: WorkflowRunId::new("run-1"),
-        node_id: NodeId::new("a"),
-        attempt: 2,
-        input: b"payload".to_vec(),
-    };
-    assert_roundtrip(&ctx);
     let out = WorkflowOutput {
-        payload: b"result".to_vec(),
+        output_digest: "sha256:abc".to_string(),
+        artifacts: vec!["ref://wiki/1".to_string(), "ref://wiki/2".to_string()],
+        metrics: vec![("ingested".to_string(), 42.0)],
     };
     assert_roundtrip(&out);
-}
-
-#[test]
-fn error_variants_roundtrip_and_display() {
-    // Display 消息面（thiserror,库层错误标准 §4.1）
-    let invalid = WorkflowError::InvalidDag("cycle at a".to_string());
-    assert_eq!(format!("{invalid}"), "invalid dag: cycle at a");
-    let unknown_node = WorkflowError::UnknownNode(NodeId::new("ghost"));
-    assert_eq!(format!("{unknown_node}"), "unknown node: ghost");
-    let unknown_run = WorkflowError::UnknownRun(WorkflowRunId::new("r9"));
-    assert_eq!(format!("{unknown_run}"), "unknown run: r9");
-    let node_failed = WorkflowError::NodeFailed(NodeId::new("b"), "boom".to_string());
-    assert_eq!(format!("{node_failed}"), "node b failed: boom");
-    let cancelled = WorkflowError::Cancelled(WorkflowRunId::new("r9"));
-    assert_eq!(format!("{cancelled}"), "run cancelled: r9");
-    let budget = WorkflowError::BudgetExceeded("wall clock".to_string());
-    assert_eq!(format!("{budget}"), "budget exceeded: wall clock");
-    let internal = WorkflowError::Internal("port down".to_string());
-    assert_eq!(
-        format!("{internal}"),
-        "workflow port internal error: port down"
-    );
-
-    // 携带 ID 的变体 serde 往返（snapshot 内嵌错误随快照序列化）
+    // 错误全变体（重试分类:Transient 可退避重试,Permanent 立即终态,DependencyFailed 传播）
     for err in [
-        invalid,
-        unknown_node,
-        unknown_run.clone(),
-        node_failed,
-        cancelled,
-        budget,
-        internal,
+        WorkflowError::InvalidInput("bad node".to_string()),
+        WorkflowError::Cancelled,
+        WorkflowError::DeadlineExceeded,
+        WorkflowError::Transient("lock busy".to_string()),
+        WorkflowError::Permanent("validation refused".to_string()),
+        WorkflowError::DependencyFailed("a -> b".to_string()),
     ] {
         assert_roundtrip(&err);
     }
+}
+
+#[test]
+fn context_is_serde_boundary_with_cancel_flag_semantics() {
+    // WorkflowContext 为计划 §3.2 的 Serialize 边界:Instant/AtomicBool 不进 serde 面
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let ctx = WorkflowContext {
+        cancelled: Arc::clone(&cancelled),
+        deadline: Instant::now() + Duration::from_secs(5),
+        attempt: 2,
+    };
+    assert!(!ctx.cancelled.load(Ordering::Relaxed));
+    // 内核置位 -> 任务观测（协作式取消旗标的共享语义）
+    cancelled.store(true, Ordering::Relaxed);
+    assert!(ctx.cancelled.load(Ordering::Relaxed), "取消旗标须共享可见");
+    assert_eq!(ctx.attempt, 2);
+    assert!(ctx.deadline > Instant::now(), "deadline 为未来时刻");
+    // Clone = 共享同一旗标与时刻（Arc 语义）
+    let cloned = ctx.clone();
+    assert!(cloned.cancelled.load(Ordering::Relaxed));
+}
+
+#[test]
+fn error_display_and_retry_classification() {
+    // thiserror 消息面（库层错误标准 §4.1）
     assert_eq!(
-        unknown_run,
-        WorkflowError::UnknownRun(WorkflowRunId::new("r9"))
+        format!("{}", WorkflowError::InvalidInput("x".to_string())),
+        "invalid input: x"
+    );
+    assert_eq!(
+        format!("{}", WorkflowError::Cancelled),
+        "workflow cancelled"
+    );
+    assert_eq!(
+        format!("{}", WorkflowError::DeadlineExceeded),
+        "workflow deadline exceeded"
+    );
+    assert_eq!(
+        format!("{}", WorkflowError::Transient("net".to_string())),
+        "transient failure: net"
+    );
+    assert_eq!(
+        format!("{}", WorkflowError::Permanent("bad".to_string())),
+        "permanent failure: bad"
+    );
+    assert_eq!(
+        format!("{}", WorkflowError::DependencyFailed("a".to_string())),
+        "dependency failed: a"
     );
 }
 
 // ===== 对象安全:Arc<dyn …> 可用性编译断言 + 经 dyn 虚表真实调用 =====
 
-/// 最小 stub 任务 — 立即成功,产出空载荷
+/// 最小 stub 任务 — 只实现 kind(),双入口走默认拒绝语义
 struct StubTask {
     kind: WorkflowKind,
-    resource: ResourceClass,
 }
 
 impl WorkflowTask for StubTask {
     fn kind(&self) -> WorkflowKind {
         self.kind
     }
-
-    fn resource_class(&self) -> ResourceClass {
-        self.resource
-    }
-
-    fn run<'a>(
-        &'a self,
-        _ctx: WorkflowContext,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<WorkflowOutput, WorkflowError>> + Send + 'a>,
-    > {
-        Box::pin(std::future::ready(Ok(WorkflowOutput {
-            payload: Vec::new(),
-        })))
-    }
 }
 
-/// 最小 stub 端口 — submit 仅做形状校验,cancel/snapshot 恒 UnknownRun
+/// 最小 stub 端口 — submit 恒受理,cancel/snapshot 恒错误
 struct StubPort;
 
 impl WorkflowPort for StubPort {
-    fn submit(&self, submission: WorkflowSubmission) -> Result<WorkflowRunId, WorkflowError> {
-        if let Some(err) = submission.shape_error() {
-            return Err(err);
-        }
-        Ok(WorkflowRunId::new("stub-run"))
-    }
-
-    fn cancel(&self, run_id: WorkflowRunId) -> Result<(), WorkflowError> {
-        Err(WorkflowError::UnknownRun(run_id))
-    }
-
-    fn snapshot(&self, run_id: WorkflowRunId) -> Result<WorkflowSnapshot, WorkflowError> {
-        Err(WorkflowError::UnknownRun(run_id))
-    }
-
-    fn wait<'a>(
+    fn submit<'a>(
         &'a self,
-        run_id: WorkflowRunId,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<WorkflowSnapshot, WorkflowError>> + Send + 'a>,
-    > {
-        Box::pin(std::future::ready(Err(WorkflowError::UnknownRun(run_id))))
+        _submission: WorkflowSubmission,
+    ) -> BoxFuture<'a, Result<WorkflowRunId, WorkflowError>> {
+        Box::pin(std::future::ready(Ok(WorkflowRunId::new("stub-run"))))
+    }
+
+    fn cancel<'a>(&'a self, _run_id: WorkflowRunId) -> BoxFuture<'a, Result<(), WorkflowError>> {
+        Box::pin(std::future::ready(Err(WorkflowError::InvalidInput(
+            "stub port cannot cancel".to_string(),
+        ))))
+    }
+
+    fn snapshot<'a>(
+        &'a self,
+        _run_id: WorkflowRunId,
+    ) -> BoxFuture<'a, Result<WorkflowSnapshot, WorkflowError>> {
+        Box::pin(std::future::ready(Err(WorkflowError::InvalidInput(
+            "stub port has no registry".to_string(),
+        ))))
+    }
+}
+
+/// 经 noop waker 单线程 poll 一个立即就绪的 boxed future（测试零 Tokio）
+fn poll_ready<F: std::future::Future>(mut fut: std::pin::Pin<Box<F>>) -> F::Output {
+    use std::task::{Context as TaskContext, Poll, Waker};
+    let waker = Waker::noop();
+    let mut task_ctx = TaskContext::from_waker(waker);
+    match fut.as_mut().poll(&mut task_ctx) {
+        Poll::Ready(out) => out,
+        Poll::Pending => panic!("stub future 必须立即 ready"),
     }
 }
 
 #[test]
-fn workflow_port_and_task_are_object_safe() {
-    // 编译断言:dyn 可用（泛型参数化 dyn trait 对象,任一误变非对象安全即编译错）
-    fn port_is_dyn<T: WorkflowPort + ?Sized>() {}
+fn workflow_task_dual_entry_default_rejection_is_object_safe() {
+    // 编译断言:dyn 可用（任一误变非对象安全即编译错）
     fn task_is_dyn<T: WorkflowTask + ?Sized>() {}
-    port_is_dyn::<dyn WorkflowPort>();
     task_is_dyn::<dyn WorkflowTask>();
 
-    // 经 dyn 虚表真实调用,锁「对象安全不只是签名」
     let task: Arc<dyn WorkflowTask> = Arc::new(StubTask {
         kind: WorkflowKind::WikiIngest,
-        resource: ResourceClass::Io,
     });
     assert_eq!(task.kind(), WorkflowKind::WikiIngest);
-    assert_eq!(task.resource_class(), ResourceClass::Io);
 
     let ctx = WorkflowContext {
-        run_id: WorkflowRunId::new("run-1"),
-        node_id: NodeId::new("a"),
+        cancelled: Arc::new(AtomicBool::new(false)),
+        deadline: Instant::now() + Duration::from_secs(5),
         attempt: 1,
-        input: Vec::new(),
     };
-    let out = {
-        // 单线程 poll ready future（L0 零 Tokio:测试亦不引运行时）
-        use std::task::{Context as TaskContext, Poll, Waker};
-        let waker = Waker::noop();
-        let mut task_ctx = TaskContext::from_waker(waker);
-        let mut fut = task.run(ctx);
-        match fut.as_mut().poll(&mut task_ctx) {
-            Poll::Ready(r) => r,
-            Poll::Pending => panic!("stub future 必须立即 ready"),
-        }
-    };
-    assert_eq!(out.expect("stub 任务必须成功").payload, Vec::<u8>::new());
-
-    let port: Arc<dyn WorkflowPort> = Arc::new(StubPort);
-    // 形状非法的提交被端口以 InvalidDag 拒绝（shape_error 为共享判定入口）
-    let rejected = port.submit(WorkflowSubmission::new(sample_dag(), Vec::new()));
+    // 默认拒绝语义（计划 §3.2 权威）:未实现的入口返回 Permanent,而非 panic/静默成功
+    let cpu_err = task
+        .run_cpu(b"input", &ctx)
+        .expect_err("未实现 run_cpu 必须默认拒绝");
     assert!(
-        matches!(rejected, Err(WorkflowError::InvalidDag(_))),
-        "tasks/nodes 长度不等的提交必须被拒: {rejected:?}"
+        matches!(cpu_err, WorkflowError::Permanent(_)),
+        "默认拒绝必须是 Permanent 分类: {cpu_err}"
     );
-    // 形状合法的提交受理,回执运行标识
-    let tasks: Vec<Arc<dyn WorkflowTask>> = (0..3)
-        .map(|_| {
-            Arc::new(StubTask {
-                kind: WorkflowKind::WikiSearch,
-                resource: ResourceClass::Cpu,
-            }) as Arc<dyn WorkflowTask>
-        })
-        .collect();
-    let run_id = port
-        .submit(WorkflowSubmission::new(sample_dag(), tasks))
-        .expect("等长提交必须受理");
-    assert_eq!(run_id, WorkflowRunId::new("stub-run"));
-    // cancel/snapshot/wait 对未知运行恒 UnknownRun
-    assert!(matches!(
-        port.snapshot(run_id.clone()),
-        Err(WorkflowError::UnknownRun(_))
-    ));
+    assert_eq!(
+        format!("{cpu_err}"),
+        "permanent failure: task is not CPU-executable"
+    );
+
+    let async_err = poll_ready(Box::pin(task.run_async(b"input", &ctx)))
+        .expect_err("未实现 run_async 必须默认拒绝");
+    assert!(
+        matches!(async_err, WorkflowError::Permanent(_)),
+        "默认拒绝必须是 Permanent 分类: {async_err}"
+    );
 }
 
 #[test]
-fn submission_shape_error_pairs_length_with_nodes() {
-    // 形状不变量:tasks 与 dag.nodes 按下标一一对应,长度不等即 InvalidDag
-    let dag = sample_dag(); // 3 节点
-    let bad = WorkflowSubmission::new(dag.clone(), Vec::new());
-    let err = bad.shape_error().expect("长度不等必须报 InvalidDag");
-    assert!(
-        matches!(err, WorkflowError::InvalidDag(_)),
-        "形状错误必须走 InvalidDag 变体: {err}"
+fn workflow_port_is_object_safe_and_submission_is_dual_keyed() {
+    // 编译断言:dyn 可用
+    fn port_is_dyn<T: WorkflowPort + ?Sized>() {}
+    port_is_dyn::<dyn WorkflowPort>();
+
+    // 双键控提交（计划 §3.2 权威）:inputs 以 NodeId 键控,handlers 以 WorkflowKind 键控
+    let dag = sample_dag();
+    let mut inputs = HashMap::new();
+    inputs.insert(NodeId::new("a"), b"payload-a".to_vec());
+    let mut handlers: HashMap<WorkflowKind, Arc<dyn WorkflowTask>> = HashMap::new();
+    handlers.insert(
+        WorkflowKind::WikiIngest,
+        Arc::new(StubTask {
+            kind: WorkflowKind::WikiIngest,
+        }),
     );
-    assert!(format!("{err}").contains("3 nodes"));
+    let submission = WorkflowSubmission {
+        spec: dag,
+        inputs,
+        handlers,
+    };
 
-    // 长度对齐即合法（执行体内容由端口/内核进一步裁决,契约不管）
-    let tasks: Vec<Arc<dyn WorkflowTask>> = (0..3)
-        .map(|_| {
-            Arc::new(StubTask {
-                kind: WorkflowKind::WikiSearch,
-                resource: ResourceClass::Cpu,
-            }) as Arc<dyn WorkflowTask>
-        })
-        .collect();
-    let good = WorkflowSubmission::new(dag, tasks);
-    assert!(good.shape_error().is_none(), "等长提交形状合法");
-
-    // Debug 面:只报 dag 与 tasks 长度,不回填执行体细节（Arc<dyn> 无 Debug）
-    let text = format!("{:?}", good);
+    // Debug 面:报 spec + 两键控长度,不回填 handler 细节（Arc<dyn> 无 Debug）
+    let text = format!("{:?}", submission);
     assert!(
         text.contains("WorkflowSubmission"),
         "Debug 面应点名类型: {text}"
     );
     assert!(
-        text.contains("tasks_len"),
-        "Debug 面应给出 tasks 长度: {text}"
+        text.contains("inputs_len"),
+        "Debug 面应给出 inputs 长度: {text}"
     );
+    assert!(
+        text.contains("handlers_len"),
+        "Debug 面应给出 handlers 长度: {text}"
+    );
+
+    // 经 dyn 虚表真实调用三方法（wait() 已按评审 finding M13 删除,端口只剩 submit/cancel/snapshot）
+    let port: Arc<dyn WorkflowPort> = Arc::new(StubPort);
+    let run_id = poll_ready(Box::pin(port.submit(submission))).expect("stub 提交必须受理");
+    assert_eq!(run_id, WorkflowRunId::new("stub-run"));
+    assert!(poll_ready(Box::pin(port.cancel(run_id))).is_err());
+    assert!(poll_ready(Box::pin(port.snapshot(WorkflowRunId::new("x")))).is_err());
 }
 
 #[test]
-fn context_and_output_are_plain_owned_payloads() {
-    // 载荷为领域编码字节,契约不解释内容（审计只存 digest/ref,计划 Assumption 4）
-    let out = WorkflowOutput {
-        payload: vec![0xde, 0xad],
+fn retry_policy_shape_is_dual_bounded_duration() {
+    // I11 锁:RetryPolicy 为 initial/max 双界 Duration 模型（非 harness_spec 的
+    // backoff_ms + exponential 开关）——线型含两个时长字段
+    let retry = RetryPolicy {
+        max_attempts: 3,
+        initial_backoff: Duration::from_millis(50),
+        max_backoff: Duration::from_secs(1),
     };
-    assert_roundtrip(&out);
-    // WorkflowSubmission 含 Arc<dyn WorkflowTask>,刻意不进 serde 面（进程内契约）
-    // ——此处以类型不可序列化的事实表达:无 Serialize 约束可被误加,编译面即真值源。
+    assert_roundtrip(&retry);
+    let json = serde_json::to_value(&retry).expect("编码");
+    assert!(
+        json.get("initial_backoff").is_some(),
+        "线型须含 initial_backoff"
+    );
+    assert!(json.get("max_backoff").is_some(), "线型须含 max_backoff");
+    assert!(
+        json.get("backoff_ms").is_none(),
+        "不得回退为 harness_spec 形状"
+    );
 }

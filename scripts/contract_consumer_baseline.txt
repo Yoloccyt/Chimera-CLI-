@@ -19,6 +19,7 @@ BehaviorContract
 BlockedPattern
 BlueprintSource
 BlueprintStep
+BoxFuture  # x-23 Task 8 评审修复 R1: 端口/任务异步面统一 future 别名（计划 §3.2 权威形状），Task 9 内核接线中
 CalibrationSample
 
 CapabilityTokenStatus
