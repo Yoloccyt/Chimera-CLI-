@@ -1935,6 +1935,8 @@ dependencies = [
  "nexus-events",
  "proptest",
  "rand 0.8.6",
+ "rmp-serde",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2",

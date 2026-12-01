@@ -149,6 +149,18 @@ pub struct EvolutionOrchestrator {
     rtl_shadow: gsoe_evolution::rtl_shadow::AsyncFeedbackCollector,
     /// 独立算子执行面;不接入 LLM 生产链。
     operator_router: tokio::sync::Mutex<gsoe_evolution::EvolutionOperatorRouter>,
+    /// D-07: GSOE 状态持久化 store。None = 内存态(行为与 Task 5 前一致);
+    /// Some = r2_unfreeze 组合根注入(打开失败已 fail-closed 于 build())。
+    state_store: Option<Arc<dyn gsoe_evolution::EvolutionStateStore>>,
+    /// 当前已持久化修订号(CAS 基准;0 = 尚未持久化)。
+    state_revision: u64,
+    /// 持久化是否已 hydrate(惰性:首个变异/读操作前完成 load+drain+重放)。
+    persistence_hydrated: bool,
+    /// 自 hydrate 以来是否有未落盘的内存变更。
+    persistence_dirty: bool,
+    /// hydrate 失败的粘性错误(fail-closed:后续一切持久化操作原样拒绝,
+    /// 不半恢复、不静默退回内存态)。
+    persistence_error: Option<String>,
 }
 
 #[cfg(feature = "r2_unfreeze")]
@@ -175,36 +187,243 @@ impl EvolutionOrchestrator {
                 nexus_contracts::OperatorSelectionStrategy::ThreeFactor,
             )),
             event_bus,
+            state_store: None,
+            state_revision: 0,
+            persistence_hydrated: false,
+            persistence_dirty: false,
+            persistence_error: None,
         }
+    }
+
+    /// D-07: 注入 GSOE 状态持久化 store(r2_unfreeze 组合根专用)。
+    ///
+    /// 注入后首个变异/读操作前会惰性 hydrate(load 快照 + drain outbox 重放);
+    /// 此后每次提交/注册走「save(快照+outbox 同事务)→ 发布 → mark」三段序。
+    pub fn with_state_store(mut self, store: Arc<dyn gsoe_evolution::EvolutionStateStore>) -> Self {
+        self.state_store = Some(store);
+        self
+    }
+
+    /// 当前已持久化修订号(None = 未注入 store 或尚未 hydrate)。
+    ///
+    /// 读前会惰性 hydrate(保证跨进程读取看到的是库内真实 revision)。
+    pub async fn state_revision(
+        &mut self,
+    ) -> Result<Option<u64>, gsoe_evolution::error::GsoeError> {
+        self.ensure_persistence_hydrated().await?;
+        Ok(self.state_store.as_ref().map(|_| self.state_revision))
+    }
+
+    /// 强制落盘当前内存态(组合根 flush 专用;无变更时为零开销 no-op)。
+    pub async fn flush_persistence(&mut self) -> Result<(), gsoe_evolution::error::GsoeError> {
+        self.ensure_persistence_hydrated().await?;
+        if !self.persistence_dirty {
+            return Ok(());
+        }
+        self.persist_now(Vec::new()).await
+    }
+
+    /// 惰性 hydrate:load 快照 → 恢复组件 → drain outbox 重放未发布事件。
+    ///
+    /// 幂等(仅首次执行);失败为**粘性**错误——记 `persistence_error`,
+    /// 后续一切持久化操作原样拒绝(fail-closed,不半恢复)。
+    async fn ensure_persistence_hydrated(
+        &mut self,
+    ) -> Result<(), gsoe_evolution::error::GsoeError> {
+        if let Some(error) = &self.persistence_error {
+            return Err(gsoe_evolution::error::GsoeError::ConfigError {
+                reason: format!("GSOE 持久化已不可用(fail-closed): {error}"),
+            });
+        }
+        if self.persistence_hydrated {
+            return Ok(());
+        }
+        self.persistence_hydrated = true; // attempt-once:失败也定格,靠粘性错误拦截后续
+        let Some(store) = self.state_store.clone() else {
+            return Ok(());
+        };
+        let hydrate_result: Result<(), String> = async {
+            let snapshot = store.load().await.map_err(|error| error.to_string())?;
+            if let Some(snapshot) = snapshot {
+                let gsoe_evolution::EvolutionSnapshot {
+                    policy,
+                    generation,
+                    signal_counts,
+                    registry,
+                    best_checkpoints,
+                    significance,
+                    revision,
+                    ..
+                } = snapshot;
+                self.engine
+                    .restore_core_state(policy, generation, signal_counts)
+                    .map_err(|error| error.to_string())?;
+                self.spec_registry
+                    .restore(registry)
+                    .map_err(|error| error.to_string())?;
+                significance.apply_to(&mut self.significance);
+                Self::restore_checkpoints(&best_checkpoints, &mut self.checkpoint_preserver)?;
+                self.state_revision = revision;
+            }
+            // 至少一次重放:save 后、mark 前崩溃的未发布事件在此补发。
+            // 重复发布(发布后、mark 前崩溃)由事件消费方幂等承担。
+            let pending = store
+                .drain_outbox()
+                .await
+                .map_err(|error| error.to_string())?;
+            let mut max_seq = 0u64;
+            for outbox in &pending {
+                if let Err(error) = self.event_bus.publish_blocking(outbox.event.clone()) {
+                    tracing::warn!(error = %error, seq = outbox.seq, "outbox 重放发布失败");
+                }
+                max_seq = max_seq.max(outbox.seq);
+            }
+            if max_seq > 0 {
+                store
+                    .mark_outbox_published(max_seq)
+                    .await
+                    .map_err(|error| error.to_string())?;
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(error) = hydrate_result {
+            self.persistence_error = Some(error.clone());
+            return Err(gsoe_evolution::error::GsoeError::ConfigError {
+                reason: format!("GSOE 持久化 hydrate 失败(fail-closed): {error}"),
+            });
+        }
+        Ok(())
+    }
+
+    /// 从快照恢复历史最佳 checkpoint(Ω₉-Preserve 跨重启延续)。
+    ///
+    /// 经 `CheckpointPreserver::evaluate` 公开 API 重放:持久化值只含有限分数
+    /// (写入侧 D-14 已拒 NaN/∞),逐项重放逐项裁决,精确还原 best 表。
+    fn restore_checkpoints(
+        checkpoints: &[gsoe_evolution::PersistedCheckpoint],
+        preserver: &mut gsoe_evolution::CheckpointPreserver,
+    ) -> Result<(), String> {
+        for persisted in checkpoints {
+            preserver
+                .evaluate(&gsoe_evolution::Checkpoint::new(
+                    persisted.task_type.clone(),
+                    persisted.score,
+                    persisted.metadata.clone(),
+                ))
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// 组装完整快照(全组件状态的一次性只读汇聚)。
+    fn assemble_snapshot(&self) -> gsoe_evolution::EvolutionSnapshot {
+        gsoe_evolution::EvolutionSnapshot {
+            schema_version: gsoe_evolution::state::migration::SCHEMA_VERSION,
+            revision: self.state_revision.saturating_add(1),
+            policy: self.engine.current_policy().clone(),
+            generation: self.engine.generation(),
+            signal_counts: self.engine.signal_counts(),
+            registry: self.spec_registry.capture(),
+            best_checkpoints: self
+                .checkpoint_preserver
+                .best_checkpoints()
+                .values()
+                .map(|checkpoint| gsoe_evolution::PersistedCheckpoint {
+                    task_type: checkpoint.task_type.clone(),
+                    score: checkpoint.score,
+                    metadata: checkpoint.metadata.clone(),
+                })
+                .collect(),
+            significance: gsoe_evolution::SignificanceState::capture(&self.significance),
+            rtl_shadow: self
+                .rtl_shadow
+                .shadow_report()
+                .iter()
+                .map(gsoe_evolution::PersistedShadowRow::from_shadow_row)
+                .collect(),
+        }
+    }
+
+    /// 持久化三段序核心(D-07):save(快照+events 同事务)→ 发布 → mark。
+    ///
+    /// - 无 store:no-op(内存态行为不变);
+    /// - save 失败(BudgetExceeded/RevisionConflict/Unavailable):错误上抛,
+    ///   事件**不发布**——「状态未存、事件先发」的反向半提交按构造不存在;
+    /// - 发布失败:warn 不阻断,outbox 未置标行由下次启动重放兜底。
+    async fn persist_now(
+        &mut self,
+        events: Vec<nexus_events::NexusEvent>,
+    ) -> Result<(), gsoe_evolution::error::GsoeError> {
+        self.ensure_persistence_hydrated().await?;
+        let Some(store) = self.state_store.clone() else {
+            // 无 store(非 r2_unfreeze 装配):与 engine.commit() 内联路径等价,
+            // 直接发布事件,行为与 Task 5 前完全一致。
+            self.engine.publish_commit_events(&events);
+            return Ok(());
+        };
+        let snapshot = self.assemble_snapshot();
+        let new_revision = store
+            .save(&snapshot, self.state_revision, events.clone())
+            .await
+            .map_err(|error| gsoe_evolution::error::GsoeError::ConfigError {
+                reason: format!("GSOE 状态落盘失败: {error}"),
+            })?;
+        self.state_revision = new_revision;
+        self.persistence_dirty = false;
+        if !events.is_empty() {
+            self.engine.publish_commit_events(&events);
+            store
+                .mark_outbox_published(new_revision)
+                .await
+                .map_err(|error| gsoe_evolution::error::GsoeError::ConfigError {
+                    reason: format!("GSOE outbox 置标失败: {error}"),
+                })?;
+        }
+        Ok(())
     }
 
     /// 单次进化迭代：候选生成、证据采集、breaker 观测与严格门禁、受控提交。
     ///
     /// 当前生产采集器对缺少真实观测的属性返回 `Skipped`，因此严格门禁拒绝是
     /// 预期的 fail-closed 行为；拒绝不会修改策略、世代或待处理信号。
+    ///
+    /// D-07(注入 store 时):提交走持久化三段序——`commit_for_persistence`
+    /// 只变更内存并返回待发布事件;`persist_now` 完成
+    /// save(快照+outbox 同事务)→ publish_blocking → mark。事件绝不先于
+    /// 状态落盘发布(「状态已存、事件未发」的崩溃窗口由 outbox 重放兜底)。
     pub async fn step(&mut self) -> Result<(), gsoe_evolution::error::GsoeError> {
+        self.ensure_persistence_hydrated().await?;
         let proposal = self.engine.propose()?;
         let evidence = self
             .collector
             .collect(proposal.binding(), proposal.new_policy())?;
-        self.engine
-            .commit(proposal, evidence, &mut self.breaker, Some(&self.event_bus))
+        let receipt = self
+            .engine
+            .commit_for_persistence(proposal, evidence, &mut self.breaker, Some(&self.event_bus))
             .await?;
+        self.persist_now(receipt.events).await?;
         Ok(())
     }
 
     /// 适配外部 Harness 描述并登记到候选谱系。
+    ///
+    /// D-07: 变更标记 persistence_dirty(由 flush_persistence/step 落盘)。
     pub fn register_descriptor(
         &mut self,
         descriptor: gsoe_evolution::ExternalHarnessDescriptor,
     ) -> Result<u32> {
         let spec = gsoe_evolution::MetaAgentAdapter::adapt(&descriptor)?;
-        Ok(self.spec_registry.register(spec)?)
+        let version = self.spec_registry.register(spec)?;
+        self.persistence_dirty = true;
+        Ok(version)
     }
 
     /// 登记已验证的候选 spec,供 AEGIS 等阶段写回谱系。
     pub fn register_spec(&mut self, spec: nexus_contracts::HarnessSpec) -> Result<u32> {
-        Ok(self.spec_registry.register(spec)?)
+        let version = self.spec_registry.register(spec)?;
+        self.persistence_dirty = true;
+        Ok(version)
     }
 
     /// 登记 AEGIS 接受的候选并设为 A/B 候选(**不自动 promote**,D-19)。
@@ -231,18 +450,21 @@ impl EvolutionOrchestrator {
         let version = self.spec_registry.register(candidate.spec)?;
         self.spec_registry
             .set_candidate(&name, version, candidate.evidence)?;
+        self.persistence_dirty = true;
         Ok(version)
     }
 
     /// 记录一次 CI 回归,返回是否达到通道 B 否决证据阈值。
     pub fn record_ci_regression(&mut self) -> bool {
         self.significance.record_regression();
+        self.persistence_dirty = true;
         self.significance.is_veto_justified()
     }
 
     /// 记录一次 CI 通过,重置连续回归 streak。
     pub fn record_ci_pass(&mut self) {
         self.significance.record_pass();
+        self.persistence_dirty = true;
     }
 
     /// 评估并保留历史最佳 checkpoint。
@@ -253,7 +475,9 @@ impl EvolutionOrchestrator {
         &mut self,
         checkpoint: gsoe_evolution::Checkpoint,
     ) -> Result<gsoe_evolution::PreserveDecision, gsoe_evolution::error::GsoeError> {
-        self.checkpoint_preserver.evaluate(&checkpoint)
+        let decision = self.checkpoint_preserver.evaluate(&checkpoint)?;
+        self.persistence_dirty = true;
+        Ok(decision)
     }
 
     /// 运行 EPTS 周度合成;不修改生产策略。
@@ -276,6 +500,7 @@ impl EvolutionOrchestrator {
         signal: gsoe_evolution::rtl_shadow::FeedbackSignal,
     ) {
         self.rtl_shadow.record(signature, kind, signal);
+        self.persistence_dirty = true;
     }
 
     /// 返回 RTL Shadow 只读报告。
@@ -677,14 +902,26 @@ pub fn build_with_sharding(
 
     // R2 解冻阶段③ 前置：进化编排器装配（T3.1,feature-gated）
     #[cfg(feature = "r2_unfreeze")]
-    let evolution_orchestrator = Some(EvolutionOrchestrator::new(
-        // WHY 显式 `GsoeConfig::default()` 而非 `GsoeEvolutionEngine::default()`:
-        // 引擎未实现 Default(仅 new(GsoeConfig)),此前写法使 r2_unfreeze 分支从未编译通过。
-        GsoeEvolutionEngine::with_event_bus(GsoeConfig::default(), bus.clone()),
-        ShadowModeCircuitBreaker::with_event_bus(bus.clone()),
-        bus.clone(),
-        Arc::new(RuntimeFormalEvidenceCollector::new()),
-    ));
+    let evolution_orchestrator = {
+        // D-07(计划 Task 6): GSOE 状态持久化 — eager 打开独立 SQLite 状态库,
+        // 失败 fail-closed(错误上抛,绝不静默退回内存态,裁决 3)。
+        // 默认 ~/.chimera/gsoe/state.db;CHIMERA_GSOE_STATE_DB 可覆盖(测试封闭)。
+        let state_store = gsoe_evolution::SqliteEvolutionStateStore::open(
+            &gsoe_evolution::default_state_db_path(),
+        )
+        .map_err(|error| anyhow::anyhow!("GSOE 状态存储打开失败(fail-closed,拒绝装配): {error}"))?;
+        Some(
+            EvolutionOrchestrator::new(
+                // WHY 显式 `GsoeConfig::default()` 而非 `GsoeEvolutionEngine::default()`:
+                // 引擎未实现 Default(仅 new(GsoeConfig)),此前写法使 r2_unfreeze 分支从未编译通过。
+                GsoeEvolutionEngine::with_event_bus(GsoeConfig::default(), bus.clone()),
+                ShadowModeCircuitBreaker::with_event_bus(bus.clone()),
+                bus.clone(),
+                Arc::new(RuntimeFormalEvidenceCollector::new()),
+            )
+            .with_state_store(Arc::new(state_store)),
+        )
+    };
     #[cfg(not(feature = "r2_unfreeze"))]
     let _evolution_orchestrator: Option<()> = None;
     tracing::debug!(

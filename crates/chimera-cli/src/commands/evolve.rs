@@ -97,6 +97,9 @@ struct EvolutionSummary {
     aegis_candidate_registered: usize,
     improvement_iterations: Option<u32>,
     steps_completed: u32,
+    /// D-07: 已持久化快照修订号(None = 未注入 store); evolve 跨进程
+    /// 延续性的可观测证据(两次 evolve 调用 revision 单调递增)。
+    state_revision: Option<u64>,
 }
 
 /// 执行进化请求;任何严格门拒绝都原样上抛,不降级为成功。
@@ -105,6 +108,10 @@ pub async fn execute(
     request_path: &Path,
     json: bool,
 ) -> Result<()> {
+    // D-07: 首个异步点先 hydrate 持久化(load 快照 + drain outbox 重放),
+    // 保证后续同步读取(显著性 streak/checkpoint)看到的是跨进程延续态。
+    // flush 在干净状态下仅 hydrate、不落盘。
+    orchestrator.flush_persistence().await?;
     let path = request_path.to_path_buf();
     let raw = tokio::task::spawn_blocking(move || std::fs::read_to_string(path))
         .await
@@ -121,6 +128,8 @@ pub async fn execute(
         .as_ref()
         .map(|descriptor| orchestrator.register_descriptor(descriptor.clone()))
         .transpose()?;
+    // D-07: 谱系登记即时落盘(事件已先发;此处保证状态持久,详见 persist_now)。
+    orchestrator.flush_persistence().await?;
 
     let mut ci_veto_after = None;
     for passed in &request.ci_results {
@@ -245,6 +254,10 @@ pub async fn execute(
         steps_completed += 1;
     }
 
+    // D-07: 收尾落盘(ci/checkpoint/rtl/aegis 注册等脏状态一次保存)。
+    orchestrator.flush_persistence().await?;
+    let state_revision = orchestrator.state_revision().await?;
+
     let summary = EvolutionSummary {
         registered_version,
         ci_veto_after,
@@ -255,12 +268,13 @@ pub async fn execute(
         aegis_candidate_registered,
         improvement_iterations,
         steps_completed,
+        state_revision,
     };
     if json {
         output::print_json(&summary)?;
     } else {
         output::print_info(&format!(
-            "进化编排完成: spec={registered_version:?}, ci_veto={ci_veto_after:?}, checkpoint={checkpoint_decision:?}, epts_paused={epts_paused:?}, rtl_rows={rtl_rows}, operator={operator_result:?}, aegis_candidate_registered={aegis_candidate_registered}, improvement_iterations={improvement_iterations:?}, steps={steps_completed}",
+            "进化编排完成: spec={registered_version:?}, ci_veto={ci_veto_after:?}, checkpoint={checkpoint_decision:?}, epts_paused={epts_paused:?}, rtl_rows={rtl_rows}, operator={operator_result:?}, aegis_candidate_registered={aegis_candidate_registered}, improvement_iterations={improvement_iterations:?}, steps={steps_completed}, state_revision={state_revision:?}",
             registered_version = summary.registered_version,
             ci_veto_after = summary.ci_veto_after,
             checkpoint_decision = summary.checkpoint_decision,
@@ -270,6 +284,7 @@ pub async fn execute(
             aegis_candidate_registered = summary.aegis_candidate_registered,
             improvement_iterations = summary.improvement_iterations,
             steps_completed = summary.steps_completed,
+            state_revision = summary.state_revision,
         ));
     }
     Ok(())

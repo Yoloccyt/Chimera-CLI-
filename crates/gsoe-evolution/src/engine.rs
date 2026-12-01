@@ -50,8 +50,10 @@ use nexus_events::NexusEvent;
 use sha2::Digest;
 use tracing::debug;
 
-// D-06:提交阶段(状态提交 + publish_blocking 事件发布,零 await)
+// D-06/D-07:提交阶段(apply_commit 内存变更 + publish_commit_events 事件发布)
 mod commit;
+
+pub use commit::CommitReceipt;
 
 /// GSOE 进化引擎 — GRPO 风格的在线强化学习驱动器
 ///
@@ -167,6 +169,38 @@ impl GsoeEvolutionEngine {
         }
     }
 
+    /// 从持久化快照恢复引擎核心状态(D-07,组合根 hydrate 专用)。
+    ///
+    /// 恢复 `policy` / `generation` / `signal_counts`;**刻意不重放**
+    /// `pending_proposal`(不持久化,防陈旧 token 重放)与
+    /// `proposal_sequence`(token 仅进程内唯一,重启归零)。
+    ///
+    /// # 防御损坏库(WHY)
+    /// 策略字段重新走 `EvolutionPolicy::new` 完整校验:状态库虽为本地可信
+    /// 数据,但载荷损坏(磁盘位翻转/手工篡改)不应获得污染运行时的通道——
+    /// 与 Task 5 `try_new` 的显式校验同一哲学(D-14)。
+    pub fn restore_core_state(
+        &mut self,
+        policy: EvolutionPolicy,
+        generation: u64,
+        signal_counts: SignalCounts,
+    ) -> Result<(), GsoeError> {
+        EvolutionPolicy::new(
+            policy.mutation_rate,
+            policy.selection_pressure,
+            policy.elite_ratio,
+            policy.rollout_count,
+        )?;
+        self.current_policy = policy;
+        self.generation = generation;
+        self.pending_consensus_count = signal_counts.consensus;
+        self.pending_red_team_count = signal_counts.red_team;
+        self.pending_proposal = None;
+        self.proposal_sequence = 0;
+        debug!(generation, "已从持久化快照恢复引擎核心状态");
+        Ok(())
+    }
+
     /// 生成并保存唯一 pending proposal，不修改策略、世代或信号。
     pub fn propose(&mut self) -> Result<EvolutionProposal, GsoeError> {
         let EvolutionCandidate {
@@ -197,9 +231,10 @@ impl GsoeEvolutionEngine {
 
     /// 校验 token 与证据绑定后，先观察 breaker 再执行 gate，许可才提交。
     ///
-    /// 成功路径调用同步的 `commit_evolution`(见 engine/commit.rs,状态提交与
-    /// 事件发布间零 await);拒绝路径在**任何状态变更之前**发布 Critical 审计
-    /// 事件,取消只会丢失留痕、不会留下半提交状态。
+    /// 成功路径:同步 apply_commit(内存变更,见 engine/commit.rs)→
+    /// `publish_commit_events`(状态提交与事件发布间零 await,D-06);
+    /// 拒绝路径在**任何状态变更之前**发布 Critical 审计事件,取消只会丢失留痕、
+    /// 不会留下半提交状态。
     pub async fn commit(
         &mut self,
         proposal: EvolutionProposal,
@@ -207,6 +242,29 @@ impl GsoeEvolutionEngine {
         breaker: &mut decay_engine::ShadowModeCircuitBreaker,
         event_bus: Option<&EventBus>,
     ) -> Result<EvolutionResult, GsoeError> {
+        let receipt = self
+            .commit_for_persistence(proposal, evidence, breaker, event_bus)
+            .await?;
+        // D-06:apply_commit 与发布之间无 await,半提交窗口按构造消除。
+        self.publish_commit_events(&receipt.events);
+        Ok(receipt.result)
+    }
+
+    /// 持久化提交路径(D-07) — 内存变更 + 返回待发布事件,**不发布**。
+    ///
+    /// 供组合根(注入 `EvolutionStateStore` 时)执行严格三段序:
+    /// `save(快照+events 同事务)` → [`Self::publish_commit_events`] →
+    /// `mark_outbox_published`。事件先入 outbox 再发布,「状态已存、事件未发」
+    /// 的崩溃窗口由至少一次重放兜底。
+    ///
+    /// 无 store 的调用方应改用 [`Self::commit`](内联发布,保持 D-06 零 await)。
+    pub async fn commit_for_persistence(
+        &mut self,
+        proposal: EvolutionProposal,
+        evidence: FormalEvidence,
+        breaker: &mut decay_engine::ShadowModeCircuitBreaker,
+        event_bus: Option<&EventBus>,
+    ) -> Result<CommitReceipt, GsoeError> {
         self.validate_proposal(&proposal, &evidence)?;
         let observed: Vec<_> = evidence.iter().map(|(_, result)| result.clone()).collect();
         let breaker_verdict = breaker.observe(&observed);
@@ -223,9 +281,9 @@ impl GsoeEvolutionEngine {
             self.publish_breaker_trip(&reason, event_bus).await;
             return Err(GsoeError::ShadowModeCircuitBroken { cause: reason });
         }
-        let result = self.commit_evolution(proposal);
+        let receipt = self.apply_commit(proposal);
         self.pending_proposal = None;
-        Ok(result)
+        Ok(receipt)
     }
 
     fn validate_proposal(
@@ -319,7 +377,7 @@ impl GsoeEvolutionEngine {
     /// 纯计算阶段(步骤 0-5):采样 → 优势 → 适应度 → 精英 → 变异 → 改进幅度
     ///
     /// 零状态变更:不递增 generation、不替换 current_policy、
-    /// 不清除待处理信号、不发布事件。信号清除语义见 commit_evolution。
+    /// 不清除待处理信号、不发布事件。信号清除语义见 apply_commit。
     fn propose_evolution(&self) -> Result<EvolutionCandidate, GsoeError> {
         // ADR-042 决策 4 运行时检测:断言 R2 路径未激活
         // WHY cfg(debug_assertions) + if cfg!:在 debug build 中 panic 阻止 R2 路径激活

@@ -1,7 +1,7 @@
 //! CRATE-CONTRACT BEGIN
 //! LAYER:    L5
 //! ROLE:     在线进化引擎 — GRPO 风格的引导式自组织在线进化
-//! BACKEND:  fs
+//! BACKEND:  sqlite+fs
 //! PRODUCERS: 5 EvolutionTriggered,FormalVerificationFailed,GsoePolicyUpdated,ShadowBreakerTripped,SpecRegistered
 //! CONSUMERS: 1 chimera-cli
 //! MATURITY: TRUE
@@ -14,6 +14,9 @@
 //! - LIVE(r2_unfreeze,经 chimera evolve 生产消费): aegis / spec_loader /
 //!   spec_registry / significance / rtl_shadow / epts / self_improvement /
 //!   meta_adapter / checkpoint_preserver
+//! - LIVE(D-07,Task 6): state — 进化状态持久化(EvolutionStateStore 端口 +
+//!   SqliteEvolutionStateStore 实现,独立 ~/.chimera/gsoe/state.db;
+//!   BACKEND 自 fs 更正为 sqlite+fs:spec 面仍走 fs TOML,核心状态走 sqlite)
 //! - COMPAT(L4 owner,仅 re-export): formal / unfreeze_scope / unfreeze_governor
 //! - RETIRED(W2 已物理删除):SPEC_DAG 全局快照机器(spec_dag_snapshot/
 //!   reset_spec_dag/SpecNode/SpecEdge/SpecDagSnapshot,TUI 已事件流派生)
@@ -133,6 +136,10 @@ pub mod significance;
 pub mod spec_loader;
 /// P4-W15.2.1: HarnessSpec 版本化注册表（谱系追踪 + A/B 测试 + 一键回滚 + 不可进化面守护）
 pub mod spec_registry;
+/// D-07(计划 Task 6): GSOE 核心状态持久化 — 快照 schema / v1 迁移 /
+/// outbox 至少一次队列 / EvolutionStateStore 端口 + SQLite 实现。
+/// 接线在 L10 组合根(r2_unfreeze feature 门后)。
+pub mod state;
 /// Phase 5 §10.2: 三因子父本选择器（UCB + Softmax + 冷却，OpenMLE，ADR-049 内嵌）
 pub mod three_factor_selector;
 pub mod types;
@@ -165,7 +172,7 @@ pub use ci_gate::{
 pub use config::GsoeConfig;
 // D-14 数值边界:采样数硬上限随配置面一同公开(配置/策略双边界共用)
 pub use config::MAX_ROLLOUT_COUNT;
-pub use engine::{EvolutionProposal, GsoeEvolutionEngine};
+pub use engine::{CommitReceipt, EvolutionProposal, GsoeEvolutionEngine};
 pub use error::GsoeError;
 pub use formal_gate::{
     FormalEvidenceCollector, FormalGatePolicy, FormalGateSummary, FormalProperty,
@@ -203,6 +210,12 @@ pub use significance::{
 pub use spec_loader::{SpecLoader, SpecLoaderError};
 // P4-W15.2.1: SpecRegistry 公开 API 重导出
 pub use spec_registry::{SpecRegistry, SpecRegistryError};
+// D-07(计划 Task 6): 状态持久化公开 API 重导出
+pub use state::{
+    default_state_db_path, EvolutionSnapshot, EvolutionStateStore, GsoeStateError, OutboxEvent,
+    PersistedCheckpoint, PersistedShadowRow, PersistedSpec, RegistrySnapshot, SignificanceState,
+    SqliteEvolutionStateStore, MAX_SNAPSHOT_BYTES, MAX_SPEC_VERSIONS, STATE_DB_PATH_ENV,
+};
 // Phase 5 §10.1: 四套原子算子公开 API 重导出
 pub use four_operators::{
     AtomicOperatorTrait, CardQuery, CardQueryError, CrossoverOperator, DebugOperator,

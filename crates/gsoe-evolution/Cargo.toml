@@ -44,6 +44,13 @@ rand = { workspace = true }
 chrono = { workspace = true }
 # A8: 候选 spec 隔离物化到系统临时目录，不写入接受 CI 的工作树。
 tempfile = { workspace = true }
+# D-07(计划 Task 6): GSOE 核心状态持久化 — 独立 SQLite 状态库
+# (~/.chimera/gsoe/state.db,与 repo-wiki 库完全隔离);
+# features 继承 workspace 的 bundled(参考 repo-wiki 用法);本库无 FTS 需求不加 FTS5。
+rusqlite = { workspace = true }
+# D-07: snapshot 与 outbox 事件载荷的 MessagePack 编解码(ADR-004 消息序列化协议;
+# 先例:session-store events 表 payload 用 rmp-serde)。
+rmp-serde = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }
