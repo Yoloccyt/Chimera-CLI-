@@ -23,6 +23,10 @@ use crate::config::{ChimeraConfig, ToolBudgetMode, ToolPolicyAction};
 use anyhow::{Context, Result};
 use event_bus::{logging::BusLogger, EventBus};
 use gqep_executor::tool_plane::ToolProvider as _;
+use gsoe_evolution::{
+    EvolutionFeedbackState, EvolutionOperatorRouter, FeedbackMetrics, SharedOperatorRouter,
+    ThreeFactorSelector,
+};
 use nexus_app_server::{AppServer, AppServerConfig, QuestBackend};
 use quest_engine::QuestEngine;
 use std::sync::{Arc, OnceLock};
@@ -147,8 +151,9 @@ pub struct EvolutionOrchestrator {
     epts: gsoe_evolution::EptsPipeline,
     /// RTL Shadow 只读反馈收集器。
     rtl_shadow: gsoe_evolution::rtl_shadow::AsyncFeedbackCollector,
-    /// 独立算子执行面;不接入 LLM 生产链。
-    operator_router: tokio::sync::Mutex<gsoe_evolution::EvolutionOperatorRouter>,
+    /// 独立算子执行面;组合根注入的共享路由器(Task 7 / D-20)——
+    /// 与 experience_loop 的卡片反馈消费同一实例,装配口径唯一。
+    operator_router: gsoe_evolution::SharedOperatorRouter,
     /// D-07: GSOE 状态持久化 store。None = 内存态(行为与 Task 5 前一致);
     /// Some = r2_unfreeze 组合根注入(打开失败已 fail-closed 于 build())。
     state_store: Option<Arc<dyn gsoe_evolution::EvolutionStateStore>>,
@@ -171,6 +176,9 @@ impl EvolutionOrchestrator {
         breaker: ShadowModeCircuitBreaker,
         event_bus: EventBus,
         collector: Arc<dyn FormalEvidenceCollector>,
+        // Task 7(D-20):共享算子路由器由组合根注入——不再自建无 CardQuery 的
+        // 第二实例,evolve 命令与 experience_loop 的反馈状态天然一致。
+        operator_router: gsoe_evolution::SharedOperatorRouter,
     ) -> Self {
         Self {
             engine,
@@ -183,9 +191,7 @@ impl EvolutionOrchestrator {
             self_improvement: gsoe_evolution::SelfImprovementPipeline::new(),
             epts: gsoe_evolution::EptsPipeline::new(),
             rtl_shadow: gsoe_evolution::rtl_shadow::AsyncFeedbackCollector::new(),
-            operator_router: tokio::sync::Mutex::new(gsoe_evolution::EvolutionOperatorRouter::new(
-                nexus_contracts::OperatorSelectionStrategy::ThreeFactor,
-            )),
+            operator_router,
             event_bus,
             state_store: None,
             state_revision: 0,
@@ -515,15 +521,24 @@ impl EvolutionOrchestrator {
     }
 
     /// 执行独立算子;未注入历史查询时 Debug/Crossover 明确失败。
+    ///
+    /// 锁纪律(Task 7):std 互斥锁内只完成选择/克隆/统计(`prepare_execute`),
+    /// 释放锁后在锁外 await 算子执行——禁止持锁跨 await(§4.4-1)。
     pub async fn run_operator(
         &self,
         context: gsoe_evolution::OperatorContext,
     ) -> Result<gsoe_evolution::OperatorResult, gsoe_evolution::OperatorError> {
-        self.operator_router
+        let prepared = self
+            .operator_router
             .lock()
-            .await
-            .execute(&context.task_type, &context)
-            .await
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .prepare_execute(&context.task_type, &context)?;
+        prepared.execute().await
+    }
+
+    /// 共享算子路由器只读访问(D-20 装配一致性对拍与下游接线用)。
+    pub fn operator_router(&self) -> &gsoe_evolution::SharedOperatorRouter {
+        &self.operator_router
     }
 
     /// 运行 AEGIS 四阶段辅助进化。
@@ -550,6 +565,109 @@ impl EvolutionOrchestrator {
         self.self_improvement
             .run(requirements, ci_gate, workspace_root)
             .await
+    }
+}
+
+/// 进化反馈四计数 sink（Task 7 / D-08）：BusLogger 注册句柄，周期镜像。
+///
+/// 注册名不带 `_total` 后缀（prometheus-client 编码自动追加）；渲染名：
+/// `chimera_evolution_feedback_lagged_total` 等四个计数器。镜像只递增差值，
+/// 保证计数器单调且与 `EvolutionFeedbackState::metrics()` 单一事实源对拍。
+#[derive(Clone)]
+pub struct FeedbackMetricSinks {
+    lagged: event_bus::logging::RegisteredCounter,
+    dropped: event_bus::logging::RegisteredCounter,
+    poisoned: event_bus::logging::RegisteredCounter,
+    evicted: event_bus::logging::RegisteredCounter,
+}
+
+impl FeedbackMetricSinks {
+    /// 装配期一次性注册四计数器（必须先于 `BusLogger` 被 Arc 收编进总线）。
+    pub fn register(logger: &mut BusLogger) -> Self {
+        Self {
+            lagged: logger.register_counter(
+                "chimera_evolution_feedback_lagged",
+                "Evolution feedback broadcast lag (SlowConsumerDropped) events",
+            ),
+            dropped: logger.register_counter(
+                "chimera_evolution_feedback_dropped",
+                "Evolution feedback event stream terminations",
+            ),
+            poisoned: logger.register_counter(
+                "chimera_evolution_feedback_poisoned",
+                "Evolution feedback mutex poison recoveries",
+            ),
+            evicted: logger.register_counter(
+                "chimera_evolution_feedback_evicted",
+                "Evolution feedback bounded-container evicted entries",
+            ),
+        }
+    }
+
+    /// 把 `current` 相对 `last` 的增量镜像进 Prometheus 计数器并刷新基准。
+    pub fn mirror(&self, current: FeedbackMetrics, last: &mut FeedbackMetrics) {
+        if current.lagged_events > last.lagged_events {
+            self.lagged
+                .inc_by(current.lagged_events - last.lagged_events);
+        }
+        if current.dropped_events > last.dropped_events {
+            self.dropped
+                .inc_by(current.dropped_events - last.dropped_events);
+        }
+        if current.poisoned_locks > last.poisoned_locks {
+            self.poisoned
+                .inc_by(current.poisoned_locks - last.poisoned_locks);
+        }
+        if current.evicted_entries > last.evicted_entries {
+            self.evicted
+                .inc_by(current.evicted_entries - last.evicted_entries);
+        }
+        *last = current;
+    }
+}
+
+/// 进化反馈接线束（Task 7 / D-08 / D-09 / D-20）：全进程唯一实例。
+///
+/// 组合根一次创建：有界 [`EvolutionFeedbackState`] 与挂载共享存储三因子选择器的
+/// [`EvolutionOperatorRouter`] 同源出生；`experience_loop`（订阅器 + 卡片反馈）
+/// 与 `EvolutionOrchestrator`（evolve 命令）注入同一 `router`，从机制上消除
+/// "同名不同装配"的第二实例。指标 sink 接入 BusLogger 现有 metrics 面。
+#[derive(Clone)]
+pub struct EvolutionFeedbackPlane {
+    /// 全进程唯一进化算子路由器（策略/选择器/共享反馈状态）。
+    pub router: SharedOperatorRouter,
+    /// router 选择路径与变体/父本订阅器共享的有界反馈状态。
+    pub state: Arc<std::sync::Mutex<EvolutionFeedbackState>>,
+    /// lag/drop/poison/evict 四计数 BusLogger 句柄（周期镜像）。
+    pub metric_sinks: FeedbackMetricSinks,
+}
+
+impl EvolutionFeedbackPlane {
+    /// 生产装配：共享状态 → 共享存储选择器 → ThreeFactor 路由器。
+    ///
+    /// 策略与超参沿用 `experience_loop` 既有生产配方（ThreeFactor, 1.414/0.1/1.0）；
+    /// 记忆合成器与卡片查询由 `spawn_experience_loop` 在 L2/L3 就绪后注入。
+    pub fn assemble(metric_sinks: FeedbackMetricSinks) -> Self {
+        let state = Arc::new(std::sync::Mutex::new(EvolutionFeedbackState::new()));
+        let router: SharedOperatorRouter = Arc::new(std::sync::Mutex::new(
+            EvolutionOperatorRouter::new(nexus_contracts::OperatorSelectionStrategy::ThreeFactor)
+                .with_three_factor_selector(
+                    ThreeFactorSelector::new(1.414, 0.1, 1.0).with_shared_state(Arc::clone(&state)),
+                ),
+        ));
+        Self {
+            router,
+            state,
+            metric_sinks,
+        }
+    }
+
+    /// 测试装配：独立 plane（不挂进程总线 logger，计数器自注册自消费）。
+    #[must_use]
+    pub fn for_test() -> Self {
+        Self::assemble(FeedbackMetricSinks::register(&mut BusLogger::new(
+            "evolution-feedback-test",
+        )))
     }
 }
 
@@ -609,6 +727,10 @@ pub struct AppContext {
     /// W2-A（P-1）：SandboxViolation 打标计数面 —— L9 订阅载体
     /// （`SecurityViolationSink`）的共享观测表，供下游（TUI 等）读取。
     pub security_flags: Arc<quest_engine::SecurityViolationFlags>,
+    /// Task 7（D-08/D-09/D-20）：进化反馈接线束 —— 全进程唯一的算子路由器 +
+    /// 有界反馈状态 + 四计数指标 sink。experience_loop 与 EvolutionOrchestrator
+    /// 注入同一实例，杜绝同名不同装配的第二路由器。
+    pub evolution_feedback_plane: EvolutionFeedbackPlane,
     /// R2 解冻阶段③ 前置：进化编排器（封装 propose→collect→commit 主路径）
     #[cfg(feature = "r2_unfreeze")]
     pub evolution_orchestrator: Option<EvolutionOrchestrator>,
@@ -767,6 +889,9 @@ pub fn build_with_sharding(
     let tool_batch_sink = Arc::new(crate::metrics_sink::TelemetryBatchSink::register(
         &mut bus_logger,
     ));
+    // Task 7(D-08):进化反馈 lag/drop/poison/evict 四计数注册进同一 Registry——
+    // 必须先于 set_logger 的 Arc 收编;镜像 reporter 在 experience_loop 装配。
+    let feedback_sinks = FeedbackMetricSinks::register(&mut bus_logger);
     bus.set_logger(bus_logger);
     // E-1 (ADR-191 D4): 可选 Critical WAL 持久化。默认关=保留 LogCriticalSink;
     // 设 CHIMERA_CRITICAL_WAL_PATH 则把“无 mpsc 订阅者”的 Critical 事件 JSONL 落盘,
@@ -906,6 +1031,10 @@ pub fn build_with_sharding(
     let security_flags = Arc::new(quest_engine::SecurityViolationFlags::default());
     quest_engine::SecurityViolationSink::spawn_task(&bus, Arc::clone(&security_flags));
 
+    // Task 7(D-20):进化反馈接线束在组合根单点装配 —— router/feedback state/metric
+    // sinks 同源出生;下游(evolve 编排器、TUI experience_loop)只克隆不重建。
+    let evolution_feedback_plane = EvolutionFeedbackPlane::assemble(feedback_sinks);
+
     // R2 解冻阶段③ 前置：进化编排器装配（T3.1,feature-gated）
     #[cfg(feature = "r2_unfreeze")]
     let evolution_orchestrator = {
@@ -924,6 +1053,8 @@ pub fn build_with_sharding(
                 ShadowModeCircuitBreaker::with_event_bus(bus.clone()),
                 bus.clone(),
                 Arc::new(RuntimeFormalEvidenceCollector::new()),
+                // Task 7(D-20):注入组合根共享路由器,不再自建无 CardQuery 的第二实例。
+                evolution_feedback_plane.router.clone(),
             )
             .with_state_store(Arc::new(state_store)),
         )
@@ -980,6 +1111,7 @@ pub fn build_with_sharding(
         tool_plane: Arc::clone(shared_plane.runtime()),
         cross_vendor_providers,
         security_flags,
+        evolution_feedback_plane,
         #[cfg(feature = "r2_unfreeze")]
         evolution_orchestrator,
         #[cfg(not(feature = "r2_unfreeze"))]
@@ -1902,6 +2034,7 @@ mod r2_breaker_bus_tests {
             ShadowModeCircuitBreaker::with_event_bus(bus.clone()),
             bus.clone(),
             Arc::clone(&collector) as Arc<dyn FormalEvidenceCollector>,
+            EvolutionFeedbackPlane::for_test().router,
         );
 
         orchestrator.step().await.expect("完整绑定证据应允许提交");
@@ -1941,6 +2074,7 @@ mod r2_breaker_bus_tests {
             ShadowModeCircuitBreaker::with_event_bus(bus),
             EventBus::new(),
             Arc::new(collector),
+            EvolutionFeedbackPlane::for_test().router,
         );
         let before = orchestrator.engine.current_policy().clone();
         let signals = orchestrator.engine.signal_counts();

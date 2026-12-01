@@ -12,8 +12,11 @@
 //! 三因子归一化(各维度最大值 + 防除零 `1e-8`)、utility = Q+P+N + `exploration_weight·UCB`
 //! − 冷却系数、`ucb_bonus` = 未访问 `f32::MAX`(已访问 `√(2·ln(N)/n)`)、`cooling_factor` =
 //! `cooling_coefficient·ln(N)`,`softmax_sample` 减最大值归一化 + NaN/非有限回退 argmax。
-//! 唯一差异为**增强而非缺失**:文档用 `sort_by` 把 MAX 前置,本实现改为 `select()`
-//! 内对 UCB MAX 节点显式早返回(数值等价且避免全量排序,红线 R8 `select_nth_unstable` 对齐)。
+//! 唯一差异为**增强而非缺失**:①文档用 `sort_by` 把 MAX 前置,本实现改为 `select()`
+//! 内对 UCB MAX 节点显式早返回(数值等价且避免全量排序,红线 R8 `select_nth_unstable`
+//! 对齐);②Task 7 起 visit 计数经 `VisitStore` 间接——`Owned`(默认,语义与文档逐字
+//! 一致)或 `Shared`(生产接线:与变体/父本订阅器共享同一有界 `EvolutionFeedbackState`,
+//! 使 ParentSelected 反馈真实影响后续选择,visit map 上限 1024 LRU)。
 //!
 //! # 核心职责
 //!
@@ -29,9 +32,12 @@
 //! - **消费 L0**: 消费 `nexus_contracts::ExperienceCard / ThreeFactorScore`
 
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use nexus_contracts::ExperienceCard;
 use rand::Rng;
+
+use crate::operators::feedback::{lock_feedback_state, EvolutionFeedbackState};
 
 /// 可注入随机源：评分与选择逻辑不依赖具体 RNG。
 pub trait RandomSource {
@@ -65,16 +71,28 @@ pub fn random_index<R: RandomSource + ?Sized>(rng: &mut R, len: usize) -> usize 
     rng.random_index(len)
 }
 
+/// visit 计数存储 — Task 7 双态接线。
+///
+/// - `Owned`:选择器自有的无界 HashMap（单机/测试默认;语义与设计文档 §10.2 逐字一致）。
+/// - `Shared`:与变体/父本订阅器共享的有界 [`EvolutionFeedbackState`]（生产接线,
+///   map 上限 1024 LRU）。订阅器写入的 ParentSelected 访问计数经此被选择器
+///   UCB/冷却读取,使父本反馈真实影响后续 parent/operator 选择。
+enum VisitStore {
+    Owned {
+        counts: HashMap<String, u32>,
+        total: u32,
+    },
+    Shared(Arc<Mutex<EvolutionFeedbackState>>),
+}
+
 /// 三因子父本选择器 — UCB + Softmax + 冷却
 pub struct ThreeFactorSelector {
     /// UCB 探索权重
     exploration_weight: f32,
     /// 冷却系数（随总访问数增长，抑制过度选择）
     cooling_coefficient: f32,
-    /// 节点访问计数（node_id → 被选次数）
-    visit_counts: HashMap<String, u32>,
-    /// 总访问次数
-    total_visits: u32,
+    /// 节点访问计数存储（node_id → 被选次数 + 总次数）
+    store: VisitStore,
     /// Softmax 温度（钳制 ≥ 0.1，数值稳定）
     temperature: f32,
 }
@@ -89,10 +107,21 @@ impl ThreeFactorSelector {
         Self {
             exploration_weight,
             cooling_coefficient,
-            visit_counts: HashMap::new(),
-            total_visits: 0,
+            store: VisitStore::Owned {
+                counts: HashMap::new(),
+                total: 0,
+            },
             temperature: temperature.max(0.1),
         }
+    }
+
+    /// 切换为共享反馈状态存储（Task 7 生产接线；consume self 与 `new` 链式对称）。
+    ///
+    /// 共享后 `register_visit` / `visit_count` / `total_visits` 全部读写组合根
+    /// 注入的同一有界状态:订阅器对 ParentSelected 的写入与选择器读取同源。
+    pub fn with_shared_state(mut self, state: Arc<Mutex<EvolutionFeedbackState>>) -> Self {
+        self.store = VisitStore::Shared(state);
+        self
     }
 
     /// 选择父本 — 三因子归一化 + UCB + 冷却 → Softmax 采样。
@@ -158,30 +187,42 @@ impl ThreeFactorSelector {
     /// 外部选择路径(如 L10 组合根发布的 ParentSelected 事件)经事件订阅器
     /// 调用本方法,使 visit_counts/total_visits 与 select() 内部选择同步演化,
     /// 保持 UCB bonus 探索/利用平衡的一致性。
+    ///
+    /// Task 7:`Shared` 存储下本方法写入共享有界反馈状态(LRU 1024),
+    /// 与订阅器写入同源;`Owned` 存储保持自有 map(测试/单机语义不变)。
     pub fn register_visit(&mut self, node_id: &str) {
-        let count = self.visit_counts.entry(node_id.to_string()).or_insert(0);
-        *count = count.saturating_add(1);
-        self.total_visits = self.total_visits.saturating_add(1);
+        match &mut self.store {
+            VisitStore::Owned { counts, total } => {
+                let count = counts.entry(node_id.to_string()).or_insert(0);
+                *count = count.saturating_add(1);
+                *total = total.saturating_add(1);
+            }
+            VisitStore::Shared(state) => {
+                lock_feedback_state(state).record_visit(node_id);
+            }
+        }
     }
 
     /// UCB 探索 bonus — 未访问节点返回 MAX，否则 √(2·ln(N)/n)
     fn ucb_bonus(&self, node_id: &str) -> f32 {
-        let visits = self.visit_counts.get(node_id).copied().unwrap_or(0);
+        let visits = self.visit_count(node_id);
         if visits == 0 {
             return f32::MAX;
         }
-        if self.total_visits == 0 {
+        let total = self.total_visits();
+        if total == 0 {
             return 0.0;
         }
-        (2.0 * (self.total_visits as f32).ln() / visits as f32).sqrt()
+        (2.0 * (total as f32).ln() / visits as f32).sqrt()
     }
 
     /// 冷却因子 — cooling_coefficient × ln(总访问数)
     fn cooling_factor(&self) -> f32 {
-        if self.total_visits == 0 {
+        let total = self.total_visits();
+        if total == 0 {
             return 0.0;
         }
-        self.cooling_coefficient * (self.total_visits as f32).ln().max(0.0)
+        self.cooling_coefficient * (total as f32).ln().max(0.0)
     }
 
     /// Softmax 温度采样 — 减最大值归一化 + NaN/非有限回退 argmax（数值稳定）
@@ -226,12 +267,18 @@ impl ThreeFactorSelector {
 
     /// 总访问次数只读访问（可观测性）
     pub fn total_visits(&self) -> u32 {
-        self.total_visits
+        match &self.store {
+            VisitStore::Owned { total, .. } => *total,
+            VisitStore::Shared(state) => lock_feedback_state(state).total_visits(),
+        }
     }
 
     /// 节点访问计数只读访问（可观测性）
     pub fn visit_count(&self, node_id: &str) -> u32 {
-        self.visit_counts.get(node_id).copied().unwrap_or(0)
+        match &self.store {
+            VisitStore::Owned { counts, .. } => counts.get(node_id).copied().unwrap_or(0),
+            VisitStore::Shared(state) => lock_feedback_state(state).visit_count(node_id),
+        }
     }
 }
 
@@ -463,13 +510,64 @@ mod tests {
     #[test]
     fn visit_counters_saturate_instead_of_wrapping() {
         let mut selector = ThreeFactorSelector::new(1.0, 0.1, 1.0);
-        selector.visit_counts.insert("node".into(), u32::MAX);
-        selector.total_visits = u32::MAX;
+        if let VisitStore::Owned { counts, total } = &mut selector.store {
+            counts.insert("node".into(), u32::MAX);
+            *total = u32::MAX;
+        } else {
+            panic!("默认构造应为 Owned 存储");
+        }
 
         selector.register_visit("node");
 
         assert_eq!(selector.visit_count("node"), u32::MAX);
         assert_eq!(selector.total_visits(), u32::MAX);
+    }
+
+    #[test]
+    fn shared_store_reads_and_writes_feedback_state() {
+        // Task 7 接线:Shared 存储下选择器与订阅器读写同一有界状态。
+        let state = Arc::new(Mutex::new(EvolutionFeedbackState::new()));
+        let mut selector =
+            ThreeFactorSelector::new(1.0, 0.1, 1.0).with_shared_state(Arc::clone(&state));
+
+        // 订阅器侧写入(ParentSelected 消费路径)
+        state.lock().unwrap().record_visit("node-parent");
+        state.lock().unwrap().record_visit("node-parent");
+        assert_eq!(selector.visit_count("node-parent"), 2, "选择器读共享状态");
+        assert_eq!(selector.total_visits(), 2);
+
+        // 选择器侧写入(select 内部 register_visit 路径)
+        selector.register_visit("op-Draft");
+        assert_eq!(
+            state.lock().unwrap().visit_count("op-Draft"),
+            1,
+            "写回同一状态"
+        );
+
+        // UCB bonus 基于共享计数:已访问节点不再享受 MAX 优先
+        let c = card("node-parent", 0.9, 0.1, 0.5);
+        let scored = selector.score_candidates(std::slice::from_ref(&c));
+        assert_ne!(scored[0].1, f32::MAX, "已访问父本不再是未探索态");
+    }
+
+    #[test]
+    fn shared_store_bounded_by_feedback_lru() {
+        // 共享状态的 visit map 有 1024 上限(D-09):选择器写入同样受 LRU 约束。
+        let state = Arc::new(Mutex::new(EvolutionFeedbackState::new()));
+        let mut selector =
+            ThreeFactorSelector::new(1.0, 0.1, 1.0).with_shared_state(Arc::clone(&state));
+        for i in 0..crate::operators::feedback::VISIT_MAP_CAP {
+            selector.register_visit(&format!("node-{i}"));
+        }
+        let guard = state.lock().unwrap();
+        assert_eq!(
+            guard.visit_map_len(),
+            crate::operators::feedback::VISIT_MAP_CAP
+        );
+        assert_eq!(
+            guard.total_visits(),
+            crate::operators::feedback::VISIT_MAP_CAP as u32
+        );
     }
 
     #[test]

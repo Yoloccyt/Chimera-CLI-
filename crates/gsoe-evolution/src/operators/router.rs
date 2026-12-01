@@ -68,6 +68,29 @@ pub struct OperatorSelectionRecord {
     pub timestamp: DateTime<Utc>,
 }
 
+/// 锁内选择产物 — 持有克隆出的算子实例与已注入查询的上下文（Task 7 锁纪律）。
+///
+/// WHY 独立类型：`SharedOperatorRouter` 调用方在互斥锁保护下完成
+/// 选择/克隆/统计更新后必须先释放锁，再经 [`Self::execute`] 在锁外 await
+/// 算子执行（§4.4-1 禁止持锁跨 await，faae-router 先例）。`EvolutionOperatorRouter::
+/// execute(&mut self)` 的既有便利路径内部即本类型的两段式组合，成功路径语义不变。
+pub struct PreparedExecution {
+    operator: std::sync::Arc<dyn AtomicOperatorTrait>,
+    context: OperatorContext,
+}
+
+impl PreparedExecution {
+    /// 锁外执行算子（不持有路由器互斥锁）。
+    pub async fn execute(&self) -> Result<OperatorResult, OperatorError> {
+        self.operator.execute(&self.context).await
+    }
+
+    /// 已选算子类型（观测与测试断言用）。
+    pub fn operator_type(&self) -> AtomicOperator {
+        self.operator.operator_type()
+    }
+}
+
 /// 进化算子路由器。
 pub struct EvolutionOperatorRouter {
     operators: HashMap<AtomicOperator, std::sync::Arc<dyn AtomicOperatorTrait>>,
@@ -148,17 +171,39 @@ impl EvolutionOperatorRouter {
         self.card_query = Some(query);
     }
 
+    /// 替换按需记忆合成器（组合根启动期注入，与 `set_card_query` 对称）。
+    pub fn set_synthesizer(&mut self, synthesizer: std::sync::Arc<dyn MemorySynthesizer>) {
+        self.synthesizer = Some(synthesizer);
+    }
+
     /// 当前历史卡片查询端口。
     pub fn card_query(&self) -> Option<&std::sync::Arc<dyn CardQuery>> {
         self.card_query.as_ref()
     }
 
     /// 选择并执行算子，同时注入路由器配置的卡片查询。
+    ///
+    /// 等价于 `prepare_execute` + [`PreparedExecution::execute`] 的内联组合；
+    /// 无共享句柄的调用方（测试/基准）继续持有 `&mut self` 便利面。
+    /// 生产共享路径（`SharedOperatorRouter`）必须用两段式，保证锁外 await。
     pub async fn execute(
         &mut self,
         task_type: &str,
         context: &OperatorContext,
     ) -> Result<OperatorResult, OperatorError> {
+        self.prepare_execute(task_type, context)?.execute().await
+    }
+
+    /// 锁内阶段：选择算子、克隆算子实例、注入卡片查询并更新统计。
+    ///
+    /// 返回的 [`PreparedExecution`] 持有 `Arc<dyn AtomicOperatorTrait>` 与已注入
+    /// 查询的上下文，可在**释放路由器锁之后**再 `await` 执行——满足"禁止持锁跨
+    /// await"红线（§4.4-1，faae-router 先例）。本方法为纯同步短临界区。
+    pub fn prepare_execute(
+        &mut self,
+        task_type: &str,
+        context: &OperatorContext,
+    ) -> Result<PreparedExecution, OperatorError> {
         let selected = self
             .select_operator(task_type, context)
             .ok_or_else(|| OperatorError::ExecutionFailed("No applicable operator".to_string()))?;
@@ -167,7 +212,10 @@ impl EvolutionOperatorRouter {
         })?;
         let mut injected = context.clone();
         injected.card_query = self.card_query.clone();
-        operator.execute(&injected).await
+        Ok(PreparedExecution {
+            operator,
+            context: injected,
+        })
     }
 
     /// 设置 UCB 探索常数。
@@ -649,5 +697,20 @@ mod tests {
         assert!(selected.is_some());
         let synthesis = router.last_synthesis().expect("选择后应调用合成器");
         assert!(synthesis.starts_with("synth[code_gen:"));
+    }
+
+    #[tokio::test]
+    async fn prepare_execute_updates_stats_inside_and_runs_operator_outside() {
+        // 两段式锁纪律的语义对拍:prepare(锁内选择/克隆/统计) + execute(锁外 await)
+        // 与单段 execute 的成功路径语义必须一致。
+        let mut router = EvolutionOperatorRouter::new(OperatorSelectionStrategy::Greedy);
+        let prepared = router
+            .prepare_execute("code_gen", &context("build parser"))
+            .expect("准备成功");
+        assert_eq!(prepared.operator_type(), AtomicOperator::Draft);
+        assert_eq!(router.total_selections(), 1, "统计在锁内阶段更新");
+        let result = prepared.execute().await.expect("锁外执行成功");
+        assert_eq!(result.operator, AtomicOperator::Draft);
+        assert_eq!(result.execution_status, ExecutionStatus::Success);
     }
 }

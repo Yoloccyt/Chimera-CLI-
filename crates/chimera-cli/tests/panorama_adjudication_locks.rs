@@ -43,11 +43,14 @@ async fn u20_metrics_dump_env_path() {
     let ctx = build(&ChimeraConfig::default()).expect("组合根装配应成功");
     // W1-A（P-4）：第 4 参 = 进程唯一 SandboxOwner（共享拦截率计数真源）；
     // 用共享单例与组合根同实例，测试不另起 Sandbox。
+    // Task 7:第 5 参 = 组合根进化反馈接线束(生产单实例,不得另建)。
+    let plane = ctx.evolution_feedback_plane.clone();
     let _handles = spawn_experience_loop(
         ctx.bus,
         std::sync::Arc::new(ctx.engine),
         false,
         chimera_cli::tool_plane::shared_sandbox_owner(),
+        plane,
     )
     .await
     .expect("经验闭环装配应成功");

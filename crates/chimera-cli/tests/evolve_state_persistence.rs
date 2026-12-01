@@ -48,6 +48,8 @@ fn orchestrator_with_store(bus: EventBus, db_path: &std::path::Path) -> Evolutio
         ShadowModeCircuitBreaker::with_event_bus(bus.clone()),
         bus,
         Arc::new(SatisfiedCollector),
+        // Task 7(D-20):测试隔离用共享路由器实例(装配一致性由 gated_surfaces 对拍)。
+        chimera_cli::composition::EvolutionFeedbackPlane::for_test().router,
     )
     .with_state_store(store)
 }

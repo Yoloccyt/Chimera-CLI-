@@ -8,17 +8,19 @@
 use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
-use event_bus::ExperienceCardBus;
+use event_bus::{EventBus, ExperienceCardBus};
 use gsoe_evolution::operators::card_feedback::spawn_card_feedback_loop;
 use gsoe_evolution::operators::parent_context::ParentContextProvider;
 use gsoe_evolution::operators::router::{
     EvolutionOperatorRouter, OperatorSelectionRecord, HISTORY_CAP,
 };
-use gsoe_evolution::{OperatorContext, ThreeFactorSelector};
+use gsoe_evolution::operators::variant_subscriber::spawn_variant_event_subscriber;
+use gsoe_evolution::{EvolutionFeedbackState, OperatorContext, ThreeFactorSelector};
 use nexus_contracts::experience_card::{
     AtomicOperator, CardMetadata, ErrorSignature, ExecutionStatus, ThreeFactorScore,
 };
 use nexus_contracts::{ExperienceCard, OperatorSelectionStrategy};
+use nexus_events::{EventMetadata, NexusEvent};
 use proptest::prelude::*;
 
 fn card(
@@ -347,4 +349,275 @@ proptest! {
             prop_assert_eq!(got, Some(legacy_three_factor(&history, task, &applicable)));
         }
     }
+}
+
+// === Task 7 测试:反馈状态收敛与订阅器接线(D-08/D-09) ===
+
+/// 事件反馈影响后续 parent 选择(共享状态接线证据):
+/// 订阅器把 ParentSelected 写入共享反馈状态;共享存储选择器读取同一状态,
+/// 已访问父本 UCB 退火、未访问父本保持 MAX 优先 —— 选择结果确定性改变。
+#[tokio::test]
+async fn parent_event_feedback_influences_subsequent_parent_selection() {
+    let bus = EventBus::new();
+    let state = Arc::new(Mutex::new(EvolutionFeedbackState::new()));
+    let handle = spawn_variant_event_subscriber(&bus, Arc::clone(&state));
+
+    // 生产同款事件流:node-hot 被外部路径重复选为父本(quest_loop 终局场景)
+    for _ in 0..4 {
+        bus.publish(NexusEvent::ParentSelected {
+            metadata: EventMetadata::new("chimera-cli"),
+            task_id: "task-w4".to_string(),
+            parent_node_id: "node-hot".to_string(),
+            quality: 0.9,
+            progress: 1.0,
+            novelty: 0.0,
+        })
+        .await
+        .expect("发布成功");
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    assert_eq!(
+        state.lock().unwrap().visit_count("node-hot"),
+        4,
+        "订阅器写入共享状态"
+    );
+
+    // 对照组:未接线共享状态的选择器(两个候选都未访问)→ 选候选池首个
+    let card_bus = ExperienceCardBus::new();
+    card_bus.publish(card(
+        "hot",
+        "f",
+        AtomicOperator::Draft,
+        0.9,
+        ExecutionStatus::Success,
+    ));
+    card_bus.publish(card(
+        "new",
+        "f",
+        AtomicOperator::Draft,
+        0.3,
+        ExecutionStatus::Success,
+    ));
+    let mut unwired = ParentContextProvider::new(ThreeFactorSelector::new(1.414, 0.0, 1.0));
+    let baseline = unwired
+        .select_parent(&card_bus, "task-w4")
+        .expect("候选充足应选出父本");
+    assert_eq!(baseline.parent_card_id, "hot", "未接线基线选首个候选");
+
+    // 接线组:共享存储选择器读到 node-hot 已访问 → UCB MAX 让位未访问的 node-new
+    let mut wired = ParentContextProvider::new(
+        ThreeFactorSelector::new(1.414, 0.0, 1.0).with_shared_state(Arc::clone(&state)),
+    );
+    let influenced = wired
+        .select_parent(&card_bus, "task-w4")
+        .expect("候选充足应选出父本");
+    assert_eq!(
+        influenced.parent_card_id, "new",
+        "父本事件反馈必须影响后续选择:已访问父本退火,未访问父本优先"
+    );
+    handle.abort();
+}
+
+/// 事件反馈影响 operator 选择面(共享 LRU 闭环):
+/// router 经共享存储选择器持有 op-* 探索账目;父本事件洪流灌满共享 1024
+/// LRU 后,op-* 键被淘汰 —— 算子选择回到全部未访问态(MAX 竞争),
+/// 这是 parent visit 影响 operator 探索/利用平衡的具体机制。
+#[tokio::test]
+async fn parent_event_flood_rejuvenates_operator_exploration() {
+    let bus = EventBus::new();
+    let state = Arc::new(Mutex::new(EvolutionFeedbackState::new()));
+    let handle = spawn_variant_event_subscriber(&bus, Arc::clone(&state));
+
+    // router 挂共享存储选择器;首次选择给 op-Draft 注册访问(共享状态内)
+    let selector = ThreeFactorSelector::new(1.414, 0.0, 1.0).with_shared_state(Arc::clone(&state));
+    let mut router = EvolutionOperatorRouter::new(OperatorSelectionStrategy::ThreeFactor)
+        .with_three_factor_selector(selector);
+    let first = router
+        .select_operator("t", &default_context())
+        .expect("首次选择成功");
+    assert_eq!(
+        first,
+        AtomicOperator::Draft,
+        "空账目全未访问 → 首个算子 MAX 优先"
+    );
+    assert_eq!(
+        state.lock().unwrap().visit_count("op-Draft"),
+        1,
+        "router 选择经共享选择器注册访问"
+    );
+
+    // 父本事件洪流:1024 个不同 node_id 灌满共享 LRU → 淘汰最旧的 op-Draft
+    for i in 0..gsoe_evolution::VISIT_MAP_CAP {
+        bus.publish(NexusEvent::ParentSelected {
+            metadata: EventMetadata::new("chimera-cli"),
+            task_id: "task-flood".to_string(),
+            parent_node_id: format!("node-flood-{i}"),
+            quality: 0.5,
+            progress: 0.0,
+            novelty: 1.0,
+        })
+        .await
+        .expect("发布成功");
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    {
+        let state = state.lock().unwrap();
+        assert_eq!(
+            state.visit_map_len(),
+            gsoe_evolution::VISIT_MAP_CAP,
+            "共享 visit map 容量守恒(D-09)"
+        );
+        assert_eq!(
+            state.visit_count("op-Draft"),
+            0,
+            "算子探索账目被父本洪流淘汰 → operator 选择回到未访问态"
+        );
+        assert_eq!(
+            state.total_visits(),
+            (gsoe_evolution::VISIT_MAP_CAP + 1) as u32,
+            "total_visits 单调含算子侧写入"
+        );
+    }
+
+    // 再选择:全部算子在共享状态中未访问 → 全部 MAX → 回到首个(Draft),
+    // 与首次选择同路径 —— 证明父本事件真正重塑了算子探索账目。
+    let second = router
+        .select_operator("t", &default_context())
+        .expect("二次选择成功");
+    assert_eq!(second, AtomicOperator::Draft);
+    handle.abort();
+}
+
+/// 锁纪律(§4.4-1):prepare_execute 返回即释放路由器锁,
+/// PreparedExecution 不得在锁内 await —— try_lock 是确定性证据。
+#[tokio::test]
+async fn prepare_execute_releases_router_lock_before_operator_await() {
+    let router = Arc::new(Mutex::new(EvolutionOperatorRouter::new(
+        OperatorSelectionStrategy::Greedy,
+    )));
+    let prepared = router
+        .lock()
+        .unwrap()
+        .prepare_execute("code_gen", &default_context())
+        .expect("准备成功");
+    assert!(
+        router.try_lock().is_ok(),
+        "prepare_execute 返回后锁必须已释放(不得持锁跨 await)"
+    );
+    assert_eq!(prepared.operator_type(), AtomicOperator::Draft);
+    let result = prepared.execute().await.expect("锁外执行成功");
+    assert_eq!(result.operator, AtomicOperator::Draft);
+    assert!(router.try_lock().is_ok(), "锁外执行不重新持锁");
+}
+
+/// 锁纪律压力(faae-router lock_holding 同款模式):
+/// 并发两段式 execute(锁内 prepare + 锁外 await)与卡片反馈写入,
+/// 若任一路径持锁跨 await,10s 内必死锁超时。
+#[tokio::test]
+async fn shared_router_concurrent_prepare_and_feedback_no_deadlock() {
+    const DEADLOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+    let card_bus = ExperienceCardBus::new();
+    let router = Arc::new(Mutex::new(EvolutionOperatorRouter::new(
+        OperatorSelectionStrategy::ThreeFactor,
+    )));
+    let handle = spawn_card_feedback_loop(&card_bus, Arc::clone(&router));
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    let result = tokio::time::timeout(DEADLOCK_TIMEOUT, async {
+        let mut handles = Vec::new();
+        for _ in 0..30 {
+            let router = Arc::clone(&router);
+            handles.push(tokio::spawn(async move {
+                for _ in 0..10 {
+                    let prepared = router
+                        .lock()
+                        .unwrap()
+                        .prepare_execute("code_gen", &default_context())
+                        .expect("准备成功");
+                    let _ = prepared.execute().await;
+                }
+            }));
+        }
+        for i in 0..60 {
+            card_bus.publish(card(
+                &format!("stress-{i}"),
+                "code_gen",
+                AtomicOperator::Draft,
+                0.7,
+                ExecutionStatus::Success,
+            ));
+        }
+        for h in handles {
+            let _ = h.await;
+        }
+    })
+    .await;
+    handle.abort();
+    assert!(
+        result.is_ok(),
+        "两段式锁纪律回归:并发 prepare/execute 与反馈写入死锁(10 秒超时)"
+    );
+}
+
+/// 容量上限(D-09 端到端):经生产订阅路径写入超容事件流,
+/// 三类容器全部有界 —— 生产订阅状态不再无界增长(D-08)。
+#[tokio::test]
+async fn subscriber_writes_are_bounded_by_feedback_caps() {
+    let bus = EventBus::new();
+    let state = Arc::new(Mutex::new(EvolutionFeedbackState::new()));
+    let handle = spawn_variant_event_subscriber(&bus, Arc::clone(&state));
+
+    // 事件洪流超过 broadcast 容量:分批发布并留白,避免接收端持续 Lagged
+    // 导致事件在总线侧被丢弃(lagged 语义本身由 feedback 单测覆盖)。
+    for (i, event) in (0..(gsoe_evolution::VISIT_MAP_CAP + 50))
+        .map(|i| NexusEvent::ParentSelected {
+            metadata: EventMetadata::new("chimera-cli"),
+            task_id: format!("task-{i}"),
+            parent_node_id: format!("node-{i}"),
+            quality: 0.5,
+            progress: 0.0,
+            novelty: 1.0,
+        })
+        .chain(
+            (0..(gsoe_evolution::APPROVED_CAP + 50)).map(|i| NexusEvent::VariantApproved {
+                metadata: EventMetadata::new("parliament"),
+                variant_id: format!("spec-{i}@1.0"),
+                score: 0.8,
+            }),
+        )
+        .enumerate()
+    {
+        bus.publish(event).await.expect("发布成功");
+        if i % 128 == 127 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+
+    let state = state.lock().unwrap();
+    assert_eq!(
+        state.visit_map_len(),
+        gsoe_evolution::VISIT_MAP_CAP,
+        "visit map 有界 1024"
+    );
+    assert_eq!(
+        state.approved_len(),
+        gsoe_evolution::APPROVED_CAP,
+        "approved 注册表有界 1024"
+    );
+    assert!(
+        state.parent_history_len() <= gsoe_evolution::PARENT_HISTORY_CAP,
+        "父本历史窗口有界 4096"
+    );
+    assert_eq!(
+        state.total_visits(),
+        (gsoe_evolution::VISIT_MAP_CAP + 50) as u32,
+        "total_visits 单调全量"
+    );
+    assert!(
+        state.metrics().evicted_entries >= 100,
+        "超容写入触发淘汰计数(实际 {})",
+        state.metrics().evicted_entries
+    );
+    handle.abort();
 }

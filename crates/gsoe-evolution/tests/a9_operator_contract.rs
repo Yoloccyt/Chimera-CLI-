@@ -11,10 +11,8 @@ use gsoe_evolution::operators::parent_context::ParentContextProvider;
 use gsoe_evolution::operators::router::{
     EvolutionOperatorRouter, OperatorSelectionRecord, HISTORY_CAP,
 };
-use gsoe_evolution::operators::variant_subscriber::{
-    spawn_variant_event_subscriber, ApprovedVariantRegistry, ParentSelectionHistory,
-};
-use gsoe_evolution::{OperatorContext, ThreeFactorSelector};
+use gsoe_evolution::operators::variant_subscriber::spawn_variant_event_subscriber;
+use gsoe_evolution::{EvolutionFeedbackState, OperatorContext, ThreeFactorSelector};
 use nexus_contracts::experience_card::{
     AtomicOperator, CardMetadata, ExecutionStatus, ThreeFactorScore,
 };
@@ -119,15 +117,9 @@ fn migrated_parent_provider_preserves_descendant_selection_surface() {
 #[tokio::test]
 async fn migrated_variant_subscriber_preserves_event_consumption() {
     let bus = event_bus::EventBus::new();
-    let registry = Arc::new(Mutex::new(ApprovedVariantRegistry::default()));
-    let selector = Arc::new(Mutex::new(ThreeFactorSelector::new(1.414, 0.1, 1.0)));
-    let history = Arc::new(Mutex::new(ParentSelectionHistory::default()));
-    let handle = spawn_variant_event_subscriber(
-        &bus,
-        Arc::clone(&registry),
-        Some(Arc::clone(&selector)),
-        Arc::clone(&history),
-    );
+    // Task 7:订阅器写共享有界反馈状态(与 router 选择读取同源)。
+    let state = Arc::new(Mutex::new(EvolutionFeedbackState::new()));
+    let handle = spawn_variant_event_subscriber(&bus, Arc::clone(&state));
 
     bus.publish(nexus_events::NexusEvent::ParentSelected {
         metadata: nexus_events::EventMetadata::new("gsoe-evolution"),
@@ -141,8 +133,10 @@ async fn migrated_variant_subscriber_preserves_event_consumption() {
     .unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
 
-    assert_eq!(selector.lock().unwrap().visit_count("node-parent"), 1);
-    assert_eq!(history.lock().unwrap().len(), 1);
+    let state = state.lock().unwrap();
+    assert_eq!(state.visit_count("node-parent"), 1);
+    assert_eq!(state.total_visits(), 1);
+    assert_eq!(state.parent_history_snapshot().len(), 1);
     handle.abort();
 }
 

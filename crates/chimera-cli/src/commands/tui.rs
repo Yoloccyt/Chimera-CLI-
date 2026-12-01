@@ -241,6 +241,9 @@ pub async fn execute_with_ctx(
             // W1-A（P-4）：进程唯一沙箱所有者 —— 拦截率报告器与命令执行链
             // 共享同一沙箱实例（SecurityInterceptionReported 不再低估）。
             crate::tool_plane::shared_sandbox_owner(),
+            // Task 7(D-20):组合根唯一进化反馈接线束 —— 经验闭环与 evolve
+            // 编排器共享同一 router/反馈状态,不再各自建第二实例。
+            ctx.evolution_feedback_plane.clone(),
         )
     );
     // WHY 下划线前缀持有:绑定存活至函数结束,保持后台任务与 Arc 句柄生命周期。

@@ -193,11 +193,13 @@ pub use meta_adapter::{
     ExternalHarnessDescriptor, ExternalStep, MetaAdapterError, MetaAgentAdapter,
 };
 pub use operators::{
-    spawn_card_feedback_loop, spawn_variant_event_subscriber, ApprovedVariant,
-    ApprovedVariantRegistry, EvolutionOperatorRouter, MemorySynthesizer, OperatorAggregate,
-    OperatorSelectionRecord, ParentContextProvider, ParentSelection, ParentSelectionHistory,
-    ParentSelectionRecord, SharedOperatorRouter, HISTORY_CAP,
+    lock_feedback_state, spawn_card_feedback_loop, spawn_variant_event_subscriber, ApprovedVariant,
+    EvolutionFeedbackState, EvolutionOperatorRouter, FeedbackMetrics, MemorySynthesizer,
+    OperatorAggregate, OperatorSelectionRecord, ParentContextProvider, ParentSelection,
+    ParentSelectionRecord, PreparedExecution, SharedOperatorRouter, HISTORY_CAP,
 };
+// Task 7(D-09):三类反馈容器容量上限随类型公开,测试与装配对拍同口径。
+pub use operators::{APPROVED_CAP, PARENT_HISTORY_CAP, VISIT_MAP_CAP};
 pub use policy::fitness::{evaluate_fitness, evaluate_population};
 pub use policy::grpo::{compute_advantage, sample_rollouts};
 pub use policy::mutation::{apply_mutation, mutate};

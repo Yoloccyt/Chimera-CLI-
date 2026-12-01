@@ -25,11 +25,13 @@ async fn experience_loop_closure_end_to_end() {
     let engine = Arc::new(QuestEngine::new(bus.clone()));
 
     // 组合根装配(Wave 1 主链)——W1-A:第 4 参 = 共享 SandboxOwner(拦截率计数真源)
+    // Task 7:第 5 参 = 进化反馈接线束(测试隔离实例)。
     let handles = spawn_experience_loop(
         bus.clone(),
         Arc::clone(&engine),
         false,
         chimera_cli::tool_plane::shared_sandbox_owner(),
+        chimera_cli::composition::EvolutionFeedbackPlane::for_test(),
     )
     .await
     .expect("装配成功");
@@ -101,6 +103,7 @@ async fn auditor_publishes_assessment_events() {
         Arc::clone(&engine),
         false,
         chimera_cli::tool_plane::shared_sandbox_owner(),
+        chimera_cli::composition::EvolutionFeedbackPlane::for_test(),
     )
     .await
     .expect("装配成功");

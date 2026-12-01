@@ -3,7 +3,9 @@
 
 use std::path::Path;
 
-use chimera_cli::composition::{EvolutionOrchestrator, RuntimeFormalEvidenceCollector};
+use chimera_cli::composition::{
+    EvolutionFeedbackPlane, EvolutionOrchestrator, RuntimeFormalEvidenceCollector,
+};
 use chimera_cli::{Cli, Commands};
 use clap::Parser;
 use decay_engine::ShadowModeCircuitBreaker;
@@ -36,6 +38,8 @@ async fn orchestrator_wires_all_gated_stages_and_keeps_strict_gate_closed() {
         ShadowModeCircuitBreaker::with_event_bus(bus.clone()),
         bus,
         std::sync::Arc::new(RuntimeFormalEvidenceCollector::new()),
+        // Task 7(D-20):注入共享路由器(测试隔离实例),不再自建无 CardQuery 的第二实例。
+        EvolutionFeedbackPlane::for_test().router,
     );
 
     assert_eq!(orchestrator.register_descriptor(descriptor()).unwrap(), 1);
@@ -154,4 +158,45 @@ fn evolve_command_accepts_request_file() {
         cli.command,
         Some(Commands::Evolve { request }) if request.as_path() == Path::new("request.json")
     ));
+}
+
+#[tokio::test]
+async fn orchestrator_uses_injected_shared_router_without_second_instance() {
+    // Task 7 / D-20 装配一致性:编排器持有组合根注入的共享路由器实例——
+    // evolve 命令路径与 experience_loop 的卡片反馈/订阅反馈由此天然一致,
+    // 杜绝"同名不同装配"的两个 EvolutionOperatorRouter。
+    let plane = EvolutionFeedbackPlane::for_test();
+    let router = plane.router.clone();
+    let bus = EventBus::new();
+    let orchestrator = EvolutionOrchestrator::new(
+        GsoeEvolutionEngine::with_event_bus(GsoeConfig::default(), bus.clone()),
+        ShadowModeCircuitBreaker::with_event_bus(bus.clone()),
+        bus,
+        std::sync::Arc::new(RuntimeFormalEvidenceCollector::new()),
+        router,
+    );
+    assert!(
+        std::sync::Arc::ptr_eq(&plane.router, orchestrator.operator_router()),
+        "D-20: 编排器必须持有注入的共享路由器,不得自建第二实例"
+    );
+
+    // run_operator 两段式锁内选择 + 锁外执行;空历史上 ThreeFactor 首选择 Draft,
+    // 与旧裸 router 的 execute 成功路径语义一致。
+    let result = orchestrator
+        .run_operator(gsoe_evolution::OperatorContext {
+            task_id: "task-1".into(),
+            task_type: "code_gen".into(),
+            parent_card: None,
+            error_signature: None,
+            requirements: "draft a function".into(),
+            code: None,
+            card_query: None,
+        })
+        .await
+        .expect("run_operator 应成功");
+    assert_eq!(result.operator, nexus_contracts::AtomicOperator::Draft);
+    assert_eq!(
+        result.execution_status,
+        nexus_contracts::ExecutionStatus::Success
+    );
 }

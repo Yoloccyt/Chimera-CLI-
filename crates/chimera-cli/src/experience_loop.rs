@@ -30,12 +30,10 @@ use async_trait::async_trait;
 use cmt_tiering::ExperienceCardStorage;
 use event_bus::{EventBus, ExperienceCardBus};
 use gsoe_evolution::{
-    spawn_card_feedback_loop, spawn_variant_event_subscriber, ApprovedVariantRegistry, CardQuery,
-    CardQueryError, EvolutionOperatorRouter, MemorySynthesizer, ParentSelectionHistory,
-    SharedOperatorRouter,
+    spawn_card_feedback_loop, spawn_variant_event_subscriber, CardQuery, CardQueryError,
+    EvolutionFeedbackState, MemorySynthesizer, SharedOperatorRouter,
 };
 use mlc_engine::MlcEngine;
-use nexus_contracts::OperatorSelectionStrategy;
 use nexus_events::NexusEvent;
 use pvl_layer::{CardValidationInput, ExecutionMetadata, ExperienceCardGenerator};
 use quest_engine::QuestEngine;
@@ -122,6 +120,8 @@ pub struct ExperienceLoopHandles {
     pub router: SharedOperatorRouter,
     /// L3 卡片存储(持久化端)
     pub storage: Arc<ExperienceCardStorage>,
+    /// Task 7(D-08):共享有界进化反馈状态(订阅器写入面;下游可读取快照)
+    pub feedback: Arc<std::sync::Mutex<EvolutionFeedbackState>>,
     /// 后台任务句柄(生命周期管理)
     pub join_handles: Vec<JoinHandle<()>>,
 }
@@ -158,6 +158,10 @@ pub fn experience_db_path() -> PathBuf {
 ///   行为与启用前完全一致;`true` 时 L8 StrategyCapGuard 消费
 ///   `CoordinationRatioReported` 驱动审议策略封顶(JoinHandle 收进 join_handles,
 ///   遵循反模式 #7 关键路径句柄管理,不 fire-and-forget)。
+/// - `evolution`:组合根装配的 [`EvolutionFeedbackPlane`](Task 7 / D-20)——
+///   本函数向 plane.router 注入记忆合成器与卡片查询,并把 plane.state 接给
+///   变体/父本订阅器;**不再自建第二路由器**(experience_loop 与 evolve 编排器
+///   共享同一实例与反馈状态)。
 ///
 /// # 错误
 /// - 内存存储构造失败(极端场景)上抛;SQLite 打开失败诚实降级为内存存储
@@ -170,6 +174,8 @@ pub async fn spawn_experience_loop(
     // （此前本函数自建第二实例，统计恒为零 = SecurityInterceptionReported
     // 系统性低估的病灶）。
     sandbox_owner: Arc<crate::tool_plane::sandbox_owner::SandboxOwner>,
+    // Task 7(D-20):组合根单实例接线束(router/feedback state/metric sinks)。
+    evolution: crate::composition::EvolutionFeedbackPlane,
 ) -> anyhow::Result<ExperienceLoopHandles> {
     let mut join_handles: Vec<JoinHandle<()>> = Vec::new();
 
@@ -192,11 +198,13 @@ pub async fn spawn_experience_loop(
     );
 
     // 4b. 分区 B:订阅器群与 storage 打开互无数据依赖,并行装配。
+    //     Task 7:变体/父本订阅器写组合根共享的有界反馈状态(与 router 选择同源)。
     let bus_side_fut = spawn_bus_sidecars(
         nexus_bus.clone(),
         Arc::clone(&engine),
         enable_strategy_cap,
         Arc::clone(&sandbox_owner),
+        Arc::clone(&evolution.state),
     );
 
     // 5. 并行汇合:storage 打开 ↔ 订阅器群装配(任一失败即整装配失败)。
@@ -205,16 +213,34 @@ pub async fn spawn_experience_loop(
     let (auditor, bus_handles) = bus_side?;
     join_handles.extend(bus_handles);
 
-    let router = build_evolution_router(&mlc, &storage);
+    // Task 7:向组合根共享路由器注入 L2 合成器与 L3 卡片查询(短临界区,
+    // 无 await);路由器本体(策略/选择器/反馈状态)在组合根唯一装配。
+    {
+        let mut router = evolution
+            .router
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        router.set_synthesizer(Arc::new(MlcSynthesizerBridge(Arc::clone(&mlc))));
+        router.set_card_query(Arc::new(CmtCardQuery(Arc::clone(&storage))));
+    }
     join_handles.extend(spawn_card_pipeline(
-        &nexus_bus, &card_bus, &storage, &router,
+        &nexus_bus,
+        &card_bus,
+        &storage,
+        &evolution.router,
+    ));
+    // Task 7(D-08):四计数周期镜像进 BusLogger Prometheus 面,并快照观测
+    // 反馈状态(approved/父本历史/visit)——订阅状态从此有真实生产读者。
+    join_handles.push(spawn_feedback_metrics_reporter(
+        Arc::clone(&evolution.state),
+        evolution.metric_sinks.clone(),
     ));
 
     Ok(build_handles(
         card_bus,
         mlc,
         auditor,
-        router,
+        evolution,
         storage,
         join_handles,
     ))
@@ -225,6 +251,8 @@ async fn spawn_bus_sidecars(
     engine: Arc<QuestEngine>,
     enable_strategy_cap: bool,
     sandbox_owner: Arc<crate::tool_plane::sandbox_owner::SandboxOwner>,
+    // Task 7:组合根共享的有界反馈状态 —— 变体/父本订阅器写入与 router 选择读取同源。
+    feedback_state: Arc<std::sync::Mutex<EvolutionFeedbackState>>,
 ) -> anyhow::Result<(Arc<efficiency_monitor::RuntimeAuditor>, Vec<JoinHandle<()>>)> {
     let mut handles: Vec<JoinHandle<()>> = Vec::new();
 
@@ -274,16 +302,12 @@ async fn spawn_bus_sidecars(
         ));
     }
 
-    let variant_registry = Arc::new(std::sync::Mutex::new(ApprovedVariantRegistry::default()));
-    let variant_history = Arc::new(std::sync::Mutex::new(ParentSelectionHistory::default()));
-    let selector_for_events = Arc::new(std::sync::Mutex::new(
-        gsoe_evolution::ThreeFactorSelector::new(1.414, 0.1, 1.0),
-    ));
+    // Task 7(D-08):变体/父本订阅器写组合根共享的有界反馈状态 —— 订阅写入与
+    // router 的三因子选择读取同源,ParentSelected 反馈真实影响后续选择;
+    // 状态容量有界(4096/1024/1024 LRU),并由指标 reporter 周期观测。
     handles.push(spawn_variant_event_subscriber(
         &nexus_bus,
-        Arc::clone(&variant_registry),
-        Some(Arc::clone(&selector_for_events)),
-        Arc::clone(&variant_history),
+        Arc::clone(&feedback_state),
     ));
 
     handles.push(event_bus::spawn_throughput_reporter(nexus_bus.clone(), 60));
@@ -301,15 +325,48 @@ async fn spawn_bus_sidecars(
     Ok((auditor, handles))
 }
 
-fn build_evolution_router(
-    mlc: &Arc<MlcEngine>,
-    storage: &Arc<ExperienceCardStorage>,
-) -> SharedOperatorRouter {
-    Arc::new(std::sync::Mutex::new(
-        EvolutionOperatorRouter::new(OperatorSelectionStrategy::ThreeFactor)
-            .with_synthesizer(Arc::new(MlcSynthesizerBridge(Arc::clone(mlc))))
-            .with_card_query(Arc::new(CmtCardQuery(Arc::clone(storage)))),
-    ))
+/// Task 7(D-08):反馈指标镜像与观测 reporter。
+///
+/// 周期(5s,与 metrics dump 同档)读取共享反馈状态快照:
+/// 1. `FeedbackMetricSinks::mirror` 把 lag/drop/poison/evict 增量镜像进
+///    BusLogger Prometheus 计数器(现有 metrics 面,render_metrics 可达);
+/// 2. tracing 快照输出 approved/父本历史/visit 规模 —— 订阅状态的生产读者,
+///    消除"写入但无读者"的 write-only 内存增长。
+fn spawn_feedback_metrics_reporter(
+    state: Arc<std::sync::Mutex<EvolutionFeedbackState>>,
+    sinks: crate::composition::FeedbackMetricSinks,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(5));
+        interval.tick().await;
+        // 上次镜像基准:首个 tick 后建立,避免把历史存量重复计入本轮会话导出。
+        let mut last = gsoe_evolution::lock_feedback_state(&state).metrics();
+        loop {
+            interval.tick().await;
+            let (metrics, approved_len, parent_history_len, visit_map_len, total_visits) = {
+                let state = gsoe_evolution::lock_feedback_state(&state);
+                (
+                    state.metrics(),
+                    state.approved_len(),
+                    state.parent_history_len(),
+                    state.visit_map_len(),
+                    state.total_visits(),
+                )
+            };
+            sinks.mirror(metrics, &mut last);
+            tracing::debug!(
+                lagged = metrics.lagged_events,
+                dropped = metrics.dropped_events,
+                poisoned = metrics.poisoned_locks,
+                evicted = metrics.evicted_entries,
+                approved_len,
+                parent_history_len,
+                visit_map_len,
+                total_visits,
+                "evolution feedback snapshot"
+            );
+        }
+    })
 }
 
 fn spawn_card_pipeline(
@@ -329,7 +386,7 @@ fn build_handles(
     card_bus: Arc<ExperienceCardBus>,
     mlc: Arc<MlcEngine>,
     auditor: Arc<efficiency_monitor::RuntimeAuditor>,
-    router: SharedOperatorRouter,
+    evolution: crate::composition::EvolutionFeedbackPlane,
     storage: Arc<ExperienceCardStorage>,
     join_handles: Vec<JoinHandle<()>>,
 ) -> ExperienceLoopHandles {
@@ -337,8 +394,9 @@ fn build_handles(
         card_bus,
         mlc,
         auditor,
-        router,
+        router: evolution.router,
         storage,
+        feedback: evolution.state,
         join_handles,
     }
 }
@@ -514,6 +572,11 @@ mod tests {
         ))
     }
 
+    /// 测试用进化反馈接线束：独立实例（测试隔离，不共享进程组合根 plane）。
+    fn test_evolution_plane() -> crate::composition::EvolutionFeedbackPlane {
+        crate::composition::EvolutionFeedbackPlane::for_test()
+    }
+
     #[test]
     fn experience_db_path_is_under_chimera_home() {
         let path = experience_db_path();
@@ -533,6 +596,7 @@ mod tests {
             Arc::clone(&engine),
             false,
             test_sandbox_owner(),
+            test_evolution_plane(),
         )
         .await
         .expect("装配成功");
@@ -560,9 +624,15 @@ mod tests {
         // ADR-179);未注入路径中性 0.5 的口径在 efficiency-monitor 单元测试覆盖
         let bus = EventBus::new();
         let engine = Arc::new(QuestEngine::new(bus.clone()));
-        let handles = spawn_experience_loop(bus, Arc::clone(&engine), false, test_sandbox_owner())
-            .await
-            .expect("装配成功");
+        let handles = spawn_experience_loop(
+            bus,
+            Arc::clone(&engine),
+            false,
+            test_sandbox_owner(),
+            test_evolution_plane(),
+        )
+        .await
+        .expect("装配成功");
 
         let governor = handles
             .auditor
@@ -584,6 +654,7 @@ mod tests {
             Arc::clone(&engine),
             false,
             test_sandbox_owner(),
+            test_evolution_plane(),
         )
         .await
         .expect("装配成功");
@@ -613,9 +684,15 @@ mod tests {
 
         let bus = EventBus::new();
         let engine = Arc::new(QuestEngine::new(bus.clone()));
-        let handles = spawn_experience_loop(bus, engine, false, test_sandbox_owner())
-            .await
-            .expect("生产闭环装配成功");
+        let handles = spawn_experience_loop(
+            bus,
+            engine,
+            false,
+            test_sandbox_owner(),
+            test_evolution_plane(),
+        )
+        .await
+        .expect("生产闭环装配成功");
 
         let mut fix = make_card("a8-debug-fix", 0.94);
         fix.task_id = Box::from("a8-card-query-task");
@@ -810,10 +887,15 @@ mod tests {
         let bus = EventBus::new();
         let mut rx = bus.subscribe();
         let engine = Arc::new(QuestEngine::new(bus.clone()));
-        let handles =
-            spawn_experience_loop(bus.clone(), Arc::clone(&engine), true, test_sandbox_owner())
-                .await
-                .expect("装配成功");
+        let handles = spawn_experience_loop(
+            bus.clone(),
+            Arc::clone(&engine),
+            true,
+            test_sandbox_owner(),
+            test_evolution_plane(),
+        )
+        .await
+        .expect("装配成功");
 
         for i in 0..3 {
             publish_ratio_report(&bus, 2.0, i as f64 * 0.1).await;
@@ -855,6 +937,7 @@ mod tests {
             Arc::clone(&engine),
             false,
             test_sandbox_owner(),
+            test_evolution_plane(),
         )
         .await
         .expect("装配成功");
@@ -872,5 +955,98 @@ mod tests {
             h.abort();
         }
         assert!(!saw_change, "关闭开关后不应发布封顶变更事件");
+    }
+
+    // === Task 7 测试:反馈状态收敛与订阅器接线(D-08/D-09/D-20) ===
+
+    #[tokio::test]
+    async fn variant_and_parent_events_feed_shared_feedback_state() {
+        // 端到端接线证据:生产装配的订阅器写共享有界状态,同状态的共享存储
+        // 选择器被路由器持有 —— 订阅反馈与选择读取同源(D-08 关闭)。
+        let plane = test_evolution_plane();
+        let bus = EventBus::new();
+        let engine = Arc::new(QuestEngine::new(bus.clone()));
+        let handles = spawn_experience_loop(
+            bus.clone(),
+            engine,
+            false,
+            test_sandbox_owner(),
+            plane.clone(),
+        )
+        .await
+        .expect("装配成功");
+
+        // 生产路径发布的两类事件(quest_loop §16.4 同款载荷)
+        bus.publish(NexusEvent::VariantApproved {
+            metadata: nexus_events::EventMetadata::new("parliament"),
+            variant_id: "quest-1@terminal".to_string(),
+            score: 0.9,
+        })
+        .await
+        .expect("发布成功");
+        bus.publish(NexusEvent::ParentSelected {
+            metadata: nexus_events::EventMetadata::new("chimera-cli"),
+            task_id: "quest-1".to_string(),
+            parent_node_id: "root_quest-1".to_string(),
+            quality: 0.9,
+            progress: 1.0,
+            novelty: 0.0,
+        })
+        .await
+        .expect("发布成功");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        // 订阅状态有真实生产读者:共享状态可读快照(reporter 亦周期观测)
+        let state = handles.feedback.lock().expect("反馈状态锁正常");
+        assert!(
+            state.is_approved("quest-1@terminal"),
+            "VariantApproved 写入共享状态"
+        );
+        assert_eq!(
+            state.visit_count("root_quest-1"),
+            1,
+            "ParentSelected 同步 visit"
+        );
+        assert_eq!(state.parent_history_len(), 1);
+        // 路由器持有的共享存储选择器与订阅器同源:读取同一 visit 计数
+        assert_eq!(
+            state.total_visits(),
+            1,
+            "订阅器写入后共享 total_visits 立即可见"
+        );
+
+        for h in handles.join_handles {
+            h.abort();
+        }
+    }
+
+    #[test]
+    fn feedback_metric_sinks_mirror_only_deltas() {
+        // 镜像语义:只递增差值,计数器单调;回绕(不应发生)不倒退。
+        let sinks = crate::composition::FeedbackMetricSinks::register(
+            &mut event_bus::logging::BusLogger::new("mirror-test"),
+        );
+        let mut last = gsoe_evolution::FeedbackMetrics::default();
+
+        let first = gsoe_evolution::FeedbackMetrics {
+            lagged_events: 2,
+            dropped_events: 1,
+            poisoned_locks: 0,
+            evicted_entries: 5,
+        };
+        sinks.mirror(first, &mut last);
+        assert_eq!(first, last, "镜像后基准刷新");
+
+        // 无增量:no-op
+        sinks.mirror(first, &mut last);
+
+        let second = gsoe_evolution::FeedbackMetrics {
+            lagged_events: 4,
+            dropped_events: 1,
+            poisoned_locks: 3,
+            evicted_entries: 6,
+        };
+        sinks.mirror(second, &mut last);
+        assert_eq!(second, last);
     }
 }
