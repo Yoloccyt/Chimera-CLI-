@@ -31,6 +31,8 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::error::WikiError;
+
 // ============================================================
 // 结果与配置类型
 // ============================================================
@@ -127,6 +129,27 @@ impl HybridSearchConfig {
 // ============================================================
 // RRF 融合核心算法
 // ============================================================
+
+/// RRF 权重 fail-closed 校验(L5 重构计划 Task 4)。
+///
+/// WHY:`HybridSearchConfig` 来自 TOML/调用方输入(系统边界),若
+/// `dense_weight` / `sparse_weight` 为 NaN/±Inf/负值,`rrf_fuse` 的
+/// f32 分数将失去确定性全序(`partial_cmp` 全部返回 `None` → 并列,
+/// 或分数符号翻转),Top-K 输出变成输入序的函数。校验必须显式拒绝
+/// (fail-closed),而非静默产出无序结果。`rrf_k` 为 `usize`,无此风险。
+pub(crate) fn validate_rrf_weights(config: &HybridSearchConfig) -> Result<(), WikiError> {
+    for (name, weight) in [
+        ("dense_weight", config.dense_weight),
+        ("sparse_weight", config.sparse_weight),
+    ] {
+        if !weight.is_finite() || weight < 0.0 {
+            return Err(WikiError::InvalidInput(format!(
+                "hybrid search {name} must be finite and non-negative, got {weight}"
+            )));
+        }
+    }
+    Ok(())
+}
 
 /// 使用 RRF 算法融合 dense 和 sparse 检索结果(纯函数)
 ///

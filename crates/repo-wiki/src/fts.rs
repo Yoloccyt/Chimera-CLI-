@@ -332,6 +332,70 @@ pub fn search_like_ids(
     rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
 }
 
+/// 单语句物化版 FTS5 检索(L5 重构计划 Task 4 / D-12):排名、
+/// Current-only 过滤与条目物化在**一条 SELECT** 内完成——单条语句
+/// 即单个 WAL 读快照,消除「先取 ranked id 再回取条目」两阶段之间
+/// 归档/写入穿插造成的 Current-only 中间态。语义与 `search_fts_ids`
+/// 逐一对应(同 sanitize、同 `bounded_limit`、同 ORDER BY)。
+pub fn search_fts_entries(
+    conn: &Connection,
+    query: &str,
+    limit: i64,
+    expected_dim: Option<usize>,
+) -> Result<Vec<WikiEntry>, WikiError> {
+    let limit = bounded_limit(limit);
+    let sanitized = sanitize_fts5_query(query);
+    if sanitized.is_empty() || limit == 0 {
+        return Ok(Vec::new());
+    }
+    let sql = format!(
+        "SELECT e.entry_id, e.title, e.content, e.tags, e.embedding, e.created_at, e.updated_at, e.temporal_meta
+         FROM {FTS_TABLE} f
+         JOIN entries e ON e.entry_id = f.entry_id
+         WHERE ({CURRENT_ONLY_PREDICATE}) AND {FTS_TABLE} MATCH ?1
+         ORDER BY rank, f.rowid LIMIT ?2;"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let entries = collect_entries(
+        stmt.query_map(params![sanitized, limit], EntryRow::from_row)?,
+        expected_dim,
+    )?;
+    Ok(entries)
+}
+
+/// 单语句物化版 LIKE 检索(L5 重构计划 Task 4 / D-12):与
+/// `search_like_ids` 同谓词、同转义、同排序,一条 SELECT 直接物化
+/// Current 条目(单 WAL 读快照)。
+pub fn search_like_entries(
+    conn: &Connection,
+    query: &str,
+    limit: i64,
+    expected_dim: Option<usize>,
+) -> Result<Vec<WikiEntry>, WikiError> {
+    let limit = bounded_limit(limit);
+    if limit == 0 || query.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let escaped = query
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    let pattern = format!("%{escaped}%");
+    let sql = format!(
+        "SELECT e.entry_id, e.title, e.content, e.tags, e.embedding, e.created_at, e.updated_at, e.temporal_meta
+         FROM entries e
+         WHERE ({CURRENT_ONLY_PREDICATE})
+           AND (e.title LIKE ?1 ESCAPE char(92) OR e.content LIKE ?1 ESCAPE char(92))
+         ORDER BY e.rowid LIMIT ?2;"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let entries = collect_entries(
+        stmt.query_map(params![pattern, limit], EntryRow::from_row)?,
+        expected_dim,
+    )?;
+    Ok(entries)
+}
+
 fn bounded_limit(limit: i64) -> i64 {
     if limit < 0 {
         MAX_SEARCH_LIMIT as i64
