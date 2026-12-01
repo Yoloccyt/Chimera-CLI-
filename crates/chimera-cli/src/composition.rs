@@ -363,18 +363,20 @@ impl EvolutionOrchestrator {
             return Ok(());
         };
         let snapshot = self.assemble_snapshot();
-        let new_revision = store
+        let receipt = store
             .save(&snapshot, self.state_revision, events.clone())
             .await
             .map_err(|error| gsoe_evolution::error::GsoeError::ConfigError {
                 reason: format!("GSOE 状态落盘失败: {error}"),
             })?;
-        self.state_revision = new_revision;
+        self.state_revision = receipt.revision;
         self.persistence_dirty = false;
         if !events.is_empty() {
             self.engine.publish_commit_events(&events);
+            // I-2:mark 上界 = 本批 outbox 最大 seq(与 revision 无等值关系);
+            // save 已随同事务写入本批行,receipt.outbox_up_to_seq 精确覆盖。
             store
-                .mark_outbox_published(new_revision)
+                .mark_outbox_published(receipt.outbox_up_to_seq)
                 .await
                 .map_err(|error| gsoe_evolution::error::GsoeError::ConfigError {
                     reason: format!("GSOE outbox 置标失败: {error}"),
@@ -402,6 +404,10 @@ impl EvolutionOrchestrator {
             .engine
             .commit_for_persistence(proposal, evidence, &mut self.breaker, Some(&self.event_bus))
             .await?;
+        // M-3:提交成功后先置 dirty 再落盘——若 persist_now 失败(save 拒绝),
+        // flush_persistence 仍会重试落盘,消除「save 失败后 flush no-op
+        // 静默丢失本世代」的通道。
+        self.persistence_dirty = true;
         self.persist_now(receipt.events).await?;
         Ok(())
     }

@@ -179,8 +179,8 @@ fn cross_process_recovery_child_writes_parent_reads() {
         assert_eq!(snapshot.generation, 41);
         assert_eq!(snapshot.policy.mutation_rate, 0.2);
         // 父进程继续写:expected_revision 必须基于子进程的 1
-        let rev = store.save(&snapshot, 1, vec![]).await.expect("CAS save");
-        assert_eq!(rev, 2);
+        let receipt = store.save(&snapshot, 1, vec![]).await.expect("CAS save");
+        assert_eq!(receipt.revision, 2);
     });
 }
 
@@ -279,7 +279,7 @@ async fn crash_before_publish_replays_outbox_events() {
     let mut snapshot = empty_snapshot();
     snapshot.generation = engine.generation();
     snapshot.policy = engine.current_policy().clone();
-    let rev = store
+    let receipt1 = store
         .save(&snapshot, 0, first.events.clone())
         .await
         .expect("save1");
@@ -299,11 +299,13 @@ async fn crash_before_publish_replays_outbox_events() {
     // 第二次提交:save 成功,但「发布前崩溃」(不 publish、不 mark)
     let second = evolve_collecting(&mut engine).await;
     snapshot.generation = engine.generation();
-    let rev2 = store
-        .save(&snapshot, rev, second.events.clone())
+    let receipt2 = store
+        .save(&snapshot, receipt1.revision, second.events.clone())
         .await
         .expect("save2");
-    assert_eq!(rev2, 2);
+    assert_eq!(receipt2.revision, 2);
+    // I-2 钉:第二批事件 seq=3,4,上界与 revision(2) 无关
+    assert_eq!(receipt2.outbox_up_to_seq, 4);
     drop(engine); // 模拟进程消亡
 
     // ---- 重启进程 ----
@@ -449,8 +451,8 @@ async fn older_schema_version_snapshot_loads() {
     assert_eq!(loaded.generation, 9, "旧版本快照应可读");
     assert_eq!(loaded.revision, 5, "revision 以 state 行为准");
     // 且可作为 CAS 基准继续写
-    let rev = store.save(&loaded, 5, vec![]).await.expect("continue");
-    assert_eq!(rev, 6);
+    let receipt = store.save(&loaded, 5, vec![]).await.expect("continue");
+    assert_eq!(receipt.revision, 6);
 }
 
 // ============================================================

@@ -22,7 +22,7 @@
 //!
 //! # RTL Shadow 只留档、不重 hydrate(WHY)
 //!
-//! `rtl_shadow` 字段持续写入(审计留档),但重启后不重放进
+//! `rtl_shadow` 字段持续写入(会话内留档:行随快照落盘,但重启后不重放进
 //! `AsyncFeedbackCollector`:影子统计的 EWMA 先验无法从聚合行精确还原
 //! (损失函数不可逆),近似重放会污染议会审阅数据;且 RTL Shadow 是纯观测
 //! 面(R2 红线:转正须议会审批 ADR-142),无任何安全门依赖它,重启清零
@@ -94,7 +94,7 @@ pub struct PersistedCheckpoint {
     pub metadata: String,
 }
 
-/// RTL Shadow 影子行持久化形态(审计留档,不重 hydrate)。
+/// RTL Shadow 影子行持久化形态(会话内留档,不重 hydrate)。
 ///
 /// `candidate` 用字符串承载(`rtl_shadow` 的 `CandidateKind` 未派生 serde,
 /// 本模块用显式映射保持该文件零改动)。

@@ -213,8 +213,9 @@ pub use spec_registry::{SpecRegistry, SpecRegistryError};
 // D-07(计划 Task 6): 状态持久化公开 API 重导出
 pub use state::{
     default_state_db_path, EvolutionSnapshot, EvolutionStateStore, GsoeStateError, OutboxEvent,
-    PersistedCheckpoint, PersistedShadowRow, PersistedSpec, RegistrySnapshot, SignificanceState,
-    SqliteEvolutionStateStore, MAX_SNAPSHOT_BYTES, MAX_SPEC_VERSIONS, STATE_DB_PATH_ENV,
+    PersistedCheckpoint, PersistedShadowRow, PersistedSpec, RegistrySnapshot, SaveReceipt,
+    SignificanceState, SqliteEvolutionStateStore, MAX_SNAPSHOT_BYTES, MAX_SPEC_VERSIONS,
+    STATE_DB_PATH_ENV,
 };
 // Phase 5 §10.1: 四套原子算子公开 API 重导出
 pub use four_operators::{

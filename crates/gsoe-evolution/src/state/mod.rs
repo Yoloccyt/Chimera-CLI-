@@ -30,6 +30,6 @@ pub use snapshot::{
     SignificanceState, MAX_SNAPSHOT_BYTES, MAX_SPEC_VERSIONS,
 };
 pub use store::{
-    default_state_db_path, EvolutionStateStore, GsoeStateError, SqliteEvolutionStateStore,
-    StateBoxFuture, STATE_DB_PATH_ENV,
+    default_state_db_path, EvolutionStateStore, GsoeStateError, SaveReceipt,
+    SqliteEvolutionStateStore, StateBoxFuture, STATE_DB_PATH_ENV,
 };
