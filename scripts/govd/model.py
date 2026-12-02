@@ -12,6 +12,31 @@ from enum import Enum
 PROFILE_NAMES = ("pr", "nightly", "release", "local")
 
 
+class Priority(str, Enum):
+    """任务优先级——就绪队列调度的基准权重（Task 11, C-06 裁决）。
+
+    取值即清单字面值；weight 是调度分数的基数（aging 在此基础上每 AGE_STEP
+    秒上调一档，见 planner.ReadyQueue）。
+    """
+
+    Critical = "Critical"
+    High = "High"
+    Medium = "Medium"
+    Low = "Low"
+
+    @property
+    def weight(self) -> int:
+        return _PRIORITY_WEIGHTS[self]
+
+
+_PRIORITY_WEIGHTS = {
+    Priority.Critical: 3,
+    Priority.High: 2,
+    Priority.Medium: 1,
+    Priority.Low: 0,
+}
+
+
 class Verdict(str, Enum):
     OK = "ok"
     MISMATCH = "mismatch"
@@ -68,6 +93,17 @@ class Task:
     concurrency: int = 1
     resource: str = ""
     exclusive: str = ""
+    # Task 11（x-23 C-06 裁决）按**门级真依赖**恢复 `needs` 并 supersede ADR-328
+    # W-G T-1（2026-11-21）的删除：当时实测（ADR-315 W-T1）旧 needs 只买得到
+    # planner 的入列顺序——jobs>1 时执行环把 pending 整批 submit 进线程池后不再
+    # 读依赖，被依赖者与依赖者同时在跑，且 169 门零使用，故整键删除。
+    # 本次恢复的本质区别：调度器（cli._Scheduler）只在依赖门**完成**后才把下游
+    # 标 ready，成环/缺目标在 manifest._finalize 与 planner.toposort 双侧判 plan
+    # error（退 2，绝不带着坏图跑）。与 `exclusive` 正交：needs 管依赖先后，
+    # exclusive 管资源互斥（同一 target/ 的 cargo 并发互踩仍由 exclusive 兜底）。
+    # `priority` 同批恢复：就绪队列调度 + aging 的基准（默认 Medium = 旧行为）。
+    needs: tuple[str, ...] = ()
+    priority: Priority = Priority.Medium
     # gate_manifest.toml 的 `ci_exempt = "<reason>"`：该门按设计**不接 CI**
     # （仅本地/收口执行）。govd 只有在调用方显式要求 CI 面（`--ci`）时才据此
     # 过滤；缺省(None→"") 表示该门属于 CI 面。WHY 让调度器认识这个字段而不是
@@ -104,6 +140,7 @@ class Task:
             "disk_gb": self.disk_gb, "source": self.source,
             "group": self.group, "concurrency": self.concurrency,
             "resource": self.resource, "exclusive": self.exclusive,
+            "needs": list(self.needs), "priority": self.priority.value,
             "ci_exempt": self.ci_exempt,
         }
 

@@ -11,15 +11,17 @@
 #   expect      期望退出码（0=绿；1=按设计为红，例如未提交前的耦合审计）
 #   kind        light（秒级，可随手跑） | heavy（需编译/长时间，跑前查磁盘）
 #   disk_gb     heavy 项要求的最低 D 盘空闲 GB（低于则跳过并判"不可判定"，不判通过）
-#   needs       【已删除（ADR-328 W-G T-1,2026-11-21）】原 v2 字段"前置门 id 列表"。
-#               实测（ADR-315 W-T1,原 scripts/govd/tests/test_govd.py::NeedsSemanticsTests
-#               特征锁,随字段退场）:它只买得到 planner.toposort 的入列顺序,
-#               **不是互斥锁**——jobs>1 时执行环把 pending 整批 submit 进线程池,
-#               全程不读依赖列表 ⇒ 被依赖者与依赖者可以同时在跑;且 169 门零使用。
-#               互斥唯一机制 = `exclusive` 资源键;"给 cargo 类 heavy 门彼此加
-#               needs 以免互踩包锁"从来都是无效缓解——那条互斥由 cargo 自己的
-#               target-dir 锁提供（后来者等待而非损坏）。清单残留 needs 键由
-#               check_manifest_schema 的 UNKNOWN_KEY 反向夹具判红（防回潮）。
+#   needs       【真 DAG（Task 11, x-23 C-06 裁决）恢复】前置门 id 列表，默认空。
+#               语义 = 门级真依赖：前置门**完成**调度器才把下游标 ready；缺目标/
+#               成环 = 清单失真判 plan error（govd.manifest._finalize 装载点 +
+#               planner.toposort 双闸，退 2）。supersede：ADR-328 W-G T-1
+#               （2026-11-21）删除的旧 needs 只买得到 planner 入列顺序（jobs>1 整批
+#               submit 进线程池后不再读依赖，实测 ADR-315 W-T1）——本次按调度器
+#               真消费恢复，与 `exclusive`（资源互斥）正交：needs 管依赖先后，
+#               exclusive 管同一 target/ 的 cargo 并发互踩。本清单 169 门零 needs
+#               （无实测依据不补边）；DAG 能力由 scripts/toolchain_plan.toml 首吃。
+#   priority    优先级（Task 11）：Critical|High|Medium|Low，默认 Medium；
+#               就绪队列调度 + aging（等待每 5s 上调一档等效优先级，不抢占运行中任务）。
 #   test_kind   评测生命周期标注（v2.3 §(b.6)，与 39 分层对齐，渐进回写）：
 #               crate_unit（单 crate 内单测门）| cross_crate（跨 crate 集成/静态审计门）。
 #               缺省视为未标注（不判红）；新增/改动门应就近标齐。run_gate_manifest.py
@@ -1714,7 +1716,7 @@ test_kind = "cross_crate"
 group = "governance"
 concurrency = 4
 resource = "io"
-note = "清单 schema 门：v1 形状（六必填、id 唯一且 G-<digits>、expect 0/1/2、kind light|heavy）+ v2 字段（timeout_s>0、retry -1..3、mutating bool、needs 目标存在且无环、profiles 属四档、disk_gb>=0）+ cmd 首 token 在 {python}/bash/pwsh/cargo/git 白名单 + 未知键判红 + tasks.toml 行必须带 source + tool_registry 行走 govd.manifest.validate_registry。0=全过 / 1=有发现 / 2=不可读。本门让'清单写错一个 v2 字段'在 CI 红，而不是在调度器跑到一半时崩。"
+note = "清单 schema 门：v1 形状（六必填、id 唯一且 G-<digits>、expect 0/1/2、kind light|heavy）+ v2 字段（timeout_s>0、retry -1..3、mutating bool、needs 目标存在且无环（Task 11 真 DAG）、priority 属 Critical/High/Medium/Low、profiles 属四档、disk_gb>=0）+ cmd 首 token 在 {python}/bash/pwsh/cargo/git 白名单 + 未知键判红 + tasks.toml 行必须带 source + tool_registry 行走 govd.manifest.validate_registry。0=全过 / 1=有发现 / 2=不可读。本门让'清单写错一个 v2 字段'在 CI 红，而不是在调度器跑到一半时崩。"
 
 [[gate]]
 id = "G-139"
@@ -1738,7 +1740,7 @@ test_kind = "cross_crate"
 group = "governance"
 concurrency = 4
 resource = "io"
-note = "G-138 夹具：一个合法夹具 + 每类失败各一（重复 id、缺 note、expect=3、kind=slow、timeout=0、retry=4、mutating 非 bool、未知 profile、mutating 列入 pr、needs 未知、needs 成环、disk_gb<0、首 token 非白名单、未知键、id 非 G-、空清单、expect=True、source 越词表、tasks 行缺 source）+ TOML 往返 + 畸形 TOML 必抛。任一断言不成立 ⇒ 退 1。"
+note = "G-138 夹具：一个合法夹具 + 每类失败各一（重复 id、缺 note、expect=3、kind=slow、timeout=0、retry=4、mutating 非 bool、未知 profile、mutating 列入 pr、needs 未知、needs 非串、needs 成环、needs 自环、priority 越词表、priority 非串、disk_gb<0、首 token 非白名单、未知键、id 非 G-、空清单、expect=True、source 越词表、tasks 行缺 source）+ 合法 needs 图阳性对照 + TOML 往返 + 畸形 TOML 必抛。任一断言不成立 ⇒ 退 1。"
 
 [[gate]]
 id = "G-141"

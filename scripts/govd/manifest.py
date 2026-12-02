@@ -5,7 +5,7 @@ import hashlib
 import json
 import tomllib
 
-from .model import PROFILE_NAMES, Task
+from .model import PROFILE_NAMES, Priority, Task
 
 REQUIRED = ("id", "spec_ref", "cmd", "expect", "kind", "note")
 REGISTRY_STATUS = ("active", "diagnostic", "evidence", "retired")
@@ -65,6 +65,18 @@ def _task_from(g: dict) -> Task:
     exclusive = g.get("exclusive", "")
     if not isinstance(exclusive, str):
         raise ManifestError("%s: exclusive must be a string" % gid)
+    # Task 11（C-06 裁决）：真 needs / priority。类型与取值必须 fail-closed——
+    # needs 拼错目标或 priority 越词表若被静默吞成默认，调度图就是一份没人
+    # 声明过的图（与 concurrency=0 同纪律）。
+    needs = _str_tuple(g.get("needs"), "needs", gid)
+    raw_priority = g.get("priority", Priority.Medium.value)
+    if not isinstance(raw_priority, str):
+        raise ManifestError("%s: priority must be a string" % gid)
+    try:
+        priority = Priority(raw_priority)
+    except ValueError:
+        raise ManifestError("%s: priority must be one of %s"
+                            % (gid, [p.value for p in Priority]))
     # CI 面声明：非空字符串 = 该门按设计不接 CI。类型错必须报错而不是退化成
     # "属于 CI 面"（后者会让一条笔误把本地门塞进阻塞面）。
     ci_exempt = g.get("ci_exempt", "")
@@ -78,7 +90,8 @@ def _task_from(g: dict) -> Task:
         owner=str(g.get("owner", "")), disk_gb=float(g.get("disk_gb", 0)),
         source=str(g.get("source", "gate")),
         group=group, concurrency=concurrency, resource=resource,
-        exclusive=exclusive, ci_exempt=ci_exempt,
+        exclusive=exclusive, needs=needs, priority=priority,
+        ci_exempt=ci_exempt,
     )
 
 def read_gates(path) -> list[dict]:
@@ -95,8 +108,31 @@ def _finalize(tasks) -> tuple[Task, ...]:
     dup = sorted({i for i in ids if ids.count(i) > 1})
     if dup:
         raise ManifestError("duplicate gate id(s): %s" % dup)
-    # W3a（ADR-328 T-1, 2026-11-21）：needs 字段删除——「needs unknown task」
-    # 目标存在性校验随字段退场（清单头注记历史;互斥唯一机制 = exclusive）。
+    # Task 11（C-06 裁决）：真 needs 图在装载点校验——目标必须存在（plan error 退 2），
+    # 且 Kahn 拓扑必须无环。WHY 在 _finalize 而不是调度器：清单失真必须在起跑前红，
+    # 不能等执行到一半才崩；ci_surface 在本函数**之后**过滤，校验始终针对完整清单。
+    id_set = set(ids)
+    for t in tasks:
+        unknown = [n for n in t.needs if n not in id_set]
+        if unknown:
+            raise ManifestError("%s: needs unknown task(s) %s" % (t.id, unknown))
+    remaining = {t.id: len(t.needs) for t in tasks}
+    dependents: dict = {}
+    for t in tasks:
+        for dep in t.needs:
+            dependents.setdefault(dep, []).append(t.id)
+    stack = [tid for tid, n in remaining.items() if n == 0]
+    seen = 0
+    while stack:
+        cur = stack.pop()
+        seen += 1
+        for nxt in dependents.get(cur, []):
+            remaining[nxt] -= 1
+            if remaining[nxt] == 0:
+                stack.append(nxt)
+    if seen != len(tasks):
+        cyclic = sorted(tid for tid, n in remaining.items() if n > 0)
+        raise ManifestError("dependency cycle involving: %s" % ", ".join(cyclic))
     return tasks
 
 

@@ -229,7 +229,7 @@ def read_log(path, limit=200000):
         return ""
 
 
-def kill_tree(proc):
+def kill_tree(proc, wait_s=10):
     """Terminate the whole tree: cargo/bash gates spawn children that outlive kill()."""
     if proc.poll() is not None:
         return
@@ -246,9 +246,65 @@ def kill_tree(proc):
         except (ProcessLookupError, PermissionError):
             pass
     try:
-        proc.wait(timeout=10)
+        proc.wait(timeout=wait_s)
     except subprocess.TimeoutExpired:
         proc.kill()
+
+
+# Task 11（C-06）：进程注册表——task_id -> Popen。
+#
+# WHY 模块级而不是参数下传：run_attempt 是 spawn 的唯一咽喉，但注册表要穿过
+# _execute_one / execute 两层（且这两层是测试热点 mock 的签名，改签名会牵连
+# 全部既有用例）；govd 是单进程调度器（cli.cmd_run 的线程池全在本进程内），
+# 模块级字典就是正确的进程内作用域，零签名改动。
+#
+# 纪律：run_attempt 在 Popen 成功后登记、finally 里摘除——任何 return/异常
+# 路径都不得留孤儿条目；取消/中断时 kill_registered_tree 据此杀整棵树。
+_PROCESS_REGISTRY: dict = {}
+_PROCESS_REGISTRY_LOCK = threading.Lock()
+
+
+def _register_process(task_id, proc):
+    with _PROCESS_REGISTRY_LOCK:
+        _PROCESS_REGISTRY[task_id] = proc
+
+
+def _unregister_process(task_id):
+    with _PROCESS_REGISTRY_LOCK:
+        _PROCESS_REGISTRY.pop(task_id, None)
+
+
+def registered_processes() -> dict:
+    """注册表快照（拷贝）——中断清理路径据此知道「此刻谁在跑」。"""
+    with _PROCESS_REGISTRY_LOCK:
+        return dict(_PROCESS_REGISTRY)
+
+
+def kill_registered_tree(deadline_s=15.0) -> tuple:
+    """杀掉注册表里所有仍在跑的进程树并等待回收（取消清理路径）。
+
+    Windows: taskkill /F /T（子树一并强杀）；POSIX: killpg(SIGKILL)
+    （run_attempt 以 start_new_session 起子进程 ⇒ 进程组 = 子进程 pid，
+    孙进程默认同组被杀）。整体墙钟 deadline_s：单进程分配剩余预算
+    （kill_tree 等待上限 = min(剩余, 10s)），超预算的记 lingering 并放弃
+    等待——回收尽力而为，绝不为清理挂死整轮退出（rc 已由取消路径钉成 2）。
+    返回 (killed, lingering, wait_s)。
+    """
+    started = time.monotonic()
+    procs = registered_processes()
+    killed = 0
+    lingering = 0
+    for _task_id, proc in sorted(procs.items()):
+        remaining = deadline_s - (time.monotonic() - started)
+        if remaining <= 0:
+            lingering += 1
+            continue
+        kill_tree(proc, wait_s=max(1.0, min(remaining, 10.0)))
+        if proc.poll() is None:
+            lingering += 1
+        else:
+            killed += 1
+    return killed, lingering, time.monotonic() - started
 
 
 def run_attempt(task, log_path, timeout_s, bash_path=None, root=None):
@@ -300,6 +356,9 @@ def run_attempt(task, log_path, timeout_s, bash_path=None, root=None):
                 proc = subprocess.Popen(args, cwd=root, stdin=subprocess.DEVNULL,
                                         stdout=lf, stderr=subprocess.STDOUT,
                                         env=env, **kwargs)
+                # 进程注册表登记点：只有 Popen 成功才登记；finally 里摘除。
+                # 取消/中断时 kill_registered_tree 按 task_id 找到整棵树。
+                _register_process(task.id, proc)
                 try:
                     rc = proc.wait(timeout=timeout_s)
                     timed_out = False
@@ -321,3 +380,5 @@ def run_attempt(task, log_path, timeout_s, bash_path=None, root=None):
         # permit —— 之后所有 cargo 门全部 acquire 超时，门禁面整体不可判定。
         if sem_held:
             _CARGO_SEMAPHORE.release()
+        # 注册表同纪律：登记过的必须摘（未登记时 pop 空操作，无副作用）。
+        _unregister_process(task.id)

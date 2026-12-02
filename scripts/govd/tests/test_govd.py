@@ -4,10 +4,13 @@ from __future__ import annotations
 import ast
 import io
 import json
+import os
+import shlex
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 import xml.etree.ElementTree as ET
@@ -20,7 +23,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from scripts.govd import classify, cli, executor, manifest, planner, policy, report, store
-from scripts.govd.model import Attempt, Profile, RunMeta, Task, Verdict
+from scripts.govd.model import Attempt, Priority, Profile, RunMeta, Task, Verdict
 
 MANIFEST = ROOT / "scripts" / "gate_manifest.toml"
 POLICY = ROOT / "scripts" / "govd" / "policy.toml"
@@ -490,6 +493,28 @@ class SelectionTests(unittest.TestCase):
                     f.rmdir()
             run.rmdir()
 
+    def test_completed_ignores_cancelled_and_skipped_attempts(self):
+        """Task 11：cancelled / skipped ≠ 完成——resume 必须能重跑这两档。
+
+        cancelled 是被杀/未发射；skipped 是因上游失败被传递跳过，门同样没跑过。
+        若计入 done，resume 会把它们静默吞掉（上游修好后下游仍被跳过 = 假绿）。
+        """
+        import tempfile as tf
+        run = Path(tf.mkdtemp(prefix="govd-test-", dir=str(ROOT / "tmp")))
+        try:
+            j = store.Journal(run, "r-cancel")
+            j.attempt(Attempt("T-1", 1, Verdict.OK, 0, 0.1, ""))
+            j.attempt(Attempt("T-2", 0, Verdict.CANCELLED, None, 0.0, "cancelled:interrupt"))
+            j.attempt(Attempt("T-3", 0, Verdict.SKIPPED, None, 0.0, "skipped:upstream:T-2"))
+            self.assertEqual(cli._completed(j.events), {"T-1"})
+        finally:
+            for f in sorted(run.rglob("*"), key=lambda x: len(str(x)), reverse=True):
+                if f.is_file():
+                    f.unlink()
+                elif not any(f.iterdir()):
+                    f.rmdir()
+            run.rmdir()
+
 class ReuseTests(TempDirTest):
     """--reuse-ok keys on (manifest digest, task id, cmd digest, env fingerprint)."""
 
@@ -711,7 +736,7 @@ class CancellationTests(TempDirTest):
         """Run T-1 to completion, interrupt on T-2; return the run id."""
         ok = Attempt("T-1", 1, Verdict.OK, 0, 0.05, "rc=0")
         with mock.patch.object(cli, "ROOT", self.tmp), \
-             mock.patch.object(cli, "load_all", lambda profile="": (self.tasks, self.policy)), \
+             mock.patch.object(cli, "load_all", lambda profile="", manifest=None: (self.tasks, self.policy)), \
              mock.patch.object(policy, "snapshot", lambda root: set()), \
              mock.patch.object(cli, "_execute_one",
                                side_effect=[ok, KeyboardInterrupt()]):
@@ -743,13 +768,16 @@ class CancellationTests(TempDirTest):
         self.assertEqual(cancelled["payload"]["done"], ["T-1"])
         report = json.loads((self.tmp / "tmp" / "govd" / "runs" / rid / "report.json")
                             .read_text(encoding="utf-8"))
-        self.assertEqual([a["task_id"] for a in report["attempts"]], ["T-1"])
+        # Task 11：被中断的门 T-2 也进台账，但记为 cancelled 档（五态机），
+        # 不再是无迹可寻的「没跑过」。
+        self.assertEqual([(a["task_id"], a["verdict"]) for a in report["attempts"]],
+                         [("T-1", "ok"), ("T-2", "cancelled")])
 
     def test_resume_of_a_cancelled_run_only_fills_the_gap(self):
         rid, _rc, _out = self._cancelled_run()
         ok2 = Attempt("T-2", 1, Verdict.OK, 0, 0.05, "rc=0")
         with mock.patch.object(cli, "ROOT", self.tmp), \
-             mock.patch.object(cli, "load_all", lambda profile="": (self.tasks, self.policy)), \
+             mock.patch.object(cli, "load_all", lambda profile="", manifest=None: (self.tasks, self.policy)), \
              mock.patch.object(policy, "snapshot", lambda root: set()), \
              mock.patch.object(cli, "_execute_one", return_value=ok2):
             buf = io.StringIO()
@@ -760,8 +788,14 @@ class CancellationTests(TempDirTest):
         self.assertIn("T-1 ok (resumed, not re-run)", out)
         # One attempt event for T-1 in the first run, one for T-2 in the second:
         # the resume must not re-execute the finished gate.
-        self.assertEqual(len([e for e in self.events(rid)
-                              if e["kind"] == "attempt"]), 2)
+        # Task 11：第一次 run 还多一条 T-2 的 cancelled 事件（被中断改记的台账），
+        # 但 _completed 排除 cancelled ⇒ resume 重跑 T-2，总计 2 + 1 = 3 条。
+        attempt_events = [e for e in self.events(rid) if e["kind"] == "attempt"]
+        self.assertEqual(len(attempt_events), 3)
+        self.assertEqual([e["payload"]["task_id"] for e in attempt_events],
+                         ["T-1", "T-2", "T-2"])
+        self.assertEqual(attempt_events[1]["payload"]["verdict"], "cancelled")
+        self.assertEqual(attempt_events[2]["payload"]["verdict"], "ok")
 
 
 class ReportSurfaceTests(TempDirTest):
@@ -795,7 +829,7 @@ class ReportSurfaceTests(TempDirTest):
         ok = Attempt("T-1", 1, Verdict.OK, 0, 0.01, "rc=0")
         tasks, pol = (make_task(id="T-1"),), policy.load(str(POLICY))
         with mock.patch.object(cli, "ROOT", self.tmp), \
-             mock.patch.object(cli, "load_all", lambda profile="": (tasks, pol)), \
+             mock.patch.object(cli, "load_all", lambda profile="", manifest=None: (tasks, pol)), \
              mock.patch.object(policy, "snapshot", lambda root: set()), \
              mock.patch.object(cli, "_execute_one", return_value=ok):
             buf = io.StringIO()
@@ -891,7 +925,7 @@ class AuditFieldTests(TempDirTest):
         tasks, pol = (make_task(id="T-1"),), policy.load(str(POLICY))
         ok = Attempt("T-1", 1, Verdict.OK, 0, 0.01, "rc=0")
         with mock.patch.object(cli, "ROOT", self.tmp), \
-             mock.patch.object(cli, "load_all", lambda profile="": (tasks, pol)), \
+             mock.patch.object(cli, "load_all", lambda profile="", manifest=None: (tasks, pol)), \
              mock.patch.object(policy, "snapshot", lambda root: set()), \
              mock.patch.object(cli, "_execute_one", return_value=ok):
             buf = io.StringIO()
@@ -1022,7 +1056,7 @@ class MutatingGuardTests(TempDirTest):
 
         args = cli.build_parser().parse_args(["run", "--profile", profile] + flags)
         with mock.patch.object(cli, "ROOT", self.tmp), \
-             mock.patch.object(cli, "load_all", lambda name="": (tasks, self.pol)), \
+             mock.patch.object(cli, "load_all", lambda name="", manifest=None: (tasks, self.pol)), \
              mock.patch.object(policy, "snapshot", side_effect=snapshots), \
              mock.patch.object(cli, "_execute_one", side_effect=execute):
             buf = io.StringIO()
@@ -1113,7 +1147,7 @@ class JobsAndDiskSamplingTests(TempDirTest):
                                           disk_free_gb=500.0)
         patches = [
             mock.patch.object(cli, "ROOT", self.tmp),
-            mock.patch.object(cli, "load_all", lambda name="": (tasks, self.pol)),
+            mock.patch.object(cli, "load_all", lambda name="", manifest=None: (tasks, self.pol)),
             mock.patch.object(policy, "snapshot", side_effect=[set(), set()]),
             mock.patch.object(cli, "_execute_one", side_effect=execute),
             mock.patch.object(policy, "probe_resources",
@@ -1261,7 +1295,7 @@ class ExclusiveSemanticsTests(TempDirTest):
 
         args = cli.build_parser().parse_args(["run", "--profile", "pr"] + flags)
         with mock.patch.object(cli, "ROOT", self.tmp), \
-             mock.patch.object(cli, "load_all", lambda name="": (tasks, policy.load(str(POLICY)))), \
+             mock.patch.object(cli, "load_all", lambda name="", manifest=None: (tasks, policy.load(str(POLICY)))), \
              mock.patch.object(policy, "snapshot", side_effect=[set(), set()]), \
              mock.patch.object(cli, "_execute_one", side_effect=spy):
             buf = io.StringIO()
@@ -1378,7 +1412,7 @@ class GroupCapTests(TempDirTest):
 
         args = cli.build_parser().parse_args(["run", "--profile", "pr"] + flags)
         with mock.patch.object(cli, "ROOT", self.tmp), \
-             mock.patch.object(cli, "load_all", lambda name="": (tasks, policy.load(str(POLICY)))), \
+             mock.patch.object(cli, "load_all", lambda name="", manifest=None: (tasks, policy.load(str(POLICY)))), \
              mock.patch.object(policy, "snapshot", side_effect=[set(), set()]), \
              mock.patch.object(cli, "_execute_one", side_effect=spy):
             buf = io.StringIO()
@@ -1451,6 +1485,516 @@ class GroupCapTests(TempDirTest):
             "cap 只强制声明了的值,未声明组保持既有并行行为。"
             % (intervals["T-A"], intervals["T-B"]),
         )
+
+
+class NeedsManifestTests(TempDirTest):
+    """needs / priority 的装载校验（Task 11）：缺目标 / 成环 / 越词表 = plan error。"""
+
+    def test_defaults_are_empty_needs_and_medium(self):
+        task = manifest.load(self.write("ok.toml", GATE % "G-1"))[0]
+        self.assertEqual(task.needs, ())
+        self.assertIs(task.priority, Priority.Medium)
+
+    def test_needs_and_priority_parse(self):
+        text = (GATE % "G-1") + (GATE % "G-2") + 'needs = ["G-1"]\npriority = "High"\n'
+        tasks = manifest.load(self.write("dag.toml", text))
+        self.assertEqual(tasks[1].needs, ("G-1",))
+        self.assertIs(tasks[1].priority, Priority.High)
+
+    def test_needs_unknown_target_is_rejected(self):
+        text = (GATE % "G-1") + 'needs = ["G-404"]\n'
+        with self.assertRaises(manifest.ManifestError) as ctx:
+            manifest.load(self.write("unknown.toml", text))
+        self.assertIn("unknown task", str(ctx.exception))
+
+    def test_needs_cycle_is_rejected(self):
+        text = ((GATE % "G-1") + 'needs = ["G-2"]\n'
+                + (GATE % "G-2") + 'needs = ["G-1"]\n')
+        with self.assertRaises(manifest.ManifestError) as ctx:
+            manifest.load(self.write("cycle.toml", text))
+        self.assertIn("cycle", str(ctx.exception))
+
+    def test_bad_priority_is_rejected(self):
+        with self.assertRaises(manifest.ManifestError):
+            manifest.load(self.write("p1.toml", (GATE % "G-1") + 'priority = "Urgent"\n'))
+        with self.assertRaises(manifest.ManifestError):
+            manifest.load(self.write("p2.toml", (GATE % "G-1") + "priority = 2\n"))
+
+
+class ToposortTests(unittest.TestCase):
+    """Kahn 真 DAG（Task 11）：稳定 tie-break、环 → PlanError、needs 计划拒绝分片。"""
+
+    def test_toposort_respects_needs_with_manifest_tiebreak(self):
+        tasks = [
+            make_task(id="T-B"),                          # idx0
+            make_task(id="T-A", needs=("T-B",)),          # idx1
+            make_task(id="T-C"),                          # idx2
+            make_task(id="T-D", needs=("T-A",)),          # idx3
+        ]
+        self.assertEqual([t.id for t in planner.toposort(tasks)],
+                         ["T-B", "T-A", "T-C", "T-D"])
+
+    def test_toposort_ignores_needs_pointing_outside_the_set(self):
+        # 指向集合外的 needs（被 profile 跳过/不在本计划）不构成排序边——
+        # 等待一个不被本计划调度的门没有意义（manifest 装载点已保证目标存在）。
+        tasks = [make_task(id="T-A", needs=("G-404",)), make_task(id="T-B")]
+        self.assertEqual([t.id for t in planner.toposort(tasks)], ["T-A", "T-B"])
+
+    def test_cycle_is_plan_error(self):
+        tasks = [make_task(id="T-A", needs=("T-B",)),
+                 make_task(id="T-B", needs=("T-A",))]
+        with self.assertRaises(planner.PlanError) as ctx:
+            planner.toposort(tasks)
+        self.assertIn("cycle", str(ctx.exception))
+
+    def test_shard_refuses_a_dag_but_not_a_flat_plan(self):
+        # round-robin 会把依赖链劈进不同 shard（下游在前置从未跑过的 shard 里
+        # 点火）——真 needs 回归 ⇒ 拒绝同步回归；无边计划照常分片。
+        dag = [make_task(id="T-A"), make_task(id="T-B", needs=("T-A",))]
+        with self.assertRaises(planner.PlanError):
+            planner.apply_shard(dag, "1/2")
+        flat = [make_task(id="T-A"), make_task(id="T-B")]
+        selected, note = planner.apply_shard(flat, "1/2")
+        self.assertEqual(note, "1/2")
+        self.assertEqual([t.id for t in selected], ["T-A"])
+
+
+class ReadyQueueTests(unittest.TestCase):
+    """优先级 + aging + 谓词 pop（Task 11）。"""
+
+    def test_pop_orders_by_priority_then_manifest_index(self):
+        q = planner.ReadyQueue(clock=lambda: 100.0)
+        rows = [(make_task(id="T-L", priority=Priority.Low), 0),
+                (make_task(id="T-M1"), 1),
+                (make_task(id="T-H", priority=Priority.High), 2),
+                (make_task(id="T-M2"), 3)]
+        for t, i in rows:
+            q.push(t, i)
+        order = [q.pop(lambda t: True)[0].id for _ in rows]
+        self.assertEqual(order, ["T-H", "T-M1", "T-M2", "T-L"])
+
+    def test_aging_bumps_starved_low_over_fresh_medium(self):
+        now = {"t": 0.0}
+        q = planner.ReadyQueue(clock=lambda: now["t"])
+        q.push(make_task(id="T-L", priority=Priority.Low), 0)
+        now["t"] += planner.ReadyQueue.AGE_STEP_S + 0.1     # 等过一档 aging
+        q.push(make_task(id="T-M", priority=Priority.Medium), 1)
+        self.assertEqual(q.pop(lambda t: True)[0].id, "T-L")
+
+    def test_pop_skips_resource_blocked_head_without_dropping_it(self):
+        # 反队头阻塞的队列级证据：最高分任务资源不可用 ⇒ 取下一个可用的；
+        # 不可用的留在队列里继续 aging（不丢、不阻塞独立任务）。
+        q = planner.ReadyQueue(clock=lambda: 0.0)
+        q.push(make_task(id="T-CARGO", priority=Priority.Critical,
+                         exclusive="cargo"), 0)
+        q.push(make_task(id="T-FREE", priority=Priority.Low), 1)
+        popped = q.pop(lambda t: not t.exclusive)
+        self.assertEqual(popped[0].id, "T-FREE")
+        self.assertEqual(len(q), 1)
+        self.assertEqual(q.best().id, "T-CARGO")
+
+    def test_pop_reports_the_wait_duration(self):
+        now = {"t": 0.0}
+        q = planner.ReadyQueue(clock=lambda: now["t"])
+        q.push(make_task(id="T-1"), 0)
+        now["t"] += 2.5
+        task, waited = q.pop(lambda t: True)
+        self.assertEqual(task.id, "T-1")
+        self.assertAlmostEqual(waited, 2.5)
+
+
+class CriticalPathTests(unittest.TestCase):
+    """真实 DAG 关键路径（Task 11）：最长依赖链墙钟和，取代 ADR-332 近似口径。"""
+
+    def test_chain_sums_and_the_longest_branch_wins(self):
+        tasks = [make_task(id="A"), make_task(id="B", needs=("A",)),
+                 make_task(id="C", needs=("A",)), make_task(id="D", needs=("B",))]
+        attempts = [Attempt("A", 1, Verdict.OK, 0, 1.0, ""),
+                    Attempt("B", 1, Verdict.OK, 0, 2.0, ""),
+                    Attempt("C", 1, Verdict.OK, 0, 5.0, ""),
+                    Attempt("D", 1, Verdict.OK, 0, 1.0, "")]
+        s, label = planner.dag_critical_path(tasks, attempts)
+        self.assertEqual(s, 6.0)                    # A -> C 6.0 > A -> B -> D 4.0
+        self.assertEqual(label, "A -> C")
+
+    def test_no_needs_is_max_single_gate(self):
+        tasks = [make_task(id="A"), make_task(id="B")]
+        attempts = [Attempt("A", 1, Verdict.OK, 0, 1.0, ""),
+                    Attempt("B", 1, Verdict.OK, 0, 5.0, "")]
+        self.assertEqual(planner.dag_critical_path(tasks, attempts), (5.0, "B"))
+
+    def test_unattempted_tasks_stay_out_of_the_chain(self):
+        tasks = [make_task(id="A"), make_task(id="B", needs=("A",))]
+        attempts = [Attempt("A", 1, Verdict.OK, 0, 2.0, "")]
+        self.assertEqual(planner.dag_critical_path(tasks, attempts), (2.0, "A"))
+
+    def test_empty_attempts_is_zero_not_an_error(self):
+        self.assertEqual(planner.dag_critical_path([make_task(id="A")], []), (0.0, ""))
+
+
+class NeedsDagTests(TempDirTest):
+    """真 needs 的调度语义（Task 11）：依赖完成才点火、失败传播、fail-fast 区分。
+
+    与 ADR-328 删除的伪 needs 的本质区别（C-06 裁决 1）：门级——前置门**完成**
+    下游才进 ready；与 exclusive 正交（needs 管依赖，exclusive 管资源互斥）。
+    """
+
+    def drive(self, tasks, flags=("--jobs", "4"), verdict_of=None):
+        calls = []
+
+        def execute(task, _policy, bash_path, logs, n):
+            calls.append(task.id)
+            v = verdict_of(task.id) if verdict_of else Verdict.OK
+            return Attempt(task.id, 1, v, v.rc if v is not Verdict.ENV else 2,
+                           0.01, "stub")
+
+        args = cli.build_parser().parse_args(["run", "--profile", "pr", *flags])
+        with mock.patch.object(cli, "ROOT", self.tmp), \
+             mock.patch.object(cli, "load_all",
+                               lambda profile="", manifest=None: (tasks, policy.load(str(POLICY)))), \
+             mock.patch.object(policy, "snapshot", side_effect=[set(), set()]), \
+             mock.patch.object(cli, "_execute_one", side_effect=execute):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = cli.cmd_run(args)
+        return rc, buf.getvalue(), calls
+
+    def read_report(self):
+        rid = store.read_latest(self.tmp)
+        return json.loads((self.tmp / "tmp" / "govd" / "runs" / rid / "report.json")
+                          .read_text(encoding="utf-8"))
+
+    def test_downstream_fires_only_after_needs_complete(self):
+        tasks = (make_task(id="T-A"),
+                 make_task(id="T-B", needs=("T-A",)),
+                 make_task(id="T-C", needs=("T-B",)),
+                 make_task(id="T-FREE"))
+        rc, out, calls = self.drive(tasks)
+        self.assertEqual(rc, 0, out)
+        self.assertLess(calls.index("T-A"), calls.index("T-B"))
+        self.assertLess(calls.index("T-B"), calls.index("T-C"))
+        self.assertEqual(sorted(calls), ["T-A", "T-B", "T-C", "T-FREE"])
+
+    def test_failed_upstream_skips_downstream_but_not_independent_branch(self):
+        tasks = (make_task(id="T-A"),
+                 make_task(id="T-B", needs=("T-A",)),
+                 make_task(id="T-C"))
+        rc, out, calls = self.drive(
+            tasks, flags=("--jobs", "4", "--no-fail-fast"),
+            verdict_of=lambda tid: Verdict.MISMATCH if tid == "T-A" else Verdict.OK)
+        self.assertEqual(rc, 1, out)
+        self.assertNotIn("T-B", calls, "依赖失败的下游不得发射")
+        verdicts = {a["task_id"]: a["verdict"] for a in self.read_report()["attempts"]}
+        self.assertEqual(verdicts, {"T-A": "mismatch", "T-B": "skipped", "T-C": "ok"})
+        # Skipped 进报告但不计失败数（裁决 3）：skip 计数 +1，mismatch 仍只有 T-A。
+        self.assertIn("skip=1", out)
+        self.assertIn("mismatch=1", out)
+
+    def test_fail_fast_distinguishes_dependency_failed_from_not_started(self):
+        tasks = (make_task(id="T-A"),
+                 make_task(id="T-B", needs=("T-A",)),
+                 make_task(id="T-C"))
+        rc, out, calls = self.drive(
+            tasks, flags=("--jobs", "1"),
+            verdict_of=lambda tid: Verdict.MISMATCH if tid == "T-A" else Verdict.OK)
+        self.assertEqual(rc, 1, out)
+        rows = {a["task_id"]: (a["verdict"], a["reason"])
+                for a in self.read_report()["attempts"]}
+        # 依赖失败 ⇒ Skipped（显式上游）；互不相关但未及发射 ⇒ Cancelled(fail-fast)。
+        self.assertEqual(rows["T-B"], ("skipped", "skipped:upstream:T-A"))
+        self.assertEqual(rows["T-C"], ("cancelled", "cancelled:fail-fast"))
+        self.assertEqual(rows["T-A"][0], "mismatch")
+
+    def test_jobs_one_and_jobs_four_produce_identical_verdicts(self):
+        # jobs1/jobs4 判定逐字一致的单测等价面（混合 exclusive/group/needs 夹具）；
+        # 真门清单的逐字对照证据见 Task 11 报告 §验证。
+        tasks = (make_task(id="T-A", exclusive="cargo"),
+                 make_task(id="T-B", exclusive="cargo"),
+                 make_task(id="T-C"),
+                 make_task(id="T-D", group="doc", concurrency=1),
+                 make_task(id="T-E", group="doc", concurrency=1),
+                 make_task(id="T-F", needs=("T-A",)))
+        verdicts = {}
+        for jobs in ("1", "4"):
+            rc, out, _calls = self.drive(tasks, flags=("--jobs", jobs))
+            self.assertEqual(rc, 0, out)
+            verdicts[jobs] = {a["task_id"]: a["verdict"]
+                              for a in self.read_report()["attempts"]}
+        self.assertEqual(verdicts["1"], verdicts["4"])
+
+    def test_resume_repropagates_a_carried_failure(self):
+        """裁决 3 的 resume 形态：上游上一轮已失败（carried mismatch），下游
+        不得因「上游不在本轮调度集」被误判依赖已满足而点火——必须再记 Skipped。"""
+        tasks = (make_task(id="T-A"),
+                 make_task(id="T-B", needs=("T-A",)))
+        # 第一轮：T-A 真红，T-B 被传播 Skipped（fail-fast 下也不发射）。
+        rc, out, calls = self.drive(
+            tasks, verdict_of=lambda tid: Verdict.MISMATCH if tid == "T-A" else Verdict.OK)
+        self.assertEqual(rc, 1, out)
+        rid = store.read_latest(self.tmp)
+        self.assertNotIn("T-B", calls)
+        # resume：T-A 在 done（carried mismatch），T-B 重估——仍不得执行。
+        rc2, out2, calls2 = self.drive(tasks, flags=("--resume", rid))
+        self.assertEqual(rc2, 1, out2)
+        self.assertIn("T-A mismatch (resumed, not re-run)", out2)
+        self.assertEqual(calls2, [], "携带失败的上游不得放行下游点火")
+        verdicts = {a["task_id"]: a["verdict"] for a in self.read_report()["attempts"]}
+        self.assertEqual(verdicts, {"T-A": "mismatch", "T-B": "skipped"})
+
+
+class ExclusiveNoHeadOfLineTests(TempDirTest):
+    """反例（Task 11 裁决：删 exclusive chain 预提交）。
+
+    旧设计把同键门串成**整链**占住一个 worker：≥2 条 exclusive 链 × jobs=2 时，
+    自由任务要等其中一条链**全部**跑完才拿得到槽（队头阻塞）。新调度器里独占
+    资源按「运行中占用」记账，自由任务在链门之间插空运行。
+    """
+
+    def drive(self, flags, tasks):
+        intervals = {}
+        tick = {"n": 0}
+        lock = threading.Lock()
+        real_execute_one = cli._execute_one
+
+        def spy(task, policy_arg, bash_path, logs, n):
+            with lock:
+                tick["n"] += 1
+                start = tick["n"]
+            attempt = real_execute_one(task, policy_arg, bash_path, logs, n)
+            with lock:
+                tick["n"] += 1
+                intervals[task.id] = (start, tick["n"])
+            return attempt
+
+        args = cli.build_parser().parse_args(["run", "--profile", "pr"] + flags)
+        with mock.patch.object(cli, "ROOT", self.tmp), \
+             mock.patch.object(cli, "load_all",
+                               lambda profile="", manifest=None: (tasks, policy.load(str(POLICY)))), \
+             mock.patch.object(policy, "snapshot", side_effect=[set(), set()]), \
+             mock.patch.object(cli, "_execute_one", side_effect=spy):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = cli.cmd_run(args)
+        self.assertEqual(rc, 0, buf.getvalue())
+        self.assertEqual(set(intervals), {t.id for t in tasks})
+        return intervals
+
+    def test_free_task_runs_between_exclusive_gates_not_after_whole_chains(self):
+        sleep = lambda s: '{python} -c "import time;time.sleep(%s)"' % s
+        tasks = (
+            make_task(id="A1", cmd=sleep(0.30), exclusive="cargo"),
+            make_task(id="A2", cmd=sleep(0.10), exclusive="cargo"),
+            make_task(id="B1", cmd=sleep(0.30), exclusive="disk-io"),
+            make_task(id="B2", cmd=sleep(0.10), exclusive="disk-io"),
+            # F 独立、高优：旧设计里它要等 A 链或 B 链整链跑完（≥0.40）才拿得到
+            # worker；新设计里它在 A1/B1 释放槽后立即发射，与 A2/B2 同窗并行。
+            make_task(id="F", cmd=sleep(0.05), priority=Priority.High),
+        )
+        intervals = self.drive(["--jobs", "2"], tasks)
+        start_f, _end_f = intervals["F"]
+        _s_a2, end_a2 = intervals["A2"]
+        _s_b2, end_b2 = intervals["B2"]
+        self.assertLess(
+            start_f, end_a2,
+            "自由任务 F 必须在 A 链第二门结束前就开始（区间 %s / %s）——"
+            "否则独占链仍在队头阻塞独立任务（旧 chain 预提交的形状）。"
+            % (intervals["F"], intervals["A2"]),
+        )
+        self.assertLess(
+            start_f, end_b2,
+            "自由任务 F 必须在 B 链第二门结束前就开始（区间 %s / %s）。"
+            % (intervals["F"], intervals["B2"]),
+        )
+
+
+# 杀树夹具的共享树形：父进程拉起一个 8s 后写「survived」标记的孙进程再长睡。
+# 路径经环境变量传入（仓库路径含空格，避免 shlex 引号套娃）；外层 cmd 经
+# shlex.quote 单次引用（resolve_argv 的 posix 分词原样还原）。
+TREE_CODE = (
+    "import os, subprocess, sys, time; from pathlib import Path; "
+    "grand = subprocess.Popen([sys.executable, '-c', "
+    "'import time, pathlib, sys; time.sleep(8); "
+    "pathlib.Path(sys.argv[1]).write_text(\"survived\")', "
+    "os.environ['GOVD_TEST_SURVIVED']]); "
+    "Path(os.environ['GOVD_TEST_PID_FILE']).write_text(str(grand.pid)); "
+    "time.sleep(30)"
+)
+
+
+class ProcessRegistryTests(TempDirTest):
+    """进程注册表 + 杀进程树（Task 11 裁决 5）。"""
+
+    def setUp(self):
+        super().setUp()
+        self.pid_file = self.tmp / "grand.pid"
+        self.survived = self.tmp / "survived"
+        os.environ["GOVD_TEST_PID_FILE"] = str(self.pid_file)
+        os.environ["GOVD_TEST_SURVIVED"] = str(self.survived)
+
+    def tearDown(self):
+        os.environ.pop("GOVD_TEST_PID_FILE", None)
+        os.environ.pop("GOVD_TEST_SURVIVED", None)
+        super().tearDown()
+
+    def test_run_attempt_registers_then_unregisters(self):
+        task = make_task(id="R-1", cmd='{python} -c "import time;time.sleep(0.6)"')
+        seen = {}
+
+        def probe():
+            for _ in range(200):
+                if task.id in executor.registered_processes():
+                    seen["registered"] = True
+                    return
+                time.sleep(0.01)
+
+        watcher = threading.Thread(target=probe)
+        watcher.start()
+        att = executor.run_attempt(task, str(self.tmp / "r.log"), 30)
+        watcher.join()
+        self.assertIs(att.verdict, Verdict.OK)
+        self.assertTrue(seen.get("registered"), "运行期间注册表必须能看到该任务")
+        self.assertEqual(executor.registered_processes(), {})
+
+    def test_kill_registered_tree_kills_child_and_grandchild(self):
+        task = make_task(id="K-TREE", cmd="{python} -c " + shlex.quote(TREE_CODE))
+        result = {}
+        worker = threading.Thread(
+            target=lambda: result.setdefault(
+                "att", executor.run_attempt(task, str(self.tmp / "tree.log"), 60)))
+        worker.start()
+        for _ in range(500):
+            if self.pid_file.exists() and task.id in executor.registered_processes():
+                break
+            time.sleep(0.01)
+        self.assertTrue(self.pid_file.exists(), "子进程未起来（夹具失效）")
+        grand_pid = int(self.pid_file.read_text().strip())
+        killed, lingering, wait_s = executor.kill_registered_tree()
+        worker.join(timeout=30)
+        self.assertFalse(worker.is_alive(), "run_attempt 必须在杀树后返回")
+        self.assertEqual(executor.registered_processes(), {})
+        self.assertGreaterEqual(killed, 1)
+        self.assertEqual(lingering, 0)
+        # 孙进程：survived 标记在 8s 后才会出现；杀树成功 ⇒ 永不出现。
+        deadline = time.time() + 9.5
+        while time.time() < deadline:
+            self.assertFalse(self.survived.exists(),
+                             "孙进程存活并写下 survived 标记——杀树未生效")
+            time.sleep(0.1)
+        if os.name != "nt":
+            # POSIX 侧追加物证：孙进程 pid 已不存在（Windows 上 os.kill(pid, 0)
+            # 会真的 TerminateProcess，不能用作探活——靠上面的标记缺失判定）。
+            with self.assertRaises(ProcessLookupError):
+                os.kill(grand_pid, 0)
+
+
+class InterruptKillTests(TempDirTest):
+    """中断 = 杀整棵进程树 + 等待回收 + 改记 Cancelled（Task 11 裁决 5）。
+
+    修掉旧 `futs=[]` 空转：取消路径不再遍历空列表，而是快照注册表、
+    taskkill /T /F（POSIX killpg）整棵树、按 cleanup deadline 等待回收。
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.pid_file = self.tmp / "grand.pid"
+        self.survived = self.tmp / "survived"
+        os.environ["GOVD_TEST_PID_FILE"] = str(self.pid_file)
+        os.environ["GOVD_TEST_SURVIVED"] = str(self.survived)
+
+    def tearDown(self):
+        os.environ.pop("GOVD_TEST_PID_FILE", None)
+        os.environ.pop("GOVD_TEST_SURVIVED", None)
+        super().tearDown()
+
+    def events(self, rid):
+        path = self.tmp / "tmp" / "govd" / "runs" / rid / "events.jsonl"
+        return [json.loads(ln) for ln in path.read_text(encoding="utf-8").splitlines()]
+
+    def test_interrupt_kills_real_process_tree_and_marks_cancelled(self):
+        tasks = (
+            make_task(id="K-1", cmd="{python} -c " + shlex.quote(TREE_CODE)),
+            make_task(id="K-2", cmd='{python} -c "import time;time.sleep(30)"'),
+        )
+        real_wait_any = cli._Driver.wait_any
+        state = {"raised": False}
+
+        def wait_once(driver_self):
+            if not state["raised"]:
+                state["raised"] = True
+                # 等两个真实子进程都进注册表再抛中断（确定性杀树面）
+                for _ in range(500):
+                    if len(executor.registered_processes()) >= 2:
+                        break
+                    time.sleep(0.01)
+                raise KeyboardInterrupt()
+            return real_wait_any(driver_self)
+
+        with mock.patch.object(cli, "ROOT", self.tmp), \
+             mock.patch.object(cli, "load_all",
+                               lambda profile="", manifest=None: (tasks, policy.load(str(POLICY)))), \
+             mock.patch.object(policy, "snapshot", lambda root: set()), \
+             mock.patch.object(cli._Driver, "wait_any", wait_once):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = cli.cmd_run(cli.build_parser().parse_args(
+                    ["run", "--profile", "pr", "--jobs", "2"]))
+        out = buf.getvalue()
+        self.assertEqual(rc, 2, out)          # 中断不是红门，但绝不能读成全绿
+        self.assertIn("CANCELLED", out)
+        self.assertIn("process cleanup", out)
+        rid = store.read_latest(self.tmp)
+        report = json.loads((self.tmp / "tmp" / "govd" / "runs" / rid / "report.json")
+                            .read_text(encoding="utf-8"))
+        verdicts = {a["task_id"]: a["verdict"] for a in report["attempts"]}
+        # 被杀的两门都改记 Cancelled——taskkill 的 rc 不代表门真红。
+        self.assertEqual(verdicts, {"K-1": "cancelled", "K-2": "cancelled"})
+        cancelled_ev = [e for e in self.events(rid) if e["kind"] == "cancelled"][0]
+        self.assertGreaterEqual(cancelled_ev["payload"]["killed"], 1)
+        self.assertEqual(executor.registered_processes(), {})
+        # 孙进程不得存活（8s 标记永不出现）。
+        deadline = time.time() + 9.5
+        while time.time() < deadline:
+            self.assertFalse(self.survived.exists(), "孙进程存活——中断未杀整棵树")
+            time.sleep(0.1)
+
+
+class ToolchainPlanTests(unittest.TestCase):
+    """scripts/toolchain_plan.toml：真 DAG 首吃清单的结构锁（Task 11 Step 7）。"""
+
+    PLAN = ROOT / "scripts" / "toolchain_plan.toml"
+
+    def test_plan_loads_with_valid_dag_and_expected_chain(self):
+        tasks = manifest.load(self.PLAN)
+        ids = [t.id for t in tasks]
+        self.assertEqual(len(ids), len(set(ids)))
+        by_id = {t.id: t for t in tasks}
+        ordered = planner.toposort(tasks)          # 成环会在 load/toposort 先红
+        pos = {t.id: i for i, t in enumerate(ordered)}
+        # preflight → fmt/check → clippy → test → bench；audit 与 test 并行
+        self.assertLess(pos["TC-PREFLIGHT"], pos["TC-FMT"])
+        self.assertLess(pos["TC-PREFLIGHT"], pos["TC-CHECK"])
+        self.assertLess(pos["TC-FMT"], pos["TC-CLIPPY"])
+        self.assertLess(pos["TC-CHECK"], pos["TC-CLIPPY"])
+        self.assertLess(pos["TC-CLIPPY"], pos["TC-TEST"])
+        self.assertLess(pos["TC-TEST"], pos["TC-BENCH"])
+        self.assertLess(pos["TC-CHECK"], pos["TC-AUDIT"])
+        self.assertNotIn("TC-AUDIT", by_id["TC-TEST"].needs)
+        self.assertNotIn("TC-TEST", by_id["TC-AUDIT"].needs)
+
+    def test_every_cargo_task_is_cargo_exclusive(self):
+        tasks = manifest.load(self.PLAN)
+        cargo = [t for t in tasks if t.cmd.split()[0] == "cargo"]
+        self.assertTrue(cargo, "计划里应存在 cargo 任务")
+        for t in cargo:
+            if t.id == "TC-AUDIT":
+                # audit 不碰 target/，按设计不取 cargo 独占键（与 test 并行的前提）
+                self.assertEqual(t.exclusive, "")
+            else:
+                self.assertEqual(t.exclusive, "cargo", t.id)
+
+    def test_priorities_are_in_vocabulary(self):
+        for t in manifest.load(self.PLAN):
+            self.assertIn(t.priority, Priority)
 
 
 if __name__ == "__main__":

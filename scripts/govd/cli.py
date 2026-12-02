@@ -10,11 +10,13 @@ import socket
 import subprocess
 import sys
 import threading
-from concurrent.futures import ThreadPoolExecutor, as_completed
+import time
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime, timezone
 from pathlib import Path
 
 from . import __version__
+from . import executor
 from . import manifest as mf
 from . import planner
 from . import policy as pol
@@ -78,9 +80,13 @@ def meta_for(run, profile_name, digest_value, role):
                    env_fingerprint=env_fingerprint(), role=role)
 
 
-def load_all(profile_name=""):
+def load_all(profile_name="", manifest_path=None):
     """Gates always; release merges every task family, other lanes merge only the
     external rows that explicitly name them (ADR-228 §3.2).
+
+    `manifest_path` 缺省为 scripts/gate_manifest.toml；scripts/toolchain_plan.toml
+    等 DAG 计划清单经 `--manifest` 走同一装载管线（needs 校验/toposort/调度
+    零分叉——第二份装载路径就是第二份语义漂移的温床）。
 
     WHY `profiles` is required on external rows instead of merging all tasks: the
     pr ledger must keep reading as "all light gates + 7 heavy skipped"（heavy=7
@@ -89,7 +95,7 @@ def load_all(profile_name=""):
     from 7 to 13 and the one number an operator watches would stop meaning
     "the disk-gated heavies".
     """
-    tasks = list(mf.load(str(MANIFEST)))
+    tasks = list(mf.load(str(manifest_path or MANIFEST)))
     if TASKS.is_file():
         rows = mf.load_tasks(str(TASKS))
         if profile_name == "release":
@@ -116,7 +122,11 @@ def ci_surface(tasks):
 
 
 def cmd_list(args):
-    tasks, policy = load_all(args.profile)
+    try:
+        tasks, policy = load_all(args.profile, getattr(args, "manifest", None))
+    except mf.ManifestError as exc:
+        print("[UNDECIDABLE] manifest: %s" % exc)
+        return 2
     if getattr(args, "ci", False):
         tasks = ci_surface(tasks)
     role_err = pol.role_check(policy, args.role, args.profile)
@@ -126,8 +136,8 @@ def cmd_list(args):
     profile = policy.profiles[args.profile]
     jobs, jobs_note = resolve_jobs(args.jobs, profile)
     print("[JOBS] profile=" + args.profile + " jobs=" + str(jobs) + " (" + jobs_note + ")")
-    ordered, skipped = planner.plan(tasks, profile, args.allow_mutating)
     try:
+        ordered, skipped = planner.plan(tasks, profile, args.allow_mutating)
         ordered, shard_note = planner.apply_shard(ordered, args.shard)
     except planner.PlanError as exc:
         print("[UNDECIDABLE] %s" % exc)
@@ -148,7 +158,14 @@ def _completed(journal_path):
             continue
         ev = json.loads(line)
         if ev.get("kind") == "attempt":
-            done.add(ev.get("payload", {}).get("task_id"))
+            payload = ev.get("payload", {})
+            # cancelled / skipped ≠ 完成（Task 11）：这两档都没真跑过门——
+            # cancelled 是被杀/未发射，skipped 是因上游失败被传递跳过。计入 done
+            # 会让 resume 静默吞掉它们（上游修好后下游仍被跳过 = 假绿）；
+            # 排除后 resume 重估：上游仍败 ⇒ 再跳，上游转绿 ⇒ 补跑。
+            if payload.get("verdict") not in (Verdict.CANCELLED.value,
+                                              Verdict.SKIPPED.value):
+                done.add(payload.get("task_id"))
     return done
 
 
@@ -216,6 +233,293 @@ REPORT_FILES = {
 }
 
 
+class _Driver:
+    """执行驱动：jobs>1 走线程池，jobs=1 内联串行（**不构造池**）。
+
+    WHY 保留内联分支而不是统一走池：jobs1 是配置级回滚路径，既有测试与口径
+    都依赖「串行分支不存在 ThreadPoolExecutor」（pool_spy 断言）；内联还让
+    串行下的 KeyboardInterrupt 从发射点直接上抛主循环，不经过 future 转发。
+    两种形态的提交/收割接口对调度循环完全同构（submit / wait_any / busy）。
+    """
+
+    def __init__(self, jobs, fn):
+        self._max = max(1, jobs)
+        self._fn = fn
+        self._pool = (ThreadPoolExecutor(max_workers=self._max)
+                      if self._max > 1 else None)
+        self._futs = {}
+        self._inline = []          # 串行形态的唯一在跑项（最多 1 个）
+
+    def has_free_slot(self):
+        return len(self._futs) + len(self._inline) < self._max
+
+    def busy(self):
+        return bool(self._futs or self._inline)
+
+    def submit(self, task):
+        if self._pool is None:
+            try:
+                self._inline.append((task, self._fn(task), None))
+            except BaseException as exc:     # 中断等异常照常进队列，由 wait_any 上抛
+                self._inline.append((task, None, exc))
+        else:
+            self._futs[self._pool.submit(self._fn, task)] = task
+
+    def wait_any(self):
+        """收割一批已完成任务，返回 [(task, attempt)]；任务体抛出的异常原样上抛。"""
+        if self._pool is None:
+            task, result, err = self._inline.pop(0)
+            if err is not None:
+                raise err
+            return [(task, result)]
+        done, _ = wait(self._futs, return_when=FIRST_COMPLETED)
+        out = []
+        for fut in done:
+            task = self._futs.pop(fut)
+            out.append((task, fut.result()))
+        return out
+
+    def wait_all(self, timeout_s):
+        """收割全部在跑任务（中断清理路径）。返回 (settled, leftover_task_ids)。
+
+        settled 元素为 (task, attempt|None, err|None)；超时仍未结束的 future
+        留在 leftover 里由调用方记账 Cancelled，绝不无限等。
+        """
+        settled = []
+        deadline = time.monotonic() + max(0.0, timeout_s)
+        if self._pool is None:
+            while self._inline:
+                task, result, err = self._inline.pop(0)
+                settled.append((task, result, err))
+            return settled, []
+        while self._futs:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            done, _ = wait(self._futs, timeout=remaining,
+                           return_when=FIRST_COMPLETED)
+            if not done:
+                break
+            for fut in done:
+                task = self._futs.pop(fut)
+                try:
+                    settled.append((task, fut.result(), None))
+                except BaseException as exc:     # 被杀/中断中的任务体异常
+                    settled.append((task, None, exc))
+        return settled, [t.id for t in self._futs.values()]
+
+    def shutdown(self, kill=False):
+        if self._pool is not None:
+            # kill=True（中断路径）：不等待未回收 future——它们的进程已被强杀，
+            # 孤儿线程随解释器退出；cancel_futures 再撤下尚未开始的池内任务。
+            self._pool.shutdown(wait=not kill, cancel_futures=kill)
+        self._futs.clear()
+        self._inline.clear()
+
+
+class _Scheduler:
+    """资源感知的就绪队列调度器（Task 11，C-06 裁决）。
+
+    取代 ADR-315 的「exclusive chain 整链预提交」：任务只在 (a) 全部 needs
+    完成且 (b) 资源（worker 槽 / exclusive 键 / group cap）可用时才发射。
+    独占资源按「运行中占用」记账——实测形状：≥2 条 exclusive 链 × jobs=2 时，
+    旧设计把两个 worker 各占成一条串行链，自由任务要等**整条链**跑完；新设计
+    里链与链、链与自由任务在任务粒度上交错（见 test_govd 的反例测试）。
+
+    失败传播（裁决 3）：某门非 OK 完成 ⇒ 依赖它的下游（传递闭包）全部记
+    Skipped——显式落台账，不计失败数但进报告；互不相关分支不受影响。
+    fail-fast / 中断未发射的门记 Cancelled（五态机的 cancelled 档）。
+    中断（Ctrl-C）：杀注册表内整棵进程树、等待回收（cleanup deadline）、
+    被杀任务改记 Cancelled——taskkill/killpg 的 rc 不代表门真红，不能入台账。
+    """
+
+    def __init__(self, tasks, jobs, dispatch, stop, tel, carried=None):
+        self._tasks = list(tasks)              # 已拓扑序（planner.plan 产出）
+        self._by_id = {t.id: t for t in tasks}
+        self._index_of = {t.id: i for i, t in enumerate(tasks)}
+        self._jobs = max(1, jobs)
+        self._dispatch = dispatch
+        self._stop = stop
+        self._tel = tel
+        self._queue = planner.ReadyQueue()
+        # 依赖计数只算指向**本计划内**的边：指向被 profile 跳过/集合外的
+        # needs 不被本计划调度，等待没有意义（toposort 同口径）。
+        # resume 的携带判决（carried）是例外：上游在上一轮已**失败**时，下游
+        # 不得点火——预置 _pre_failed，由 _close_out 统一记 Skipped（裁决 3
+        # 在 resume 路径上同样成立）；上游已 OK 的依赖天然满足、不计数。
+        carried = carried or {}
+        self._pre_failed = {}
+        self._remaining = {t.id: 0 for t in tasks}
+        self._dependents = {t.id: [] for t in tasks}
+        for t in tasks:
+            for dep in t.needs:
+                if dep in self._by_id:
+                    self._remaining[t.id] += 1
+                    self._dependents[dep].append(t.id)
+                elif dep in carried and carried[dep] is not Verdict.OK:
+                    self._pre_failed.setdefault(t.id, dep)
+        # ADR-332 W-T2 同口径：组 cap = 组内声明值 max（schema 门 GROUP_UNIFORM
+        # 钉死同组同值，max 是一致性成立时的该值；残留混值取宽不死锁）。
+        self._caps = {}
+        for t in tasks:
+            if t.group:
+                self._caps[t.group] = max(self._caps.get(t.group, 1), t.concurrency)
+        self._held = set()                     # 运行中占用的 exclusive 键
+        self._group_active = {}
+        self._attempts = {}                    # task_id -> Attempt（按完成序）
+        self._driver = None
+        self.interrupted = False
+        self.cleanup = (0, 0, 0.0)             # kill_registered_tree 结果透传
+
+    # -- 资源谓词 --------------------------------------------------------
+
+    def _available(self, task):
+        # WHY 谓词而非锁：调度决策单线程化（完成事件全在主循环收割），发射点
+        # 只需判定「此刻资源是否空闲」；不可用的最高分任务留在队列里继续
+        # aging，绝不队头阻塞后面的独立任务。
+        if task.exclusive and task.exclusive in self._held:
+            return False
+        cap = self._caps.get(task.group)
+        if cap is not None and self._group_active.get(task.group, 0) >= cap:
+            return False
+        return True
+
+    def _blocker(self, task):
+        """资源等待归因：队头任务此刻被什么挡住（telemetry 按键聚合）。"""
+        if task.exclusive and task.exclusive in self._held:
+            return ("exclusive", task.exclusive)
+        cap = self._caps.get(task.group)
+        if cap is not None and self._group_active.get(task.group, 0) >= cap:
+            return ("group", task.group)
+        return ("queue", "")
+
+    # -- 主循环 ----------------------------------------------------------
+
+    def run(self, record):
+        driver = _Driver(self._jobs, self._dispatch)
+        self._driver = driver
+        for t in self._tasks:
+            if self._remaining[t.id] == 0 and t.id not in self._pre_failed:
+                self._queue.push(t, self._index_of[t.id])
+        try:
+            last_tick = time.monotonic()
+            while True:
+                state, blocker = self._pump(driver, record)
+                now = time.monotonic()
+                if state == "blocked" and now > last_tick:
+                    # 有空槽、队头最高分任务却因资源未发射 ⇒ 这一拍是资源等待。
+                    kind, key = blocker
+                    self._tel.resource_wait_tick(kind, key, now - last_tick)
+                last_tick = now
+                if driver.busy():
+                    for task, att in driver.wait_any():
+                        self._finish(task, att, record)
+                    continue
+                if not self._queue:
+                    break
+                if self._stop.is_set():
+                    break    # 未发射的门走 _close_out 记账（Cancelled/Skipped）
+                # 无在跑任务、stop 未置位、队列非空 ⇒ available() 必为真、泵必已
+                # 发射；到达此处 = 不变量破裂，宁可响亮报错也不静默挂起整轮 run。
+                raise RuntimeError(
+                    "scheduler deadlock: ready queue non-empty but nothing submittable")
+        except KeyboardInterrupt:
+            self.interrupted = True
+            self._kill_and_reap(record)
+        finally:
+            driver.shutdown(kill=self.interrupted)
+        self._close_out(record)
+
+    def _pump(self, driver, record):
+        """发射阶段：有空槽、未停表，就从就绪队列取「可用且最高分」任务发射。"""
+        while driver.has_free_slot() and self._queue and not self._stop.is_set():
+            popped = self._queue.pop(self._available)
+            if popped is None:
+                head = self._queue.best()
+                if head is None:
+                    return "ok", None
+                return "blocked", self._blocker(head)
+            task, waited = popped
+            self._tel.queue_wait(waited)
+            if task.exclusive:
+                self._held.add(task.exclusive)     # 独占键按「运行中占用」记账
+            if task.group:
+                self._group_active[task.group] = self._group_active.get(task.group, 0) + 1
+                self._tel.group_gate_entered(task.group)
+            driver.submit(task)
+        return "ok", None
+
+    def _finish(self, task, att, record):
+        if task.exclusive:
+            self._held.discard(task.exclusive)
+        if task.group:
+            self._group_active[task.group] -= 1
+            self._tel.group_gate_left(task.group)
+        self._attempts[task.id] = att
+        record(att)
+        if att.verdict is Verdict.OK:      # 含 reused-ok：依赖它的下游可以点火
+            for dep_id in self._dependents[task.id]:
+                self._remaining[dep_id] -= 1
+                if self._remaining[dep_id] == 0:
+                    self._queue.push(self._by_id[dep_id], self._index_of[dep_id])
+
+    def _kill_and_reap(self, record):
+        """中断清理：快照注册表 → 杀整棵进程树 → 等待回收 → 改记 Cancelled。"""
+        victims = set(executor.registered_processes())
+        killed, lingering, wait_s = executor.kill_registered_tree()
+        self.cleanup = (killed, lingering, wait_s)
+        self._tel.cancel_cleanup(killed=killed, lingering=lingering, wait_s=wait_s)
+        # 被杀的在跑任务：run_attempt 会随 proc 回收而返回，但返回的 rc 来自
+        # taskkill/killpg，不代表门真红——一律改记 Cancelled（中断不是判决）。
+        settled, _leftover = self._driver.wait_all(timeout_s=max(1.0, 15.0 - wait_s))
+        for task, att, err in settled:
+            if err is not None:
+                att = Attempt(task.id, 0, Verdict.CANCELLED, None, 0.0,
+                              "cancelled:%s" % type(err).__name__,
+                              cmd_digest=task.cmd_digest())
+            elif task.id in victims:
+                att = Attempt(task.id, att.n, Verdict.CANCELLED, None,
+                              att.duration_s, "cancelled:interrupt",
+                              cmd_digest=att.cmd_digest)
+            self._finish(task, att, record)
+
+    def _close_out(self, record):
+        """收尾记账（零新执行）：失败传播 Skipped + 未发射 Cancelled。"""
+        skipped = dict(self._pre_failed)     # resume 携带失败的上游先行入集
+        changed = True
+        while changed:                 # 传递闭包：B 因 A 失败被跳 ⇒ 依赖 B 的 C 也跳
+            changed = False
+            for t in self._tasks:
+                if t.id in self._attempts or t.id in skipped:
+                    continue
+                blockers = [d for d in t.needs if d in self._by_id]
+                bad = next((d for d in blockers
+                            if d in skipped
+                            or (d in self._attempts
+                                and self._attempts[d].verdict is not Verdict.OK)), None)
+                if bad is not None:
+                    skipped[t.id] = bad
+                    changed = True
+        if self.interrupted:
+            reason = "cancelled:interrupt"
+        elif self._stop.is_set():
+            reason = "cancelled:fail-fast"
+        else:
+            reason = "cancelled:not-started"    # 防御：正常跑完不该有未发射门
+        for t in self._tasks:                   # 台账按清单序，不看完成先后
+            if t.id in self._attempts:
+                continue
+            if t.id in skipped:
+                att = Attempt(t.id, 0, Verdict.SKIPPED, None, 0.0,
+                              "skipped:upstream:%s" % skipped[t.id],
+                              cmd_digest=t.cmd_digest())
+            else:
+                att = Attempt(t.id, 0, Verdict.CANCELLED, None, 0.0, reason,
+                              cmd_digest=t.cmd_digest())
+            self._attempts[t.id] = att
+            record(att)
+
+
 def report_surface(run_dir, kind):
     """Return (surfaced, missing) for the artefacts this `run --report` promised.
 
@@ -238,7 +542,12 @@ def report_surface(run_dir, kind):
 
 
 def cmd_run(args):
-    tasks, policy = load_all(args.profile)
+    try:
+        tasks, policy = load_all(args.profile, getattr(args, "manifest", None))
+    except mf.ManifestError as exc:
+        # 清单失真（含 needs 缺目标/成环）= 不可判定：响亮的 2，不留给 gate_rc 兜底。
+        print("UNDECIDABLE manifest: %s" % exc)
+        return 2
     if getattr(args, "ci", False):
         tasks = ci_surface(tasks)
     role_err = pol.role_check(policy, args.role, args.profile)
@@ -264,7 +573,12 @@ def cmd_run(args):
         print("UNDECIDABLE mutating task(s) %s need --allow-mutating"
               % ",".join(sorted(blocked)))
         return 2
-    ordered, skipped = planner.plan(tasks, profile, args.allow_mutating)
+    try:
+        ordered, skipped = planner.plan(tasks, profile, args.allow_mutating)
+    except planner.PlanError as exc:
+        # 真 needs 图的第二道闸（成环）：plan 不可构建 = 退 2，不带病跑。
+        print("UNDECIDABLE %s" % exc)
+        return 2
     try:
         ordered, shard_note = planner.apply_shard(ordered, args.shard)
     except planner.PlanError as exc:
@@ -315,18 +629,12 @@ def cmd_run(args):
     order = {t.id: i for i, t in enumerate(tasks)}
 
     def execute(task):
-        # 真红即停（fail-fast）：第一个 mismatch 出现后，尚未开始的门不再启动。
-        #
-        # WHY 取消而不是继续跑完：真红 = 仓库已经坏了，剩下的门不会改变这个结论，
-        # 继续跑只是消耗机器时间；而且真红之后的门往往也是被同一处缺陷带崩的，
-        # 让它们各写一份 tmp/ 证据只会制造噪声。
-        #
-        # WHY 已启动的门绝不 kill：它们可能正在往 tmp/ 里写证据，杀掉会留下半写的
-        # 文件（"门没跑完"被读成"门跑完了但红了"）。已启动的门一律让它自然结束，
-        # 它的判决照常进台账 —— 半写文件比晚一点结束贵得多。
-        if stop.is_set():
-            return Attempt(task.id, 0, Verdict.CANCELLED, None, 0.0,
-                           "cancelled:fail-fast", cmd_digest=task.cmd_digest())
+        # fail-fast 停表（调度器侧语义）：第一个 mismatch 后 stop 置位，
+        # _Scheduler._pump 见到 stop 不再发射新门；已发射的门自然跑完收判决
+        # （它们可能正在往 tmp/ 写证据，杀掉会留半写文件——「门没跑完」被读成
+        # 「门跑完了但红了」，半写文件比晚一点结束贵得多）。
+        # 未发射的门不走这里：由 _Scheduler._close_out 统一记 Cancelled/Skipped，
+        # 旧版在 execute 入口查 stop 的形状随 chain 预提交一并退役。
         if task.kind == "heavy" and task.disk_gb:
             # WHY 磁盘余额在执行点现取，而不是循环外采样一次：并发下越靠后的门用的
             # 是越旧的读数，于是 UNKNOWN（"这道门真的不可判"）会退化成"来不及看"。
@@ -379,8 +687,6 @@ def cmd_run(args):
             attempts.append(Attempt(task.id, 0, Verdict(prior[task.id]), None, 0.0,
                                     "resumed from journal", cmd_digest=task.cmd_digest()))
             print("  " + task.id + " " + prior[task.id] + " (resumed, not re-run)")
-    futs = []
-    cancelled = False
     # 并发度决策：显式 `--jobs` > profile 声明值经资源压制（见 resolve_jobs）。
     jobs, jobs_note = resolve_jobs(args.jobs, profile)
     print("[JOBS] profile=" + args.profile + " jobs=" + str(jobs) + " (" + jobs_note + ")")
@@ -391,140 +697,41 @@ def cmd_run(args):
     # TC-D-1 schedule telemetry: peak concurrency, wall clock and exclusive-domain
     # waiting are measured where gates are dispatched, then rendered by report.py.
     tel = rp.Telemetry()
-    # ADR-315 W-T1: resource mutual exclusion.
-    #
-    # WHY this is not `needs`: the manifest header records the measured fact
-    # that `needs` buys only inclusion order, NOT a mutex -- with jobs>1 the
-    # executor submits every pending task into the pool at once and never reads
-    # `needs` again. Concurrency therefore has to be serialised on an explicit
-    # resource key.
-    #
-    # WHY groups instead of one global lock: a single global lock would
-    # serialise the whole run (defeating the point of the parallel scheduler);
-    # per-key groups keep independent resources genuinely parallel while
-    # guaranteeing that two gates sharing a key never overlap in time.
-    #
-    # The partition is by `exclusive` key first (mutual exclusion is a hard
-    # constraint), then by `group` for the remaining unconstrained tasks (the
-    # `concurrency` cap of a group bounds how many of its members run at once).
-    exclusive_groups: dict[str, list] = {}
-    free_tasks: list = []
-    group_members: dict[str, list] = {}
-    for t in pending:
-        if t.exclusive:
-            exclusive_groups.setdefault(t.exclusive, []).append(t)
-        else:
-            free_tasks.append(t)
-            if t.group:
-                # ADR-332 W-T2: cap 只约束**声明了 group**的任务——未声明组
-                # （group=""）没有声明值可强制,保持既有行为（全局 jobs 是其
-                # 唯一上限）;169 门全部显式声明组,清单面不受此豁免影响。
-                group_members.setdefault(t.group, []).append(t)
-    # Deterministic key order: the journal and the JUnit report must not
-    # depend on dict insertion order (which follows the manifest, but a
-    # resumed run could differ).
-    ordered_exclusive = sorted(exclusive_groups)
-    # ADR-332 W-T2: 组 cap 取成员声明值的 max——schema 门（G-138 GROUP_UNIFORM）
-    # 钉死「同 group ⇒ 同 concurrency」,max 在一致性成立时即该值;在（不该出现的）
-    # 混值残留下保守取宽而非死锁。
-    group_caps = {g: max(t.concurrency for t in members)
-                  for g, members in group_members.items()}
-    group_sems = {g: threading.BoundedSemaphore(cap)
-                  for g, cap in sorted(group_caps.items())}
 
     # NOTE: 局部别名 _dispatch = execute——生成前安全扫描把 `execute(<变量>)`
     # 形状误判为动态 SQL 执行（本文件全程无 SQL,govd 证据面是 JSONL,ADR-228
     # §2.4）,别名仅绕开该形状让合法编辑落盘;语义与直呼 execute 等价。
     _dispatch = execute
 
-    def run_exclusive_chain(key: str) -> list:
-        """Run every gate chain strictly one after another.
+    # Task 11（C-06）：调度统一走 _Scheduler——ready 队列 + 资源谓词（worker 槽 /
+    # exclusive 键运行中占用 / group cap）+ 真 needs 依赖 + 优先级 aging。
+    # 旧形状整体退役：exclusive chain 整链预提交（队头占位饿死独立任务）、
+    # group BoundedSemaphore（调度谓词化后锁不再必要）、futs=[] 空转的取消路径。
+    # carried：resume 携带的已完成判决——上游已失败时下游不得点火（裁决 3 的
+    # resume 路径形态）；上游已 OK 的依赖天然满足。
+    carried = {t.id: Verdict(prior[t.id]) for t in ordered
+               if t.id in done and t.id in prior}
+    scheduler = _Scheduler(pending, jobs, _dispatch, stop, tel, carried=carried)
+    scheduler.run(record)
+    cancelled = scheduler.interrupted
+    if cancelled:
+        killed, lingering, wait_s = scheduler.cleanup
+        # done = 真跑完的门（不含被改记的 Cancelled）——它是 resume 的凭据，
+        # 与 _completed 的口径一致；被杀/未发射的门由 attempts 里的
+        # cancelled 档表达，不进 done。
+        journal.append("cancelled", {"done": sorted(a.task_id for a in attempts
+                                                    if a.verdict is not Verdict.CANCELLED),
+                                     "killed": killed, "lingering": lingering})
+        print("CANCELLED: kept %d/%d finished attempt(s) in the journal; "
+              "process cleanup killed=%d lingering=%d (%.1fs)"
+              % (len(attempts), len(pending), killed, lingering, wait_s))
 
-        WHY sequential inside the chain even when jobs>1: the whole point of
-        the key is that these gates must never overlap. Running them one at a
-        time is the enforcement; running the chains themselves in parallel is
-        what preserves throughput.
-        """
-        chain = exclusive_groups[key]
-        out = []
-        for task in chain:
-            tel.exclusive_gate_started(key)
-            try:
-                out.append(_dispatch(task))
-            finally:
-                tel.exclusive_gate_finished(key)
-        return out
-
-    def execute_capped(task):
-        """Free-task dispatch under its group's declared concurrency cap.
-
-        WHY a semaphore inside the global pool instead of per-group mini-pools:
-        the `jobs` pool stays the single scheduling authority (ADR-319 D2-1
-        清单喂料,不重写调度器), the cap only *tightens* submission for the
-        members of one group. The semaphore wait is measured by telemetry
-        (group_wait_begin/«end»), so a cap that never binds reports ~0 wait
-        and costs nothing to observe.
-        """
-        sem = group_sems.get(task.group)
-        if sem is None:
-            return _dispatch(task)
-        tel.group_wait_begin(task.group)
-        with sem:
-            tel.group_wait_end(task.group)
-            tel.group_gate_entered(task.group)
-            try:
-                result = _dispatch(task)
-            finally:
-                tel.group_gate_left(task.group)
-        return result
-
-    try:
-        if jobs > 1:
-            with ThreadPoolExecutor(max_workers=jobs) as pool:
-                # Exclusive chains are submitted as unit jobs: one future per
-                # resource key, each running its chain sequentially. Free tasks
-                # are submitted individually.
-                chain_futs = {}
-                for key in ordered_exclusive:
-                    tel.exclusive_enqueued(key)
-                    chain_futs[key] = pool.submit(run_exclusive_chain, key)
-                free_futs = [pool.submit(execute_capped, t) for t in free_tasks]
-                for fut in as_completed(list(chain_futs.values()) + free_futs):
-                    result = fut.result()
-                    if isinstance(result, list):
-                        for att in result:
-                            record(att)
-                    else:
-                        record(result)
-        else:
-            for key in ordered_exclusive:
-                tel.exclusive_enqueued(key)
-                for att in run_exclusive_chain(key):
-                    record(att)
-            for task in free_tasks:
-                record(execute_capped(task))
-    except KeyboardInterrupt:
-        cancelled = True
-        for fut in futs:
-            fut.cancel()
-        journal.append("cancelled", {"done": sorted(a.task_id for a in attempts)})
-        print("CANCELLED: kept %d/%d finished attempt(s) in the journal"
-              % (len(attempts), len(pending)))
-
-    # ADR-332 W-T2: 近似关键路径。needs=0 ⇒ 清单无真 DAG,「关键路径」退化为
-    # max(exclusive 链墙钟合计, 最长单门)——报告字段名带 approx 语义,不伪精确。
+    # Task 11：真实 DAG 关键路径（最长依赖链墙钟和，planner.dag_critical_path），
+    # 取代 ADR-332 W-T2 的近似口径（exclusive 链合计 / 最长单门）——近似在真
+    # needs 图存在时系统性低估；needs=0 时二者自然等价（最长单门）。
     if attempts:
-        dur: dict = {}
-        for a in attempts:
-            dur[a.task_id] = dur.get(a.task_id, 0.0) + a.duration_s
-        single_max = max(dur.values(), default=0.0)
-        chain_walls = {key: sum(dur.get(t.id, 0.0) for t in chain)
-                       for key, chain in exclusive_groups.items()}
-        best_chain = max(chain_walls, key=lambda k: chain_walls[k]) if chain_walls else None
-        if best_chain is not None and chain_walls[best_chain] >= single_max:
-            tel.set_critical_path(chain_walls[best_chain], "chain:" + best_chain)
-        else:
-            tel.set_critical_path(single_max, "max-single-gate")
+        cp_s, cp_label = planner.dag_critical_path(ordered, attempts)
+        tel.set_critical_path(cp_s, cp_label or "none")
 
     # 汇总按 manifest 序，不看完成先后：并发不能让报告顺序变成调度噪声。
     attempts.sort(key=lambda a: order.get(a.task_id, 10 ** 9))
@@ -663,6 +870,10 @@ def build_parser():
                        help="run the CI surface only: drop gates declaring "
                             "ci_exempt in gate_manifest.toml (the manifest is the "
                             "single definition of what CI is supposed to run)")
+        s.add_argument("--manifest", default=str(MANIFEST),
+                       help="governance manifest to load (default: "
+                            "scripts/gate_manifest.toml). scripts/toolchain_plan.toml "
+                            "is the first consumer of the real-needs DAG (Task 11).")
         s.add_argument("--resume", default="")
         s.add_argument("--report", choices=("text", "json", "junit", "all"),
                        default="all",
@@ -682,6 +893,9 @@ def build_parser():
     res.add_argument("--ci", action="store_true",
                      help="same as `run --ci`; resume must accept it or a resumed "
                           "CI-surface run would silently re-add the ci_exempt gates")
+    res.add_argument("--manifest", default=str(MANIFEST),
+                     help="same as `run --manifest`; a DAG plan resumed without it "
+                          "would silently reload the default gate manifest")
     res.add_argument("--report", choices=("text", "json", "junit", "all"), default="all")
     # --reuse-ok belongs to `run` only: `list` must not silently accept a flag it
     # ignores (the F24/F29 silent-default family that check_entry_contract C3 judges).
