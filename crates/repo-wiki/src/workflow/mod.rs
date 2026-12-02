@@ -35,7 +35,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use nexus_compute::workflow::{
-    run_dag, BoxFuture, Commit, DagBuildError, DagConfig, DagDriver, DagGraph, DagNode,
+    run_dag, BoxFuture, Commit, DagBuildError, DagConfig, DagDriver, DagExit, DagGraph, DagNode,
     ExecutionLimiter, ReadyEdit, ReadyOrderKind, Termination,
 };
 use nexus_compute::{bridge, DispatchPlan, TaskKind};
@@ -304,7 +304,6 @@ impl WikiWorkflowPort {
             }
             DagBuildError::Cycle => WorkflowError::InvalidInput("graph contains a cycle".into()),
         })?;
-        // aging 阈值由 config 在 run_dag 前重设(图内嵌阈值;此处先占位)
         let dag_nodes: DagNodes = spec
             .nodes
             .iter()
@@ -485,15 +484,22 @@ impl<'a> DagDriver<'a, NodeId, NodeCtx, WorkflowOutput, WorkflowError> for WikiD
                             error,
                             WorkflowError::Transient(_) | WorkflowError::DeadlineExceeded
                         );
+                        // 判定先于记账:重试耗尽的最后一跳必须记 "failed"——
+                        // 否则审计/遥测末行滞留 "retry_wait",观测面与快照面分叉
+                        let exhausted = attempt >= max_attempts;
                         sink.record_node(
                             &spec,
-                            if retryable { "retry_wait" } else { "failed" },
+                            if retryable && !exhausted {
+                                "retry_wait"
+                            } else {
+                                "failed"
+                            },
                             attempt,
                             None,
                             Some(duration_ms),
                             Some(error.to_string()),
                         );
-                        if !retryable || attempt >= max_attempts {
+                        if !retryable || exhausted {
                             return Termination::Completed(Err(error));
                         }
                         // 指数退避(双界封顶),取消即由内核 drop 中断
@@ -812,8 +818,10 @@ impl WorkflowPort for WikiWorkflowPort {
             };
             let mut state = WikiState { snapshot };
             let max_parallel = self.config.max_parallel;
+            // deadline 钳下界 1ms(防零/负时长),不钳上界——短 deadline 是
+            // 运行级超时保险丝的合法配置(评审 I1 测试钉住该路径)
             let deadline =
-                tokio::time::Instant::now() + self.config.run_timeout.max(Duration::from_secs(1));
+                tokio::time::Instant::now() + self.config.run_timeout.max(Duration::from_millis(1));
             let audit = Arc::clone(&self.audit);
             let telemetry = Arc::clone(&self.telemetry);
 
@@ -830,26 +838,52 @@ impl WorkflowPort for WikiWorkflowPort {
                     },
                 )
                 .await;
-                let _ = report.exit;
+                // 保险丝出口归一(评审 I1):取消 / 运行级 deadline(TimedOut)两条路径上,
+                // 在飞 future 被 drop、未派发节点留非终态——内核 `blocked` 只覆盖排空
+                // 出口,Halt/派发顶断出口的残留此前无归一、无审计行,且被终局计数
+                // 忽略(可把超时运行误报为 Succeeded/Partial)。
+                let cancelled = shared.cancelled.load(Ordering::Relaxed);
+                let timed_out = matches!(report.exit, DagExit::TimedOut { .. });
+                if cancelled || timed_out {
+                    let (terminal, wire, error): (WorkflowNodeState, &str, Option<String>) =
+                        if cancelled {
+                            (WorkflowNodeState::Cancelled, "cancelled", None)
+                        } else {
+                            (
+                                WorkflowNodeState::Failed,
+                                "failed",
+                                Some("workflow deadline exceeded".to_string()),
+                            )
+                        };
+                    let mut snapshot = state.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+                    for dag_node in &dag_nodes {
+                        let Some(track) = snapshot.nodes.get_mut(&dag_node.id) else {
+                            continue;
+                        };
+                        if matches!(
+                            track.state,
+                            WorkflowNodeState::Pending
+                                | WorkflowNodeState::Ready
+                                | WorkflowNodeState::Running
+                                | WorkflowNodeState::RetryWait
+                        ) {
+                            track.state = terminal;
+                            track.error = error.clone();
+                            // 终态审计行:此前这些节点在保险丝出口上完全无行
+                            shared.sink().record_node(
+                                &dag_node.data.spec,
+                                wire,
+                                dag_node.data.attempts.load(Ordering::Relaxed),
+                                None,
+                                None,
+                                error.clone(),
+                            );
+                        }
+                    }
+                }
                 // 终局:节点计数 → 运行状态 → 快照/审计/遥测/完成标记
                 let (run_state, counts) = {
                     let mut snapshot = state.snapshot.lock().unwrap_or_else(|e| e.into_inner());
-                    let cancelled = shared.cancelled.load(Ordering::Relaxed);
-                    // 取消运行的未派发节点归一为 Cancelled(其未执行归因于取消,
-                    // 非依赖失败)——blocked 覆盖排空路径,此处覆盖 Halt 路径
-                    if cancelled {
-                        for track in snapshot.nodes.values_mut() {
-                            if matches!(
-                                track.state,
-                                WorkflowNodeState::Pending
-                                    | WorkflowNodeState::Ready
-                                    | WorkflowNodeState::Running
-                                    | WorkflowNodeState::RetryWait
-                            ) {
-                                track.state = WorkflowNodeState::Cancelled;
-                            }
-                        }
-                    }
                     let mut succeeded = 0u32;
                     let mut failed = 0u32;
                     let mut skipped = 0u32;

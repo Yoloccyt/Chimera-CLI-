@@ -702,6 +702,168 @@ async fn audit_rows_land_and_entries_version_untouched() {
 }
 
 #[tokio::test]
+async fn run_level_deadline_normalizes_leftovers_with_terminal_and_audit() {
+    // 评审 I1 钉桩:max_parallel=1 下 a(慢 10s)在飞,运行级 deadline=50ms。
+    // a 经自身 timeout_at 以 Deadline 提交(failed,有审计行);下一循环顶
+    // deadline 已过期 → 内核 TimedOut 出口,b(未派发)此前会滞留 Pending、
+    // 无审计行、且被终局计数忽略(可把超时运行误报为 Succeeded/Partial)。
+    // (a 的 10s 远超 50ms,避开 Windows 1/64s 定时器粒度的同拍竞态)
+    let dir = tempfile::tempdir().expect("tempdir");
+    let port = WikiWorkflowPort::open(
+        &dir.path().join("wiki.db"),
+        WorkflowPortConfig {
+            max_parallel: 1,
+            run_timeout: Duration::from_millis(50),
+            ..WorkflowPortConfig::default()
+        },
+    )
+    .expect("open");
+    let nodes = vec![
+        spec_node(
+            "a",
+            WorkflowKind::WikiSearch,
+            vec![],
+            ResourceClass::Io,
+            TaskPriority::Medium,
+            no_retry(),
+        ),
+        spec_node(
+            "b",
+            WorkflowKind::WikiSearch,
+            vec![],
+            ResourceClass::Io,
+            TaskPriority::Medium,
+            no_retry(),
+        ),
+    ];
+    let run_id = port
+        .submit(submission(
+            nodes,
+            vec![("a", b"a"), ("b", b"b")],
+            vec![("a", vec![Behavior::Sleep(Duration::from_secs(10))])],
+            Trace::default(),
+        ))
+        .await
+        .expect("submit 受理");
+    let terminal = wait_terminal(&port, run_id.clone()).await;
+    assert_eq!(
+        terminal,
+        WorkflowRunState::Failed,
+        "运行级 deadline 触界必须 fail-closed(不得 Succeeded/Partial-by-omission)"
+    );
+    let snapshot = port.snapshot(run_id.clone()).await.expect("snapshot");
+    let track = |name: &str| {
+        snapshot
+            .nodes
+            .iter()
+            .find(|node| node.node_id.as_str() == name)
+            .expect("节点在快照中")
+    };
+    assert_eq!(track("a").state, WorkflowNodeState::Failed);
+    assert_eq!(
+        track("b").state,
+        WorkflowNodeState::Failed,
+        "未派发节点必须归一为 Failed(评审 I1),而非滞留 Pending"
+    );
+    assert!(
+        track("b")
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("deadline")),
+        "归一节点必须带 deadline 归因: {:?}",
+        track("b").error
+    );
+
+    port.flush_audit().await;
+    let connection = rusqlite::Connection::open(dir.path().join("wiki.db")).expect("conn");
+    let row = repo_wiki::workflow::audit::read_run_row(&connection, run_id.as_str())
+        .expect("read")
+        .expect("run row");
+    assert_eq!(row.state, "failed");
+    let node_rows: Vec<(String, String, Option<String>)> = {
+        let mut statement = connection
+            .prepare(
+                "SELECT node_id, state, error FROM workflow_node_audit
+                 WHERE run_id = ?1 ORDER BY seq",
+            )
+            .expect("prepare");
+        statement
+            .query_map([run_id.as_str()], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .expect("query")
+            .collect::<Result<_, _>>()
+            .expect("rows")
+    };
+    assert_eq!(node_rows.len(), 2, "两节点都必须有终态审计行(含归一补记)");
+    for (node_id, state, error) in &node_rows {
+        assert_eq!(state, "failed", "{node_id} 的审计行必须为 failed");
+        assert!(
+            error.as_deref().is_some_and(|e| e.contains("deadline")),
+            "{node_id} 的审计行必须带 deadline 归因: {error:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn retry_exhaustion_records_failed_terminal_row() {
+    // 评审 M1 钉桩:重试耗尽的最后一跳审计行必须是 "failed"——修复前末行
+    // 滞留 "retry_wait",观测面与快照面分叉。
+    let dir = tempfile::tempdir().expect("tempdir");
+    let port = WikiWorkflowPort::open(&dir.path().join("wiki.db"), WorkflowPortConfig::default())
+        .expect("open");
+    let retry2 = RetryPolicy {
+        max_attempts: 2,
+        initial_backoff: Duration::from_millis(2),
+        max_backoff: Duration::from_millis(4),
+    };
+    let nodes = vec![spec_node(
+        "a",
+        WorkflowKind::WikiSearch,
+        vec![],
+        ResourceClass::Io,
+        TaskPriority::Medium,
+        retry2,
+    )];
+    let run_id = port
+        .submit(submission(
+            nodes,
+            vec![("a", b"a")],
+            vec![(
+                "a",
+                vec![
+                    Behavior::Fail(WorkflowError::Transient("lock busy".into())),
+                    Behavior::Fail(WorkflowError::Transient("lock busy".into())),
+                ],
+            )],
+            Trace::default(),
+        ))
+        .await
+        .expect("submit 受理");
+    assert_eq!(
+        wait_terminal(&port, run_id.clone()).await,
+        WorkflowRunState::Failed
+    );
+    port.flush_audit().await;
+    let connection = rusqlite::Connection::open(dir.path().join("wiki.db")).expect("conn");
+    let states: Vec<String> = {
+        let mut statement = connection
+            .prepare("SELECT state FROM workflow_node_audit WHERE run_id = ?1 ORDER BY seq")
+            .expect("prepare");
+        statement
+            .query_map([run_id.as_str()], |row| row.get(0))
+            .expect("query")
+            .collect::<Result<_, _>>()
+            .expect("rows")
+    };
+    assert_eq!(
+        states,
+        vec!["retry_wait".to_string(), "failed".to_string()],
+        "末跳必须记 failed(评审 M1)"
+    );
+}
+
+#[tokio::test]
 async fn bounded_registry_rejects_under_backpressure() {
     let gate = Arc::new(Semaphore::new(0));
     let port = WikiWorkflowPort::in_memory(WorkflowPortConfig {
