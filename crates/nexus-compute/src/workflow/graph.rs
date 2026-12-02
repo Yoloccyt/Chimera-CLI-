@@ -479,8 +479,7 @@ impl DagGraph {
 
     /// 是否全部节点到达终态(Placed 或 Skipped)
     pub fn is_finished(&self) -> bool {
-        self.placed + self.marks.iter().filter(|&&m| m == Mark::Skipped).count()
-            == self.marks.len()
+        self.placed + self.marks.iter().filter(|&&m| m == Mark::Skipped).count() == self.marks.len()
     }
 
     /// 防饥饿老化(仅 Priority 形态生效;Fifo no-op)

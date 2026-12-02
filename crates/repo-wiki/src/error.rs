@@ -136,6 +136,14 @@ pub enum WikiError {
     /// 事件总线错误 — 发布 WikiUpdated 事件失败
     #[error("event bus error: {0}")]
     EventBusError(#[from] event_bus::EventBusError),
+
+    /// 工作流审计存储错误 — 审计库打开/迁移/落盘失败(x-23 Task 9)
+    ///
+    /// WHY 独立于 DatabaseError:审计库与条目库同文件但版本键独立
+    /// (`workflow_schema_version`),错误归因必须可区分,回滚排查时才
+    /// 不会误动 entries 面。
+    #[error("workflow storage error: {0}")]
+    WorkflowStorage(String),
 }
 
 /// 从通用向量存储错误转换 — 保留 Wiki 边界既有错误变体。

@@ -109,6 +109,9 @@ pub mod skills;
 pub mod store;
 pub mod types;
 pub mod vector;
+// x-23 Task 9:L5 工作流适配 — WorkflowPort 的共享 DAG 内核消费方
+// (graph/runner/resource 三面经 nexus-compute::workflow;Task 10 装配真实 handler)
+pub mod workflow;
 
 // === 关键类型重导出,简化外部导入 ===
 pub use contradiction::{

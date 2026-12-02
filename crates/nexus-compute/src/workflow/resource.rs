@@ -197,7 +197,10 @@ mod tests {
         cancel.cancel();
         assert_eq!(limiter.acquire(cancel).await, LimitOutcome::Cancelled);
         // 预取消未消耗 token:仍可立即取得
-        assert_eq!(limiter.acquire(CancellationToken::new()).await, LimitOutcome::Ready);
+        assert_eq!(
+            limiter.acquire(CancellationToken::new()).await,
+            LimitOutcome::Ready
+        );
     }
 
     #[tokio::test]

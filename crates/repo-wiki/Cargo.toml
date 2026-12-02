@@ -42,6 +42,8 @@ chrono = { workspace = true }
 
 # 异步运行时(发布 WikiUpdated 事件)
 tokio = { workspace = true }
+# x-23 Task 9:workflow 端口 — 运行级 CancellationToken(内核取消双裁决)
+tokio-util = { workspace = true }
 
 # 结构化日志
 tracing = { workspace = true }
@@ -93,6 +95,12 @@ harness = false
 # Task 3.6: RAG 混合检索(RRF) vs dense-only 延迟对比基准
 [[bench]]
 name = "hybrid_search_bench"
+harness = false
+
+# x-23 Task 9:workflow 调度器基准 — 首轮阈值 [待校准],不进 CI 阻塞门
+# (chain/wide/mixed 三种 DAG 形状,采样打印 submit→终态 端到端延迟)
+[[bench]]
+name = "workflow_scheduler"
 harness = false
 
 # E-5 lint ratchet opt-in (docs/reports/arch-quality-deep-review-2026-09-25.md)

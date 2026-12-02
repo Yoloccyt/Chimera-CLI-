@@ -26,6 +26,8 @@
 | `entry_relations` | repo-wiki (L5) | `src/schema_migration.rs:124` | PK `relation_id`（`idx_relations_source/target` `:135-136`） | 条目关系边 |
 | `distilled_insights` | repo-wiki (L5) | `src/schema_migration.rs:137` | PK `insight_id` | 蒸馏洞察（保留零写入） |
 | `entries_fts` (虚拟表) | repo-wiki (L5) | `src/fts.rs:94`（trigram/unicode61 共用建表点）；名常量 `src/fts.rs:16` | FTS5 外部内容表 + schema/tokenizer/trigger/摘要校验 | CJK 全文检索；查询统一 Current 谓词（§3） |
+| `workflow_runs` | repo-wiki (L5) | `src/schema_migration.rs:301` | PK `run_id`；state/started_at/finished_at + 五类节点计数 | 工作流运行状态面（x-23 Task 9）；UPSERT 两写（受理/终态），版本键独立 `workflow_schema_version` |
+| `workflow_node_audit` | repo-wiki (L5) | `src/schema_migration.rs:314` | `seq` AUTOINCREMENT PK + `idx_wf_node_audit_run`(`:328`) | 工作流节点审计（append-only，只存 digest/artifact ref/状态/耗时；正文与向量不进审计库） |
 | `entries`（**独立库同名表**） | repo-wiki (L5) | `src/agent_grep.rs:190`（`CREATE TABLE`，**无** `IF NOT EXISTS`） | PK `entry_id` | `chimera grep` 专用一次性索引库，与 WikiStore 不共库 |
 | `segments` | session-store (L3) | `src/schema_migration.rs:84` | PK `segment_id` + `idx_segments_session`(`:92`) | 会话分段树（ADR-141） |
 | `events` | session-store (L3) | `src/schema_migration.rs:94` | 复合 PK `(session_id, offset)` + `idx_events_session_offset`(`:101`) | append-only 会话事件流 |
@@ -58,6 +60,7 @@
 
 - **L1 通用契约**：`nexus_core::schema_migration::{Migration, MigrationConnection, run_migrations}` 提供后端无关的迁移注册表、严格连续版本校验、单事务执行、成功后写版本与失败回滚。L1 不依赖 rusqlite；具体连接适配留在 L3/L5。
 - **repo-wiki**：`REPO_WIKI_MIGRATIONS` 当前 v1–v4，版本镜像是 `schema_meta.entries_schema_version`。v1 建基础表，v2 补 `temporal_meta`，v3 安装 archived→Current 回归触发器与 Current/invalid partial index，v4 建幂等写回执表。FTS5 虚拟表在迁移成功后由 `init_fts_table` 独立初始化/修复，其版本与 digest 仍写 `schema_meta`。
+- **repo-wiki 工作流审计（x-23 Task 9）**：`WORKFLOW_MIGRATIONS` 当前 v1，版本镜像为**独立键** `schema_meta.workflow_schema_version`（`WorkflowMigrationConnection`）。v1 建 `workflow_runs` + `workflow_node_audit`（append-only）。独立键的 WHY：entries 版本不随审计表升级，旧 repo-wiki 二进制打开新库仍可正常回滚（其 `current_version` 只读 `entries_schema_version`，新表对其不可见亦不构成阻碍）。
 - **session-store**：`SESSION_STORE_MIGRATIONS` 当前 v1，版本镜像为 `index_meta.schema_version`；v1 创建 `segments`/`events`/`index_meta`。
 - **兼容语义**：旧库版本不高于迁移表时只执行缺失步骤；数据库版本高于迁移表或版本文本非法时显式拒绝。任一步骤失败回滚 schema 与版本，禁止部分升级。
 - **易误认点**：`cmt-tiering` 已无 `migrator.rs`；`faae-router/src/routing_history.rs` 的 `schema_version` 是记录体格式版本，不是数据库 schema 版本。`index_meta.schema_version` 现在是真实迁移分支判据，不再是占位。

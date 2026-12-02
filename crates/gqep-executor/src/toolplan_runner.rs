@@ -1100,20 +1100,28 @@ impl<'a> DagDriver<'a, String, usize, NodeOutcome, PlanNodeError> for PlanDriver
         let input = inputs_of_precomputed(shared.preds, &state.env, &node.id);
         // 数据算子不消耗 provider 预算；ToolCall 在首次 poll 前取得非阻塞许可。
         let budget = if node.op == ToolOp::ToolCall {
-            shared.runner.acquire_node_budget().map_err(|error| match error {
-                PlanRunError::Overloaded { issued, total } => {
-                    PlanNodeError::Overloaded { issued, total }
-                }
-                other => {
-                    // acquire_node_budget 只产出 Overloaded（防御臂，不谎报）
-                    debug_assert!(false, "acquire_node_budget 非 Overloaded: {other:?}");
-                    PlanNodeError::Overloaded { issued: 0, total: 0 }
-                }
-            })?
+            shared
+                .runner
+                .acquire_node_budget()
+                .map_err(|error| match error {
+                    PlanRunError::Overloaded { issued, total } => {
+                        PlanNodeError::Overloaded { issued, total }
+                    }
+                    other => {
+                        // acquire_node_budget 只产出 Overloaded（防御臂，不谎报）
+                        debug_assert!(false, "acquire_node_budget 非 Overloaded: {other:?}");
+                        PlanNodeError::Overloaded {
+                            issued: 0,
+                            total: 0,
+                        }
+                    }
+                })?
         } else {
             None
         };
-        state.dispatches.push_back(NodeDispatch { idx, input, budget });
+        state
+            .dispatches
+            .push_back(NodeDispatch { idx, input, budget });
         Ok(stop_filling)
     }
 
@@ -1164,9 +1172,7 @@ impl<'a> DagDriver<'a, String, usize, NodeOutcome, PlanNodeError> for PlanDriver
         let node = &shared.plan.nodes[node.data];
         // ConflictAware 写完成即摘出在飞写集合（原 dispatch_kernel 在循环内摘除,
         // 提交单点化后归 commit 入口——所有可继续调度的路径都在此覆盖）
-        state
-            .in_flight_writes
-            .retain(|(id, _)| id != &node.id);
+        state.in_flight_writes.retain(|(id, _)| id != &node.id);
         if node.op == ToolOp::ToolCall {
             state.counters.tool_calls += 1;
         }

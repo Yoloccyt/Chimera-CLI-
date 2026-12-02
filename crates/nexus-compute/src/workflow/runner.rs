@@ -284,7 +284,11 @@ where
         tick = tick.wrapping_add(1);
         // 派发顶统一裁决取消与 deadline(取消先于 deadline,与 gqep 同序);
         // completed 始终取已提交节点数。
-        if cfg.cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
+        if cfg
+            .cancel
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
             exit = DagExit::Cancelled { completed };
             break 'dispatch;
         }
@@ -300,8 +304,7 @@ where
 
         // 窗口未满就把已就绪的节点发出去 —— 不再等整层。
         while in_flight.len() < max_parallel {
-            let Some(idx) = D::pick(shared, state, &mut graph.ready_edit(), in_flight.len())
-            else {
+            let Some(idx) = D::pick(shared, state, &mut graph.ready_edit(), in_flight.len()) else {
                 break;
             };
             let node = &nodes[idx];
@@ -349,8 +352,7 @@ where
             Commit::PropagateFailure => {
                 let skipped = graph.skip_dependents(idx);
                 if !skipped.is_empty() {
-                    let refs: Vec<&DagNode<I, T>> =
-                        skipped.iter().map(|&i| &nodes[i]).collect();
+                    let refs: Vec<&DagNode<I, T>> = skipped.iter().map(|&i| &nodes[i]).collect();
                     D::blocked(shared, state, &refs);
                 }
             }

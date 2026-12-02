@@ -245,9 +245,11 @@ fn run(
                 .enable_all()
                 .build()
                 .expect("runtime");
-            Ok(rt.block_on(run_dag::<String, Script, String, String, KDriver>(
-                graph, &dag_nodes, &shared, &mut state, cfg,
-            )))
+            Ok(
+                rt.block_on(run_dag::<String, Script, String, String, KDriver>(
+                    graph, &dag_nodes, &shared, &mut state, cfg,
+                )),
+            )
         }
         Err(e) => Err(e),
     };
@@ -330,7 +332,13 @@ fn duplicate_edges_dispatch_node_once() {
 #[test]
 fn max_parallel_bounds_in_flight_peak() {
     let nodes: Vec<(String, Script, u8)> = (0..16)
-        .map(|i| (format!("n{i}"), Script::SleepThenOk(Duration::from_millis(30), i.to_string()), 0))
+        .map(|i| {
+            (
+                format!("n{i}"),
+                Script::SleepThenOk(Duration::from_millis(30), i.to_string()),
+                0,
+            )
+        })
         .collect();
     let (report, state, trace) = run(
         nodes,
@@ -368,7 +376,11 @@ fn thousand_node_wide_dag_completes_with_bounded_memory() {
     let report = report.expect("构建成功");
     assert_eq!(report.exit, DagExit::Completed);
     assert_eq!(report.completed, 1000);
-    assert!(trace.peak() <= 8, "1000 节点在飞峰值 {} 必须 ≤ 8", trace.peak());
+    assert!(
+        trace.peak() <= 8,
+        "1000 节点在飞峰值 {} 必须 ≤ 8",
+        trace.peak()
+    );
     assert_eq!(state.outcomes.len(), 1000);
 }
 
@@ -401,8 +413,7 @@ async fn cancel_exits_and_drops_gated_inflight_without_leak() {
         let cancel = cancel.clone();
         let ids = ids.clone();
         async move {
-            let graph =
-                DagGraph::build(&ids, &[], ReadyOrderKind::Fifo, &[]).expect("构建");
+            let graph = DagGraph::build(&ids, &[], ReadyOrderKind::Fifo, &[]).expect("构建");
             let report = run_dag::<String, Script, String, String, KDriver>(
                 graph,
                 &dag_nodes,
@@ -421,8 +432,7 @@ async fn cancel_exits_and_drops_gated_inflight_without_leak() {
 
     // 等 free 提交、两个门禁节点都挂起在获取上
     for _ in 0..128 {
-        if trace.seen("finish", "free") && trace.seen("start", "g1") && trace.seen("start", "g2")
-        {
+        if trace.seen("finish", "free") && trace.seen("start", "g1") && trace.seen("start", "g2") {
             break;
         }
         tokio::task::yield_now().await;
@@ -435,9 +445,13 @@ async fn cancel_exits_and_drops_gated_inflight_without_leak() {
         .expect("任务 join");
 
     // 双形态:派发顶先命中 → Cancelled;在飞先命中 → 该节点 Cancelled 提交后 Halt(Completed)
-    let exit_ok = matches!(report.exit, DagExit::Cancelled { .. })
-        || report.exit == DagExit::Completed;
-    assert!(exit_ok, "退出态必须 Cancelled/Completed 双形态之一: {:?}", report.exit);
+    let exit_ok =
+        matches!(report.exit, DagExit::Cancelled { .. }) || report.exit == DagExit::Completed;
+    assert!(
+        exit_ok,
+        "退出态必须 Cancelled/Completed 双形态之一: {:?}",
+        report.exit
+    );
     assert!(report.completed >= 1, "free 必须已提交");
     // 不变量:free 成功;门禁节点无论被 drop 还是以 Cancelled 提交,都不得有 finish
     assert_eq!(state.outcomes.get("free"), Some(&Ok("free".to_string())));
@@ -446,8 +460,14 @@ async fn cancel_exits_and_drops_gated_inflight_without_leak() {
     // 释放门禁:若循环已退出,不得再有任何完成事件(无泄漏)
     gate.add_permits(8);
     tokio::time::sleep(Duration::from_millis(50)).await;
-    assert!(!trace.seen("finish", "g1"), "释放门禁后出现 g1 finish = 在飞 future 泄漏");
-    assert!(!trace.seen("finish", "g2"), "释放门禁后出现 g2 finish = 在飞 future 泄漏");
+    assert!(
+        !trace.seen("finish", "g1"),
+        "释放门禁后出现 g1 finish = 在飞 future 泄漏"
+    );
+    assert!(
+        !trace.seen("finish", "g2"),
+        "释放门禁后出现 g2 finish = 在飞 future 泄漏"
+    );
 }
 
 #[test]
@@ -527,11 +547,7 @@ fn priority_queue_dispatches_high_first() {
     );
     let report = report.expect("构建成功");
     assert_eq!(report.exit, DagExit::Completed);
-    assert_eq!(
-        trace.order("start"),
-        vec!["hi", "lo"],
-        "高优先级必须先派发"
-    );
+    assert_eq!(trace.order("start"), vec!["hi", "lo"], "高优先级必须先派发");
 }
 
 #[test]
