@@ -16,7 +16,9 @@ rl-client = ["dep:reqwest"]
 # 组合根装配代码。默认 off —— 无 feature 时默认 binary 零 MCA 符号/边,行为零变化。
 mca = ["dep:mca-gateway"]
 # R2 解冻阶段③ 前置:T3.1 进化编排器（feature gate,默认 off——降低风险）
-r2_unfreeze = ["dep:decay-engine", "dep:omega-learner"]
+# gsoe-evolution/r2_unfreeze:x-23 Task 10 进化评估 handler 随本链激活
+# （该 crate 默认构建零 workflow_adapter 符号）
+r2_unfreeze = ["dep:decay-engine", "dep:omega-learner", "gsoe-evolution/r2_unfreeze"]
 # Phase 2:冻结孤岛偿还 (P1-T1)
 r2_island_repayment = [
     "dep:mtpe-executor", "dep:ssra-fusion", "dep:sesa-router",

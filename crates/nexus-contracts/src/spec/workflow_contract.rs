@@ -11,8 +11,9 @@
 //!   零 Tokio 依赖——端口的异步面用 [`BoxFuture`] 表达（`spec::knowledge`
 //!   端口 `Pin<Box<dyn Future>>` 同款形状的具名别名）;
 //! - **类型形状以计划 §3.2 原文为权威**（评审修复轮 1 起逐字重建），不经语义锚点再发明;
-//! - **契约提交后暂时零消费者**——Task 9（共享 DAG 内核）/ Task 10（L5 handler
-//!   与装配）是计划内消费者，「无消费者不得保留」的回滚条款由它们兑现。
+//! - **消费者已兑现**（x-23 Task 10 台账翻转）：Task 9 共享 DAG 内核与
+//!   Task 10 L5 handler + L10 装配（wiki 三命令 + evolve 评估编排）为
+//!   计划内真实生产消费者；「无消费者不得保留」回滚条款已关闭。
 //!
 //! # 不变量
 //! - [`WorkflowPort`] / [`WorkflowTask`] 均对象安全（组合根 `Arc<dyn WorkflowPort>`，
@@ -24,6 +25,12 @@
 //!   正文与向量不进契约（x-23 计划 Assumption 4：workflow audit 只存
 //!   digest/artifact ref；不承诺跨进程自动 resume,重启遗留标记
 //!   [`WorkflowRunState::Interrupted`]）。
+//!
+//! # LIVE 状态（x-23 Task 10 台账翻转）
+//! 本契约的消费方已兑现：Task 9 共享 DAG 内核（`nexus-compute::workflow`）与
+//! Task 10 L5 handler + L10 装配（`chimera wiki --ingest/--skills/<query>` 与
+//! `chimera evolve` 评估编排，经组合根 `WorkflowPlane`）——「无消费者不得保留」
+//! 回滚条款由上述生产流量关闭。
 
 use std::collections::HashMap;
 use std::future::Future;

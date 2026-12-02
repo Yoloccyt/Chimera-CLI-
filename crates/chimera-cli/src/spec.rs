@@ -76,12 +76,15 @@ pub fn plan(cmd: Option<&Commands>) -> CommandPlan {
             }
         }
         // one-shot：秒级退出 / 低事件量 → Off（不付 64 worker 启动税）
+        // x-23 Task 10:Wiki 升 FullContext —— ingest/skills/search 经组合根
+        // WorkflowPlane 提交 L5 DAG(惰性打开,非消费者零 DB 税)
         Some(Run { .. })
         | Some(Exec { .. })
         | Some(Quest { .. })
         | Some(Parliament { .. })
         | Some(Agent { .. })
-        | Some(Doctor { .. }) => CommandPlan::FullContext {
+        | Some(Doctor { .. })
+        | Some(Wiki { .. }) => CommandPlan::FullContext {
             sharding: ShardingPolicy::Off,
         },
         #[cfg(feature = "r2_unfreeze")]
@@ -102,7 +105,6 @@ pub fn plan(cmd: Option<&Commands>) -> CommandPlan {
             | Completions { .. }
             | Config { .. }
             | Cost
-            | Wiki { .. }
             | Grep { .. }
             | Audit { .. }
             | Llm { .. }
@@ -180,7 +182,8 @@ mod tests {
                     json: false,
                     limit: 10,
                 }),
-                CommandClass::NoContext,
+                // x-23 Task 10:Wiki 升 FullContext(经组合根 WorkflowPlane 提交 L5 DAG)
+                CommandClass::FullContext,
             ),
             (
                 Some(Commands::Grep {

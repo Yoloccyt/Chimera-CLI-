@@ -3,19 +3,38 @@
 //! 请求文件把候选谱系、CI 回归、checkpoint、EPTS、RTL Shadow、AEGIS、
 //! 自我改进与严格 formal gate 串在同一组合根编排器中。所有阶段都由真实
 //! 请求数据驱动;空输入不会合成成功证据。
+//!
+//! x-23 Task 10:评估编排 DAG —— 候选 spec/轨迹在 step 循环前经
+//! `WorkflowPort` 提交前置评估管线（SpecValidate → CiEvaluate/FitnessEvaluate,
+//! 依赖序 = 编排）。安全门语义不变：formal gate / breaker 仍在
+//! `orchestrator.step()` 的 guarded 入口内裁决，DAG 只做编排——
+//! 评估否决（坏候选/CI 红）使运行 Failed，编排层在提交门**之前**中止。
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{bail, ensure, Result};
 use gsoe_evolution::rtl_shadow::{CandidateKind, FeedbackSignal};
+#[cfg(feature = "r2_unfreeze")]
+use gsoe_evolution::workflow_adapter::{
+    rollouts_from_trajectories, CiEvaluateInput, GsoeWorkflowHandlers, GsoeWorkflowSinks,
+};
 use gsoe_evolution::{
     CargoCiGate, Checkpoint, EptsStatus, ExternalHarnessDescriptor, ImprovementRequirements,
     PreserveDecision, TrajectoryOutcome,
 };
+use nexus_contracts::workflow_contract::{
+    DagId, DagSpec, ResourceClass, WorkflowKind, WorkflowSubmission,
+};
 use nexus_contracts::HarnessSpec;
 use serde::{Deserialize, Serialize};
 
-use crate::composition::EvolutionOrchestrator;
+use crate::composition::{
+    run_workflow_to_completion, workflow_node_spec, EvolutionOrchestrator, WorkflowNodeReq,
+    WorkflowPlane,
+};
 use crate::error::ChimeraCliError;
 use crate::output;
 
@@ -43,6 +62,11 @@ struct EvolutionRequest {
     self_improvement: Option<ImprovementRequest>,
     #[serde(default)]
     workspace_root: Option<PathBuf>,
+    /// x-23 Task 10:DAG 评估管线开关——`true` 时在 step 循环前对候选 spec
+    /// 执行完整 CI 门（`CargoCiGate`，cargo test + clippy + INV-9，Subprocess
+    /// 节点）。默认关：现有请求零行为变化（CI 评估仍只经 AEGIS 路径）。
+    #[serde(default)]
+    ci_evaluate: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -103,8 +127,12 @@ struct EvolutionSummary {
 }
 
 /// 执行进化请求;任何严格门拒绝都原样上抛,不降级为成功。
+///
+/// `workflow`：组合根惰性装配的 L5 工作流平面——评估编排 DAG 经其提交
+/// （x-23 Task 10）；提交门（guarded step）不经 DAG，安全语义不变。
 pub async fn execute(
     orchestrator: &mut EvolutionOrchestrator,
+    workflow: &WorkflowPlane,
     request_path: &Path,
     json: bool,
 ) -> Result<()> {
@@ -224,12 +252,15 @@ pub async fn execute(
 
     // D-19:AEGIS 接受的候选带物化 CI 证据;登记后仅设 A/B 候选,不自动 promote。
     // 汇总字段语义同步更名(accepted ≠ active,旧名把"候选登记"误报为"已激活")。
-    let aegis_candidate_registered = if let Some(spec) = request.base_spec.clone().or_else(|| {
+    // 候选 spec 来源提升为共享变量:x-23 Task 10 评估编排 DAG 复用同一来源
+    // （AEGIS 与 DAG 前置评估必须针对同一候选,不得两处各自适配出不同 spec）。
+    let candidate_spec = request.base_spec.clone().or_else(|| {
         request
             .descriptor
             .as_ref()
             .and_then(|descriptor| gsoe_evolution::MetaAgentAdapter::adapt(descriptor).ok())
-    }) {
+    });
+    let aegis_candidate_registered = if let Some(spec) = candidate_spec.clone() {
         let verdict = orchestrator
             .run_aegis(
                 &request.trajectories,
@@ -247,6 +278,18 @@ pub async fn execute(
     } else {
         0
     };
+
+    // x-23 Task 10:前置评估编排 DAG（SpecValidate → CiEvaluate/FitnessEvaluate）。
+    // 编排不越权:本阶段只做评估,提交门仍在下方 step 循环的 guarded 入口内;
+    // 评估否决使运行 Failed,命令在此中止——坏候选到不了提交门。
+    run_evaluation_dag(
+        workflow,
+        candidate_spec.as_ref(),
+        &request.trajectories,
+        request.ci_evaluate.unwrap_or(false),
+        &workspace_root,
+    )
+    .await?;
 
     let mut steps_completed = 0;
     for _ in 0..request.steps {
@@ -286,6 +329,144 @@ pub async fn execute(
             steps_completed = summary.steps_completed,
             state_revision = summary.state_revision,
         ));
+    }
+    Ok(())
+}
+
+/// x-23 Task 10:前置评估编排 DAG —— 坏候选在 step 循环（提交门）前被阻断
+///
+/// 节点布局（依赖序 = 编排）：
+/// - `spec-validate`（SpecValidate/Cpu/High）：候选 spec TOML 全量校验，
+///   有候选 spec 时恒在（编排的根）;
+/// - `fitness-evaluate`（FitnessEvaluate/Cpu/Medium）：轨迹适应度批量评估，
+///   依赖 spec-validate（评估对象须先通过形式校验）;
+/// - `ci-evaluate`（CiEvaluate/Subprocess/Medium）：完整 CI 门
+///   （`CargoCiGate`，仅 `ci_evaluate: true` 显式开启），依赖 spec-validate。
+///
+/// 无适用节点时不提交 DAG（空图审计噪声零增量）。评估否决 = 运行 Failed，
+/// 错误面含 run_id/失败节点/审计位置（经 run_workflow_to_completion），
+/// 编排层在提交门之前中止——**formal gate / breaker 检查次数与位置不变**
+/// （仍在 guarded step 内，DAG 前后各一次都未减少）。
+async fn run_evaluation_dag(
+    workflow: &WorkflowPlane,
+    candidate_spec: Option<&HarnessSpec>,
+    trajectories: &[TrajectoryOutcome],
+    ci_evaluate: bool,
+    workspace_root: &Path,
+) -> Result<()> {
+    let mut nodes = Vec::new();
+    let mut inputs = HashMap::new();
+    let mut validate_node: Option<nexus_contracts::workflow_contract::NodeId> = None;
+    let mut spec_for_ci: Option<HarnessSpec> = None;
+    if let Some(spec) = candidate_spec {
+        // JSON 结构化传输(与 SpecValidate handler 口径一致):
+        // L0 auxiliary 为原始字符串,toml 再序列化会压扁子表结构
+        let input = serde_json::to_vec(spec)
+            .map_err(|e| ChimeraCliError::EngineError(format!("候选 spec 编码失败: {e}")))?;
+        let node = workflow_node_spec(
+            &WorkflowNodeReq {
+                id: "spec-validate".into(),
+                kind: WorkflowKind::SpecValidate,
+                dependencies: Vec::new(),
+                resource: ResourceClass::Cpu,
+                max_duration: Duration::from_secs(30),
+                max_attempts: 1,
+                priority: nexus_contracts::TaskPriority::High,
+            },
+            &input,
+        );
+        validate_node = Some(node.id.clone());
+        inputs.insert(node.id.clone(), input);
+        spec_for_ci = Some(spec.clone());
+        nodes.push(node);
+    }
+    if !trajectories.is_empty() {
+        let rollouts = rollouts_from_trajectories(trajectories);
+        let input = serde_json::to_vec(&rollouts)
+            .map_err(|e| ChimeraCliError::EngineError(format!("适应度轨迹编码失败: {e}")))?;
+        let deps: Vec<_> = validate_node.iter().cloned().collect();
+        let node = workflow_node_spec(
+            &WorkflowNodeReq {
+                id: "fitness-evaluate".into(),
+                kind: WorkflowKind::FitnessEvaluate,
+                dependencies: deps,
+                resource: ResourceClass::Cpu,
+                max_duration: Duration::from_secs(30),
+                max_attempts: 1,
+                priority: nexus_contracts::TaskPriority::Medium,
+            },
+            &input,
+        );
+        inputs.insert(node.id.clone(), input);
+        nodes.push(node);
+    }
+    if ci_evaluate {
+        let Some(spec) = spec_for_ci else {
+            // 无候选 spec 时 CI 评估无对象——显式拒绝而非静默跳过
+            return Err(ChimeraCliError::EngineError(
+                "ci_evaluate 要求请求携带 base_spec 或 descriptor(候选 spec)".into(),
+            )
+            .into());
+        };
+        let input = serde_json::to_vec(&CiEvaluateInput {
+            spec,
+            workspace_root: workspace_root.to_path_buf(),
+        })
+        .map_err(|e| ChimeraCliError::EngineError(format!("CI 评估输入编码失败: {e}")))?;
+        let deps: Vec<_> = validate_node.iter().cloned().collect();
+        let node = workflow_node_spec(
+            &WorkflowNodeReq {
+                id: "ci-evaluate".into(),
+                kind: WorkflowKind::CiEvaluate,
+                dependencies: deps,
+                resource: ResourceClass::Subprocess,
+                max_duration: Duration::from_secs(900),
+                max_attempts: 1,
+                priority: nexus_contracts::TaskPriority::Medium,
+            },
+            &input,
+        );
+        inputs.insert(node.id.clone(), input);
+        nodes.push(node);
+    }
+    if nodes.is_empty() {
+        return Ok(());
+    }
+    let sinks = Arc::new(GsoeWorkflowSinks::default());
+    // 生产 CI gate：cargo test + clippy + INV-9（与 AEGIS 同一实现族）
+    let handlers =
+        GsoeWorkflowHandlers::new(Arc::new(CargoCiGate::new())).into_registry(Arc::clone(&sinks));
+    let submission = WorkflowSubmission {
+        spec: DagSpec {
+            id: DagId::new("evolve-evaluation"),
+            nodes,
+        },
+        inputs,
+        handlers,
+    };
+    run_workflow_to_completion(workflow, submission)
+        .await
+        .map_err(|e| ChimeraCliError::EngineError(format!("进化评估编排失败: {e}")))?;
+    // 评估观测面:正文经 sinks 回流后记录结构化日志（审计行已由端口落盘）
+    if let Some(ci) = sinks.ci_result() {
+        tracing::info!(
+            passed = ci.passed,
+            failures = ci.failures.len(),
+            "进化评估编排: CI 裁决"
+        );
+    }
+    let reports = sinks.fitness_reports();
+    if !reports.is_empty() {
+        let mean = reports
+            .iter()
+            .map(|report| report.fitness_score as f64)
+            .sum::<f64>()
+            / reports.len() as f64;
+        tracing::info!(
+            rollouts = reports.len(),
+            mean_fitness = mean,
+            "进化评估编排: 适应度"
+        );
     }
     Ok(())
 }

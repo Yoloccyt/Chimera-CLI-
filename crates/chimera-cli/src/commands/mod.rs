@@ -199,8 +199,8 @@ pub async fn dispatch(cli: &Cli, cfg: &ChimeraConfig) -> Result<()> {
         Some(Commands::Config { action }) => {
             config::execute(action, cfg, cli.json, cli.config.as_deref()).await
         }
-        // Wiki:全局 --json 优先,子命令级 --json 兼容保留（B4a 门禁同 Quest）;
-        // --limit 由子命令参数传递(SubTask 1.3.3,默认 10)
+        // x-23 Task 10:wiki 三面(ingest/skills/search)经组合根 WorkflowPlane 提交
+        // L5 DAG → FullContext(惰性打开,零 DB 税);one-shot ⇒ Off
         Some(Commands::Wiki {
             query,
             ingest,
@@ -228,19 +228,16 @@ pub async fn dispatch(cli: &Cli, cfg: &ChimeraConfig) -> Result<()> {
                     limit: *limit,
                 }
             };
-            wiki::execute(mode, cfg, cli.json || *json).await
+            wiki::execute(mode, cfg, cli.json || *json, &ctx_ref(&ctx)?.workflow).await
         }
         #[cfg(feature = "r2_unfreeze")]
         Some(Commands::Evolve { request }) => {
-            let orchestrator = ctx_mut(&mut ctx)?
-                .evolution_orchestrator
-                .as_mut()
-                .ok_or_else(|| {
-                    ChimeraCliError::EngineError(
-                        "r2_unfreeze 构建缺少 EvolutionOrchestrator".into(),
-                    )
-                })?;
-            evolve::execute(orchestrator, request, cli.json).await
+            let app_ctx = ctx_mut(&mut ctx)?;
+            let orchestrator = app_ctx.evolution_orchestrator.as_mut().ok_or_else(|| {
+                ChimeraCliError::EngineError("r2_unfreeze 构建缺少 EvolutionOrchestrator".into())
+            })?;
+            // 字段级拆分借用：orchestrator(&mut) 与 workflow(&) 不相交
+            evolve::execute(orchestrator, &app_ctx.workflow, request, cli.json).await
         }
         // Milestone B-5: Agent Grep 双通道检索 — 全局 --json 优先,子命令级兼容保留
         Some(Commands::Grep { pattern, json }) => {

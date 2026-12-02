@@ -11,7 +11,9 @@
 //! - LIVE: store / fts / search / vector::hnsw_store / knowledge_ports /
 //!   agent_grep / metrics / types / error / generator / contradiction + relation /
 //!   iscm(经 chimera wiki --ingest/--anchors 生产消费) /
-//!   skills(graph/lifecycle/loader,经 chimera wiki --skills 生产消费)
+//!   skills(graph/lifecycle/loader,经 chimera wiki --skills 生产消费) /
+//!   workflow(port + handler,x-23 Task 10 起经组合根 WorkflowPlane 装配,
+//!   chimera wiki --ingest/--skills/<query> 生产消费 DAG 流量)
 //! - RETIRED(W1 已物理删除):vector 内存 KNN 三面 / rules_layer /
 //!   procedural_blueprint / experience_bank / behavior_localization(BGPD 通道)
 //!
@@ -109,8 +111,9 @@ pub mod skills;
 pub mod store;
 pub mod types;
 pub mod vector;
-// x-23 Task 9:L5 工作流适配 — WorkflowPort 的共享 DAG 内核消费方
-// (graph/runner/resource 三面经 nexus-compute::workflow;Task 10 装配真实 handler)
+// x-23 Task 9/10:L5 工作流适配 — WorkflowPort 的共享 DAG 内核消费方
+// (graph/runner/resource 三面经 nexus-compute::workflow;handler 三面
+//  经 Task 10 装配,wiki --ingest/--skills/<query> 生产消费)
 pub mod workflow;
 
 // === 关键类型重导出,简化外部导入 ===

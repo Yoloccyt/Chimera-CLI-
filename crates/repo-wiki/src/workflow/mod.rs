@@ -22,11 +22,13 @@
 //! - 副作用任务（DbWrite 类）的幂等键 = `(run_id, node_id)` + 输入 digest 随
 //!   审计落盘;重试语义由 handler 自证幂等（x-23 Task 10 装配真实写路径）。
 //!
-//! # GATED 状态
-//! 本端口实现 Task 8 契约是 Task 10（L5 handler + L10 装配）的计划内消费者;
-//! 组合根 `Arc<dyn WorkflowPort>` 由 Task 10 注入。
+//! # LIVE 状态（x-23 Task 10）
+//! 本端口 + `handler` 模块（WikiIngest/WikiSearch/SkillLoad 执行体）已由
+//! L10 组合根 `WorkflowPlane` 装配，经 `chimera wiki --ingest/--skills/<query>`
+//! 承载真实生产流量（GATED → LIVE 台账翻转随 Task 12 文档批同批落档）。
 
 pub mod audit;
+pub mod handler;
 pub mod telemetry;
 
 use std::collections::HashMap;

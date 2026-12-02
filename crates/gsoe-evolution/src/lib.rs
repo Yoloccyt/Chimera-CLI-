@@ -17,6 +17,9 @@
 //! - LIVE(D-07,Task 6): state — 进化状态持久化(EvolutionStateStore 端口 +
 //!   SqliteEvolutionStateStore 实现,独立 ~/.chimera/gsoe/state.db;
 //!   BACKEND 自 fs 更正为 sqlite+fs:spec 面仍走 fs TOML,核心状态走 sqlite)
+//! - LIVE(r2_unfreeze,x-23 Task 10): workflow_adapter —
+//!   进化评估 handler(SpecValidate/CiEvaluate/FitnessEvaluate),
+//!   经 chimera evolve 评估编排 DAG 生产消费(feature 门,默认构建零符号)
 //! - COMPAT(L4 owner,仅 re-export): formal / unfreeze_scope / unfreeze_governor
 //! - RETIRED(W2 已物理删除):SPEC_DAG 全局快照机器(spec_dag_snapshot/
 //!   reset_spec_dag/SpecNode/SpecEdge/SpecDagSnapshot,TUI 已事件流派生)
@@ -143,6 +146,11 @@ pub mod state;
 /// Phase 5 §10.2: 三因子父本选择器（UCB + Softmax + 冷却，OpenMLE，ADR-049 内嵌）
 pub mod three_factor_selector;
 pub mod types;
+/// x-23 Task 10: L5 进化评估 handler（SpecValidate/CiEvaluate/FitnessEvaluate）
+/// —— 仅 `r2_unfreeze` 编译与装配（默认构建零符号、零进化评估路径）；
+/// 编排纪律：handlers 只做评估，提交门仍在 guarded 入口内裁决。
+#[cfg(feature = "r2_unfreeze")]
+pub mod workflow_adapter;
 /// R2 统一决策闸门兼容别名 — 实现归 L4 `decay-engine::r2_governance`。
 ///
 /// 组合范围与调用方验证许可；旧路径仅 re-export 同一版本。

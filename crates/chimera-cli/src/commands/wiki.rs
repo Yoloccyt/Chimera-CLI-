@@ -2,6 +2,11 @@
 //!
 //! v2.9.0-omega Task 1.3:替换 NotImplemented 占位,真实调用 WikiStore。
 //! A5 检索管道收敛:通过 L0 KnowledgeSearchPort 执行 typed 混合检索。
+//! x-23 Task 10:ingest / skills / search 三面改经 L5 共享 DAG 内核提交
+//! （`WorkflowPort` 单节点/并行 DAG）——业务仍走领域既有入口
+//! （ingest_quest / typed search / 渐进加载器缓存路径）,DAG 层只负责
+//! 依赖/并发/取消/审计;失败时输出 run_id + 失败节点 + 审计位置（不吞错）。
+//! `--anchors` 维持直连（无对应 WorkflowKind,读路径无编排价值）。
 //!
 //! # 流程
 //! 1. 从配置读取 `repo_wiki.db_path`,展开 `~` 为 home 目录
@@ -25,15 +30,22 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Result;
-use nexus_contracts::knowledge::{KnowledgeQuery, KnowledgeSearchPort, SearchLimit, WikiEntryId};
-use nexus_contracts::Quest;
+use nexus_contracts::knowledge::{KnowledgeSearchPort, SearchLimit, WikiEntryId};
+use nexus_contracts::workflow_contract::{DagId, DagSpec, WorkflowKind, WorkflowSubmission};
+use nexus_contracts::{Quest, TaskPriority};
 use nexus_core::CLV;
 use repo_wiki::skills::graph::SkillGraph;
 use repo_wiki::skills::loader::{skill_metadata_from_graph, ProgressiveSkillLoader, SkillBody};
+use repo_wiki::workflow::handler::{
+    SkillLoadInput, WikiSearchInput, WikiWorkflowHandlers, WorkflowSinks,
+};
 use repo_wiki::{SkillLifecycleManager, WikiGenerator};
 
+use crate::composition::{run_workflow_to_completion, workflow_node_spec, WorkflowPlane};
 use crate::config::ChimeraConfig;
 use crate::error::ChimeraCliError;
 use crate::output;
@@ -68,36 +80,100 @@ pub enum WikiMode {
 }
 
 /// 执行 wiki 查询、沉淀或锚点审计命令。
-pub async fn execute(mode: WikiMode, config: &ChimeraConfig, json: bool) -> Result<()> {
+///
+/// `workflow`：组合根惰性装配的 L5 工作流平面（ingest/skills/search 三面
+/// 经其提交 DAG；anchors 直连不消费）。
+pub async fn execute(
+    mode: WikiMode,
+    config: &ChimeraConfig,
+    json: bool,
+    workflow: &WorkflowPlane,
+) -> Result<()> {
     match mode {
-        WikiMode::Search { query, limit } => search(query, limit, config, json).await,
-        WikiMode::Ingest(path) => ingest(path, config, json).await,
+        WikiMode::Search { query, limit } => search(query, limit, config, json, workflow).await,
+        WikiMode::Ingest(path) => ingest(path, json, workflow).await,
         WikiMode::Anchors(entity) => anchors(entity, config, json).await,
         WikiMode::Skills {
             query,
             outcome,
             limit,
             full_load,
-        } => skills(query, outcome, limit, full_load, config, json).await,
+        } => skills(query, outcome, limit, full_load, config, json, workflow).await,
     }
 }
 
-async fn search(query: String, limit: usize, config: &ChimeraConfig, json: bool) -> Result<()> {
+/// 单节点 DAG 提交参数（clippy 七参上限的命名载体）
+struct SingleNodeDag {
+    /// DAG 模板标识
+    dag_id: &'static str,
+    /// 节点声明需求
+    req: crate::composition::WorkflowNodeReq,
+    /// 节点输入正文
+    input: Vec<u8>,
+    /// 执行体注册表（wiki 分区）
+    handlers: HashMap<WorkflowKind, Arc<dyn nexus_contracts::workflow_contract::WorkflowTask>>,
+}
+
+/// DAG 单节点提交：受理 → 终态 → 审计 flush（失败诊断见 run_workflow_to_completion）
+async fn submit_single_node(workflow: &WorkflowPlane, dag: SingleNodeDag) -> Result<()> {
+    let spec = workflow_node_spec(&dag.req, &dag.input);
+    let node_key = spec.id.clone();
+    let submission = WorkflowSubmission {
+        spec: DagSpec {
+            id: DagId::new(dag.dag_id),
+            nodes: vec![spec],
+        },
+        inputs: HashMap::from([(node_key, dag.input)]),
+        handlers: dag.handlers,
+    };
+    run_workflow_to_completion(workflow, submission).await?;
+    Ok(())
+}
+
+async fn search(
+    query: String,
+    limit: usize,
+    config: &ChimeraConfig,
+    json: bool,
+    workflow: &WorkflowPlane,
+) -> Result<()> {
     tracing::info!(query = %query, limit, "Wiki 查询");
+    // 早检保留:上限非法在提交 DAG 前即拒绝（与 DAG 内 handler 校验同口径,
+    // 省一次无效提交;错误文案与 Task 10 前一致）。
+    SearchLimit::new(limit)
+        .map_err(|e| ChimeraCliError::EngineError(format!("Wiki 检索失败: {e}")))?;
     let db_path = expand_db_path(&config.repo_wiki.db_path)?;
     let store = crate::db_open::open_wiki_store(db_path).await?;
-    let limit = SearchLimit::new(limit)
-        .map_err(|e| ChimeraCliError::EngineError(format!("Wiki 检索失败: {e}")))?;
-    let results = KnowledgeSearchPort::search(
-        &store,
-        KnowledgeQuery {
-            text: query.clone(),
-            limit,
+    // x-23 Task 10:检索经 DAG 单节点提交（DbRead 资源类）——typed search 仍由
+    // handler 内领域入口执行，CLI 只经 sink 取回命中后走原有 get_many 渲染。
+    let plane = workflow.get().await?;
+    let sinks = Arc::new(WorkflowSinks::default());
+    let handlers = WikiWorkflowHandlers::new(plane.store.clone(), ProgressiveSkillLoader::new(0.5))
+        .into_registry(Arc::clone(&sinks));
+    let input = serde_json::to_vec(&WikiSearchInput {
+        text: query.clone(),
+        limit,
+    })
+    .map_err(|e| ChimeraCliError::EngineError(format!("Wiki 检索输入编码失败: {e}")))?;
+    submit_single_node(
+        workflow,
+        SingleNodeDag {
+            dag_id: "wiki-search",
+            req: crate::composition::WorkflowNodeReq {
+                id: "search".into(),
+                kind: WorkflowKind::WikiSearch,
+                dependencies: Vec::new(),
+                resource: nexus_contracts::workflow_contract::ResourceClass::DbRead,
+                max_duration: Duration::from_secs(30),
+                max_attempts: 1,
+                priority: TaskPriority::Medium,
+            },
+            input,
+            handlers,
         },
-        None,
     )
-    .await
-    .map_err(|e| ChimeraCliError::EngineError(format!("Wiki 检索失败: {e}")))?;
+    .await?;
+    let results = sinks.search_hits().await;
     let ids: Vec<WikiEntryId> = results.into_iter().map(|hit| hit.entry_id).collect();
     let top_entries = KnowledgeSearchPort::get_many(&store, &ids)
         .await
@@ -126,7 +202,7 @@ async fn search(query: String, limit: usize, config: &ChimeraConfig, json: bool)
     Ok(())
 }
 
-async fn ingest(path: PathBuf, config: &ChimeraConfig, json: bool) -> Result<()> {
+async fn ingest(path: PathBuf, json: bool, workflow: &WorkflowPlane) -> Result<()> {
     let raw = tokio::task::spawn_blocking(move || std::fs::read_to_string(path))
         .await
         .map_err(|e| ChimeraCliError::EngineError(format!("读取 Quest 文件任务失败: {e}")))
@@ -144,14 +220,39 @@ async fn ingest(path: PathBuf, config: &ChimeraConfig, json: bool) -> Result<()>
         return Err(ChimeraCliError::EngineError("Quest/Task ID 不能为空".into()).into());
     }
 
-    let db_path = expand_db_path(&config.repo_wiki.db_path)?;
-    let store = crate::db_open::open_wiki_store(db_path).await?;
-    // 一次原子沉淀调用(Task 3 / §3.6):条目 + FTS5 + 锚点在写线程单事务完成,
-    // 失败整体回滚(零条目零锚点);计数为本次真实写入数(重复 ingest 全零)。
-    let summary = store
-        .ingest_quest(&quest)
+    // x-23 Task 10:沉淀改经单节点 DAG 提交（DbWrite 资源类,端口信号量单写者）。
+    // 业务执行仍走 handler 内的 `ingest_quest` 原子单事务（Task 3 落地,
+    // 安全兜底语义不变）;DAG 失败时诊断含 run_id/失败节点/审计位置,不吞错。
+    // 错误前缀保留 "Wiki 沉淀失败"（既有失败归因与 e2e 断言兼容）。
+    let plane = workflow.get().await?;
+    let sinks = Arc::new(WorkflowSinks::default());
+    let handlers = WikiWorkflowHandlers::new(plane.store.clone(), ProgressiveSkillLoader::new(0.5))
+        .into_registry(Arc::clone(&sinks));
+    let input = serde_json::to_vec(&quest)
+        .map_err(|e| ChimeraCliError::EngineError(format!("Quest 输入编码失败: {e}")))?;
+    submit_single_node(
+        workflow,
+        SingleNodeDag {
+            dag_id: "wiki-ingest",
+            req: crate::composition::WorkflowNodeReq {
+                id: "ingest".into(),
+                kind: WorkflowKind::WikiIngest,
+                dependencies: Vec::new(),
+                resource: nexus_contracts::workflow_contract::ResourceClass::DbWrite,
+                max_duration: Duration::from_secs(60),
+                max_attempts: 3,
+                priority: TaskPriority::High,
+            },
+            input,
+            handlers,
+        },
+    )
+    .await
+    .map_err(|e| ChimeraCliError::EngineError(format!("Wiki 沉淀失败: {e}")))?;
+    let summary = sinks
+        .ingest_summary()
         .await
-        .map_err(|e| ChimeraCliError::EngineError(format!("Wiki 沉淀失败: {e}")))?;
+        .ok_or_else(|| ChimeraCliError::EngineError("Wiki 沉淀回执未回流".into()))?;
 
     if json {
         output::print_json(&summary)?;
@@ -179,6 +280,7 @@ async fn skills(
     full_load: usize,
     config: &ChimeraConfig,
     json: bool,
+    workflow: &WorkflowPlane,
 ) -> Result<()> {
     let db_path = expand_db_path(&config.repo_wiki.db_path)?;
     let store = crate::db_open::open_wiki_store(db_path).await?;
@@ -220,27 +322,135 @@ async fn skills(
     loader.register_index(skill_metadata_from_graph(&graph));
     let query_embedding = CLV::from_vec(WikiGenerator::new().embed(&query))
         .map_err(|e| ChimeraCliError::EngineError(format!("查询向量无效: {e}")))?;
-    let loaded = loader.load_skills(&query_embedding, limit, full_load).await;
 
+    // x-23 Task 10:body on demand 改经并行 DAG（每技能一节点, Io 资源类）。
+    // 门控排序与渐进加载器同数学（相似度阈值 + 降序 Top-limit,select_nth
+    // 部分排序——红线 R8 同款）,保证 DAG 加载集 == load_skills(full_load) 集。
+    let threshold = loader.similarity_threshold();
+    let mut scored: Vec<(String, f32)> = graph
+        .iter()
+        .map(|node| {
+            (
+                node.skill_id.clone(),
+                node.embedding.cosine_similarity(&query_embedding),
+            )
+        })
+        .filter(|(_, similarity)| *similarity >= threshold)
+        .collect();
+    if limit < scored.len() {
+        scored.select_nth_unstable_by(limit, |a, b| {
+            b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
+        });
+        scored.truncate(limit);
+    }
+    scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+
+    // 仅前 full_load 个需要真实正文（其余保持懒加载占位）——单技能时 DAG
+    // 退化为单节点,零并行开销（x-23 歧义裁决 #4）;空加载集不提交 DAG。
+    let mut loaded_bodies: HashMap<String, SkillBody> = HashMap::new();
+    let load_set: Vec<(String, Vec<f32>)> = scored
+        .iter()
+        .take(full_load)
+        .map(|(skill_id, _)| {
+            let embedding = graph
+                .get(skill_id)
+                .map(|node| node.embedding.as_slice().to_vec())
+                .ok_or_else(|| {
+                    ChimeraCliError::EngineError(format!("技能 '{skill_id}' 不在图中"))
+                })?;
+            Ok((skill_id.clone(), embedding))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if !load_set.is_empty() {
+        let plane = workflow.get().await?;
+        let sinks = Arc::new(WorkflowSinks::default());
+        let handlers = WikiWorkflowHandlers::new(plane.store.clone(), loader.clone())
+            .into_registry(Arc::clone(&sinks));
+        let mut nodes = Vec::with_capacity(load_set.len());
+        let mut inputs = HashMap::with_capacity(load_set.len());
+        for (index, (skill_id, embedding)) in load_set.iter().enumerate() {
+            let input = serde_json::to_vec(&SkillLoadInput {
+                skill_id: skill_id.clone(),
+                embedding: embedding.clone(),
+            })
+            .map_err(|e| ChimeraCliError::EngineError(format!("技能输入编码失败: {e}")))?;
+            let spec = workflow_node_spec(
+                &crate::composition::WorkflowNodeReq {
+                    id: format!("skill-{index}"),
+                    kind: WorkflowKind::SkillLoad,
+                    dependencies: Vec::new(),
+                    resource: nexus_contracts::workflow_contract::ResourceClass::Io,
+                    max_duration: Duration::from_secs(30),
+                    max_attempts: 1,
+                    priority: TaskPriority::Medium,
+                },
+                &input,
+            );
+            inputs.insert(spec.id.clone(), input);
+            nodes.push(spec);
+        }
+        let submission = WorkflowSubmission {
+            spec: DagSpec {
+                id: DagId::new("wiki-skills-load"),
+                nodes,
+            },
+            inputs,
+            handlers,
+        };
+        run_workflow_to_completion(workflow, submission)
+            .await
+            .map_err(|e| ChimeraCliError::EngineError(format!("技能加载失败: {e}")))?;
+        for skill in sinks.loaded_skills().await {
+            loaded_bodies.insert(skill.metadata.skill_id.clone(), skill.body);
+        }
+    }
+
+    // 组装输出:与 `load_skills` 语义逐字段对齐（描述 = 复用率索引串,
+    // 正文 = DAG 回流实体 / 懒加载占位 `// Not loaded (sim: X.XX)`）。
     let success = outcome.map(|value| matches!(value, crate::cli::SkillOutcome::Success));
-    let results: Vec<SkillOutput> = loaded
-        .into_iter()
-        .map(|skill| {
+    let results: Vec<SkillOutput> = scored
+        .iter()
+        .enumerate()
+        .map(|(index, (skill_id, similarity))| {
+            let description = graph
+                .get(skill_id)
+                .map(|node| {
+                    format!(
+                        "success_rate={:.3}, reuse_count={}",
+                        node.success_rate, node.reuse_count
+                    )
+                })
+                .unwrap_or_default();
+            let body = if index < full_load {
+                loaded_bodies.remove(skill_id).ok_or_else(|| {
+                    ChimeraCliError::EngineError(format!(
+                        "技能 '{skill_id}' 正文未经 DAG 回流（运行成功但 sink 缺失）"
+                    ))
+                })?
+            } else {
+                SkillBody {
+                    skill_id: skill_id.clone(),
+                    code: format!("// Not loaded (sim: {similarity:.2})"),
+                    examples: Vec::new(),
+                    tests: Vec::new(),
+                    documentation: description.clone(),
+                }
+            };
             if let Some(success) = success {
-                lifecycle.record_outcome(&skill.metadata.skill_id, success, 1);
+                lifecycle.record_outcome(skill_id, success, 1);
             }
             let state = lifecycle
-                .get_state(&skill.metadata.skill_id)
+                .get_state(skill_id)
                 .map(|state| format!("{state:?}"))
                 .unwrap_or_else(|| "Unknown".into());
-            SkillOutput {
-                skill_id: skill.metadata.skill_id,
-                description: skill.metadata.description,
-                code: skill.body.code,
+            Ok(SkillOutput {
+                skill_id: skill_id.clone(),
+                description,
+                code: body.code,
                 lifecycle_state: state,
-            }
+            })
         })
-        .collect();
+        .collect::<Result<Vec<_>>>()?;
 
     if json {
         output::print_json(&results)?;
@@ -295,7 +505,10 @@ async fn anchors(entity: String, config: &ChimeraConfig, json: bool) -> Result<(
 /// WHY 独立函数:配置默认 `db_path: "~/.aether/wiki.db"` 含 `~`,
 /// `WikiStore::open` 直接调用 `Connection::open` 不展开 `~`,
 /// 会在当前目录创建 `~/.aether/wiki.db` 字面路径(非预期行为)。
-fn expand_db_path(db_path: &str) -> Result<PathBuf, ChimeraCliError> {
+///
+/// pub(crate):x-23 Task 10 组合根 `WorkflowPlane` 复用同一展开逻辑
+/// （组合根与 wiki 命令必须解析到同一物理库，否则 DAG 审计落点与用户数据分叉）。
+pub(crate) fn expand_db_path(db_path: &str) -> Result<PathBuf, ChimeraCliError> {
     // WHY strip_prefix 而非 starts_with + 手动切片:clippy::manual_strip 建议,
     // strip_prefix 语义更清晰且编译器能保证切片安全。
     if let Some(rest) = db_path.strip_prefix('~') {

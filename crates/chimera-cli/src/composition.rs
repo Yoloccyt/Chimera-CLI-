@@ -28,7 +28,13 @@ use gsoe_evolution::{
     ThreeFactorSelector,
 };
 use nexus_app_server::{AppServer, AppServerConfig, QuestBackend};
+use nexus_contracts::workflow_contract::{
+    NodeId, NodeSpec, ResourceBudget, ResourceClass, RetryPolicy, WorkflowKind, WorkflowNodeState,
+    WorkflowPort, WorkflowRunState, WorkflowSnapshot, WorkflowSubmission,
+};
 use quest_engine::QuestEngine;
+use repo_wiki::workflow::{WikiWorkflowPort, WorkflowPortConfig};
+use repo_wiki::WikiStore;
 use std::sync::{Arc, OnceLock};
 
 // R2 解冻阶段③ 前置：进化编排器（T3.1,feature-gated）
@@ -218,6 +224,14 @@ impl EvolutionOrchestrator {
     ) -> Result<Option<u64>, gsoe_evolution::error::GsoeError> {
         self.ensure_persistence_hydrated().await?;
         Ok(self.state_store.as_ref().map(|_| self.state_revision))
+    }
+
+    /// 当前世代（x-23 Task 10 安全门不越权断言的可观测面）。
+    ///
+    /// 严格门拒绝提交后世代不得推进——DAG 编排路径下该断言证明
+    /// 编排未绕过 `commit_for_persistence` 的门（拒绝 = 零状态变更）。
+    pub fn generation(&self) -> u64 {
+        self.engine.generation()
     }
 
     /// 强制落盘当前内存态(组合根 flush 专用;无变更时为零开销 no-op)。
@@ -671,6 +685,206 @@ impl EvolutionFeedbackPlane {
     }
 }
 
+/// 工作流平面 —— L5 `WorkflowPort` 的惰性装配载体（x-23 Task 10，组合根唯一构造点）
+///
+/// WHY 惰性（`OnceLock`）：eager 打开会让 `chimera completions` 等无关命令也
+/// 创建 wiki DB 文件 + 审计写线程（对非消费者是行为税）。惰性使仅
+/// `wiki`/`evolve` 类真实消费者付打开成本，而构造点仍唯一归组合根（C12 纪律），
+/// 命令侧零自建。
+///
+/// # 装配内容（x-23 Task 10 歧义裁决）
+/// - 默认构建 = wiki 三 handler（WikiIngest/WikiSearch/SkillLoad，经
+///   [`repo_wiki::workflow::handler::WikiWorkflowHandlers`]）;
+/// - `r2_unfreeze` 追加 gsoe 三 handler（SpecValidate/CiEvaluate/FitnessEvaluate）
+///   —— 在 evolve 命令侧并入提交表（gsoe handler 定义本身在该 feature 门后）。
+pub struct WorkflowPlane {
+    /// wiki DB 路径（审计诊断面 + 首次打开目标;`~` 已在组合根展开）
+    db_path: std::path::PathBuf,
+    cell: OnceLock<Arc<WikiWorkflowPlane>>,
+}
+
+/// 工作流平面实体 —— 首次 `get()` 后常驻（store 与 port 共享同一 DB）
+pub struct WikiWorkflowPlane {
+    /// 共享 wiki 存储（DAG handler 与命令直连读复用同一写线程/读池）
+    pub store: WikiStore,
+    /// L5 工作流端口（具体类型保留 `flush_audit` 停机语义——
+    /// 进程退出前必须排空审计写线程，否则审计行随进程消亡）
+    pub port: Arc<WikiWorkflowPort>,
+}
+
+/// 工作流运行级绝对 deadline（端口配置；含 CI 评估节点的 cargo 余量）
+const WORKFLOW_RUN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(900);
+/// 终态轮询上限 = 运行 deadline + 收尾宽限（内核 deadline 裁决后的落盘余量）
+const WORKFLOW_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(900 + 30);
+/// 终态轮询间隔（短睡眠;快照读取为锁内短临界区，无事件流接口前的最简观测）
+const WORKFLOW_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(10);
+
+impl WorkflowPlane {
+    /// 构造惰性平面（不触盘;打开推迟到首个 DAG 消费者）
+    #[must_use]
+    pub fn new(db_path: std::path::PathBuf) -> Self {
+        Self {
+            db_path,
+            cell: OnceLock::new(),
+        }
+    }
+
+    /// wiki DB 路径（审计诊断输出用）
+    #[must_use]
+    pub fn db_path(&self) -> &std::path::Path {
+        &self.db_path
+    }
+
+    /// 取（或首开）工作流平面：WikiStore + WikiWorkflowPort 同 DB 出生
+    ///
+    /// 打开失败显式上抛（不静默降级为直连接口——DAG 失败必须可观测,
+    /// x-23 歧义裁决 #3）；重复调用返回同一 `Arc`。
+    pub async fn get(&self) -> Result<Arc<WikiWorkflowPlane>> {
+        if let Some(plane) = self.cell.get() {
+            return Ok(Arc::clone(plane));
+        }
+        let db_path = self.db_path.clone();
+        let store = crate::db_open::open_wiki_store(db_path.clone()).await?;
+        let config = WorkflowPortConfig {
+            run_timeout: WORKFLOW_RUN_TIMEOUT,
+            ..WorkflowPortConfig::default()
+        };
+        let port = WikiWorkflowPort::open(&db_path, config)
+            .map_err(|e| anyhow::anyhow!("WikiWorkflowPort 打开失败(fail-closed): {e}"))?;
+        Ok(Arc::clone(self.cell.get_or_init(|| {
+            Arc::new(WikiWorkflowPlane {
+                store,
+                port: Arc::new(port),
+            })
+        })))
+    }
+}
+
+/// 节点声明需求 —— `workflow_node_spec` 的命名参数载体
+/// （clippy 七参上限:预算/重试/优先级聚合成单结构,调用点可读性反升）
+#[derive(Debug, Clone)]
+pub struct WorkflowNodeReq {
+    /// 节点 ID（图内唯一）
+    pub id: String,
+    /// 业务种类（handlers 键控依据）
+    pub kind: WorkflowKind,
+    /// 前驱依赖
+    pub dependencies: Vec<NodeId>,
+    /// 资源亲和（内核选路）
+    pub resource: ResourceClass,
+    /// 节点级绝对执行上限
+    pub max_duration: std::time::Duration,
+    /// 最大尝试次数（≥1;Transient/DeadlineExceeded 才退避重试）
+    pub max_attempts: u32,
+    /// 调度优先级
+    pub priority: nexus_contracts::TaskPriority,
+}
+
+/// 构造节点规格（输入 digest 由提交方对输入正文计算，审计只留 digest）
+#[must_use]
+pub fn workflow_node_spec(req: &WorkflowNodeReq, input: &[u8]) -> NodeSpec {
+    NodeSpec {
+        id: NodeId::new(req.id.clone()),
+        kind: req.kind,
+        dependencies: req.dependencies.clone(),
+        priority: req.priority,
+        resource: req.resource,
+        budget: ResourceBudget {
+            max_items: 1,
+            max_bytes: input.len().max(1),
+            max_duration: req.max_duration,
+        },
+        retry: RetryPolicy {
+            max_attempts: req.max_attempts.max(1),
+            initial_backoff: std::time::Duration::from_millis(50),
+            max_backoff: std::time::Duration::from_secs(1),
+        },
+        input_digest: repo_wiki::workflow::handler::sha256_hex(input),
+    }
+}
+
+/// 提交 DAG 并等待终局（含审计 flush）——非 `Succeeded` 产出可观测诊断
+///
+/// # 失败可观测（x-23 歧义裁决 #3：不吞错）
+/// 运行非 Succeeded（含 Partial——部分技能加载失败不得静默降级）时，
+/// 错误面携带 `dag_id` / `run_id` / 终态 / 逐失败节点（状态+错误摘要） /
+/// 审计落点（`workflow_runs` + `workflow_node_audit` @ wiki DB）。
+/// 提交方 CLI 命令原样上抛，退出码非零。
+///
+/// # 审计 flush
+/// 端口审计走专用写线程（`try_send` 有界队列）;one-shot 命令进程退出
+/// 即丢未刷盘行。此处终态后显式 flush，保证 run/node 审计行可查询。
+pub async fn run_workflow_to_completion(
+    plane: &WorkflowPlane,
+    submission: WorkflowSubmission,
+) -> Result<WorkflowSnapshot> {
+    let resolved = plane.get().await?;
+    let dag_id = submission.spec.id.to_string();
+    let audit_at = format!(
+        "workflow_runs/workflow_node_audit @ {}",
+        plane.db_path.display()
+    );
+    let port: Arc<dyn WorkflowPort> = resolved.port.clone();
+    let run_id = port.submit(submission).await.map_err(|e| {
+        crate::error::ChimeraCliError::EngineError(format!("工作流提交失败(dag={dag_id}): {e}"))
+    })?;
+    let deadline = std::time::Instant::now() + WORKFLOW_WAIT_TIMEOUT;
+    let snapshot = loop {
+        let snap = port.snapshot(run_id.clone()).await.map_err(|e| {
+            crate::error::ChimeraCliError::EngineError(format!(
+                "工作流快照读取失败(run_id={run_id}): {e}"
+            ))
+        })?;
+        if !matches!(snap.state, WorkflowRunState::Running) {
+            break snap;
+        }
+        if std::time::Instant::now() > deadline {
+            let _ = port.cancel(run_id.clone()).await;
+            return Err(crate::error::ChimeraCliError::EngineError(format!(
+                "工作流等待终态超时(dag={dag_id}, run_id={run_id}, 上限 {:?}; 审计: {audit_at})",
+                WORKFLOW_WAIT_TIMEOUT
+            ))
+            .into());
+        }
+        tokio::time::sleep(WORKFLOW_POLL_INTERVAL).await;
+    };
+    // 审计 flush：终局 run 行 + 全部 node 行在此刻落盘（进程退出前的确定性回执）
+    resolved.port.flush_audit().await;
+    if matches!(snapshot.state, WorkflowRunState::Succeeded) {
+        return Ok(snapshot);
+    }
+    let failed_nodes: Vec<String> = snapshot
+        .nodes
+        .iter()
+        .filter(|node| {
+            matches!(
+                node.state,
+                WorkflowNodeState::Failed
+                    | WorkflowNodeState::Cancelled
+                    | WorkflowNodeState::Skipped
+            )
+        })
+        .map(|node| {
+            format!(
+                "{}[{:?}]{}",
+                node.node_id.as_str(),
+                node.state,
+                node.error
+                    .as_ref()
+                    .map(|error| format!(": {error}"))
+                    .unwrap_or_default()
+            )
+        })
+        .collect();
+    Err(crate::error::ChimeraCliError::EngineError(format!(
+        "工作流运行失败: dag={dag_id} run_id={} state={:?} 失败节点=[{}]; 审计位置: {audit_at}",
+        snapshot.run_id,
+        snapshot.state,
+        failed_nodes.join(", "),
+    ))
+    .into())
+}
+
 /// 集中装配产物 — 依赖注入的一揽子载体（C12）
 ///
 /// `bus` 为 `EventBus`（Clone = Arc 引用计数，廉价共享）；`engine` 为 owned，
@@ -731,6 +945,10 @@ pub struct AppContext {
     /// 有界反馈状态 + 四计数指标 sink。experience_loop 与 EvolutionOrchestrator
     /// 注入同一实例，杜绝同名不同装配的第二路由器。
     pub evolution_feedback_plane: EvolutionFeedbackPlane,
+    /// x-23 Task 10：L5 工作流平面（惰性 `WorkflowPort` 装配）。
+    /// `chimera wiki --ingest/--skills/<query>` 与 `chimera evolve`（r2_unfreeze）
+    /// 经其提交真实 DAG；非消费者命令零打开税。
+    pub workflow: WorkflowPlane,
     /// R2 解冻阶段③ 前置：进化编排器（封装 propose→collect→commit 主路径）
     #[cfg(feature = "r2_unfreeze")]
     pub evolution_orchestrator: Option<EvolutionOrchestrator>,
@@ -1112,6 +1330,9 @@ pub fn build_with_sharding(
         cross_vendor_providers,
         security_flags,
         evolution_feedback_plane,
+        workflow: WorkflowPlane::new(crate::commands::wiki::expand_db_path(
+            &config.repo_wiki.db_path,
+        )?),
         #[cfg(feature = "r2_unfreeze")]
         evolution_orchestrator,
         #[cfg(not(feature = "r2_unfreeze"))]

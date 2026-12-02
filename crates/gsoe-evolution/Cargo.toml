@@ -11,10 +11,17 @@ license.workspace = true
 [features]
 default = []
 r2_path = []
+# x-23 Task 10:L5 进化评估 handler（SpecValidate/CiEvaluate/FitnessEvaluate）
+# 仅 r2_unfreeze 装配——默认构建零符号、零进化评估路径;chimera-cli 的
+# r2_unfreeze feature 链负责激活（见该 crate Cargo.toml）。
+r2_unfreeze = []
 
 [dependencies]
 tokio = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
+# x-23 Task 10:workflow_adapter 节点输入/输出的 JSON 编解码
+# （CI 评估输入、适应度轨迹载荷；workspace 既有依赖，无新增传递面）
+serde_json = { workspace = true }
 thiserror = { workspace = true }
 sha2 = { workspace = true }
 tracing = { workspace = true }
