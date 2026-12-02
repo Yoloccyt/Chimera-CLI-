@@ -1,82 +1,36 @@
-//! Provider request-rate limiting with an integer token bucket.
+//! Provider request-rate limiting — x-23 Task 9 起为共享内核的兼容薄包装
+//!
+//! token bucket 本体已下沉 L0-B [`nexus_compute::workflow::ExecutionLimiter`]
+//! （L5 工作流与 L7 共用,关 C-08);本模块保留 `ProviderRateLimiter` 兼容面
+//! （既有调用方 `tool_plane::scheduler` + `tests/a12_rate_limit` 零改动),
+//! 仅做 `LimitOutcome` → `ToolError` 的错误映射。
 
-use std::sync::Mutex;
-use std::time::Duration;
-
-use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+use nexus_compute::workflow::{ExecutionLimiter, LimitOutcome};
+
 use super::types::ToolError;
-
-const NS_PER_TOKEN: u128 = 1_000_000_000;
-
-#[derive(Debug)]
-struct BucketState {
-    tokens_ns: u128,
-    updated_at: Instant,
-}
 
 /// Token bucket for one provider. `max_rps == 0` or `burst == 0` disables limiting.
 #[derive(Debug)]
 pub struct ProviderRateLimiter {
-    max_rps: u32,
-    capacity_ns: u128,
-    state: Mutex<BucketState>,
+    inner: ExecutionLimiter,
 }
 
 impl ProviderRateLimiter {
     /// Create a limiter, or return `None` when either value is zero.
     #[must_use]
     pub fn new(max_rps: u32, burst: u32) -> Option<Self> {
-        if max_rps == 0 || burst == 0 {
-            return None;
-        }
-        Some(Self {
-            max_rps,
-            capacity_ns: u128::from(burst) * NS_PER_TOKEN,
-            state: Mutex::new(BucketState {
-                tokens_ns: u128::from(burst) * NS_PER_TOKEN,
-                updated_at: Instant::now(),
-            }),
-        })
+        ExecutionLimiter::new(max_rps, burst).map(|inner| Self { inner })
     }
 
     /// Wait for one provider token, or return `Cancelled` without consuming one.
     pub async fn acquire(&self, cancel: CancellationToken) -> Result<(), ToolError> {
-        if cancel.is_cancelled() {
-            return Err(ToolError::Cancelled(
+        match self.inner.acquire(cancel).await {
+            LimitOutcome::Ready => Ok(()),
+            LimitOutcome::Cancelled => Err(ToolError::Cancelled(
                 "provider rate acquisition cancelled".into(),
-            ));
-        }
-        loop {
-            let wait_ns = {
-                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                let now = Instant::now();
-                let elapsed_ns = now.duration_since(state.updated_at).as_nanos();
-                let refill_ns = elapsed_ns.saturating_mul(u128::from(self.max_rps));
-                state.tokens_ns = state
-                    .tokens_ns
-                    .saturating_add(refill_ns)
-                    .min(self.capacity_ns);
-                state.updated_at = now;
-                if state.tokens_ns >= NS_PER_TOKEN {
-                    state.tokens_ns -= NS_PER_TOKEN;
-                    0
-                } else {
-                    let deficit = NS_PER_TOKEN - state.tokens_ns;
-                    let rate = u128::from(self.max_rps);
-                    deficit.div_ceil(rate).max(1) as u64
-                }
-            };
-            if wait_ns == 0 {
-                return Ok(());
-            }
-            tokio::select! {
-                _ = tokio::time::sleep(Duration::from_nanos(wait_ns)) => {}
-                _ = cancel.cancelled() => {
-                    return Err(ToolError::Cancelled("provider rate wait cancelled".into()));
-                }
-            }
+            )),
         }
     }
 }

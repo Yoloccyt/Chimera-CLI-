@@ -33,6 +33,10 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use futures::stream::FuturesUnordered;
 use futures::StreamExt;
+use nexus_compute::workflow::{
+    run_dag, BoxFuture, Commit, DagBuildError, DagConfig, DagDriver, DagExit, DagGraph, DagNode,
+    ReadyEdit, ReadyOrderKind, Termination,
+};
 use nexus_contracts::spec::tool_access::{conflicts, AccessSet};
 use nexus_contracts::tool_effects::{resolve_effect, SideEffectIndex};
 use nexus_contracts::tool_plan::{guards, PlanError, SideEffectDecl, ToolNode, ToolOp, ToolPlan};
@@ -373,14 +377,20 @@ impl From<PlanError> for PlanRunError {
 }
 
 /// 内部节点失败分类（不暴露给调用方 —— 公开面统一折叠成 [`PlanRunError`]）
+///
+/// x-23 Task 9：共享 DAG 内核（`nexus_compute::workflow`）的下沉使超时/取消
+/// 由内核 `Termination` 分类承载，本枚举只剩两类内核无法知晓的**领域**错误。
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum NodeFailure {
+enum PlanNodeError {
     /// 工具返回 Err（`fail_fast` 决定终止或写回节点错误）
-    Failed(String),
-    /// 绝对 deadline 到期
-    Timeout,
-    /// 外部取消
-    Cancelled,
+    Node(String),
+    /// 共享执行预算饱和（Apply 模式）——admit 期产出，内核包成 `Aborted` 上抛
+    Overloaded {
+        /// 拒绝时共享预算的在飞数
+        issued: usize,
+        /// 共享预算总容量
+        total: usize,
+    },
 }
 
 /// 单节点执行产物（W4b typed 消费的内聚形态，ADR-325 D6）
@@ -792,8 +802,10 @@ impl PlanRunner {
 
     /// 统一派发内核（W-U1 / ADR-326 D1）——依赖就绪派发 + 写屏障窗口 + 单点提交
     ///
-    /// 全仓唯一的计划派发循环：`run`（软截止包装）与 `run_with`（硬契约）共用；
-    /// 终端聚合是包装层的纯函数（D3），内核只产出 env/counters/终止态。
+    /// x-23 Task 9：循环骨架（在飞窗口 / 绝对 deadline / CancellationToken /
+    /// 完成事件单点消费）下沉 L0-B [`run_dag`]，与 L5 领域工作流共用同一
+    /// DAG 内核（关 C-08）；本方法只剩领域装配（图构建 / 上下文）与软/硬
+    /// deadline 的退出态翻译。写屏障 / BudgetArbiter / ToolExecutor 仍在本层。
     ///
     /// # 参数
     /// - `soft_deadline=true`：deadline 触界（派发顶检查或节点 `timeout_at`）
@@ -808,7 +820,7 @@ impl PlanRunner {
     ///
     /// # 返回
     /// `(env, counters, kernel_started, stop)` —— 提交序列是 DAG 偏序的一条
-    /// 线性化（单点提交不变式见 [`Self::commit`]）。
+    /// 线性化（单点提交不变式见驱动 `commit`）。
     async fn dispatch_kernel(
         &self,
         plan: &ToolPlan,
@@ -816,8 +828,8 @@ impl PlanRunner {
         soft_deadline: bool,
     ) -> Result<(HashMap<String, String>, RunCounters, KernelExit), PlanRunError> {
         // 一次性建图（O(V+E)）：调度只看依赖是否就绪，不再分批于「层」。
-        // （wrapper 已 validate ⇒ Duplicate/Unknown 不可达；`?` 经 From 防御）
-        let mut graph = build_graph(plan)?;
+        // （wrapper 已 validate ⇒ Duplicate/Unknown/Cycle 不可达；`?` 经映射防御）
+        let graph = build_dag_graph(plan)?;
         let preds = predecessor_map(plan);
         let timeout_ms = if opts.timeout_ms == 0 {
             self.guards.timeout_ms
@@ -833,296 +845,433 @@ impl PlanRunner {
         .max(1); // 窗口 0 会让「排空即提交」永远拿不到完成事件 = 挂死
         let cancel = opts.cancel.as_ref();
 
-        let mut env: HashMap<String, String> = HashMap::new();
-        let mut counters = RunCounters::default();
         // 每次运行一份计划级上下文：执行器据此构造可追溯、可取消、审批语义显式的调用。
         let plan_ctx = PlanExecCtx {
             plan_id: &plan.id,
             approve_writes: opts.approve_writes,
             cancel,
         };
-
-        let mut in_flight: FuturesUnordered<_> = FuturesUnordered::new();
-        let mut in_flight_writes: Vec<(String, AccessSet)> = Vec::new();
-        // 写集束窗口的尾随读额度（ADR-333 D3）：
-        // `usize::MAX` = 哨兵「本集束周期内尚无写准入」——此刻读安全节点不受
-        // 尾随约束（与现状逐位一致，纯读 DAG 行为不变）；写准入时重置为
-        // `max_reads_behind_write`，尾随读准入递减一，归零即停填（写仍在飞，
-        // 不再补任何节点）；派发迭代顶检测到窗口排空（= 写已完成，写只在
-        // 空窗准入、必在窗口内到完成）即恢复哨兵，开始新的集束周期。
-        let mut trailing: usize = usize::MAX;
-        let mut stop = KernelExit::Completed;
-        'dispatch: loop {
-            // 派发顶统一判定取消与 deadline；completed 始终取已提交节点数。
-            if let Some(exit) =
-                interruption_exit(cancel, deadline, counters.nodes_executed, soft_deadline)?
-            {
-                stop = exit;
-                break 'dispatch;
+        let shared = PlanShared {
+            runner: self,
+            plan,
+            opts,
+            preds: &preds,
+            plan_ctx,
+        };
+        let mut state = PlanDriverState {
+            env: HashMap::new(),
+            counters: RunCounters::default(),
+            in_flight_writes: Vec::new(),
+            trailing: usize::MAX,
+            dispatches: VecDeque::new(),
+        };
+        // 节点视图：ID 为克隆（每节点一次,计划级有界），载荷为 plan.nodes 下标
+        // (usize 'static,避免引用型 I/T 触发的 HRTB "not general enough"——
+        //  dispatch_kernel 的 RPIT future 须对任意调用生命期证明 Send)。
+        let dag_nodes: Vec<DagNode<String, usize>> = plan
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(pos, node)| DagNode {
+                id: node.id.clone(),
+                data: pos,
+            })
+            .collect();
+        let report = run_dag::<String, usize, NodeOutcome, PlanNodeError, PlanDriver>(
+            graph,
+            &dag_nodes,
+            &shared,
+            &mut state,
+            DagConfig {
+                max_parallel,
+                deadline: Some(deadline),
+                cancel: opts.cancel.clone(),
+            },
+        )
+        .await;
+        let env = state.env;
+        let counters = state.counters;
+        match report.exit {
+            DagExit::Completed => Ok((env, counters, KernelExit::Completed)),
+            DagExit::TimedOut { completed } => {
+                if soft_deadline {
+                    return Ok((env, counters, KernelExit::TimedOut { completed }));
+                }
+                Err(PlanRunError::TimedOut { completed })
             }
-            if in_flight.is_empty() {
-                // 窗口排空 ⇒ 无写集束在飞（写只在空窗准入），恢复读无约束态，
-                // 防止「尾随额度归零」泄漏到下一个集束周期饿死后续读节点。
-                trailing = usize::MAX;
+            DagExit::Cancelled { completed } => {
+                if soft_deadline {
+                    return Ok((env, counters, KernelExit::Cancelled { completed }));
+                }
+                Err(PlanRunError::Cancelled { completed })
             }
-
-            // 窗口未满就把已就绪的节点发出去 —— 不再等整层。
-            while in_flight.len() < max_parallel {
-                let node = if self.guards.write_window == WriteWindowPolicy::ConflictAware {
-                    self.next_ready_node(
-                        plan,
-                        &mut graph.ready,
-                        &in_flight_writes,
-                        in_flight.is_empty(),
-                        self.executor.as_ref(),
-                    )
-                } else {
-                    graph.ready.front().copied().map(|pos| &plan.nodes[pos])
+            DagExit::NodeFailed {
+                node_id,
+                error,
+                completed,
+            } => {
+                let PlanNodeError::Node(error) = error else {
+                    // NodeFailed 只承载 Node 错误（防御臂，结构不可达）
+                    debug_assert!(false, "NodeFailed 只承载 Node 错误: {error:?}");
+                    return Err(PlanRunError::Invalid(PlanError::IncompleteToolCall(
+                        String::new(),
+                    )));
                 };
-                let Some(node) = node else { break };
-                let read_safe =
-                    node_is_read_safe(node, self.executor.as_ref(), &self.declared_index);
-                let mut stop_filling = false;
-                let mut access = None;
-                if read_safe {
-                    if trailing == 0 {
-                        break;
-                    }
-                    trailing -= 1;
-                    graph.ready.pop_front();
-                } else if self.guards.write_window == WriteWindowPolicy::ConflictAware {
-                    graph.ready.pop_front();
-                    let declared = self.executor.declared_access_for(
-                        node.tool_name.as_deref().unwrap_or_default(),
-                        node.args_json.as_deref().unwrap_or_default(),
-                    );
-                    if declared.has_unknown() {
-                        stop_filling = true;
-                    }
-                    access = Some(declared);
-                } else if in_flight.is_empty() {
-                    graph.ready.pop_front();
-                    match self.guards.write_window {
-                        WriteWindowPolicy::Exclusive => stop_filling = true,
-                        WriteWindowPolicy::Batched {
-                            max_reads_behind_write,
-                        } => {
-                            trailing = max_reads_behind_write;
-                        }
-                        WriteWindowPolicy::ConflictAware => unreachable!("handled above"),
-                    }
-                } else {
-                    break;
-                }
-                let input = inputs_of_precomputed(&preds, &env, &node.id);
-                let budget = if node.op == ToolOp::ToolCall {
-                    self.acquire_node_budget()?
-                } else {
-                    None
-                };
-                if let Some(access) = access {
-                    in_flight_writes.push((node.id.clone(), access));
-                }
-                in_flight.push(self.node_future(node, input, deadline, cancel, plan_ctx, budget));
-                if stop_filling {
-                    break;
-                }
-            }
-
-            // 排空即提交：提交只发生在这个单所有者循环里，
-            // 于是提交序列是 DAG 偏序的一条线性化 —— 节点的全部前驱在派发时已提交。
-            let Some((node, result)) = in_flight.next().await else {
-                break 'dispatch;
-            };
-            in_flight_writes.retain(|(id, _)| id != &node.id);
-            if let Err(e) = self.commit(
-                &mut graph,
-                &mut env,
-                &mut counters,
-                node,
-                result,
-                opts.fail_fast,
-            ) {
-                match e {
-                    PlanRunError::TimedOut { completed } => {
-                        stop = KernelExit::TimedOut { completed };
-                        if !soft_deadline {
-                            return Err(PlanRunError::TimedOut { completed });
-                        }
-                        break 'dispatch;
-                    }
-                    PlanRunError::Cancelled { completed } => {
-                        stop = KernelExit::Cancelled { completed };
-                        if !soft_deadline {
-                            return Err(PlanRunError::Cancelled { completed });
-                        }
-                        break 'dispatch;
-                    }
-                    PlanRunError::NodeFailed {
-                        node_id,
-                        error,
-                        completed,
-                    } => {
-                        // fail_fast=false（legacy 契约）下结构不可达；防御折断为
-                        // stop（包装层按截断口径收敛，不谎报收敛）。
-                        if !soft_deadline {
-                            return Err(PlanRunError::NodeFailed {
-                                node_id: node_id.clone(),
-                                error: error.clone(),
-                                completed,
-                            });
-                        }
-                        stop = KernelExit::NodeFailed {
+                if soft_deadline {
+                    return Ok((
+                        env,
+                        counters,
+                        KernelExit::NodeFailed {
                             node_id,
                             error,
                             completed,
-                        };
-                        break 'dispatch;
-                    }
-                    // commit 不产出 Invalid（校验在包装层）；防御上行
-                    other => return Err(other),
+                        },
+                    ));
                 }
+                Err(PlanRunError::NodeFailed {
+                    node_id,
+                    error,
+                    completed,
+                })
             }
-            if counters.halted {
-                break 'dispatch; // 预算/执行器截断耗尽：counters.truncated 已置位
-            }
+            DagExit::Aborted { error } => match error {
+                PlanNodeError::Overloaded { issued, total } => {
+                    Err(PlanRunError::Overloaded { issued, total })
+                }
+                PlanNodeError::Node(error) => {
+                    // admit 只产出 Overloaded（防御臂，不谎报收敛）
+                    debug_assert!(false, "Aborted 只承载 Overloaded: {error}");
+                    Err(PlanRunError::Invalid(PlanError::IncompleteToolCall(error)))
+                }
+            },
         }
-        Ok((env, counters, stop))
+    }
+}
+
+// ===== 共享 DAG 内核驱动（x-23 Task 9）——gqep 写屏障 / BudgetArbiter / 回填预算的
+// 领域钩子，挂在 L0-B `DagDriver` 上 =====
+
+/// 图构建适配：`ToolPlan` → [`DagGraph`]（错误面映射，校验语义逐位保留）
+fn build_dag_graph(plan: &ToolPlan) -> Result<DagGraph, PlanError> {
+    let ids: Vec<&str> = plan.nodes.iter().map(|node| node.id.as_str()).collect();
+    let edges: Vec<(&str, &str)> = plan
+        .edges
+        .iter()
+        .map(|edge| (edge.from.as_str(), edge.to.as_str()))
+        .collect();
+    // Fifo 就绪序 = 声明序播种 + 边表序推进 ⇒ 派发与写序跨运行可复现（零 diff 关键）
+    DagGraph::build(&ids, &edges, ReadyOrderKind::Fifo, &[]).map_err(|error| match error {
+        DagBuildError::DuplicateNodeId(id) => PlanError::DuplicateNodeId(id.to_string()),
+        DagBuildError::UnknownNode(id) => PlanError::UnknownNode(id.to_string()),
+        DagBuildError::Cycle => PlanError::Cycle,
+    })
+}
+
+/// 派发内核的不可变共享面（[`DagDriver::Shared`]）
+///
+/// WHY 与 State 分裂：节点 future 借用本面跨整个运行在飞存活，`State` 持可变
+/// 记账（env/counters/写窗口）——两引用类型层不相交，借用冲突由构造排除。
+struct PlanShared<'a> {
+    /// 运行器（guards / executor / 声明索引 / arbiter）
+    runner: &'a PlanRunner,
+    /// 本次执行的计划
+    plan: &'a ToolPlan,
+    /// 运行选项
+    opts: &'a PlanRunOptions,
+    /// 前驱表（输入拼接，`predecessor_map` 一次构建）
+    preds: &'a HashMap<&'a str, Vec<&'a str>>,
+    /// 计划级执行上下文（执行器构造可追溯调用）
+    plan_ctx: PlanExecCtx<'a>,
+}
+
+/// 派发附着物 —— admit 期产物（输入拼接 + 预算许可），execute 期移入 future
+struct NodeDispatch {
+    /// 节点下标（admit 顺序核对，`dispatches` 同进同出的不变式锁）
+    idx: usize,
+    /// 由前驱结果拼出的节点输入
+    input: String,
+    /// 共享预算许可（由节点 future 持有，覆盖整个执行区间并在取消/超时 drop 时归还）
+    budget: Option<ArbiterPermit>,
+}
+
+/// 派发内核的可变记账面（[`DagDriver::State`]）
+struct PlanDriverState {
+    /// 节点结果环境（中间结果驻留，不占模型上下文）
+    env: HashMap<String, String>,
+    /// 运行计数与回填预算
+    counters: RunCounters,
+    /// ConflictAware 在飞写的资源访问集合（写准入冲突判据）
+    in_flight_writes: Vec<(String, AccessSet)>,
+    /// 写集束窗口的尾随读额度（ADR-333 D3）：
+    /// `usize::MAX` = 哨兵「本集束周期内尚无写准入」——此刻读安全节点不受
+    /// 尾随约束（与现状逐位一致，纯读 DAG 行为不变）；写准入时重置为
+    /// `max_reads_behind_write`，尾随读准入递减一，归零即停填；派发迭代顶
+    /// 检测到窗口排空（= 写已完成，写只在空窗准入、必在窗口内到完成）即恢复
+    /// 哨兵，开始新的集束周期。
+    trailing: usize,
+    /// admit → execute 的派发附着物（内核同序调用，先进先出）
+    dispatches: VecDeque<NodeDispatch>,
+}
+
+/// 统一内核的 gqep 驱动（单元结构；生命周期只活在 impl 的关联类型上）
+struct PlanDriver;
+
+impl<'a> DagDriver<'a, String, usize, NodeOutcome, PlanNodeError> for PlanDriver {
+    type Fut = BoxFuture<'a, Termination<NodeOutcome, PlanNodeError>>;
+    type Shared = PlanShared<'a>;
+    type State = PlanDriverState;
+
+    fn pick(
+        shared: &'a Self::Shared,
+        state: &mut Self::State,
+        ready: &mut ReadyEdit<'_>,
+        in_flight: usize,
+    ) -> Option<usize> {
+        let executor = shared.runner.executor.as_ref();
+        let index = &shared.runner.declared_index;
+        if shared.runner.guards.write_window == WriteWindowPolicy::ConflictAware {
+            return pick_conflict_aware(
+                ready,
+                shared.plan,
+                executor,
+                index,
+                &state.in_flight_writes,
+                in_flight == 0,
+            );
+        }
+        let idx = ready.peek()?;
+        let node = &shared.plan.nodes[idx];
+        if node_is_read_safe(node, executor, index) {
+            // 读安全：集束额度耗尽即停填（哨兵 MAX 期永不触零）
+            if state.trailing == 0 {
+                return None;
+            }
+            state.trailing -= 1;
+            return ready.pop();
+        }
+        // 非读安全（显式 Write / 未知）：独占窗口——空窗才准入
+        if in_flight == 0 {
+            ready.pop()
+        } else {
+            None
+        }
     }
 
-    /// ConflictAware 的写准入：未知写仅在空窗准入，其他写扫描就绪队列跳过冲突项。
-    fn next_ready_node<'a>(
-        &self,
-        plan: &'a ToolPlan,
-        ready: &mut VecDeque<usize>,
-        active: &[(String, AccessSet)],
-        window_empty: bool,
-        executor: &dyn ToolExecutor,
-    ) -> Option<&'a ToolNode> {
-        for (offset, &pos) in ready.iter().enumerate() {
-            let node = &plan.nodes[pos];
-            if node_is_read_safe(node, executor, &self.declared_index) {
-                // 读节点保持队首顺序；由调用方弹出并执行。
-                let pos = ready.remove(offset)?;
-                ready.push_front(pos);
-                return Some(node);
-            }
-            let access = self.executor.declared_access_for(
-                node.tool_name.as_deref().unwrap_or_default(),
-                node.args_json.as_deref().unwrap_or_default(),
-            );
-            if access.has_unknown() {
-                if !window_empty {
-                    continue;
-                }
-            } else if active.iter().any(|(_, other)| conflicts(&access, other)) {
-                continue;
-            }
-            let pos = ready.remove(offset)?;
-            ready.push_front(pos);
-            return Some(node);
+    fn on_dispatch_top(_shared: &'a Self::Shared, state: &mut Self::State, window_empty: bool) {
+        // 窗口排空 ⇒ 无写集束在飞，恢复读无约束态，
+        // 防止「尾随额度归零」泄漏到下一个集束周期饿死后续读节点。
+        if window_empty {
+            state.trailing = usize::MAX;
         }
-        None
+    }
+
+    fn admit(
+        shared: &'a Self::Shared,
+        state: &mut Self::State,
+        idx: usize,
+        node: &'a DagNode<String, usize>,
+        _in_flight: usize,
+    ) -> Result<bool, PlanNodeError> {
+        let node = &shared.plan.nodes[node.data];
+        let executor = shared.runner.executor.as_ref();
+        let index = &shared.runner.declared_index;
+        let read_safe = node_is_read_safe(node, executor, index);
+        let mut stop_filling = false;
+        if !read_safe {
+            match shared.runner.guards.write_window {
+                WriteWindowPolicy::Exclusive => stop_filling = true,
+                WriteWindowPolicy::Batched {
+                    max_reads_behind_write,
+                } => {
+                    state.trailing = max_reads_behind_write;
+                }
+                WriteWindowPolicy::ConflictAware => {
+                    let access = executor.declared_access_for(
+                        node.tool_name.as_deref().unwrap_or_default(),
+                        node.args_json.as_deref().unwrap_or_default(),
+                    );
+                    if access.has_unknown() {
+                        stop_filling = true;
+                    }
+                    state.in_flight_writes.push((node.id.clone(), access));
+                }
+            }
+        }
+        let input = inputs_of_precomputed(shared.preds, &state.env, &node.id);
+        // 数据算子不消耗 provider 预算；ToolCall 在首次 poll 前取得非阻塞许可。
+        let budget = if node.op == ToolOp::ToolCall {
+            shared.runner.acquire_node_budget().map_err(|error| match error {
+                PlanRunError::Overloaded { issued, total } => {
+                    PlanNodeError::Overloaded { issued, total }
+                }
+                other => {
+                    // acquire_node_budget 只产出 Overloaded（防御臂，不谎报）
+                    debug_assert!(false, "acquire_node_budget 非 Overloaded: {other:?}");
+                    PlanNodeError::Overloaded { issued: 0, total: 0 }
+                }
+            })?
+        } else {
+            None
+        };
+        state.dispatches.push_back(NodeDispatch { idx, input, budget });
+        Ok(stop_filling)
+    }
+
+    fn execute(
+        shared: &'a Self::Shared,
+        state: &mut Self::State,
+        idx: usize,
+        node: &'a DagNode<String, usize>,
+    ) -> Self::Fut {
+        let dispatch = state.dispatches.pop_front().unwrap_or(NodeDispatch {
+            idx,
+            input: "[]".to_string(),
+            budget: None,
+        });
+        debug_assert_eq!(
+            dispatch.idx, idx,
+            "admit 与 execute 必须同序配对（单所有者填窗循环不变式）"
+        );
+        let runner = shared.runner;
+        let node = &shared.plan.nodes[node.data];
+        let input = dispatch.input;
+        let budget = dispatch.budget;
+        let plan_ctx = shared.plan_ctx;
+        // 绝对 deadline / 外部取消由内核 wrap_node 包裹（与旧 node_future 同序）
+        Box::pin(async move {
+            // 许可由本 future 持有，覆盖整个节点执行区间并在取消/超时 drop 时归还。
+            let _budget = budget;
+            match runner.exec_node_ctx(node, &input, plan_ctx).await {
+                Ok(value) => Termination::Completed(Ok(value)),
+                Err(error) => Termination::Completed(Err(PlanNodeError::Node(error))),
+            }
+        })
     }
 
     /// 提交一次节点完成 —— 计数、预算、环境、后继就绪四件事都只在这里发生
     ///
-    /// WHY 单点提交:提交序列因此是 DAG 偏序的**一条线性化**，「派发某节点时其全部前驱
-    /// 已提交」才可被 [`inputs_of_precomputed`] 的 debug 断言当场验证;若把提交分散到
-    /// 多处（例如各并发 join 分支各自入库），该不变式就无从检查。
-    ///
-    /// # 返回
-    /// - `Err`:本次运行立即终止（`fail_fast` 节点失败 / 超时 / 取消）;
-    /// - `Ok`:`counters.halted` 为真表示预算耗尽，由调用方收敛为 `Ok(PlanSummary)`。
+    /// WHY 单点提交：提交序列因此是 DAG 偏序的**一条线性化**（内核在飞集合由
+    /// 单所有者循环轮询，完成事件只有本路径消费）。
     fn commit(
-        &self,
-        graph: &mut Graph,
-        env: &mut HashMap<String, String>,
-        counters: &mut RunCounters,
-        node: &ToolNode,
-        result: Result<NodeOutcome, NodeFailure>,
-        fail_fast: bool,
-    ) -> Result<(), PlanRunError> {
-        counters.nodes_executed += 1;
+        shared: &'a Self::Shared,
+        state: &mut Self::State,
+        node: &'a DagNode<String, usize>,
+        result: Termination<NodeOutcome, PlanNodeError>,
+        completed_before: usize,
+    ) -> Commit<String, PlanNodeError> {
+        state.counters.nodes_executed += 1;
+        let node_id = node.id.clone();
+        let node = &shared.plan.nodes[node.data];
+        // ConflictAware 写完成即摘出在飞写集合（原 dispatch_kernel 在循环内摘除,
+        // 提交单点化后归 commit 入口——所有可继续调度的路径都在此覆盖）
+        state
+            .in_flight_writes
+            .retain(|(id, _)| id != &node.id);
         if node.op == ToolOp::ToolCall {
-            counters.tool_calls += 1;
+            state.counters.tool_calls += 1;
         }
+        let fail_fast = shared.opts.fail_fast;
         let value = match result {
-            Ok(out) => {
+            Termination::Completed(Ok(out)) => {
                 // W4b（ADR-325 D6）：执行器侧载荷截断 ⇒ 真实输出规模 ≥ 载荷上界。
                 // 载荷上界与回填预算上界同源对齐（MAX_BUDGET_BYTES）时即预算触界，
                 // 按 halted 处理恢复层间熔断细粒度（V8 翻回）；`truncated` 标志
-                // 置位保证 --plan-strict 可见。载荷上界小于预算的配置下此判定
-                // 偏保守（提前熔断），方向 fail-closed 且可见，不谎报不漏记。
+                // 置位保证 --plan-strict 可见。
                 if out.executor_truncated {
-                    counters.truncated = true;
-                    counters.halted = true;
+                    state.counters.truncated = true;
+                    state.counters.halted = true;
                 }
                 out.value
             }
             // 非 fail-fast：错误作为节点结果，下游可见并自行处理（legacy fail-soft 语义）。
-            Err(NodeFailure::Failed(error)) if !fail_fast => format!(r#"{{"error":{error:?}}}"#),
-            Err(NodeFailure::Failed(error)) => {
-                return Err(PlanRunError::NodeFailed {
-                    node_id: node.id.clone(),
-                    error,
-                    completed: counters.nodes_executed - 1,
-                })
+            Termination::Completed(Err(PlanNodeError::Node(error))) if !fail_fast => {
+                format!(r#"{{"error":{error:?}}}"#)
             }
-            Err(NodeFailure::Timeout) => {
-                return Err(PlanRunError::TimedOut {
-                    completed: counters.nodes_executed - 1,
-                })
+            Termination::Completed(Err(PlanNodeError::Node(error))) => {
+                return Commit::Abort(DagExit::NodeFailed {
+                    node_id,
+                    error: PlanNodeError::Node(error),
+                    completed: completed_before,
+                });
             }
-            Err(NodeFailure::Cancelled) => {
-                return Err(PlanRunError::Cancelled {
-                    completed: counters.nodes_executed - 1,
-                })
+            Termination::Completed(Err(PlanNodeError::Overloaded { .. })) => {
+                // 结构不可达（Overloaded 仅 admit 期产出）；防御折叠为节点错误
+                debug_assert!(false, "commit 不承载 Overloaded");
+                r#"{"error":"overloaded"}"#.to_string()
+            }
+            Termination::Deadline => {
+                return Commit::Abort(DagExit::TimedOut {
+                    completed: completed_before,
+                });
+            }
+            Termination::Cancelled => {
+                return Commit::Abort(DagExit::Cancelled {
+                    completed: completed_before,
+                });
             }
         };
 
-        let remaining = self.guards.budget_bytes.saturating_sub(counters.used_bytes);
+        let remaining = shared
+            .runner
+            .guards
+            .budget_bytes
+            .saturating_sub(state.counters.used_bytes);
         let (value, cut) = truncate_to_budget(value, remaining);
         if cut {
-            counters.truncated = true;
+            state.counters.truncated = true;
         }
-        counters.used_bytes += value.len();
-        env.insert(node.id.clone(), value);
-        if counters.used_bytes >= self.guards.budget_bytes {
-            counters.truncated = true;
-            counters.halted = true;
+        state.counters.used_bytes += value.len();
+        state.env.insert(node.id.clone(), value);
+        if state.counters.used_bytes >= shared.runner.guards.budget_bytes {
+            state.counters.truncated = true;
+            state.counters.halted = true;
         }
-        graph.advance(&node.id);
-        Ok(())
+        if state.counters.halted {
+            // 预算/执行器截断耗尽：与旧实现「commit 返回后循环检 halted 折断」逐位等价
+            return Commit::Halt;
+        }
+        Commit::Advance
     }
+}
 
-    /// 单节点 future —— 绝对 deadline + 取消，返回节点引用与结果
-    ///
-    /// WHY 把 `timeout_at`/取消塞进 future 而不是在外面包一层:这样「哪个节点被超时/取消」
-    /// 的信息随完成事件一起回到 [`Self::commit`]，计数与错误归因不会错位
-    /// （`completed` 必须指「终止前已提交的节点数」）。
-    async fn node_future<'a>(
-        &'a self,
-        node: &'a ToolNode,
-        input: String,
-        deadline: tokio::time::Instant,
-        cancel: Option<&'a CancellationToken>,
-        plan_ctx: PlanExecCtx<'a>,
-        budget: Option<ArbiterPermit>,
-    ) -> (&'a ToolNode, Result<NodeOutcome, NodeFailure>) {
-        // 许可由本 future 持有，覆盖整个节点执行区间并在取消/超时 drop 时归还。
-        let _budget = budget;
-        let result = tokio::select! {
-            result = tokio::time::timeout_at(deadline, self.exec_node_ctx(node, &input, plan_ctx)) => result,
-            _ = wait_cancel(cancel) => return (node, Err(NodeFailure::Cancelled)),
+/// ConflictAware 的写准入：未知写仅在空窗准入，其他写扫描就绪队列跳过冲突项
+fn pick_conflict_aware(
+    ready: &mut ReadyEdit<'_>,
+    plan: &ToolPlan,
+    executor: &dyn ToolExecutor,
+    index: &SideEffectIndex,
+    active: &[(String, AccessSet)],
+    window_empty: bool,
+) -> Option<usize> {
+    let entries = ready.fifo_entries()?;
+    for (offset, &pos) in entries.iter().enumerate() {
+        let node = &plan.nodes[pos];
+        let admissible = if node_is_read_safe(node, executor, index) {
+            // 读节点保持队首顺序（首个读安全项即准入）
+            true
+        } else {
+            let access = executor.declared_access_for(
+                node.tool_name.as_deref().unwrap_or_default(),
+                node.args_json.as_deref().unwrap_or_default(),
+            );
+            if access.has_unknown() {
+                window_empty
+            } else {
+                !active.iter().any(|(_, other)| conflicts(&access, other))
+            }
         };
-        match result {
-            Ok(Ok(value)) => (node, Ok(value)),
-            Ok(Err(error)) => (node, Err(NodeFailure::Failed(error))),
-            Err(_) => (node, Err(NodeFailure::Timeout)),
+        if admissible {
+            return if offset == 0 {
+                ready.pop()
+            } else {
+                ready.fifo_take_offset(offset)
+            };
         }
     }
+    None
+}
 
+impl PlanRunner {
     /// 单层执行 — 全读并发 / 全写串行 / 混层按「写屏障」分段
     ///
     /// # 返回
@@ -1469,28 +1618,6 @@ impl PlanRunner {
     }
 }
 
-/// 派发顶的取消/deadline 裁决；硬契约直接返回错误，软契约交内核记录终止态。
-fn interruption_exit(
-    cancel: Option<&CancellationToken>,
-    deadline: tokio::time::Instant,
-    completed: usize,
-    soft_deadline: bool,
-) -> Result<Option<KernelExit>, PlanRunError> {
-    if cancel.is_some_and(CancellationToken::is_cancelled) {
-        if !soft_deadline {
-            return Err(PlanRunError::Cancelled { completed });
-        }
-        return Ok(Some(KernelExit::Cancelled { completed }));
-    }
-    if tokio::time::Instant::now() >= deadline {
-        if !soft_deadline {
-            return Err(PlanRunError::TimedOut { completed });
-        }
-        return Ok(Some(KernelExit::TimedOut { completed }));
-    }
-    Ok(None)
-}
-
 /// 统一内核的终止态（W-U1 / ADR-326 D1）——聚合策略归包装层，内核只报告
 /// 「为何停止」。软/硬截止的翻译在 [`PlanRunner::dispatch_kernel`] 内完成。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1543,86 +1670,6 @@ struct RunCounters {
     halted: bool,
 }
 
-/// 依赖就绪调度用的图 —— 节点以 `plan.nodes` 下标索引
-///
-/// WHY 下标而非 ID:层屏障版每层每节点都要 `plan.nodes.iter().find`（O(V)）并
-/// `clone` 整个 `ToolNode`;这里一次性建表，之后调度只碰 `usize`。
-///
-/// WHY `succ`/`remaining` 按**原始边表**建立（重复边计多次）:[`predecessor_map`]
-/// 对重复边给出重复前驱，节点输入的字节因此含重复父值;`remaining` 必须同样
-/// 「每条边递减一次」才能在最后一次重复递减时归零 ⇒ 输入内容与 legacy `run` 逐位相同。
-struct Graph<'p> {
-    /// 节点 ID → `plan.nodes` 下标
-    idx: HashMap<&'p str, usize>,
-    /// 每条出边的目标下标（按原始边表序）
-    succ: Vec<Vec<usize>>,
-    /// 尚未满足的入边数；归零即就绪
-    remaining: Vec<usize>,
-    /// 就绪队列（播种按节点声明序，推进按边表序 ⇒ 同一计划的派发与写序可复现）
-    ready: VecDeque<usize>,
-}
-
-impl Graph<'_> {
-    /// 提交一个节点后推进它的每条出边；某后继首次归零即入队
-    ///
-    /// WHY 判「从非零跨到零」而不是「当前为零」:`remaining` 与 `succ` 同源于原始边表，
-    /// 正常情况下严格同步；一旦不同步（重复边少计一次），`saturating_sub` 会让同一后继
-    /// 在每条多余出边上再次满足「为零」而**二次入队** —— 副作用节点被执行两遍是最坏的
-    /// 一类错误，比少执行贵得多，所以入队条件带上「此前非零」。
-    fn advance(&mut self, from: &str) {
-        let Some(&pos) = self.idx.get(from) else {
-            return;
-        };
-        for edge in 0..self.succ[pos].len() {
-            let to = self.succ[pos][edge];
-            if let Some(left) = self.remaining.get_mut(to) {
-                let before = *left;
-                *left = before.saturating_sub(1);
-                if before > 0 && *left == 0 {
-                    self.ready.push_back(to);
-                }
-            }
-        }
-    }
-}
-
-/// 一次性建图 —— O(V+E)，取代每层重算的 [`compute_layers`]
-///
-/// 依赖 [`ToolPlan::validate`] 已排除重复 ID 与悬空边；这里仍返回 [`PlanError`] 而不是
-/// `expect`：调用顺序是运行期的事实，不该用 panic 兜。
-fn build_graph(plan: &ToolPlan) -> Result<Graph<'_>, PlanError> {
-    let mut idx: HashMap<&str, usize> = HashMap::with_capacity(plan.nodes.len());
-    for (pos, node) in plan.nodes.iter().enumerate() {
-        if idx.insert(node.id.as_str(), pos).is_some() {
-            return Err(PlanError::DuplicateNodeId(node.id.clone()));
-        }
-    }
-    let mut succ: Vec<Vec<usize>> = vec![Vec::new(); plan.nodes.len()];
-    let mut remaining: Vec<usize> = vec![0; plan.nodes.len()];
-    for edge in &plan.edges {
-        let (Some(&from), Some(&to)) = (idx.get(edge.from.as_str()), idx.get(edge.to.as_str()))
-        else {
-            let unknown = if idx.contains_key(edge.from.as_str()) {
-                edge.to.as_str()
-            } else {
-                edge.from.as_str()
-            };
-            return Err(PlanError::UnknownNode(unknown.to_string()));
-        };
-        succ[from].push(to);
-        remaining[to] += 1;
-    }
-    let ready = (0..plan.nodes.len())
-        .filter(|&pos| remaining[pos] == 0)
-        .collect();
-    Ok(Graph {
-        idx,
-        succ,
-        remaining,
-        ready,
-    })
-}
-
 /// 前驱表 —— 一次构建，替代 `run_with` 为每个节点全边扫描
 fn predecessor_map(plan: &ToolPlan) -> HashMap<&str, Vec<&str>> {
     let mut preds: HashMap<&str, Vec<&str>> = HashMap::new();
@@ -1661,14 +1708,6 @@ fn inputs_of_precomputed(
         "[]".to_string()
     } else {
         format!("[{}]", parts.join(","))
-    }
-}
-
-/// 取消分支：无 token 时永不就绪
-async fn wait_cancel(cancel: Option<&CancellationToken>) {
-    match cancel {
-        Some(token) => token.cancelled().await,
-        None => std::future::pending::<()>().await,
     }
 }
 

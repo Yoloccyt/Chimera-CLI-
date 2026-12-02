@@ -1906,6 +1906,7 @@ dependencies = [
  "event-bus",
  "futures",
  "mimalloc",
+ "nexus-compute",
  "nexus-contracts",
  "nexus-core",
  "nexus-events",
@@ -3196,6 +3197,7 @@ dependencies = [
  "arc-swap",
  "criterion",
  "event-bus",
+ "futures",
  "hnsw_rs",
  "nexus-contracts",
  "nexus-events",
@@ -3205,6 +3207,7 @@ dependencies = [
  "rayon",
  "thiserror 1.0.69",
  "tokio",
+ "tokio-util",
  "tracing",
 ]
 

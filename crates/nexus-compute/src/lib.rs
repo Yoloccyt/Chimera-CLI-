@@ -58,6 +58,8 @@ pub mod seam;
 pub mod telemetry;
 pub mod utilization;
 pub mod vector;
+// x-23 Task 9:共享 DAG 调度内核（L5/L7 共用,关 C-08）
+pub mod workflow;
 
 pub use bridge::{bridge, ComputeBridge, ComputeError};
 pub use dispatch::{DispatchPlan, TaskKind};

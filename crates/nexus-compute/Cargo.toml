@@ -29,6 +29,10 @@ tracing = { workspace = true }
 # 缝合点 ChaCha8Rng（seam.rs，Ω₇ 可测试性根基）与 reduce 确定性分桶。
 rand = { workspace = true }
 thiserror = { workspace = true }
+# x-23 Task 9:workflow 内核 — DagRunner 在飞集合(FuturesUnordered 流式轮询)
+# 与外部取消令牌(CancellationToken)。
+futures = { workspace = true }
+tokio-util = { workspace = true }
 # spawn_saturation_reporter 返回 JoinHandle + #[tokio::test] 单测形态。
 tokio = { workspace = true }
 

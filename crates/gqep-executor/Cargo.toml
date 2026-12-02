@@ -7,6 +7,9 @@ license.workspace = true
 [dependencies]
 # L1 Core: 提供 id_newtype! 宏(生成 OperationId newtype)
 nexus-contracts = { workspace = true }
+# L0-B 核心基础面:x-23 Task 9 共享 DAG 调度内核(graph/runner/resource 三面);
+# L7→L1 向下依赖合规(§2.2)。写屏障/BudgetArbiter/ToolExecutor 仍留本层 adapter。
+nexus-compute = { workspace = true }
 # R4-2(ADR-263): 竞争式分配器,optional + feature 门(不默认),bench A/B 裁决
 mimalloc = { workspace = true, optional = true }
 # L4 Security: execpolicy 决策审计 + 规则引擎（P4-T3 接线:ToolExecutor 挂审计流水线）
