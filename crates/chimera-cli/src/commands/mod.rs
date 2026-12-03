@@ -228,7 +228,17 @@ pub async fn dispatch(cli: &Cli, cfg: &ChimeraConfig) -> Result<()> {
                     limit: *limit,
                 }
             };
-            wiki::execute(mode, cfg, cli.json || *json, &ctx_ref(&ctx)?.workflow).await
+            // 命令面注入的 store 与 DAG 写入面共用同一 broadcast 通道，避免第二条
+            // 事件流；纯只读且不产生 WikiUpdated 的打开点无需注入。
+            let app_ctx = ctx_ref(&ctx)?;
+            wiki::execute(
+                mode,
+                cfg,
+                cli.json || *json,
+                &app_ctx.workflow,
+                app_ctx.bus.clone(),
+            )
+            .await
         }
         #[cfg(feature = "r2_unfreeze")]
         Some(Commands::Evolve { request }) => {

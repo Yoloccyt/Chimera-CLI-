@@ -425,13 +425,13 @@ async fn evolve_dag_does_not_bypass_gate_with_violated_collector() {
             bus.clone(),
         ),
         ShadowModeCircuitBreaker::with_event_bus(bus.clone()),
-        bus,
+        bus.clone(),
         std::sync::Arc::new(ViolatedCollector),
         EvolutionFeedbackPlane::for_test().router,
     );
     let tmp = tempfile::tempdir().expect("创建临时目录失败");
     let db_path = tmp.path().join("wiki.db");
-    let workflow = WorkflowPlane::new(db_path.clone());
+    let workflow = WorkflowPlane::new(db_path.clone(), bus);
     let request_path = tmp.path().join("evolve.json");
     let request = serde_json::json!({
         "descriptor": evolve_descriptor(),

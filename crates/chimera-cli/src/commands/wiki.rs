@@ -34,6 +34,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
+use event_bus::EventBus;
 use nexus_contracts::knowledge::{KnowledgeSearchPort, SearchLimit, WikiEntryId};
 use nexus_contracts::workflow_contract::{DagId, DagSpec, WorkflowKind, WorkflowSubmission};
 use nexus_contracts::{Quest, TaskPriority};
@@ -83,14 +84,20 @@ pub enum WikiMode {
 ///
 /// `workflow`：组合根惰性装配的 L5 工作流平面（ingest/skills/search 三面
 /// 经其提交 DAG；anchors 直连不消费）。
+/// `bus`：组合根共享事件总线 —— 命令面自行开出的 WikiStore 注入它，
+/// 写路径的 `WikiUpdated` 才有真实投递（ADR-357 DEC-L5-17）。`EventBus::clone`
+/// 共享同一 broadcast 通道，故与组合根实例同源（禁止新建第二个 bus）。
 pub async fn execute(
     mode: WikiMode,
     config: &ChimeraConfig,
     json: bool,
     workflow: &WorkflowPlane,
+    bus: EventBus,
 ) -> Result<()> {
     match mode {
-        WikiMode::Search { query, limit } => search(query, limit, config, json, workflow).await,
+        WikiMode::Search { query, limit } => {
+            search(query, limit, config, json, workflow, bus).await
+        }
         WikiMode::Ingest(path) => ingest(path, json, workflow).await,
         WikiMode::Anchors(entity) => anchors(entity, config, json).await,
         WikiMode::Skills {
@@ -136,6 +143,7 @@ async fn search(
     config: &ChimeraConfig,
     json: bool,
     workflow: &WorkflowPlane,
+    bus: EventBus,
 ) -> Result<()> {
     tracing::info!(query = %query, limit, "Wiki 查询");
     // 早检保留:上限非法在提交 DAG 前即拒绝（与 DAG 内 handler 校验同口径,
@@ -143,7 +151,9 @@ async fn search(
     SearchLimit::new(limit)
         .map_err(|e| ChimeraCliError::EngineError(format!("Wiki 检索失败: {e}")))?;
     let db_path = expand_db_path(&config.repo_wiki.db_path)?;
-    let store = crate::db_open::open_wiki_store(db_path).await?;
+    // 该 store 仅用于命中条目的 get_many 读取；注入共享 bus 是为了与命令面
+    // 其他打开点保持同一装配口径，本身不会因只读查询产生 WikiUpdated。
+    let store = crate::db_open::open_wiki_store_with_bus(db_path, bus).await?;
     // x-23 Task 10:检索经 DAG 单节点提交（DbRead 资源类）——typed search 仍由
     // handler 内领域入口执行，CLI 只经 sink 取回命中后走原有 get_many 渲染。
     let plane = workflow.get().await?;
@@ -283,6 +293,8 @@ async fn skills(
     workflow: &WorkflowPlane,
 ) -> Result<()> {
     let db_path = expand_db_path(&config.repo_wiki.db_path)?;
+    // 此处仅 list_by_tag 读取技能索引；outcome 只更新内存生命周期管理器，
+    // 不落 WikiStore，故无需为只读打开注入 bus（也不会产生 WikiUpdated）。
     let store = crate::db_open::open_wiki_store(db_path).await?;
     let entries = store
         .list_by_tag("skill".into())
@@ -474,6 +486,7 @@ async fn skills(
 
 async fn anchors(entity: String, config: &ChimeraConfig, json: bool) -> Result<()> {
     let db_path = expand_db_path(&config.repo_wiki.db_path)?;
+    // 锚点查询是纯只读路径，不写 entries，故无需事件投递。
     let store = crate::db_open::open_wiki_store(db_path).await?;
     let anchors = store
         .list_anchors_by_entity(entity.clone())

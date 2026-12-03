@@ -14,6 +14,7 @@
 //! "记录所在线程 + 故意慢"的闭包，直接证明生产码走的是 blocking 池；否则测到的只是
 //! 测试自己抄的副本（本仓纪律：手抄夹具测不到生产码）。
 
+use event_bus::EventBus;
 use repo_wiki::WikiStore;
 use std::path::PathBuf;
 
@@ -44,6 +45,24 @@ pub async fn open_wiki_store(db_path: PathBuf) -> Result<WikiStore, ChimeraCliEr
     on_blocking_thread(move || {
         WikiStore::open(&db_path)
             .map_err(|e| ChimeraCliError::EngineError(format!("WikiStore 打开失败: {e}")))
+    })
+    .await?
+}
+
+/// 在 blocking 线程打开 WikiStore 并注入事件总线（写线程的 `WikiUpdated` 投递面）
+///
+/// WHY 与 [`open_wiki_store`] 并存而非改签名：既有调用点零改动（ADR-357 DEC-L5-17），
+/// 只有真正需要事件投递的装配面走本入口。
+/// WHY 注入放在同一 blocking 段：`with_event_bus` 写的是 store 内部的
+/// `Arc<Mutex<Option<EventBus>>>` 插槽，写线程在提交后路径即时读取，open 后注入同样可见。
+pub async fn open_wiki_store_with_bus(
+    db_path: PathBuf,
+    bus: EventBus,
+) -> Result<WikiStore, ChimeraCliError> {
+    on_blocking_thread(move || {
+        WikiStore::open(&db_path)
+            .map_err(|e| ChimeraCliError::EngineError(format!("WikiStore 打开失败: {e}")))
+            .map(|store| store.with_event_bus(bus))
     })
     .await?
 }

@@ -700,6 +700,13 @@ impl EvolutionFeedbackPlane {
 pub struct WorkflowPlane {
     /// wiki DB 路径（审计诊断面 + 首次打开目标;`~` 已在组合根展开）
     db_path: std::path::PathBuf,
+    /// 组合根共享事件总线（生产 WikiStore 装配面 ⇒ 写线程真实投递 `WikiUpdated`）
+    ///
+    /// WHY 必填而非可选:总线缺失即生产零投递（auditor 经验沉淀率分子恒 0），
+    /// 缺线必须是构造期编译错误而不是运行期静默（ADR-357 DEC-L5-17）。
+    /// WHY 可克隆共享:`EventBus::clone` 共享同一 broadcast 通道与计数，
+    /// 故命令面与本平面注入的是同一总线实例（禁止新建第二个 bus）。
+    bus: EventBus,
     cell: OnceLock<Arc<WikiWorkflowPlane>>,
 }
 
@@ -721,10 +728,14 @@ const WORKFLOW_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_mi
 
 impl WorkflowPlane {
     /// 构造惰性平面（不触盘;打开推迟到首个 DAG 消费者）
+    ///
+    /// `bus`：组合根共享事件总线 —— 注入生产 WikiStore，使写线程提交后
+    /// 真实投递 `WikiUpdated`（ADR-357 DEC-L5-17）。
     #[must_use]
-    pub fn new(db_path: std::path::PathBuf) -> Self {
+    pub fn new(db_path: std::path::PathBuf, bus: EventBus) -> Self {
         Self {
             db_path,
+            bus,
             cell: OnceLock::new(),
         }
     }
@@ -744,7 +755,11 @@ impl WorkflowPlane {
             return Ok(Arc::clone(plane));
         }
         let db_path = self.db_path.clone();
-        let store = crate::db_open::open_wiki_store(db_path.clone()).await?;
+        // WHY 带 bus 打开:写线程提交后路径据此投递 `WikiUpdated`
+        // (ADR-357 DEC-L5-17)。DAG handler 持的是本 store 的 clone,
+        // 而 clone 共享同一 bus 插槽 ⇒ handler 侧写入同样真实投递。
+        let store =
+            crate::db_open::open_wiki_store_with_bus(db_path.clone(), self.bus.clone()).await?;
         let config = WorkflowPortConfig {
             run_timeout: WORKFLOW_RUN_TIMEOUT,
             ..WorkflowPortConfig::default()
@@ -1314,6 +1329,10 @@ pub fn build_with_sharding(
     } else {
         None
     };
+    // WHY 传组合根这唯一 bus 实例（clone 共享同一 broadcast 通道）：wiki 写线程
+    // 据此真实投递 `WikiUpdated`，auditor 的经验沉淀率分子才有真值
+    // （ADR-357 DEC-L5-17）。禁止在此新建第二个 bus。
+    let workflow_bus = bus.clone();
     Ok(AppContext {
         bus,
         engine,
@@ -1330,9 +1349,10 @@ pub fn build_with_sharding(
         cross_vendor_providers,
         security_flags,
         evolution_feedback_plane,
-        workflow: WorkflowPlane::new(crate::commands::wiki::expand_db_path(
-            &config.repo_wiki.db_path,
-        )?),
+        workflow: WorkflowPlane::new(
+            crate::commands::wiki::expand_db_path(&config.repo_wiki.db_path)?,
+            workflow_bus,
+        ),
         #[cfg(feature = "r2_unfreeze")]
         evolution_orchestrator,
         #[cfg(not(feature = "r2_unfreeze"))]
