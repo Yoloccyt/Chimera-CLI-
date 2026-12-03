@@ -243,13 +243,13 @@ jobs:
       - name: Test (workspace, 快速回归)
         # WHY 命令裁剪(2026-08-05 实测,冷全量 ~30min):
         # - --exclude chimera-e2e-tests:根 package 的 E2E/压测 [[test]] 独立二进制的
-        #   口径注（2026-10-22 现取，防下一轮误判为陈旧数字）：根 Cargo.toml 的
-        #   [[test]] 声明共 **35**，分解 = 31 个 `tests/e2e/*` + 2 个 `tests/stress/*`
-        #   + 2 个非 e2e（owasp_top10 / composition_root_omega_learner_test）；
-        #   此前“41”为陈旧值，已按 `Select-String -CaseSensitive '^\[\[test\]\]'` 实测订正。
+        #   口径注（计数以根 Cargo.toml `[[test]]` 现取为准，勿手抄时点值——"41"→"35"
+        #   两轮漂移皆因手抄）：2026-11-30 实测 **33**，分解 = 29 个 `tests/e2e/*` +
+        #   2 个 `tests/stress/*` + 2 个非 e2e（owasp_top10 /
+        #   composition_root_omega_learner_test）；量取 `grep -c '^\[\[test\]\]' Cargo.toml`。
         #   编译+链接+运行移出快轨,由下方 e2e job 并行承担(门禁不丢失);
         #   “不丢失”的两端证据：排除是**按 package 级**
-        #   （`--exclude chimera-e2e-tests` 排除根包全部 35 个 [[test]]），而 e2e job 跑
+        #   （`--exclude chimera-e2e-tests` 排除根包全部 [[test]]，计数现取），而 e2e job 跑
         #   `cargo nextest run -p chimera-e2e-tests -E 'not binary(/stress/)'` ⇒ 同一包内除压测外
         #   全跑；剩下的压测由 `stress.yml`（nightly 03:00 UTC，`-E 'binary(/stress/)'`）接住。
         #   ⇒ 改任何一个过滤式都会破这个闭合，三条（快轨 exclude / e2e -E / stress.yml -E）必须同批看。

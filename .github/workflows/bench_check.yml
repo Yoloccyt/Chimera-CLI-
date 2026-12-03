@@ -231,6 +231,11 @@ jobs:
           # 各 8 项（W4a 起 heredoc 已删，TOML 是唯一登记表；I9/I10 键集对拍随之退役）。
           run_bench tool_plan          cargo bench -p gqep-executor --bench tool_plan
           run_bench llm_tool_loop_bench cargo bench -p chimera-cli --bench llm_tool_loop_bench
+          # ADR-355（2026-12-03，L5 波次收口）：共享 DAG 内核（nexus-compute::workflow）
+          # 的领域适配调度面基准（chain64 / wide64 / mixed48 三种 DAG 形状）。
+          # 与 scripts/perf_thresholds.toml 的 [[run_bench]] 同批登记（I7 双源配对）；
+          # 组级阈值键见该文件 [thresholds_ns]/[path_keywords] 的 workflow_scheduler_* 三项。
+          run_bench workflow_scheduler cargo bench -p repo-wiki --bench workflow_scheduler
 
       - name: Assert thresholds
         # W4a（P9 病灶两起实害）：原内嵌 heredoc 的 THRESHOLDS_NS/PATH_KEYWORDS
