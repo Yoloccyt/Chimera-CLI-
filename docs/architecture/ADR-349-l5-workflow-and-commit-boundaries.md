@@ -1,9 +1,9 @@
 # ADR-349: L5 工作流与提交边界（repo-wiki + gsoe-evolution）
 
-- 状态：Proposed
-- 日期：2026-12-01
+- 状态：Accepted
+- 日期：2026-12-03
 - 决策键：DEC-L5-09（提交边界与工作流 DAG）
-- 关联：ADR-309、ADR-334、ADR-341、ADR-342、ADR-345、ADR-347；Task 0 契约测试（`write_cancellation_contract` / `read_only_connection_contract` / `wiki_ingest_anchor_resolution` / `guarded_commit_contract`）
+- 关联：ADR-309、ADR-334、ADR-341、ADR-342、ADR-345、ADR-347；Task 0 契约测试（`write_cancellation_contract` / `read_only_connection_contract` / `wiki_ingest_anchor_resolution` / `guarded_commit_contract`）；逐任务 ADR：ADR-350（DEC-L5-10 写提交边界与有界写队列）、ADR-351（DEC-L5-11 只读连接边界与锚点原子沉淀）、ADR-352（DEC-L5-12 GSOE 唯一安全提交与数值边界）、ADR-353（DEC-L5-13 GSOE 状态持久化与 revision CAS）、ADR-354（DEC-L5-14 L0 工作流契约与 `IoBound` 路由）、ADR-355（DEC-L5-15 共享 DAG 内核抽取）、ADR-356（DEC-L5-16 govd 真依赖 DAG）
 
 ## 背景
 
@@ -39,4 +39,6 @@ L5 层重构（repo-wiki + gsoe-evolution 的提交边界 / 持久化 / 工作�
 
 - 四个契约测试由红转绿成为 Task 1/2/3/5 的验收门；repo-wiki 写路径获得「提交-派生状态」一致性，ingest 获得原子性与锚点可解析性，guarded commit 获得 all-or-nothing 结构锁。
 - `with_read_conn_sync` 消费方（AgentGrep 知识通道等）获得可依赖的只读契约。
-- 本 ADR 保持 Proposed 直至 L5 波次收口评审转 Accepted；若 Task 实施中契约语义被证伪，按决策 5 走修订流程。
+- **收口判据已满足，本 ADR 于 2026-12-03 由 Proposed 转 Accepted**：四项契约测试均以「实现转绿」方式通过（**未修改测试语义**，符合决策 5）——`write_cancellation_contract`（Task 1，提交 `a04681d2`）、`read_only_connection_contract`（Task 2，提交 `ac115879`）、`wiki_ingest_anchor_resolution`（Task 3，提交 `1974e626`）、`guarded_commit_contract`（Task 5，提交 `d1f69f1b`）。
+- 逐任务决策的落档载体：ADR-350（DEC-L5-10，Task 1 写提交边界与有界写队列）、ADR-351（DEC-L5-11，Task 2+3 只读连接边界与锚点原子沉淀）、ADR-352（DEC-L5-12，Task 5 GSOE 唯一安全提交与数值边界）、ADR-353（DEC-L5-13，Task 6 GSOE 状态持久化与 revision CAS）、ADR-354（DEC-L5-14，Task 8 L0 工作流契约与 `IoBound` 路由，含跨层落点三人评审结论）、ADR-355（DEC-L5-15，Task 9 共享 DAG 内核抽取）、ADR-356（DEC-L5-16，Task 11 govd 真依赖 DAG）。
+- 若后续任一契约语义被证伪，按决策 5 走修订流程（先修订本 ADR 并重新评审），**不允许以修改测试放行**。
