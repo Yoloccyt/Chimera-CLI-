@@ -55,9 +55,9 @@ use chrono::{DateTime, Utc};
 use event_bus::EventBus;
 use nexus_compute::HnswStore;
 use nexus_contracts::knowledge::IdempotencyKey;
-use rusqlite::{Connection, OptionalExtension};
 #[cfg(test)]
 use rusqlite::params;
+use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -637,7 +637,8 @@ fn row_to_anchor(row: &rusqlite::Row<'_>) -> rusqlite::Result<IscmAnchor> {
     })?;
 
     // layer 解析,失败时降级为 L5_Knowledge(默认知识层,保证查询不阻断)
-    let layer = crate::iscm::Layer::from_str(&layer_str).unwrap_or(crate::iscm::Layer::L5_Knowledge);
+    let layer =
+        crate::iscm::Layer::from_str(&layer_str).unwrap_or(crate::iscm::Layer::L5_Knowledge);
 
     // 时间戳解析,失败时降级为当前时间
     let created_at = DateTime::parse_from_rfc3339(&created_iso)

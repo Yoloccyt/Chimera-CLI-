@@ -338,7 +338,9 @@ impl WikiStore {
                     capacity: self.write_tx.max_capacity(),
                 })
             }
-            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => Err(WikiError::WriteChannelClosed),
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                Err(WikiError::WriteChannelClosed)
+            }
         }
     }
 }

@@ -35,7 +35,9 @@ use tokio::task::spawn_blocking;
 
 use crate::error::WikiError;
 use crate::metrics::IndexRebuildReason;
-use crate::store::{decode_embedding_blob, invalid_temporal_entry, observe_corrupt_read, WikiStore};
+use crate::store::{
+    decode_embedding_blob, invalid_temporal_entry, observe_corrupt_read, WikiStore,
+};
 
 /// 发布结果被丢弃(构建期间有新写入/重建被取消)后的最大重建重试次数。
 ///
@@ -92,13 +94,12 @@ impl WikiStore {
                 .read()
                 .map(|guard| guard.is_none())
                 .unwrap_or(true);
-            let reason = if self.hnsw_built_epoch.load(Ordering::Acquire) == usize::MAX
-                || index_missing
-            {
-                IndexRebuildReason::InitialBuild
-            } else {
-                IndexRebuildReason::StaleIndex
-            };
+            let reason =
+                if self.hnsw_built_epoch.load(Ordering::Acquire) == usize::MAX || index_missing {
+                    IndexRebuildReason::InitialBuild
+                } else {
+                    IndexRebuildReason::StaleIndex
+                };
             match self.rebuild_hnsw_index(observed_epoch).await {
                 Ok(true) => {
                     self.metrics.record_rebuild(reason, true);
@@ -258,10 +259,9 @@ fn publish_hnsw(
         match built.compare_exchange_weak(current, build_epoch, Ordering::AcqRel, Ordering::Acquire)
         {
             Ok(_) => {
-                *hnsw
-                    .write()
-                    .map_err(|e| WikiError::VectorIndexError(format!("hnsw lock poisoned: {e}")))? =
-                    Some(index);
+                *hnsw.write().map_err(|e| {
+                    WikiError::VectorIndexError(format!("hnsw lock poisoned: {e}"))
+                })? = Some(index);
                 return Ok(true);
             }
             Err(actual) => current = actual,
