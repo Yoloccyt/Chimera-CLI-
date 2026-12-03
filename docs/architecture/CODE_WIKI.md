@@ -430,7 +430,7 @@ L1   Core ─────── nexus-core · event-bus · nexus-events · nexus
 | **关键类型** | `WikiStore` · L0 `WikiEntry`/`WikiEntryId`/`SearchLimit` · `WikiMetrics` · `nexus_compute::HnswStore`（旧路径 re-export） |
 | **关键方法** | `WikiStore::{upsert_current,archive,search,get_many,count}()`；UPSERT 带 `IdempotencyKey` 与事务回执；默认只召回 Current，Historical 仅精确读取/审计 |
 | **主要依赖** | tokio · serde · serde\_json · rusqlite · sha2 · chrono · nexus-contracts · nexus-compute · nexus-events · event-bus |
-| **装配态** | CLI 经 L0 `KnowledgeSearchPort` 生产消费；未提供 embedding 时如实为 sparse-only。`wiki --ingest/--anchors/--skills` 已生产消费 generator、矛盾关系、ISCM 与 skills 三链路；MAS 检索仍 GATED（ADR-347） |
+| **装配态** | CLI 经 L0 `KnowledgeSearchPort` 生产消费；未提供 embedding 时如实为 sparse-only。`wiki --ingest/--anchors/--skills` 已生产消费 generator、矛盾关系、ISCM 与 skills 三链路；MAS 检索仍 GATED（ADR-347）。`WikiUpdated` 事件的**投递面**仍 GATED：生产装配面零注入 EventBus（`WikiStore::with_event_bus` 全仓调用点仅本 crate 自测），变体被构造但不投递（详见 §14.1） |
 
 #### [gsoe-evolution](file:///d:/Chimera%20CLI/crates/gsoe-evolution)
 
@@ -898,6 +898,7 @@ L1   Core ─────── nexus-core · event-bus · nexus-events · nexus
 >    而 v2.29 批次 A（`38c72e6`）将其与 `auto-dpo` **物理删除**；该 ADR 自身在 `:30-33` 已注记此现状并写明
 >    "截至本注记，没有任何 ADR 记录本项否决被推翻"⇒ **决策记录与其执行结果不一致，且缺口无人补录**。
 >    处置选项（须治理侧择一，本审计不代作决定）：补一份 ADR 宣布 ADR-172 决策 1 被 superseded，或在 ADR-172 追加"已执行删除"终裁段。
+>    **【2026-11-30 订正（L5 W-V1 终验对账）：本缺口已于 2026-10-07 闭合】**——ADR-172 文末「附：退役执行追认与 supersedes 决议（2026-10-07 追加）」（`ADR-172-model-router-retirement-and-llm-channel.md:53-59`）已补齐 model-router 删除的 supersedes 声明与 auto-dpo 退役追认，并声明 `adr_index.md` 顶部「待实现」随之闭合；本附注④「缺口无人补录」表述自此过期，保留作历史痕迹。实证：追认决议 2 明文 auto-dpo「自本注记起获得正式退役记录」，追认决议 3 明文「`adr_index.md` 顶部注记的『待实现：补一份 ADR 或追加 supersedes 决议』随之闭合」。
 > ⑤ **措辞偏差（2026-10-14 实测，勿据 ADR-193 该句去使用方找 trait）**：ADR-193 批次一称 `router-traits` 的
 >    "trait/类型下沉至实际使用方"，但 `git show --stat 1ead632` 为 **332 删 / 11 增**且无接收方文件，
 >    上表四个符号在 `crates/**/*.rs` 全库 0 命中 ⇒ 实际处置是**随抽象层一并删除**（无消费者即无下沉对象）。
@@ -1933,4 +1934,26 @@ my-crate/
 | §4.2 `dynamic-verification-depth`（L7 / 「新增 `dynamic-verification-depth` crate」） | 实际为 `pvl-layer` 内模块 `dynamic_depth` | `文档滞后` | `crates/pvl-layer/src/dynamic_depth.rs:28`（`VerificationDepth`）；`Test-Path crates/dynamic-verification-depth` = False | 改文档：落地方案改「`pvl-layer` 内部扩展」 |
 
 **本节小结（2026-11-19 现取）**：登记 **20** 条主张 —— `已一致` **5** 条 / `文档滞后` **15** 条 / `代码待补` **0** 条。`文档滞后` 的主导病根是「落地方案」列把既有 crate 子模块写成「新增 crate」（13 条），其余 2 条为已删/已并 crate 仍留在 §4.1 架构图与基线计数（`model-router`/`acb-governor`/`lsct-tiering`/`token-ledger`/`segment-aware-per`、22 面板、38/144/10836）；`已一致` 的 5 条中 2 条存在「落地方案列载体写错」的局部偏差（`six-class-feedback-integrator` 与 `injection-strategy`），功能本身已落地。**未发现「文档主张为硬约束且代码未做到」的条目，故 `代码待补` 为 0** —— 若后续新增安全/契约类硬约束主张，须按「文档为准」单独裁决。
+
+### 14.1 v3.4.0 §10（L5 Knowledge）对照表回执（2026-11-30 现取，ADR-337 后果节承诺闭环）
+
+> **背景**：ADR-337（gsoe-evolution 面收敛）后果节承诺「剩余偏差（v3.4.0 §10 对照表）登记于 CODE_WIKI 由后续文档波次统一回执」；本节即该回执。§10 全章为 L5 设计规范来源，但按基线文档头部注 E 属「愿景口径示例不可照抄」；本表逐节登记 §10 设计组件 → 代码现实落点。
+> **判据口径**：与 §14 相同（代码是事实源）；事实源列为 2026-11-30 现取。
+
+| §10 设计组件 | 代码现状落点 | 判定 | 事实源 |
+|---|---|---|---|
+| §10.1 四套原子算子（Draft/Improve/Debug/Crossover） | `gsoe-evolution` 内模块 `four_operators`（未新建独立 crate，头部注 E 与 ADR-049 内嵌口径一致） | `文档滞后`（载体） | `crates/gsoe-evolution/src/four_operators.rs`（`AtomicOperatorTrait:143` / `OperatorContext:73` / 四算子 `:181/:219/:264/:335`）；`Test-Path crates/four-operators` = False |
+| §10.2 三因子父本选择器（Quality+Progress+Novelty，UCB+Softmax+冷却） | `gsoe-evolution` 内模块，`RandomSource` 可注入、评分纯函数、选择有状态（ADR-340 三分离） | `已一致` | `crates/gsoe-evolution/src/three_factor_selector.rs`（`RandomSource:37` / `ThreeFactorSelector:88-161`） |
+| §10.3 AEGIS-GSOE 四阶段（digest→plan→generate→select） | `gsoe-evolution` 内模块 `aegis`（AEGIS-lite 降级设计，ADR-050+ADR-049 决策 1 否决新建 `aegis-engine` crate）；Stage4 Critic 含 R2 三重守护 | `文档滞后`（载体） | `crates/gsoe-evolution/src/aegis/`（`AegisPipeline::run_once` `aegis/mod.rs:142`；`critic.rs` `run_m0_guard:235`）；lib.rs `:37-40` 偏差记录 |
+| §10.4 变体隔离池（VariantPool） | L8 `parliament` 内模块（ADR-051 决策不新建 crate，§14 表 §4.2 `variant-pool` 行已登记同一结论） | `文档滞后`（层与载体） | `crates/parliament/src/variant_pool.rs`；`crates/parliament/src/lib.rs` `pub mod variant_pool` |
+| §10.4 CheckpointPreserver（保留历史最佳 + 停止策略） | `gsoe-evolution` 内模块，`should_stop` 停止策略 `MAX_ATTEMPTS_BEFORE_STOP=10`（RSIBench 78.26% 发现落地） | `已一致` | `crates/gsoe-evolution/src/checkpoint_preserver.rs`（`evaluate:110` / `should_stop:136` / 常量 `:83`） |
+| §10.5 Skill 生命周期状态机（Probationary→Active→Archived） | `repo-wiki` 内模块 `skills::lifecycle`（MSCE 三态 + proptest），经 `chimera wiki --skills` 生产消费（W-V 前四工作流 G-3 接线） | `已一致` | `crates/repo-wiki/src/skills/lifecycle.rs`（`SkillLifecycleManager`）；`crates/chimera-cli/src/commands/wiki.rs:241` |
+| §10.1 `OperatorContext` 引用 `dual_experience_bank`（文档自相矛盾：§4.2 列 L5 新增 crate / §7.2 列 L2） | DualExperienceBank 唯一归属 L2 `mlc-engine`（ADR-338 裁决）；L5 经 `CardQuery` 依赖倒置消费，无直接依赖 | `文档滞后`（ADR 已裁） | `crates/mlc-engine`（ADR-338）；`crates/gsoe-evolution/src/four_operators.rs:38-48`（`CardQuery` trait） |
+| §4.2 `grpo-trainer`（L5 / 在线 GRPO / 🔴 v4.0 计划） | 未落地（与文档标注一致）；Rust 侧 RL 开发闸门下仅保留规划，`r2_path`/`r2_unfreeze` feature 门默认关闭 | `已一致`（计划态） | `crates/gsoe-evolution/Cargo.toml` `[features]`（`default=[]`）；基线文档 §17.3（仅保留规划，禁止实施） |
+| §10.1/§16.4 示例代码（`UnboundedSender` / Top-K `sort_by` / `nexus_contracts` 根导出 / §16.4 四事件名） | 均不可照抄：现实现为 bounded mpsc（容量 4096）/ `select_nth_unstable*` / mod 级导出；§16.4 事件名在 `nexus-events` 零命中（经验卡片走 `ExperienceCardBus` 双流） | `文档滞后`（头部注 E/D 已警示） | 基线文档头部注 D/E；`crates/event-bus/src/experience_card_bus.rs`；ADR-347 决策 4 |
+
+**本节小结（2026-12-03 修订；2026-11-30 现取基线）**：登记 **9** 条 §10 对照 —— `已一致` **4** 条 / `文档滞后` **5** 条 / `代码待补` **0** 条。**本表只覆盖 v3.4.0 文档 §10 的 9 条组件的载体落点，不构成对整个 L5 面的行为性结论**；原措辞「`文档滞后` 全部为载体偏差，无行为性偏差；L5 面无『文档硬约束未达成』项」已按代码事实撤销，理由如下：
+> ① **并非全部是载体偏差**：本表末行（§10.1/§16.4 示例代码）判定即非载体偏差 —— 文档示例写 `UnboundedSender`、Top-K `sort_by`、`nexus_contracts` 根导出与 §16.4 四事件名，现实现为 bounded mpsc（容量 4096）、`select_nth_unstable*`、mod 级导出，且 §16.4 四事件名在 `crates/nexus-events/src/types/` 零命中（经验卡片走 `crates/event-bus/src/experience_card_bus.rs` 双流），属**行为/接口形态偏差**（该行原判定「文档滞后（头部注 E/D 已警示）」成立）。
+> ② **L5 面存在 §10 之外的接线缺口**：2026-12-03 L5 契约头对拍实测 —— `repo-wiki` 的 `WikiUpdated` 事件在**生产装配面零投递**。注入点 `WikiStore::with_event_bus`（`crates/repo-wiki/src/store.rs`）的全仓调用点仅本 crate 自测与 `crates/repo-wiki/tests/write_cancellation_contract.rs`；L10 侧两条 WikiStore 生产构造点（`crates/chimera-cli/src/db_open.rs::open_wiki_store` 与 `crates/chimera-cli/src/composition.rs` 的 `WikiWorkflowPlane::get`）均只调 `WikiStore::open` ⇒ `crates/repo-wiki/src/store/writer.rs` 的 `publish_wiki_updated` 在 `ctx.bus` 为 `None` 时静默 `return`，消费方 `crates/efficiency-monitor/src/auditor.rs` 的 `count("WikiUpdated")` 生产恒 0。已按三态口径在 `crates/repo-wiki/src/lib.rs` 契约头登记为 **GATED**（变体仍被真实构造，故机器派生的 `PRODUCERS: 1 WikiUpdated` 不变——`scripts/crate_contract.py` 的口径是「src/ 内构造点」，非「生产已投递」，见 `crates/event-bus/src/lib.rs` 的「装配态口径」段）。
+§10 对照至此由 §14.1 统一承接，ADR-337 后果节承诺闭环；后续 L5 文档引用 §10 时以本表为落点对照权威。**L5 面的整体一致性须另按「模块面 LIVE/GATED/RETIRED + 生产接线」口径逐面核验，不得由本表的 9 条外推。**
 

@@ -11,6 +11,7 @@
 
 > **2026-11-21 全量重锚（ADR-328 W2-1/W2-2/W2-3 后）**：`warm_capabilities`/`cold_capabilities`（cmt 四层退场）与 `wal_entries`（scc WAL 面退场）三行删除；新增 `thread_handles`（ADR-294 面）与 `index_meta`（R11 W3b schema 版本面）两行；全部 DDL 指针按现取行号重锚。**同日二次重锚（W5-5/S5-6 行号位移）**：tree.rs 读池插入与 cmt 阻塞桥收敛使 DDL 行号整体位移（171→204 / 223→256 / 539→595 / 549→605 / 562→618），由 G-41 的 DDL 指针校验门捕获并按符号名重锚——门牙按设计生效。
 > **三次重锚（2026-11-29 迁移框架落位，L5 W-V1 捕获）**：M-2/M-3 统一迁移框架（nexus-core `run_migrations`）使 repo-wiki 5 表与 session-store 3 表的 DDL 整体迁入各自 `src/schema_migration.rs`，旧 8 条 CREATE TABLE 指针 + 4 条索引指针失效；G-41 DDL 指针校验门捕获后按符号名重锚至迁移文件（entries:102 / wiki_write_receipts:169 / anchors:113 / entry_relations:124 / distilled_insights:137 / segments:84 / events:94 / index_meta:103）——门牙按设计生效。
+> **四次补登记（2026-12-03，L5 契约头对拍捕获）**：§1 双向差集自检（对 `crates/*/src` 抽 `CREATE [VIRTUAL] TABLE [IF NOT EXISTS] <name>`，排除 `tests/` 与 bench）发现**三个生产建表点此前未登记** —— repo-wiki 的 `schema_meta`（两个迁移集各建一次：`entries` 迁移集与工作流迁移集，故同名表在同一库内以 `IF NOT EXISTS` 幂等共存）、以及 gsoe-evolution `state.db` 的 `schema_meta` / `state` / `outbox` 三表（此前 §1 完全未收录 GSOE 状态库）。本次补登记并按符号名重锚指针（repo-wiki `schema_meta`:98 与 :297、gsoe `schema_meta`:96、`state`:102、`outbox`:110）。GSOE 三表的**生产消费面为 GATED** —— 仅 chimera-cli `r2_unfreeze` 组合根装配（`composition.rs` 的 `SqliteEvolutionStateStore::open` eager 打开、失败 fail-closed），默认构建零落库。
 
 | 表 | crate（层） | DDL 证据 | 键 / 索引 | 用途 |
 |----|------------|---------|-----------|------|
@@ -25,10 +26,14 @@
 | `anchors` | repo-wiki (L5) | `src/schema_migration.rs:113` | PK `anchor_id`（`idx_anchors_entity`/`idx_anchors_layer` `:122-123`） | 代码锚点 |
 | `entry_relations` | repo-wiki (L5) | `src/schema_migration.rs:124` | PK `relation_id`（`idx_relations_source/target` `:135-136`） | 条目关系边 |
 | `distilled_insights` | repo-wiki (L5) | `src/schema_migration.rs:137` | PK `insight_id` | 蒸馏洞察（保留零写入） |
+| `schema_meta` | repo-wiki (L5) | `src/schema_migration.rs:98`（`:297` 同名第二处，工作流迁移集） | PK `key`（`value`） | Wiki 库版本面；`entries_schema_version` / `fts_version` / `workflow_schema_version` 三键并存（工作流键独立，见 §4） |
 | `entries_fts` (虚拟表) | repo-wiki (L5) | `src/fts.rs:94`（trigram/unicode61 共用建表点）；名常量 `src/fts.rs:16` | FTS5 外部内容表 + schema/tokenizer/trigger/摘要校验 | CJK 全文检索；查询统一 Current 谓词（§3） |
 | `workflow_runs` | repo-wiki (L5) | `src/schema_migration.rs:301` | PK `run_id`；state/started_at/finished_at + 五类节点计数 | 工作流运行状态面（x-23 Task 9）；UPSERT 两写（受理/终态），版本键独立 `workflow_schema_version` |
 | `workflow_node_audit` | repo-wiki (L5) | `src/schema_migration.rs:314` | `seq` AUTOINCREMENT PK + `idx_wf_node_audit_run`(`:328`) | 工作流节点审计（append-only，只存 digest/artifact ref/状态/耗时；正文与向量不进审计库） |
 | `entries`（**独立库同名表**） | repo-wiki (L5) | `src/agent_grep.rs:190`（`CREATE TABLE`，**无** `IF NOT EXISTS`） | PK `entry_id` | `chimera grep` 专用一次性索引库，与 WikiStore 不共库 |
+| `schema_meta`（**独立库同名表**） | gsoe-evolution (L5, **GATED**：`r2_unfreeze` 门后) | `src/state/migration.rs:96` | PK `key`（`value`） | GSOE 状态库版本面（`state.db`）；单键 `schema_version`（值 `1`） |
+| `state` | gsoe-evolution (L5, **GATED**：`r2_unfreeze` 门后) | `src/state/migration.rs:102` | PK `id`（`CHECK (id = 1)` 单行快照）+ `revision` CAS 守卫列 | GSOE 进化状态单行快照（`payload` BLOB = MessagePack `EvolutionSnapshot`） |
+| `outbox` | gsoe-evolution (L5, **GATED**：`r2_unfreeze` 门后) | `src/state/migration.rs:110` | `seq` AUTOINCREMENT PK + `idx_outbox_unpublished`(`:117`) | 至少一次 outbox 队列（`payload` BLOB = MessagePack `NexusEvent`；未发布事件下次启动重放） |
 | `segments` | session-store (L3) | `src/schema_migration.rs:84` | PK `segment_id` + `idx_segments_session`(`:92`) | 会话分段树（ADR-141） |
 | `events` | session-store (L3) | `src/schema_migration.rs:94` | 复合 PK `(session_id, offset)` + `idx_events_session_offset`(`:101`) | append-only 会话事件流 |
 | `index_meta` | session-store (L3) | `src/schema_migration.rs:103` | PK `key`（`value`） | schema 版本面（R11 W3b，ADR-213 Checkpoint F3 同款模式；首行 `schema_version='1'` 经 `INSERT OR IGNORE` 补记，legacy 库补建后即 v1，无需数据迁移） |
@@ -41,6 +46,7 @@
 |------|-------|
 | `~/.chimera/omega.yaml`（主配置） | `crates/chimera-cli/src/config.rs:35`（`:38-39` 平台展开） |
 | `~/.chimera/wiki.db` | `crates/chimera-cli/src/config.rs:281` |
+| `~/.chimera/gsoe/state.db` | `crates/gsoe-evolution/src/state/store.rs:190`（env 覆盖 `CHIMERA_GSOE_STATE_DB`，`:75`/`:185`）；仅 chimera-cli `r2_unfreeze` 组合根装配 |
 | `~/.chimera/experience_cards.db` | `crates/chimera-cli/src/experience_loop.rs:89-99`（`experience_db_path`；打开失败诚实降级内存态） |
 | `~/.aether/memory/procedural.db` | `crates/mlc-engine/src/config.rs:202` |
 | repo-wiki / mca-gateway / session-store / chimera-tui 库路径 | **无内置默认**，由调用方传入 |
@@ -62,6 +68,7 @@
 - **repo-wiki**：`REPO_WIKI_MIGRATIONS` 当前 v1–v4，版本镜像是 `schema_meta.entries_schema_version`。v1 建基础表，v2 补 `temporal_meta`，v3 安装 archived→Current 回归触发器与 Current/invalid partial index，v4 建幂等写回执表。FTS5 虚拟表在迁移成功后由 `init_fts_table` 独立初始化/修复，其版本与 digest 仍写 `schema_meta`。
 - **repo-wiki 工作流审计（x-23 Task 9）**：`WORKFLOW_MIGRATIONS` 当前 v1，版本镜像为**独立键** `schema_meta.workflow_schema_version`（`WorkflowMigrationConnection`）。v1 建 `workflow_runs` + `workflow_node_audit`（append-only）。独立键的 WHY：entries 版本不随审计表升级，旧 repo-wiki 二进制打开新库仍可正常回滚（其 `current_version` 只读 `entries_schema_version`，新表对其不可见亦不构成阻碍）。
 - **session-store**：`SESSION_STORE_MIGRATIONS` 当前 v1，版本镜像为 `index_meta.schema_version`；v1 创建 `segments`/`events`/`index_meta`。
+- **gsoe-evolution**（L5，`state.db`）：**不走** `nexus_core::run_migrations` 通用框架，自带 `crates/gsoe-evolution/src/state/migration.rs::migrate_and_guard`（v1 建 `schema_meta`/`state`/`outbox`）；版本镜像为 `schema_meta.schema_version`（值 `1`）。版本守卫语义与通用框架**不同向**：此处是「库版本 **>** 代码 `SCHEMA_VERSION` ⇒ 返回 `FutureSchema` 拒绝打开」，旧二进制绝不打开新 schema 文件（保证降级回滚安全）；≤ 当前版本一律可读（同构 schema 内新增字段以 serde 默认值兼容）。生产 store 仅在 chimera-cli `r2_unfreeze` 组合根装配（`composition.rs` 的 `SqliteEvolutionStateStore::open` eager 打开、失败 fail-closed），默认构建无此库。
 - **兼容语义**：旧库版本不高于迁移表时只执行缺失步骤；数据库版本高于迁移表或版本文本非法时显式拒绝。任一步骤失败回滚 schema 与版本，禁止部分升级。
 - **易误认点**：`cmt-tiering` 已无 `migrator.rs`；`faae-router/src/routing_history.rs` 的 `schema_version` 是记录体格式版本，不是数据库 schema 版本。`index_meta.schema_version` 现在是真实迁移分支判据，不再是占位。
 
