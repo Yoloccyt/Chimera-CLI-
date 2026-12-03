@@ -1,6 +1,6 @@
 # ADR-357：L5 残余缺口闭合——观测接线、契约死面、取消语义与配置边界（DEC-L5-17 ~ DEC-L5-21）
 
-- 状态：Proposed
+- 状态：Accepted（2026-12-03，Task 1~3 实施并验证；提交 `c9f33878` / `b046c97e` / `04151b45`）
 - 日期：2026-12-03
 - 决策键：DEC-L5-17、DEC-L5-18、DEC-L5-19、DEC-L5-20、DEC-L5-21
 - 关联：ADR-354（L0 工作流契约与 `TaskKind::IoBound` 路由）、ADR-355（共享 DAG 内核抽取）、ADR-356（govd 真依赖 DAG）、ADR-349（D-01 写提交边界）、ADR-350（写队列有界化）、ADR-347（公开面三态治理）、ADR-344（L0 知识端口与 HNSW 所有权）；规格 `.trae/specs/audit-and-refactor-l5-knowledge-layer/spec.md`（§1.7 冲突台账 R-01~R-03、§2.1 诊断表 A1/A2/A3/A4、§8.1 决策表）
@@ -89,4 +89,19 @@ L5 波次重构（ADR-340~356）已收口，但本轮穷尽式审计在其之后
 - **正向**：A1 恢复「经验沉淀率」的可信度（Ω₆ 复用率的核心指标从结构上恒 0 变为可反映真实沉淀），并消除 `crates/repo-wiki/src/store/writer.rs:240-241` 的误导性注释；A2 使 HNSW 重建获得资源门、审计与 deadline 治理，`WorkflowKind` 七变体全部有实现（契约面与实现面一致）；A3 使限流等待自身可取消并区分「取消」与「窗口结束」（内核 drop 兜底的隐式依赖被显式化）；A4 使配置错误在装配期显式失败而非降级成不可解释的运行期特征；A5/A6 使零消费者公开面在三态口径下可判读。
 - **负向**：A1 使 `WikiUpdated` 真实投递，事件量增加（`WikiUpdated` 载荷已含 `delta` 字段，UPSERT 命中记 0），并使 auditor 指标数值发生口径跳变（历史不可直接比较）；A2 增加一条重建执行路径（须保证 epoch CAS 不退化）；A4 使越界旧配置**开始失败**（行为收紧，升级前须体检配置）；A3/A5/A6 无运行时代价。
 - **口径提示**：A1 的修复点是**接线**而非指标定义——「经验沉淀率」的分母与统计口径不变，变的只是分子从恒 0 变为真实计数；A4 的上界取值（读池 64 / 写队列 65_536）是**首版待校准值**，实施时以历史实测数据定稿并回写本 ADR，本文不登记经校准的最终数值。
-- **治理提示**：本 ADR 覆盖 L5 的残余缺口闭合，**不**扩张为全仓零消费面治理（DEC-L5-21）；A5/A6 的删除须待一个 major 迁移窗口后另行评估（DEC-L5-20）；本 ADR 状态为 Proposed——DEC-L5-17~21 在 Task 1~3 实施并回填提交号后方可转 Accepted。
+- **治理提示**：本 ADR 覆盖 L5 的残余缺口闭合，**不**扩张为全仓零消费面治理（DEC-L5-21）；A5/A6 的删除须待一个 major 迁移窗口后另行评估（DEC-L5-20）。
+
+## 实施回执（2026-12-03 回填）
+
+| 决策 | 提交 | 实施偏差与证据 |
+|---|---|---|
+| DEC-L5-17（A1） | `c9f33878` | 新增 `open_wiki_store_with_bus`；`WorkflowPlane` 持共享 bus；`commands/mod.rs:231` 经 `ctx_ref` 传 `app_ctx.bus.clone()`；wiki search 走带 bus 入口。`skills`/`anchors` 经核实为**只读**（skills 的 outcome 只更新内存生命周期），保持无 bus。`wiki_updated_delivery` 2/2 绿（生产装配由 `RecvTimeout` 转绿）。 |
+| DEC-L5-18（A2） | `b046c97e` | `WikiIndexRebuild` handler 已注册。**实施偏差（不改变决策意图）**：该 kind 因 SQLite 快照必须异步等待，外层走 `run_async` 而非 `run_cpu`（同步 `run_cpu` 无法 await，`block_on` 会阻塞 async worker）；纯 CPU 建图仍在 `spawn_blocking` 内经 `ComputeBridge::route` 路由，并以 task-local `NODE_CPU_TASK_KIND` 传递归因键。epoch CAS 与发布闸门原文未动。 |
+| DEC-L5-18（A3） | `b046c97e` | per-run `CancellationToken` 经 `WikiShared.cancel` 传入 `execute`；`LimitOutcome::{Ready,Cancelled}` 穷举分流。结构锁字面量 `acquire(CancellationToken::new())` 已消失。 |
+| DEC-L5-19（A4） | `04151b45` | 上界定稿 **读池 64 / 写队列 65,536**（首版保守值，仍标「待校准」）；`WikiConfig::validate()` 复用 `WikiError::InvalidInput`；`open_with_config` 在任何连接前校验；静默 clamp/`.max(1)` 已删除。`config_bounds_contract` 5/5。 |
+| DEC-L5-20（A5/A6） | `04151b45` | repo-wiki：`WikiTextEmbedder` 与 `HnswStore` 兼容 re-export 标 GATED，其余候选经内部生产调用核实为 LIVE；**gsoe-evolution 候选模块经 Grep 核实全部维持 LIVE**（审计阶段的「上游 0」是只查 `chimera-cli/src` 而漏了 `composition.rs` 的 r2_unfreeze 路径与 crate 内部调用所致），未错标。两 `lib.rs` 非注释变更 = 0。 |
+| DEC-L5-21 | 同上 | 治理面严格限定 L5，未做全仓零消费治理。 |
+
+**验证汇总**（均 rc=0）：`cargo check -p chimera-cli --all-targets`；`wiki_updated_delivery` 2/2；`workflow_index_rebuild` 3/3；`workflow_limiter_cancellation` 2/2；`workflow_cancellation` 3/3；`store_read_hardening` 7/7；`workflow_dag_contract` 9/9；`config_bounds_contract` 5/5；`a4_strict_reads` 4/4；`a5_hardening` 12/12；`store_public_api` 25/25；两 crate clippy `-D warnings` 与 fmt。
+
+**未验证/待办**：万级条目 HNSW 重建的 Rayon 分支（小样本仅覆盖 Inline）；`WikiUpdated` 真实 CLI ingest 的端到端审计计数；事件投递量增加的吞吐基线；Linux quiet runner 性能数据。

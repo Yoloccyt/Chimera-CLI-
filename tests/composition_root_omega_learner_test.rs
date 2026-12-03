@@ -51,9 +51,7 @@ mod tests {
             .lines()
             .find(|l| l.trim_start().starts_with("r2_unfreeze = ["))
             .unwrap_or_else(|| {
-                panic!(
-                    "r2_unfreeze feature not found in chimera-cli/Cargo.toml:\n{cargo_toml}"
-                )
+                panic!("r2_unfreeze feature not found in chimera-cli/Cargo.toml:\n{cargo_toml}")
             });
 
         // 逐元素断言：两个必需依赖都必须被 R2 解冻门激活
