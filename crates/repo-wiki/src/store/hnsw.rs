@@ -29,7 +29,7 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
-use nexus_compute::HnswStore;
+use nexus_compute::{bridge, DispatchPlan, HnswStore, TaskKind};
 use nexus_contracts::VectorStore;
 use tokio::task::spawn_blocking;
 
@@ -72,6 +72,15 @@ impl WikiStore {
     /// 重建结果在发布前被丢弃(epoch 被并发写超越)时,基于最新 epoch 有界
     /// 重试(`MAX_REBUILD_ATTEMPTS`),绝不把陈旧图顶替为新状态。
     pub(crate) async fn ensure_hnsw_index(&self) -> Result<(), WikiError> {
+        self.ensure_hnsw_index_inner(None).await
+    }
+
+    /// `cpu_task_kind = Some` 时，建图闭包经计算桥路由（工作流 A2）；
+    /// `None` 保持检索惰性重建的既有执行路径。
+    async fn ensure_hnsw_index_inner(
+        &self,
+        cpu_task_kind: Option<nexus_compute::TaskKind>,
+    ) -> Result<(), WikiError> {
         let is_fresh = self.hnsw_built_epoch.load(Ordering::Acquire)
             == self.hnsw_epoch.load(Ordering::Relaxed)
             && self.hnsw.read().map(|g| g.is_some()).unwrap_or(false);
@@ -100,7 +109,7 @@ impl WikiStore {
                 } else {
                     IndexRebuildReason::StaleIndex
                 };
-            match self.rebuild_hnsw_index(observed_epoch).await {
+            match self.rebuild_hnsw_index(observed_epoch, cpu_task_kind).await {
                 Ok(true) => {
                     self.metrics.record_rebuild(reason, true);
                     return Ok(());
@@ -127,6 +136,24 @@ impl WikiStore {
                 "hnsw rebuild repeatedly raced with concurrent writes".to_string(),
             ))
         }
+    }
+
+    /// 工作流重建入口 — 与检索惰性重建共用单飞闸、重试和发布闸门，
+    /// 仅将纯 CPU 建图阶段额外交由 [`nexus_compute::ComputeBridge`] 路由。
+    ///
+    /// WHY 单独入口:工作流节点需要 `TaskKind` 归因到计算桥;普通检索路径
+    /// 保持原有 `spawn_blocking` 直建，不改变其性能特征。
+    pub(crate) async fn ensure_hnsw_index_for_workflow(
+        &self,
+        cpu_task_kind: nexus_compute::TaskKind,
+    ) -> Result<(), WikiError> {
+        self.ensure_hnsw_index_inner(Some(cpu_task_kind)).await
+    }
+
+    /// 已发布 dense 索引对应的数据 epoch;`None` = 从未成功构建。
+    pub(crate) fn hnsw_built_epoch(&self) -> Option<usize> {
+        let epoch = self.hnsw_built_epoch.load(Ordering::Acquire);
+        (epoch != usize::MAX).then_some(epoch)
     }
 
     /// 读连接取 Current 行快照并**立即释放读连接**(D-10 第一阶段)。
@@ -186,7 +213,11 @@ impl WikiStore {
     /// - `Ok(true)`:索引已发布,`hnsw_built_epoch` 推进到 `build_epoch`
     /// - `Ok(false)`:发布前被丢弃(取消 / epoch 已变化 / 版本槽被更高版本占据)
     /// - `Err`:快照或建图失败(含损坏行观测)
-    async fn rebuild_hnsw_index(&self, build_epoch: usize) -> Result<bool, WikiError> {
+    async fn rebuild_hnsw_index(
+        &self,
+        build_epoch: usize,
+        cpu_task_kind: Option<TaskKind>,
+    ) -> Result<bool, WikiError> {
         // 阶段 1:读连接取行快照并释放读连接(D-10)。
         let rows = self.snapshot_current_embeddings().await?;
 
@@ -202,28 +233,58 @@ impl WikiStore {
         let metrics = Arc::clone(&self.metrics);
         let hnsw_config = self.config.hnsw.clone();
         let dim = self.config.vector_dim;
+        let row_count = rows.len();
 
         spawn_blocking(move || -> Result<bool, WikiError> {
-            if cancel_flag.load(Ordering::Acquire) {
-                return Ok(false);
-            }
-            // 构建新索引(独立实例,构建完成后经 CAS 原子替换)
-            let index = HnswStore::with_config(dim, &hnsw_config);
-            for (id, embedding) in &rows {
-                // 长构建中点检查:尽早响应取消,避免无意义 CPU 消耗
+            // None = 构建已被取消；不得发布任何（包括空的）索引。
+            let build_index = move || -> Result<Option<Arc<HnswStore>>, WikiError> {
                 if cancel_flag.load(Ordering::Acquire) {
-                    return Ok(false);
+                    return Ok(None);
                 }
-                index
-                    .upsert(id, embedding, ())
-                    .map_err(|e| WikiError::VectorIndexError(format!("hnsw upsert {id}: {e}")))?;
-            }
+                // 构建新索引(独立实例,构建完成后经 CAS 原子替换)
+                let index = HnswStore::with_config(dim, &hnsw_config);
+                for (id, embedding) in &rows {
+                    // 长构建中点检查:尽早响应取消,避免无意义 CPU 消耗
+                    if cancel_flag.load(Ordering::Acquire) {
+                        return Ok(None);
+                    }
+                    index.upsert(id, embedding, ()).map_err(|e| {
+                        WikiError::VectorIndexError(format!("hnsw upsert {id}: {e}"))
+                    })?;
+                }
+                Ok(Some(Arc::new(index)))
+            };
+
+            // 工作流路径经计算桥唯一入口；检索惰性重建保持直接建图。
+            // Rayon 分支仅把纯 CPU 建图送入桥专用池，当前线程是 blocking
+            // 池线程，等待期间不占 async worker，也不存在运行时嵌套。
+            let index = match cpu_task_kind {
+                Some(kind) => match bridge().route(kind, row_count) {
+                    DispatchPlan::Inline | DispatchPlan::Async => build_index(),
+                    DispatchPlan::Rayon => {
+                        let mut results = bridge().spawn_compute_batch(kind, vec![build_index]);
+                        match results.pop() {
+                            Some(Ok(result)) => result,
+                            Some(Err(error)) => Err(WikiError::VectorIndexError(format!(
+                                "compute bridge hnsw rebuild: {error}"
+                            ))),
+                            None => Err(WikiError::VectorIndexError(
+                                "compute bridge returned no hnsw rebuild result".into(),
+                            )),
+                        }
+                    }
+                },
+                None => build_index(),
+            };
+            let Some(index) = index? else {
+                return Ok(false);
+            };
             // 发布前 epoch 校验:构建期间到达的写操作已使数据版本前移,
             // 本次快照过期——丢弃,由调用方基于新 epoch 重试。
             if epoch.load(Ordering::Acquire) != build_epoch {
                 return Ok(false);
             }
-            publish_hnsw(&hnsw, &built, Arc::new(index), build_epoch)
+            publish_hnsw(&hnsw, &built, index, build_epoch)
         })
         .await
         .map_err(WikiError::BlockingJoinError)

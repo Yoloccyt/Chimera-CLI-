@@ -1,16 +1,18 @@
 //! L5 领域 WorkflowTask handlers —— wiki 三面经共享 DAG 内核调度的真实执行体
-//! （x-23 Task 10，兑现 Task 8 契约「Task 10 的七类 handler」中的 wiki 三席）
+//! （x-23 Task 10，兑现 Task 8 契约「Task 10 的七类 handler」中的 wiki 三席；
+//! ADR-357 DEC-L5-18 补齐第四席 `WikiIndexRebuild`）
 //!
 //! 对应架构层: **L5 Knowledge**（repo-wiki）
 //!
 //! # 设计约束（x-23 歧义裁决 #1：编排不越权）
 //! - 每个 handler 只包一个**领域既有入口**（`ingest_quest` / typed `search` /
-//!   渐进加载器）——DAG 层只负责依赖/并发/取消/审计，业务语义零重实现;
+//!   `ensure_hnsw_index` / 渐进加载器）——DAG 层只负责依赖/并发/取消/审计，
+//!   业务语义零重实现;
 //! - 契约 `WorkflowOutput` 只回 digest/artifact ref/metrics（x-23 计划
 //!   Assumption 4），业务正文经 [`WorkflowSinks`] 回传给提交方（进程内通道）;
 //! - 资源类别与 Task 8 契约语义对齐：`DbWrite`（ingest，端口信号量单写者）
-//!   / `DbRead`（search，只读连接池）/ `Io`（skill body on demand，
-//!   未来外部 body 源不改路由）。
+//!   / `DbRead`（search，只读连接池）/ `Cpu`（索引重建，建图经计算桥）
+//!   / `Io`（skill body on demand，未来外部 body 源不改路由）。
 //!
 //! # 幂等与取消
 //! - ingest 节点幂等性由 `ingest_quest` 自证（UPSERT + 锚点存在性预检，
@@ -141,6 +143,12 @@ impl WikiWorkflowHandlers {
             Arc::new(SkillLoadTask {
                 loader: self.loader.clone(),
                 sinks,
+            }),
+        );
+        map.insert(
+            WorkflowKind::WikiIndexRebuild,
+            Arc::new(WikiIndexRebuildTask {
+                store: self.store.clone(),
             }),
         );
         map
@@ -274,6 +282,69 @@ impl WorkflowTask for WikiSearchTask {
                 output_digest: digest,
                 artifacts: Vec::new(),
                 metrics: vec![("hits".to_string(), hit_count)],
+            })
+        })
+    }
+}
+
+/// WikiIndexRebuild —— HNSW 全量重建的 DAG 执行体。
+///
+/// 异步入口是唯一可行的不阻塞 runtime 方案：快照是 SQLite 异步读，建图已由
+/// `spawn_blocking` 承载；计算桥在 store 的建图阶段内部路由。因此端口对
+/// `Cpu` 节点的外层 `run_cpu_via_bridge` 必须对本 kind 放行 async 入口。
+struct WikiIndexRebuildTask {
+    store: WikiStore,
+}
+
+impl WorkflowTask for WikiIndexRebuildTask {
+    fn kind(&self) -> WorkflowKind {
+        WorkflowKind::WikiIndexRebuild
+    }
+
+    fn run_async<'a>(
+        &'a self,
+        _input: &'a [u8],
+        context: &'a WorkflowContext,
+    ) -> BoxFuture<'a, Result<WorkflowOutput, WorkflowError>> {
+        Box::pin(async move {
+            check_entry(context)?;
+            let started = Instant::now();
+            let rebuilds_before = self.store.metrics().rebuilds.snapshot().total;
+            let entries = self.store.count().await.map_err(wiki_workflow_error)?;
+            let rebuild = self
+                .store
+                .ensure_hnsw_index_for_workflow(super::current_cpu_task_kind());
+            tokio::time::timeout_at(tokio::time::Instant::from_std(context.deadline), rebuild)
+                .await
+                .map_err(|_| WorkflowError::DeadlineExceeded)?
+                .map_err(wiki_workflow_error)?;
+            if Instant::now() > context.deadline {
+                return Err(WorkflowError::DeadlineExceeded);
+            }
+            let epoch = self
+                .store
+                .hnsw_built_epoch()
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "unchanged".to_string());
+            let rebuilds = self
+                .store
+                .metrics()
+                .rebuilds
+                .snapshot()
+                .total
+                .saturating_sub(rebuilds_before);
+            let digest = sha256_hex(format!("hnsw:{epoch}:{entries}").as_bytes());
+            Ok(WorkflowOutput {
+                output_digest: digest,
+                artifacts: Vec::new(),
+                metrics: vec![
+                    ("total_entries".to_string(), f64::from(entries)),
+                    ("rebuild_attempts".to_string(), rebuilds as f64),
+                    (
+                        "duration_ms".to_string(),
+                        started.elapsed().as_millis() as f64,
+                    ),
+                ],
             })
         })
     }
@@ -453,6 +524,100 @@ mod tests {
         let hits = sinks.search_hits().await;
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].entry_id.as_str(), "e-1");
+    }
+
+    #[tokio::test]
+    async fn index_rebuild_task_builds_and_reports_digest() {
+        let (_tmp, store) = temp_store();
+        store
+            .insert(crate::types::WikiEntry::new(
+                "e-rebuild",
+                "重建条目",
+                "HNSW rebuild",
+                vec!["index".into()],
+                vec![0.0; 512],
+            ))
+            .await
+            .expect("插入条目");
+        let loader = ProgressiveSkillLoader::new(0.5);
+        let sinks = Arc::new(WorkflowSinks::default());
+        let mut registry = WikiWorkflowHandlers::new(store.clone(), loader).into_registry(sinks);
+        let task = registry
+            .remove(&WorkflowKind::WikiIndexRebuild)
+            .expect("rebuild handler");
+        let context = WorkflowContext {
+            cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            deadline: Instant::now() + std::time::Duration::from_secs(30),
+            attempt: 1,
+        };
+
+        let output = task
+            .run_async(&[], &context)
+            .await
+            .expect("rebuild 节点应成功");
+        assert!(!output.output_digest.is_empty());
+        assert!(output.artifacts.is_empty());
+        assert_eq!(
+            output
+                .metrics
+                .iter()
+                .find(|(key, _)| key == "total_entries")
+                .map(|(_, value)| *value),
+            Some(1.0)
+        );
+        assert!(store.hnsw_built_epoch().is_some());
+    }
+
+    #[tokio::test]
+    async fn index_rebuild_dag_succeeds_through_cpu_dispatch() {
+        let (_tmp, store) = temp_store();
+        let loader = ProgressiveSkillLoader::new(0.5);
+        let sinks = Arc::new(WorkflowSinks::default());
+        let handlers = WikiWorkflowHandlers::new(store, loader).into_registry(sinks);
+        let port = WikiWorkflowPort::in_memory(WorkflowPortConfig::default());
+        let node_id = nexus_contracts::workflow_contract::NodeId::new("rebuild-cpu");
+        let submission = nexus_contracts::workflow_contract::WorkflowSubmission {
+            spec: nexus_contracts::workflow_contract::DagSpec {
+                id: nexus_contracts::workflow_contract::DagId::new("wiki-rebuild-cpu"),
+                nodes: vec![nexus_contracts::workflow_contract::NodeSpec {
+                    id: node_id.clone(),
+                    kind: WorkflowKind::WikiIndexRebuild,
+                    dependencies: Vec::new(),
+                    priority: nexus_contracts::TaskPriority::Medium,
+                    resource: nexus_contracts::workflow_contract::ResourceClass::Cpu,
+                    budget: nexus_contracts::workflow_contract::ResourceBudget {
+                        max_items: 1_000,
+                        max_bytes: 1,
+                        max_duration: std::time::Duration::from_secs(30),
+                    },
+                    retry: nexus_contracts::workflow_contract::RetryPolicy {
+                        max_attempts: 1,
+                        initial_backoff: std::time::Duration::from_millis(1),
+                        max_backoff: std::time::Duration::from_millis(4),
+                    },
+                    input_digest: "rebuild".into(),
+                }],
+            },
+            inputs: HashMap::from([(node_id, Vec::new())]),
+            handlers,
+        };
+        use nexus_contracts::workflow_contract::WorkflowPort as _;
+        let run_id = port.submit(submission).await.expect("提交应受理");
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        let snapshot = loop {
+            let snap = port.snapshot(run_id.clone()).await.expect("快照可读");
+            if snap.state != nexus_contracts::workflow_contract::WorkflowRunState::Running
+                || Instant::now() > deadline
+            {
+                break snap;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        };
+        assert_eq!(
+            snapshot.state,
+            nexus_contracts::workflow_contract::WorkflowRunState::Succeeded,
+            "Cpu 重建节点必须经 async 例外路径成功: {snapshot:?}"
+        );
     }
 
     #[tokio::test]

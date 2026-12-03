@@ -23,7 +23,8 @@
 //!   审计落盘;重试语义由 handler 自证幂等（x-23 Task 10 装配真实写路径）。
 //!
 //! # LIVE 状态（x-23 Task 10）
-//! 本端口 + `handler` 模块（WikiIngest/WikiSearch/SkillLoad 执行体）已由
+//! 本端口 + `handler` 模块（WikiIngest/WikiSearch/WikiIndexRebuild/SkillLoad
+//! 执行体）已由
 //! L10 组合根 `WorkflowPlane` 装配，经 `chimera wiki --ingest/--skills/<query>`
 //! 承载真实生产流量（GATED → LIVE 台账翻转随 Task 12 文档批同批落档）。
 
@@ -38,7 +39,7 @@ use std::time::{Duration, Instant};
 
 use nexus_compute::workflow::{
     run_dag, BoxFuture, Commit, DagBuildError, DagConfig, DagDriver, DagExit, DagGraph, DagNode,
-    ExecutionLimiter, ReadyEdit, ReadyOrderKind, Termination,
+    ExecutionLimiter, LimitOutcome, ReadyEdit, ReadyOrderKind, Termination,
 };
 use nexus_compute::{bridge, DispatchPlan, TaskKind};
 use nexus_contracts::workflow_contract::{
@@ -350,6 +351,18 @@ fn priority_rank(priority: TaskPriority) -> u8 {
     }
 }
 
+tokio::task_local! {
+    /// 当前节点的计算桥归因键；仅在 handler 执行 future 的作用域内可见。
+    static NODE_CPU_TASK_KIND: TaskKind;
+}
+
+/// handler 读取本节点计算桥归因键；直接单测等无作用域场景回退 Generic。
+pub(super) fn current_cpu_task_kind() -> TaskKind {
+    NODE_CPU_TASK_KIND
+        .try_with(|kind| *kind)
+        .unwrap_or(TaskKind::Generic)
+}
+
 /// 节点执行上下文（`DagNode` 载荷）
 struct NodeCtx {
     spec: NodeSpec,
@@ -368,6 +381,8 @@ struct WikiShared {
     telemetry: Arc<WorkflowTelemetry>,
     /// 协作式取消旗标（`WorkflowContext.cancelled` 的共享源）
     cancelled: Arc<AtomicBool>,
+    /// per-run 内核取消令牌的共享副本（资源门等待自身也要响应取消）
+    cancel: CancellationToken,
     run_id: WorkflowRunId,
     cpu_task_kind: TaskKind,
 }
@@ -427,6 +442,7 @@ impl<'a> DagDriver<'a, NodeId, NodeCtx, WorkflowOutput, WorkflowError> for WikiD
         };
         let gates = Arc::clone(&shared.gates);
         let cancelled = Arc::clone(&shared.cancelled);
+        let run_cancel = shared.cancel.clone();
         let cpu_task_kind = shared.cpu_task_kind;
         Box::pin(async move {
             // 资源门:per-class 信号量(permit 覆盖整个节点执行区间)
@@ -441,8 +457,13 @@ impl<'a> DagDriver<'a, NodeId, NodeCtx, WorkflowOutput, WorkflowError> for WikiD
             };
             // 启动间隔 limiter(Io/Subprocess 待校准;默认 ZERO 关闭)
             if let Some(limiter) = gates.limiter(spec.resource) {
-                // 取消由内核 drop future 承载,此处令牌永不取消(简化面)
-                let _ = limiter.acquire(CancellationToken::new()).await;
+                // WHY 传 per-run token:等待本身响应取消，不再仅依赖内核 drop。
+                match limiter.acquire(run_cancel).await {
+                    LimitOutcome::Ready => {}
+                    LimitOutcome::Cancelled => {
+                        return Termination::Completed(Err(WorkflowError::Cancelled));
+                    }
+                }
             }
 
             // 业务重试环:只包 Transient / DeadlineExceeded,指数退避双界。
@@ -462,8 +483,18 @@ impl<'a> DagDriver<'a, NodeId, NodeCtx, WorkflowOutput, WorkflowError> for WikiD
                     attempt,
                 };
                 let started = Instant::now();
-                let result = if spec.resource == ResourceClass::Cpu {
+                // WHY WikiIndexRebuild 例外:其 SQLite 快照必须异步等待，纯 CPU
+                // 建图已在 store 的 spawn_blocking 内再经计算桥路由；外层
+                // run_cpu 同步入口无法 await 快照，block_on 会阻塞 async worker。
+                let rebuild_is_async = spec.kind == WorkflowKind::WikiIndexRebuild;
+                let result = if spec.resource == ResourceClass::Cpu && !rebuild_is_async {
                     run_cpu_via_bridge(cpu_task_kind, &handler, &input, &context).await
+                } else if rebuild_is_async {
+                    // WHY task-local:WorkflowContext 是 L0 契约，不携带 adapter
+                    // 的 TaskKind；作用域只覆盖本节点 future，无进程全局状态。
+                    NODE_CPU_TASK_KIND
+                        .scope(cpu_task_kind, handler.run_async(&input, &context))
+                        .await
                 } else {
                     handler.run_async(&input, &context).await
                 };
@@ -815,6 +846,7 @@ impl WorkflowPort for WikiWorkflowPort {
                 audit: Arc::clone(&self.audit),
                 telemetry: Arc::clone(&self.telemetry),
                 cancelled: Arc::clone(&flag),
+                cancel: cancel.clone(),
                 run_id: run_id.clone(),
                 cpu_task_kind: self.config.cpu_task_kind,
             };
