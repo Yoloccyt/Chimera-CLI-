@@ -19,13 +19,26 @@
 //!   three_factor_selector / operators::card_feedback / operators::variant_subscriber /
 //!   operators::parent_context / operators::router(选择、反馈与独立 execute) /
 //!   four_operators / CardQuery(L10 CmtCardQuery 注入)
+//!   (A6 复核:`EvolutionFeedbackPlane::assemble` 在无 feature 门的 composition.rs
+//!   中构造 `EvolutionOperatorRouter` + `ThreeFactorSelector`;
+//!   `SharedOperatorRouter` 由 experience_loop 与 r2_unfreeze 的
+//!   `EvolutionOrchestrator` 共用;four_operators 被 operators::router 内部调用。)
 //! - LIVE(r2_unfreeze,经 chimera evolve 生产消费): engine / policy / formal_gate /
 //!   ci_gate / aegis / spec_loader / spec_registry / significance / rtl_shadow /
 //!   epts / self_improvement / meta_adapter / checkpoint_preserver
 //!   (消费入口 `chimera-cli` 的 `Commands::Evolve` 分派臂与
 //!   `commands/mod.rs` 的 `pub mod evolve` 均带 `#[cfg(feature = "r2_unfreeze")]`,
 //!   默认构建下 `chimera evolve` 子命令不存在;`engine` 的生产构造点
-//!   `composition.rs` 的 `GsoeEvolutionEngine::with_event_bus` 同在该门内)
+//!   `composition.rs` 的 `GsoeEvolutionEngine::with_event_bus` 同在该门内。
+//!   2026-12-03 Grep 复核:`EvolutionOrchestrator`(`#[cfg(feature = "r2_unfreeze")]`)
+//!   字段/构造与方法直接持有 `SpecRegistry` / `SignificanceDetector` /
+//!   `CheckpointPreserver` / `rtl_shadow::AsyncFeedbackCollector`,
+//!   `register_descriptor` 调 `MetaAgentAdapter::adapt`,故这些模块均为该门
+//!   LIVE 内部/装配依赖,不得因"上游直接导入 0"改标 GATED;`spec_loader` 另被
+//!   `spec_registry` / `ci_gate` / `workflow_adapter` 内部使用,`formal_gate`
+//!   被 `engine.rs` 的 `FormalEvidenceCollector` 与 `FormalVerifierGate` 使用。
+//!   `four_operators` 被 `operators::router` 内部调用,`three_factor_selector`
+//!   被 `operators::router` 与 `parent_context` 使用,同属 LIVE。)
 //! - LIVE(r2_unfreeze,D-07,Task 6): state — 进化状态持久化(EvolutionStateStore
 //!   端口 + SqliteEvolutionStateStore 实现,独立 ~/.chimera/gsoe/state.db;
 //!   本模块恒编译,但生产 store 仅在 chimera-cli `r2_unfreeze` 组合根装配 ——

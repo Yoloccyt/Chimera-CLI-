@@ -65,15 +65,14 @@ async fn test_open_and_journal_mode() {
 /// 验证 `:memory:` 数据库被彻底拒绝。
 ///
 /// WHY:SQLite `:memory:` 每个 Connection 是独立实例,读连接池无法
-/// 看到写线程的数据;即使 read_pool_size=0,后续逻辑也会创建至少 1 个
-/// 读连接,导致读操作看到的是空库。彻底拒绝可避免静默的数据"丢失"。
+/// 看到写线程的数据。彻底拒绝可避免静默的数据"丢失"。
 #[test]
 fn test_open_memory_db_rejected() {
     let config = WikiConfig {
         db_path: std::path::PathBuf::from(":memory:"),
         vector_dim: 512,
         wal_enabled: false,
-        read_pool_size: 0,
+        read_pool_size: 1,
         fts_enabled: false,
         hnsw: repo_wiki::HnswConfig::default(),
         hybrid_search: repo_wiki::search::HybridSearchConfig::default(),

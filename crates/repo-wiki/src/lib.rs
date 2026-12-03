@@ -8,7 +8,9 @@
 //!
 //! # 模块面状态(W1 波次登记,消除"可达≠被用"第三态)
 //!
-//! - LIVE: store / fts / search / vector::hnsw_store / knowledge_ports /
+//! - LIVE: store / fts / search /
+//!   vector::hnsw_store(仅 `HnswConfigSource` 适配实现;re-export 见 GATED) /
+//!   knowledge_ports(`KnowledgeSearchPort for WikiStore`) /
 //!   agent_grep / metrics / types / error / generator / contradiction + relation /
 //!   iscm(经 chimera wiki --ingest/--anchors 生产消费) /
 //!   skills(graph/lifecycle/loader,经 chimera wiki --skills 生产消费) /
@@ -34,6 +36,23 @@
 //!   `WikiConfig` 的便捷构造器(`with_path` / builder 链),全仓调用点仅本 crate
 //!   测试面(`config.rs` 自测 + `store.rs` 自测),生产装配零命中 —— 类型本体
 //!   `WikiConfig` 在 `types`(已列 LIVE),故本 crate 不因该模块而虚增能力面。
+//! - GATED(A5 公开面,2026-12-03 全仓 Grep 对拍):
+//!   `knowledge_ports::WikiTextEmbedder` —— 全仓构造/导入仅 `a5_typed_api`
+//!   集成测试与 crate 自身重导出;L10 `KnowledgePorts` 只消费调用方注入的
+//!   `dyn TextEmbeddingPort`,从未构造本类型。`TextEmbeddingPort` 是 L0 trait,
+//!   且 L10 `KnowledgePorts` / L9 `WikiRetriever` 检索链自身已标 GATED,
+//!   不属本 crate 三态面;此处只标 `WikiTextEmbedder`,不替上游改判。
+//!   `vector::hnsw_store::HnswStore` 公开名 —— 实为 `nexus_compute::HnswStore`
+//!   的兼容 re-export,本 crate 生产路径直接使用 nexus-compute 类型;该公开名
+//!   全仓引用均在测试/bench(本 crate、quest-engine 等),零上游生产引用。
+//!   模块内 `HnswConfigSource for HnswConfig` 被 store/hnsw 建图路径使用,
+//!   属 LIVE,故只标 re-export 名,不把整个模块标 GATED。
+//!   `FtsCapability` 重导出同理:类型被 `store::reads` 与 `WikiStore::fts_capability`
+//!   生产路径使用,属 LIVE,不因上游零直接导入而标 GATED。
+//!   复核后同样不标 GATED:`contradiction` 由 `store::writes` 的
+//!   `insert_with_contradiction_check` 调用;`schema_migration` 由
+//!   `WikiStore::open` 的 `init_schema` 执行;`generator` 由 `store::ingest`
+//!   及 `chimera wiki` 查询嵌入使用 —— 上游直接导入数不等于内部生产调用。
 //! - RETIRED(W1 已物理删除):vector 内存 KNN 三面 / rules_layer /
 //!   procedural_blueprint / experience_bank / behavior_localization(BGPD 通道)
 //!

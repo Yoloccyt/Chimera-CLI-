@@ -11,10 +11,23 @@ use serde::{Deserialize, Serialize};
 
 pub use nexus_contracts::knowledge::WikiEntry;
 
+use crate::error::WikiError;
 use crate::search::HybridSearchConfig;
 
 #[cfg(test)]
 use chrono::Utc;
+
+/// 只读连接池大小上界。
+///
+/// WHY 64:SQLite WAL 单写者模型下,更多读连接不会提升吞吐,只会放大文件
+/// 句柄与内存开销;该值取连接数惯例的保守上界,同时为高并发读留出余量。
+pub const MAX_READ_POOL_SIZE: usize = 64;
+
+/// 有界写队列容量上界。
+///
+/// WHY 65_536:与同仓 `gsoe_evolution::config::MAX_ROLLOUT_COUNT` 的既有
+/// 上界先例对齐,防止配置错误导致 mpsc 预分配失控(OOM)。
+pub const MAX_WRITE_QUEUE_CAPACITY: usize = 65_536;
 
 /// Wiki 存储配置 — 控制数据库路径、向量维度、WAL 模式与读连接池
 ///
@@ -175,6 +188,30 @@ impl HnswConfig {
             // 显式指定的 ef_search 不走自适应路径
             ef_search: Some(ef_search),
         }
+    }
+}
+
+impl WikiConfig {
+    /// 校验资源边界 — 非法值显式拒绝(fail-closed),不做静默 clamp。
+    ///
+    /// WHY:读池为 0 会导致读路径无连接可用,写队列容量为 0 会使 tokio
+    /// mpsc 退化为 rendezvous 语义;两者又都可能因配置笔误变成超大值,
+    /// 造成连接句柄耗尽或队列预分配 OOM。`WikiStore::open_with_config`
+    /// 在打开任何连接前调用本方法,保证所有 open 路径都无法绕过。
+    pub fn validate(&self) -> Result<(), WikiError> {
+        if !(1..=MAX_READ_POOL_SIZE).contains(&self.read_pool_size) {
+            return Err(WikiError::InvalidInput(format!(
+                "read_pool_size 必须在 1..={MAX_READ_POOL_SIZE} 范围内,实际为 {}",
+                self.read_pool_size
+            )));
+        }
+        if !(1..=MAX_WRITE_QUEUE_CAPACITY).contains(&self.write_queue_capacity) {
+            return Err(WikiError::InvalidInput(format!(
+                "write_queue_capacity 必须在 1..={MAX_WRITE_QUEUE_CAPACITY} 范围内,实际为 {}",
+                self.write_queue_capacity
+            )));
+        }
+        Ok(())
     }
 }
 

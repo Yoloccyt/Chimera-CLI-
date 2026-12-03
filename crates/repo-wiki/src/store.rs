@@ -308,12 +308,15 @@ impl WikiStore {
     /// 2. 启动专用写入线程,持有该初始化连接。
     /// 3. 创建 `read_pool_size` 个只读连接,供并发查询使用。
     pub fn open_with_config(config: WikiConfig) -> Result<Self, WikiError> {
+        // A4/DEC-L5-19:先校验资源边界,再打开任何连接或创建写线程。
+        // 非法值显式失败,禁止后续 `.max(1)`/clamp 静默修正配置。
+        config.validate()?;
+
         let db_path = config.db_path.to_string_lossy();
 
         // WHY:SQLite `:memory:` 数据库每个 Connection 是独立实例,
-        // 读连接池无法看到写线程连接的数据。即使 read_pool_size=0,
-        // 后续代码也会把 pool_size 提升到至少 1,导致读操作看到的是空库。
-        // 因此彻底拒绝 `:memory:`,强制使用文件数据库以保证读写一致性。
+        // 读连接池无法看到写线程连接的数据。因此彻底拒绝 `:memory:`,
+        // 强制使用文件数据库以保证读写一致性。
         if db_path == ":memory:" {
             return Err(WikiError::DatabaseError(
                 rusqlite::Error::InvalidParameterName(
@@ -356,16 +359,9 @@ impl WikiStore {
             u32::try_from(count).unwrap_or(0)
         };
 
-        // 有界写队列(D-04):容量来自配置。0 容量在 tokio mpsc 是 rendezvous
-        // 语义,try_send 几乎必然 Full,clamp 到 1 并告警(配置边界校验)。
-        let queue_capacity = config.write_queue_capacity.max(1);
-        if queue_capacity != config.write_queue_capacity {
-            tracing::warn!(
-                configured = config.write_queue_capacity,
-                "write_queue_capacity 小于 1,已 clamp 为 1"
-            );
-        }
-        let (tx, rx) = mpsc::channel(queue_capacity);
+        // 有界写队列(D-04):容量来自配置,已经 `WikiConfig::validate` 校验
+        // 为 1..=MAX_WRITE_QUEUE_CAPACITY,不再静默 clamp。
+        let (tx, rx) = mpsc::channel(config.write_queue_capacity);
 
         // 指标与派生状态原子量必须先于写线程创建:WriterContext 与门面
         // 共享同一组 Arc(条目计数缓存自 Task 1 起由写线程独占维护,
@@ -382,8 +378,8 @@ impl WikiStore {
         };
         let handle = std::thread::spawn(move || run_writer(writer_conn, rx, ctx));
 
-        // 读连接池大小至少为 1,避免除零;默认 2 以体现并发优势。
-        let pool_size = config.read_pool_size.max(1);
+        // 读连接池大小由 `WikiConfig::validate` 保证 ≥ 1,无需 `.max(1)` 兜底。
+        let pool_size = config.read_pool_size;
         let mut read_conns = Vec::with_capacity(pool_size);
         for _ in 0..pool_size {
             let conn = Connection::open(&config.db_path)?;
@@ -734,20 +730,23 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
-    async fn write_queue_capacity_zero_is_clamped_to_one() {
-        // D-04 配置边界:容量 0 在 tokio mpsc 是 rendezvous 语义,会被
-        // open_with_config clamp 为 1(store 仍可用,不静默退化为不可写)。
+    #[test]
+    fn zero_write_queue_capacity_is_rejected_by_config_validation() {
+        // A4/DEC-L5-19:容量 0 不再被 clamp 为 1,open 在触碰数据库前显式失败。
         let dir = tempfile::TempDir::new().expect("创建临时目录");
-        let store = WikiStore::open_with_config(
+        let result = WikiStore::open_with_config(
             WikiConfig::with_path(dir.path().join("wiki.db")).write_queue_capacity(0),
-        )
-        .expect("容量 0 应被 clamp 为 1 并成功打开");
-        store
-            .insert(wiki_entry("clamp-1"))
-            .await
-            .expect("clamp 后写入应成功");
-        assert_eq!(store.count().await.expect("计数"), 1);
+        );
+        match result {
+            Err(WikiError::InvalidInput(message)) => {
+                assert!(
+                    message.contains("1..="),
+                    "错误消息必须给出合法区间: {message}"
+                );
+            }
+            Err(other) => panic!("容量 0 应返回 InvalidInput,实得: {other}"),
+            Ok(_) => panic!("容量 0 必须被拒绝,不得成功打开"),
+        }
     }
 
     #[tokio::test]
