@@ -40,12 +40,24 @@ fn dim_vec(seed: u64) -> Vec<f32> {
 }
 
 fn make_entry(id: &str, content: &str, embedding: Vec<f32>) -> WikiEntry {
-    WikiEntry::new(id, format!("title-{id}"), content.to_string(), vec!["t4".into()], embedding)
+    WikiEntry::new(
+        id,
+        format!("title-{id}"),
+        content.to_string(),
+        vec!["t4".into()],
+        embedding,
+    )
 }
 
 async fn seed(store: &WikiStore, n: usize) {
     let batch: Vec<WikiEntry> = (0..n)
-        .map(|i| make_entry(&format!("seed-{i}"), &format!("seed content {i}"), dim_vec(i as u64)))
+        .map(|i| {
+            make_entry(
+                &format!("seed-{i}"),
+                &format!("seed content {i}"),
+                dim_vec(i as u64),
+            )
+        })
         .collect();
     // 分批写入,避免单批过大
     for chunk in batch.chunks(400) {
@@ -54,7 +66,11 @@ async fn seed(store: &WikiStore, n: usize) {
 }
 
 /// 触发一次 dense 检索(惰性重建/按需重建的入口)
-async fn dense_probe(store: &WikiStore, query: &[f32], top_k: usize) -> Vec<(String, Option<usize>)> {
+async fn dense_probe(
+    store: &WikiStore,
+    query: &[f32],
+    top_k: usize,
+) -> Vec<(String, Option<usize>)> {
     store
         .hybrid_query("probe", Some(query), top_k)
         .await
@@ -82,7 +98,8 @@ async fn read_pool_one_concurrent_reads_during_rebuild() {
     // 若建图占用读连接(D-10 旧实现),并发读会被拖到建图完成。
     let rebuild_store = store.clone();
     let probe_for_task = probe_vec.clone();
-    let rebuild_task = tokio::spawn(async move { dense_probe(&rebuild_store, &probe_for_task, 8).await });
+    let rebuild_task =
+        tokio::spawn(async move { dense_probe(&rebuild_store, &probe_for_task, 8).await });
 
     // 给快照阶段留启动时间,随后在读池只有 1 个连接的条件下并发读
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -93,17 +110,22 @@ async fn read_pool_one_concurrent_reads_during_rebuild() {
             .expect("pool=1 下 get 不得被重建饿死(超时)")
             .expect("get 应成功")
             .expect("条目应存在");
-        tokio::time::timeout(Duration::from_secs(5), store.search_fulltext_ids("seed".into(), 10))
-            .await
-            .expect("pool=1 下 sparse 检索不得被重建饿死(超时)")
-            .expect("sparse 检索应成功");
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            store.search_fulltext_ids("seed".into(), 10),
+        )
+        .await
+        .expect("pool=1 下 sparse 检索不得被重建饿死(超时)")
+        .expect("sparse 检索应成功");
     }
 
     rebuild_task.await.expect("重建任务 join 失败");
     // 重建完成后 dense 必须召回 probe(近精确向量)
     let results = dense_probe(&store, &probe_vec, 8).await;
     assert!(
-        results.iter().any(|(id, dense_rank)| id == "probe-1" && dense_rank.is_some()),
+        results
+            .iter()
+            .any(|(id, dense_rank)| id == "probe-1" && dense_rank.is_some()),
         "dense 通道必须召回 probe-1,实测 {results:?}"
     );
 }
@@ -123,7 +145,11 @@ async fn read_pool_two_interleaved_write_read_dense() {
         tokio::spawn(async move {
             for i in 0..64 {
                 store
-                    .insert(make_entry(&format!("w-{i}"), &format!("并发写入 {i}"), shared.clone()))
+                    .insert(make_entry(
+                        &format!("w-{i}"),
+                        &format!("并发写入 {i}"),
+                        shared.clone(),
+                    ))
                     .await
                     .unwrap();
             }
@@ -147,7 +173,9 @@ async fn read_pool_two_interleaved_write_read_dense() {
     for i in 0..64 {
         let id = format!("w-{i}");
         assert!(
-            results.iter().any(|(rid, rank)| rid == &id && rank.is_some()),
+            results
+                .iter()
+                .any(|(rid, rank)| rid == &id && rank.is_some()),
             "dense 必须召回 {id}(写读并发丢失效信号?)"
         );
     }
@@ -189,7 +217,9 @@ async fn cancelled_rebuild_publishes_no_stale_index() {
         .await
         .expect("取消后 dense 检索超时");
     assert!(
-        results.iter().any(|(id, rank)| id == "late-1" && rank.is_some()),
+        results
+            .iter()
+            .any(|(id, rank)| id == "late-1" && rank.is_some()),
         "取消重建后 dense 必须召回 late-1(陈旧图顶替了新状态?)"
     );
 }
@@ -285,15 +315,23 @@ async fn list_bounds_fail_closed_and_paginated() {
     let current = store.list_all_current(100).await.unwrap();
     assert_eq!(current.len(), 10, "list_all_current 不得含归档行");
     assert!(
-        current.iter().all(|e| e.entry_id != "e-1" && e.entry_id != "e-3"),
+        current
+            .iter()
+            .all(|e| e.entry_id != "e-1" && e.entry_id != "e-3"),
         "归档行泄漏进 Current-only 列表"
     );
     let all_after = store.list_all().await.unwrap();
-    assert_eq!(all_after.len(), 12, "list_all(旧签名)保留含 Historical 的审计语义");
+    assert_eq!(
+        all_after.len(),
+        12,
+        "list_all(旧签名)保留含 Historical 的审计语义"
+    );
 
     let even_current = store.list_by_tag_current("even".into(), 100).await.unwrap();
     assert!(
-        even_current.iter().all(|e| e.entry_id != "e-1" && e.entry_id != "e-3"),
+        even_current
+            .iter()
+            .all(|e| e.entry_id != "e-1" && e.entry_id != "e-3"),
         "list_by_tag_current 不得含归档行"
     );
     assert!(!even_current.is_empty());
@@ -347,5 +385,8 @@ async fn rrf_weight_validation_passes_default_config() {
         .await
         .unwrap();
     let results = store.hybrid_query("默认权重", Some(&v), 5).await.unwrap();
-    assert_eq!(results[0].doc_id, "ok-1", "默认等权配置下近精确向量应排最前");
+    assert_eq!(
+        results[0].doc_id, "ok-1",
+        "默认等权配置下近精确向量应排最前"
+    );
 }
