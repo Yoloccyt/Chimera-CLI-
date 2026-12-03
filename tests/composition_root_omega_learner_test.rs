@@ -28,17 +28,41 @@ mod tests {
     }
 
     /// TC-2: Verify r2_unfreeze feature includes omega-learner
+    ///
+    /// WHY 逐元素断言而非精确子串（2026-12-03 L5 波次收口修订）：
+    /// 原断言要求 `r2_unfreeze` 列表**恰好**等于两个元素
+    /// (`r2_unfreeze = ["dep:decay-engine", "dep:omega-learner"]`)，是脆弱断言 ——
+    /// x-23 Task 10（提交 `628405fb`）为激活 GSOE 进化评估 handler 合法追加了
+    /// 第三个元素 `gsoe-evolution/r2_unfreeze`，扩展本身是正确的能力接线，
+    /// 但精确串匹配把「feature 列表扩容」判成红 ⇒ 该断言对合法演进不鲁棒，
+    /// 且它拦下的不是缺陷而是能力。
+    /// 修订为「逐元素断言」：分别确认 `dep:decay-engine` 与 `dep:omega-learner`
+    /// 均在 `r2_unfreeze` 的元素集合内 —— 语义（两个依赖都被 R2 解冻门激活）
+    /// 不变，但对列表扩容鲁棒；后续 Task 再追加元素无需改此断言。
+    /// 契约语义未被削弱：任一元素缺失仍必红。
     #[test]
     fn test_r2_unfreeze_feature_includes_omega_learner() {
         let cargo_toml =
             std::fs::read_to_string(super::repo_root().join("crates/chimera-cli/Cargo.toml"))
                 .expect("Failed to read chimera-cli/Cargo.toml");
 
-        // Verify r2_unfreeze feature gate includes both decay-engine and omega-learner
-        assert!(
-            cargo_toml.contains("r2_unfreeze = [\"dep:decay-engine\", \"dep:omega-learner\"]"),
-            "r2_unfreeze feature should include both dep:decay-engine and dep:omega-learner"
-        );
+        // 定位 r2_unfreeze feature 行（该 feature 为单行数组字面量）
+        let feature_line = cargo_toml
+            .lines()
+            .find(|l| l.trim_start().starts_with("r2_unfreeze = ["))
+            .unwrap_or_else(|| {
+                panic!(
+                    "r2_unfreeze feature not found in chimera-cli/Cargo.toml:\n{cargo_toml}"
+                )
+            });
+
+        // 逐元素断言：两个必需依赖都必须被 R2 解冻门激活
+        for required in ["dep:decay-engine", "dep:omega-learner"] {
+            assert!(
+                feature_line.contains(&format!("\"{required}\"")),
+                "r2_unfreeze feature should include {required}; actual line: {feature_line}"
+            );
+        }
     }
 
     /// TC-3: Verify composition.rs has conditional omega-learner injection

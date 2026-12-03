@@ -13,7 +13,27 @@
 //!   iscm(经 chimera wiki --ingest/--anchors 生产消费) /
 //!   skills(graph/lifecycle/loader,经 chimera wiki --skills 生产消费) /
 //!   workflow(port + handler,x-23 Task 10 起经组合根 WorkflowPlane 装配,
-//!   chimera wiki --ingest/--skills/<query> 生产消费 DAG 流量)
+//!   chimera wiki --ingest/--skills/<query> 生产消费 DAG 流量) /
+//!   schema_migration(entries 迁移集 + 工作流审计迁移集:每次 `WikiStore::open`
+//!   与工作流审计落库经 `nexus_core::run_migrations` 执行)
+//! - GATED(2026-12-03 契约头对拍实测):`WikiUpdated` **投递面** —— 变体已在
+//!   `src/store/writer.rs::publish_wiki_updated`(写线程提交后路径,`effect.publish`
+//!   门后)被真实构造,但生产装配面**从未注入 EventBus**:注入点
+//!   `WikiStore::with_event_bus`(`src/store.rs`)的全仓调用点仅本 crate 自测
+//!   与 `tests/write_cancellation_contract.rs`;L10 侧两条 WikiStore 生产构造点
+//!   (`chimera-cli/src/db_open.rs::open_wiki_store` 与
+//!   `chimera-cli/src/composition.rs::WikiWorkflowPlane::get`)均只调
+//!   `WikiStore::open`,零 `.with_event_bus(...)` ⇒ `ctx.bus` 恒为 None,
+//!   `publish_wiki_updated` 静默 return ⇒ **生产零投递**,消费方
+//!   `efficiency-monitor/src/auditor.rs` 的 `count("WikiUpdated")` 生产恒 0。
+//!   WHY PRODUCERS 行不改:`PRODUCERS/CONSUMERS` 是 `scripts/crate_contract.py`
+//!   从"src/ 内构造点"派生的机器字段(口径见 `event-bus/src/lib.rs` 的
+//!   「装配态口径」段:它描述"本 crate 定义了哪些事件",**不是**"已在生产运行"),
+//!   故 `PRODUCERS: 1 WikiUpdated` 表述属实;投递面事实以本 GATED 行为准。
+//! - GATED(生产零消费面,2026-12-03 对拍补登记):`config` 模块只承载
+//!   `WikiConfig` 的便捷构造器(`with_path` / builder 链),全仓调用点仅本 crate
+//!   测试面(`config.rs` 自测 + `store.rs` 自测),生产装配零命中 —— 类型本体
+//!   `WikiConfig` 在 `types`(已列 LIVE),故本 crate 不因该模块而虚增能力面。
 //! - RETIRED(W1 已物理删除):vector 内存 KNN 三面 / rules_layer /
 //!   procedural_blueprint / experience_bank / behavior_localization(BGPD 通道)
 //!
@@ -28,6 +48,7 @@
 //! - 通过 L0-B `nexus_compute::HnswStore` 提供向量相似度检索；本 crate 拥有索引生命周期
 //! - 从任务结果生成 Wiki 条目的能力已由 `chimera wiki --ingest` 装配
 //! - 通过 `event_bus::EventBus` 发布 `WikiUpdated` 事件通知上层
+//!   (投递面生产 GATED——事件总线未在生产装配点注入,见契约头「模块面状态」)
 //!
 //! # 文档-代码偏差记录(《最新版》§10 对齐,P1-3 深度优化)
 //! - **P1-1 嵌入接入**(2026-08):`WikiGenerator::with_text_encoder` 接入 L2

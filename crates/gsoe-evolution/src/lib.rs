@@ -7,16 +7,33 @@
 //! MATURITY: TRUE
 //!
 //! # 模块面状态(W2 波次登记)
-//! - LIVE: engine / policy / three_factor_selector / formal_gate / ci_gate /
-//!   operators::card_feedback / operators::variant_subscriber / operators::parent_context /
-//!   operators::router(选择、反馈与独立 execute) / four_operators /
-//!   CardQuery(L10 CmtCardQuery 注入)
-//! - LIVE(r2_unfreeze,经 chimera evolve 生产消费): aegis / spec_loader /
-//!   spec_registry / significance / rtl_shadow / epts / self_improvement /
-//!   meta_adapter / checkpoint_preserver
-//! - LIVE(D-07,Task 6): state — 进化状态持久化(EvolutionStateStore 端口 +
-//!   SqliteEvolutionStateStore 实现,独立 ~/.chimera/gsoe/state.db;
-//!   BACKEND 自 fs 更正为 sqlite+fs:spec 面仍走 fs TOML,核心状态走 sqlite)
+//! - **r2_unfreeze 归属(2026-12-03 契约头对拍澄清)**:`r2_unfreeze` 是
+//!   **chimera-cli(L10 组合根)feature**,不是本 crate 的装配入口 ——
+//!   `crates/chimera-cli/Cargo.toml` 的
+//!   `r2_unfreeze = ["dep:decay-engine", "dep:omega-learner", "gsoe-evolution/r2_unfreeze"]`
+//!   经 feature 链传递激活本 crate 的**同名编译门**
+//!   (`crates/gsoe-evolution/Cargo.toml` 的 `r2_unfreeze = []`,零依赖声明,
+//!   仅作 `#[cfg(feature = "r2_unfreeze")]` 编译门)。下述 `r2_unfreeze`
+//!   标注一律指"chimera-cli feature 开启后"的生产消费面。
+//! - LIVE(默认构建;经 chimera-cli `experience_loop` 生产消费):
+//!   three_factor_selector / operators::card_feedback / operators::variant_subscriber /
+//!   operators::parent_context / operators::router(选择、反馈与独立 execute) /
+//!   four_operators / CardQuery(L10 CmtCardQuery 注入)
+//! - LIVE(r2_unfreeze,经 chimera evolve 生产消费): engine / policy / formal_gate /
+//!   ci_gate / aegis / spec_loader / spec_registry / significance / rtl_shadow /
+//!   epts / self_improvement / meta_adapter / checkpoint_preserver
+//!   (消费入口 `chimera-cli` 的 `Commands::Evolve` 分派臂与
+//!   `commands/mod.rs` 的 `pub mod evolve` 均带 `#[cfg(feature = "r2_unfreeze")]`,
+//!   默认构建下 `chimera evolve` 子命令不存在;`engine` 的生产构造点
+//!   `composition.rs` 的 `GsoeEvolutionEngine::with_event_bus` 同在该门内)
+//! - LIVE(r2_unfreeze,D-07,Task 6): state — 进化状态持久化(EvolutionStateStore
+//!   端口 + SqliteEvolutionStateStore 实现,独立 ~/.chimera/gsoe/state.db;
+//!   本模块恒编译,但生产 store 仅在 chimera-cli `r2_unfreeze` 组合根装配 ——
+//!   `composition.rs` 的 `SqliteEvolutionStateStore::open` eager 打开、
+//!   失败 fail-closed,`store` 经 `with_state_store` 注入;
+//!   BACKEND 自 fs 更正为 sqlite+fs:spec 面仍走 fs TOML(`src/spec_loader.rs`
+//!   读 HarnessSpec TOML),核心状态走 sqlite(`src/state/store.rs` 的
+//!   `SqliteEvolutionStateStore`,独立 `~/.chimera/gsoe/state.db`))
 //! - LIVE(r2_unfreeze,x-23 Task 10): workflow_adapter —
 //!   进化评估 handler(SpecValidate/CiEvaluate/FitnessEvaluate),
 //!   经 chimera evolve 评估编排 DAG 生产消费(feature 门,默认构建零符号)
