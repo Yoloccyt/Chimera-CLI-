@@ -18,20 +18,31 @@
 //!   chimera wiki --ingest/--skills/<query> 生产消费 DAG 流量) /
 //!   schema_migration(entries 迁移集 + 工作流审计迁移集:每次 `WikiStore::open`
 //!   与工作流审计落库经 `nexus_core::run_migrations` 执行)
-//! - GATED(2026-12-03 契约头对拍实测):`WikiUpdated` **投递面** —— 变体已在
+//! - LIVE(2026-12-04 A1 修复落地后订正):`WikiUpdated` **投递面** —— 变体在
 //!   `src/store/writer.rs::publish_wiki_updated`(写线程提交后路径,`effect.publish`
-//!   门后)被真实构造,但生产装配面**从未注入 EventBus**:注入点
-//!   `WikiStore::with_event_bus`(`src/store.rs`)的全仓调用点仅本 crate 自测
-//!   与 `tests/write_cancellation_contract.rs`;L10 侧两条 WikiStore 生产构造点
-//!   (`chimera-cli/src/db_open.rs::open_wiki_store` 与
-//!   `chimera-cli/src/composition.rs::WikiWorkflowPlane::get`)均只调
-//!   `WikiStore::open`,零 `.with_event_bus(...)` ⇒ `ctx.bus` 恒为 None,
-//!   `publish_wiki_updated` 静默 return ⇒ **生产零投递**,消费方
-//!   `efficiency-monitor/src/auditor.rs` 的 `count("WikiUpdated")` 生产恒 0。
+//!   门后)被真实构造,且生产装配面**已注入共享 EventBus**:注入入口
+//!   `chimera-cli/src/db_open.rs::open_wiki_store_with_bus`(`:58-67`)在两条
+//!   L10 生产构造点被调用 —— `chimera-cli/src/commands/wiki.rs:156`(search)
+//!   与 `chimera-cli/src/composition.rs:762`(`WikiWorkflowPlane::get`,注释明写
+//!   「写线程提交后路径据此投递 `WikiUpdated`」)。⇒ `ctx.bus` 为 `Some`,
+//!   `publish_wiki_updated` 真实投递,消费方 `efficiency-monitor/src/auditor.rs`
+//!   的 `count("WikiUpdated")` **进程内可观测**。
+//!   WHY 本段由 GATED 改判 LIVE:A1 修复提交 `c9f33878` 晚于本契约头 GATED 声明
+//!   的引入提交 `9bcc87d5`(已用 `git merge-base --is-ancestor` 验证祖先关系),
+//!   原 GATED 段描述的「生产零投递 / `count("WikiUpdated")` 生产恒 0」在修复后
+//!   已不成立,保留会误导读者以为观测断链未闭合(ADR-347 三态口径要求事实对齐)。
 //!   WHY PRODUCERS 行不改:`PRODUCERS/CONSUMERS` 是 `scripts/crate_contract.py`
 //!   从"src/ 内构造点"派生的机器字段(口径见 `event-bus/src/lib.rs` 的
 //!   「装配态口径」段:它描述"本 crate 定义了哪些事件",**不是**"已在生产运行"),
-//!   故 `PRODUCERS: 1 WikiUpdated` 表述属实;投递面事实以本 GATED 行为准。
+//!   故 `PRODUCERS: 1 WikiUpdated` 表述属实;投递面事实以本 LIVE 行为准。
+//!   **跨进程仍无通道**(本行不涉及):`event_counts` 是纯进程内 `DashMap`
+//!   (`auditor.rs:248`),`WikiUpdated` 的 severity 是 Normal
+//!   (`nexus-events/src/registry.rs:171`)故不进 `FileWalCriticalSink`,
+//!   且 L5→L10 / L9→L10 向上依赖被 `AGENTS.md` §2.2 禁止 ⇒ 无合法跨进程计数桥。
+//!   另:one-shot `chimera wiki --ingest` 进程内**不存在 auditor** ——
+//!   `spawn_experience_loop`(唯一 `RuntimeAuditor` 生产构造点)全仓仅
+//!   `chimera-cli/src/commands/tui.rs:237` 装配。缺口证据见
+//!   `crates/chimera-cli/tests/auditor_cross_process_gap.rs`。
 //! - GATED(生产零消费面,2026-12-03 对拍补登记):`config` 模块只承载
 //!   `WikiConfig` 的便捷构造器(`with_path` / builder 链),全仓调用点仅本 crate
 //!   测试面(`config.rs` 自测 + `store.rs` 自测),生产装配零命中 —— 类型本体
@@ -67,7 +78,8 @@
 //! - 通过 L0-B `nexus_compute::HnswStore` 提供向量相似度检索；本 crate 拥有索引生命周期
 //! - 从任务结果生成 Wiki 条目的能力已由 `chimera wiki --ingest` 装配
 //! - 通过 `event_bus::EventBus` 发布 `WikiUpdated` 事件通知上层
-//!   (投递面生产 GATED——事件总线未在生产装配点注入,见契约头「模块面状态」)
+//!   (投递面生产 LIVE——共享 bus 已在 `db_open.rs::open_wiki_store_with_bus`
+//!   注入,见契约头「模块面状态」;跨进程仍无通道)
 //!
 //! # 文档-代码偏差记录(《最新版》§10 对齐,P1-3 深度优化)
 //! - **P1-1 嵌入接入**(2026-08):`WikiGenerator::with_text_encoder` 接入 L2
