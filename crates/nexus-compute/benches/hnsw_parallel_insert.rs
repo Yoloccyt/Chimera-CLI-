@@ -47,6 +47,20 @@
 //! 档位 10K 与 100K（`HnswConfig::default()` 的 `max_elements` = 10_000
 //! 只是预分配提示、非硬限，见 `repo-wiki types.rs:136`）。
 //!
+//! # 为何 100K 档不进 criterion 统计面（根因，非「视情况」）
+//! 实测 100K 档 A 臂单次迭代 **40~52 s**，远超 `measurement_time`。
+//! criterion 0.5.1 在 `--quick` 下对「单次迭代 > `measurement_time`」的基准走
+//! `routine.rs:97-105` 的「extremely long running benchmarks」退化早退分支，
+//! 只返回 `elapsed = [t, t + 1e-6]` 这组**退化双样本**；其后的分布/绘图/基线
+//! 对比统计在 `stats/univariate/sample.rs:31` 的
+//! `Sample::new` 断言（`len > 1 && !NaN`）上 panic：
+//! `assertion failed: slice.len() > 1 && slice.iter().all(|x| !x.is_nan())`。
+//! 任何「让 criterion 在 100K 档拿到 ≥2 个**有效**样本」的方案都要 ≥2 分钟/臂
+//! （三臂合计 ≥6 分钟，且 quick 模式必然再次退化），而单样本本身无统计意义。
+//! 故：**criterion 只注册 10K 档三臂**（多样本统计面在此档可靠）；
+//! **100K 档由本 bench 自身的单次计时采样 + 正确性自检 + 裁决打印交付**
+//! —— 这正是「一次性裁决数据」所需的口径，与 10K 档末尾的单行采样同款。
+//!
 //! # 正确性自检
 //! 三臂建完后都断言可检索非空（B 臂 `hnsw.search(&query, 10, EF_SEARCH)`；
 //! A/C 臂 `store.top_k(&query, 10, "")`）——防止「跑得快但建错图」的假数据。
@@ -75,10 +89,11 @@ const EF_SEARCH: usize = 100;
 /// 正确性自检的检索条数
 const SELF_CHECK_K: usize = 10;
 
-/// 本轮跑的规模档
-fn bench_sizes() -> Vec<usize> {
-    vec![10_000, 100_000]
-}
+/// 进 criterion 统计面的档位（单次迭代秒级，quick 模式可拿到有效多样本）
+const CRITERION_TIERS: [usize; 1] = [10_000];
+
+/// 只做单次计时采样的档位（根因见文件头「为何 100K 档不进 criterion 统计面」）
+const SINGLE_SHOT_TIERS: [usize; 1] = [100_000];
 
 /// 确定性伪随机向量（与 `repo-wiki` 侧 bench 同款 `dim_vec` 口径）
 fn dim_vec(seed: u64) -> Vec<f32> {
@@ -157,16 +172,53 @@ where
     (started.elapsed(), value)
 }
 
+/// 单次计时采样 + 正确性自检 + 硬阈值裁决（10K 与 100K 档共用）
+fn sample_and_verdict(n: usize, corpus: &[Vec<f32>]) {
+    let query = dim_vec(n as u64 + 7);
+
+    let (t_a, store_a) = time_it(|| build_arm_a(corpus));
+    let (t_c, store_c) = time_it(|| build_arm_c(corpus));
+    let (t_b, hnsw_b) = time_it(|| build_arm_b(corpus));
+
+    let hits_a = store_a
+        .top_k(&query, SELF_CHECK_K, "")
+        .expect("A 臂自检检索");
+    let hits_c = store_c
+        .top_k(&query, SELF_CHECK_K, "")
+        .expect("C 臂自检检索");
+    let hits_b = hnsw_b.search(&query, SELF_CHECK_K, EF_SEARCH);
+    assert!(!hits_a.is_empty(), "A 臂建图后必须可检索非空");
+    assert!(!hits_c.is_empty(), "C 臂建图后必须可检索非空");
+    assert!(!hits_b.is_empty(), "B 臂建图后必须可检索非空");
+
+    let speedup_a_over_b = t_a.as_secs_f64() / t_b.as_secs_f64();
+    let speedup_c_over_b = t_c.as_secs_f64() / t_b.as_secs_f64();
+    let speedup_a_over_c = t_a.as_secs_f64() / t_c.as_secs_f64();
+    // 硬阈值裁决：< 1.5 否决 / >= 1.5 立项（禁止「视情况」）
+    let verdict = if speedup_a_over_b >= 1.5 {
+        "立项（须先裁决 bridge/mod.rs:27-33 的 hnsw_rs 全局池例外线程上限）"
+    } else {
+        "否决（H6 不立项）"
+    };
+    println!(
+        "hnsw_parallel_insert/{n}: A={t_a:?} C={t_c:?} B={t_b:?}  \
+         speedup_A_over_B={speedup_a_over_b:.3} speedup_C_over_B={speedup_c_over_b:.3} \
+         speedup_A_over_C={speedup_a_over_c:.3}  self_check(A/C/B)={}/{}/{}  \
+         裁决={verdict}  [dev-only 一次性裁决数据,无 SLO]",
+        hits_a.len(),
+        hits_c.len(),
+        hits_b.len()
+    );
+}
+
 fn bench_parallel_insert(c: &mut Criterion) {
-    let sizes = bench_sizes();
     let mut group = c.benchmark_group("hnsw_parallel_insert");
     group.sample_size(10);
     group.warm_up_time(Duration::from_secs(1));
     group.measurement_time(Duration::from_secs(30));
 
-    for &n in &sizes {
+    for &n in &CRITERION_TIERS {
         let corpus = make_corpus(n);
-        let query = dim_vec(n as u64 + 7);
 
         // ---- A 臂：逐条 upsert（生产现状） ----
         group.bench_with_input(BenchmarkId::new("A_upsert_each", n), &n, |b, _n| {
@@ -192,35 +244,15 @@ fn bench_parallel_insert(c: &mut Criterion) {
             });
         });
 
-        // ---- 单行采样 + 正确性自检 + 裁决 ----
-        let (t_a, store_a) = time_it(|| build_arm_a(&corpus));
-        let (t_c, store_c) = time_it(|| build_arm_c(&corpus));
-        let (t_b, hnsw_b) = time_it(|| build_arm_b(&corpus));
-
-        let hits_a = store_a.top_k(&query, SELF_CHECK_K, "").expect("A 臂自检检索");
-        let hits_c = store_c.top_k(&query, SELF_CHECK_K, "").expect("C 臂自检检索");
-        let hits_b = hnsw_b.search(&query, SELF_CHECK_K, EF_SEARCH);
-        assert!(!hits_a.is_empty(), "A 臂建图后必须可检索非空");
-        assert!(!hits_c.is_empty(), "C 臂建图后必须可检索非空");
-        assert!(!hits_b.is_empty(), "B 臂建图后必须可检索非空");
-
-        let speedup_a_over_b = t_a.as_secs_f64() / t_b.as_secs_f64();
-        let speedup_c_over_b = t_c.as_secs_f64() / t_b.as_secs_f64();
-        let speedup_a_over_c = t_a.as_secs_f64() / t_c.as_secs_f64();
-        let verdict = if speedup_a_over_b >= 1.5 {
-            "立项（须先裁决 bridge/mod.rs:27-33 的 hnsw_rs 全局池例外线程上限）"
-        } else {
-            "否决（H6 不立项）"
-        };
-        println!(
-            "hnsw_parallel_insert/{n}: A={t_a:?} C={t_c:?} B={t_b:?}  \
-             speedup_A_over_B={speedup_a_over_b:.3} speedup_C_over_B={speedup_c_over_b:.3} \
-             speedup_A_over_C={speedup_a_over_c:.3}  self_check(A/C/B)={}/{}/{}  \
-             裁决={verdict}  [dev-only 一次性裁决数据,无 SLO]"
-            , hits_a.len(), hits_c.len(), hits_b.len()
-        );
+        sample_and_verdict(n, &corpus);
     }
     group.finish();
+
+    // 100K 档：只做单次计时采样（根因见文件头），不进 criterion 统计面
+    for &n in &SINGLE_SHOT_TIERS {
+        let corpus = make_corpus(n);
+        sample_and_verdict(n, &corpus);
+    }
 }
 
 criterion_group!(benches, bench_parallel_insert);
