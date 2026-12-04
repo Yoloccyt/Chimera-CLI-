@@ -173,23 +173,36 @@ where
 }
 
 /// 单次计时采样 + 正确性自检 + 硬阈值裁决（10K 与 100K 档共用）
+///
+/// WHY 逐臂建完即自检即 drop：三臂同时驻留会把 100K 档推到 ~3 份全量向量
+/// （corpus + `HnswStore` 的 `entries` 映射 + `hnsw_rs` 图内点表），实测会撞
+/// 内存上限；同仓 `mlc-engine` bench 有同款纪律（`benches/hnsw_tiered.rs:11-13`
+/// 「每档先测对照实例并 drop，避免三份向量同时驻留把内存压爆」）。
 fn sample_and_verdict(n: usize, corpus: &[Vec<f32>]) {
     let query = dim_vec(n as u64 + 7);
 
-    let (t_a, store_a) = time_it(|| build_arm_a(corpus));
-    let (t_c, store_c) = time_it(|| build_arm_c(corpus));
-    let (t_b, hnsw_b) = time_it(|| build_arm_b(corpus));
-
-    let hits_a = store_a
-        .top_k(&query, SELF_CHECK_K, "")
-        .expect("A 臂自检检索");
-    let hits_c = store_c
-        .top_k(&query, SELF_CHECK_K, "")
-        .expect("C 臂自检检索");
-    let hits_b = hnsw_b.search(&query, SELF_CHECK_K, EF_SEARCH);
-    assert!(!hits_a.is_empty(), "A 臂建图后必须可检索非空");
-    assert!(!hits_c.is_empty(), "C 臂建图后必须可检索非空");
-    assert!(!hits_b.is_empty(), "B 臂建图后必须可检索非空");
+    let (t_a, hits_a) = {
+        let (elapsed, store) = time_it(|| build_arm_a(corpus));
+        let hits = store
+            .top_k(&query, SELF_CHECK_K, "")
+            .expect("A 臂自检检索");
+        (elapsed, hits.len())
+    };
+    let (t_c, hits_c) = {
+        let (elapsed, store) = time_it(|| build_arm_c(corpus));
+        let hits = store
+            .top_k(&query, SELF_CHECK_K, "")
+            .expect("C 臂自检检索");
+        (elapsed, hits.len())
+    };
+    let (t_b, hits_b) = {
+        let (elapsed, hnsw) = time_it(|| build_arm_b(corpus));
+        let hits = hnsw.search(&query, SELF_CHECK_K, EF_SEARCH);
+        (elapsed, hits.len())
+    };
+    assert!(hits_a > 0, "A 臂建图后必须可检索非空");
+    assert!(hits_c > 0, "C 臂建图后必须可检索非空");
+    assert!(hits_b > 0, "B 臂建图后必须可检索非空");
 
     let speedup_a_over_b = t_a.as_secs_f64() / t_b.as_secs_f64();
     let speedup_c_over_b = t_c.as_secs_f64() / t_b.as_secs_f64();
@@ -203,11 +216,8 @@ fn sample_and_verdict(n: usize, corpus: &[Vec<f32>]) {
     println!(
         "hnsw_parallel_insert/{n}: A={t_a:?} C={t_c:?} B={t_b:?}  \
          speedup_A_over_B={speedup_a_over_b:.3} speedup_C_over_B={speedup_c_over_b:.3} \
-         speedup_A_over_C={speedup_a_over_c:.3}  self_check(A/C/B)={}/{}/{}  \
-         裁决={verdict}  [dev-only 一次性裁决数据,无 SLO]",
-        hits_a.len(),
-        hits_c.len(),
-        hits_b.len()
+         speedup_A_over_C={speedup_a_over_c:.3}  self_check(A/C/B)={hits_a}/{hits_c}/{hits_b}  \
+         裁决={verdict}  [dev-only 一次性裁决数据,无 SLO]"
     );
 }
 
