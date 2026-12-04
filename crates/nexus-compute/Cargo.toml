@@ -57,5 +57,12 @@ harness = false
 name = "reduce_bench"
 harness = false
 
+# H6 量化对照 —— 逐条 upsert / insert_batch / hnsw_rs::parallel_insert（10K & 100K）；
+# dev-only（bench_inventory_freeze.txt 已登记）：一次性裁决数据，
+# 裁决口径 speedup_A_over_B < 1.5 ⇒ H6 否决。
+[[bench]]
+name = "hnsw_parallel_insert"
+harness = false
+
 [lints]
 workspace = true

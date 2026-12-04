@@ -120,3 +120,5 @@ gqep-executor|sched_plane|dev-only|R12 W0(ADR-296) 跨面过订阅基线——�
 gqep-executor|budget_overhead|dev-only|ADR-333 §5 步骤 6 仲裁面热路径开销基准——try_acquire/release 裸循环 + 注入仲裁面的 scheduler acquire/release 结构判据(在飞 ≤ total);<5µs/许可阈值待 CI bench_check 定标后升格 registered
 mlc-engine|l2_lock_contention|dev-only|R12 W2-2(ADR-297 邻接) 锁竞争取证基准——以 try_write 成功率证明评分期间写锁空出,并记录写者 p95 随读者数的劣化;非契约面;重开条件=读锁竞争进入生产 p95 观测面时升格 run_bench
 hcw-window|assembly_dedup|dev-only|本 Spec D0-1 生产压缩率基准——固定 200 条/60% 冗余语料,启动即断言 original/used≥2.5;非契约面;重开条件=A5 压缩率门进入 CI 后升格 registered
+repo-wiki|hnsw_rebuild_scale|dev-only|L5 重建规模基准(6 档 1K~100K × Inline/Rayon 归因)——H6「Rayon 分支零数据并行」命题的量化取证(store/hnsw.rs:265 单闭包 ⇒ batch.rs:44 n=1);无 SLO 契约;50K/100K 档需 CHIMERA_HNSW_REBUILD_BENCH_FULL=1(峰值 0.71/1.15 GiB);ADR-358 待立;重开条件=重建耗时进入生产 SLO 观测面时升格 run_bench
+nexus-compute|hnsw_parallel_insert|dev-only|H6 量化对照(逐条 upsert vs insert_batch vs hnsw_rs::parallel_insert @10K/100K)——一次性裁决数据,裁决口径 speedup_A_over_B<1.5 即否决;B 臂为裸图不含映射/墓碑/锁开销故加速比是上界;另涉 bridge/mod.rs:27-33 的 hnsw_rs 全局池例外未裁决;ADR-358 待立;重开条件=H6 立项并解决池例外后升格 run_bench

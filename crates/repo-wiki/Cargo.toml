@@ -103,6 +103,13 @@ harness = false
 name = "workflow_scheduler"
 harness = false
 
+# L5 HNSW 重建规模基准 —— 6 档（1K~100K）× Inline/Rayon 归因；
+# dev-only（bench_inventory_freeze.txt 已登记）：一次性裁决数据，无 SLO 契约。
+# 50K/100K 档需 CHIMERA_HNSW_REBUILD_BENCH_FULL=1（内存峰值 0.71/1.15 GiB）。
+[[bench]]
+name = "hnsw_rebuild_scale"
+harness = false
+
 # E-5 lint ratchet opt-in (docs/reports/arch-quality-deep-review-2026-09-25.md)
 [lints]
 workspace = true
