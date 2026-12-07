@@ -119,9 +119,9 @@ async fn concurrent_ingest_into_isolated_dbs_does_not_interfere() {
     }
 
     // ── 逐库验证：自身存在 + 他人零存在（隔离破窗检测）──────────────────
-    for i in 0..WORKERS {
-        let store = WikiStore::open(&db_paths[i])
-            .unwrap_or_else(|e| panic!("打开 wiki-{i}.db 失败: {e}"));
+    for (i, db_path) in db_paths.iter().enumerate() {
+        let store =
+            WikiStore::open(db_path).unwrap_or_else(|e| panic!("打开 wiki-{i}.db 失败: {e}"));
 
         // ① 条目数 = 2
         let count = store.count().await.expect("统计条目失败");

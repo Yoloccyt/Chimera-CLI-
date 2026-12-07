@@ -427,6 +427,10 @@ impl RuntimeAuditor {
     ///
     /// 五维度全部为事件计数启发式(可实测、可复现),findings 为全量能力审计结果。
     pub fn generate_report(&self) -> HarnessReport {
+        // 口径：这是**本进程内观察计数**——只统计经本进程 EventBus 投递并被订阅回调
+        // 观察到的事件，不聚合其他进程的同名事件，也不代表跨进程总量。
+        // 跨进程缺口的可复现证据与三条待裁决路径（severity 升级 / 通用落盘 sink /
+        // metrics 端点）见 ADR-359 DEC-L5-28 与 `auditor_cross_process_gap.rs`。
         let count = |name: &str| -> f32 {
             self.event_counts
                 .get(name)

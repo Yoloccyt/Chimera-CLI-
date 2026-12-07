@@ -34,8 +34,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test code idiom; E-5 targets production code
 #![forbid(unsafe_code)]
 
+use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -76,10 +77,74 @@ fn write_quest_json(dir: &Path) -> PathBuf {
     path
 }
 
+/// 子进程硬超时（正常 ingest 为秒级；60s 足够覆盖冷启动与慢速 CI）。
+const CHILD_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// 等待子进程退出，超时则杀**整棵进程树**并 panic。
+///
+/// # WHY 不能直接 `Command::output()`
+/// `output()` 无限等待：若 CLI 因端口/锁/后台任务悬挂，测试会一直挂到 nextest
+/// 全局超时，且拿不到可诊断信息。这里轮询 `try_wait`，超时后：
+/// - Windows：`taskkill /PID <pid> /T /F`（`/T` 含子进程）；
+/// - 其他平台：`child.kill()`（测试进程自身通常不再派生后代）。
+///
+/// 注意：`taskkill` 对「已退出 PID」返回非零属竞争窗口，不影响后续 `wait`；
+/// 此处不因 taskkill 自身退出码二次 panic，只保留其输出用于诊断。
+fn wait_with_timeout(mut child: Child, context: &str) -> std::process::ExitStatus {
+    let deadline = Instant::now() + CHILD_TIMEOUT;
+    while Instant::now() < deadline {
+        if let Some(status) = child.try_wait().expect("try_wait 失败") {
+            return status;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    #[cfg(windows)]
+    let kill_detail = format!(
+        "{:?}",
+        Command::new("taskkill")
+            .args(["/PID", &child.id().to_string(), "/T", "/F"])
+            .output()
+    );
+    #[cfg(not(windows))]
+    let kill_detail = match child.kill() {
+        Ok(()) => "SIGKILL sent".to_string(),
+        Err(error) => format!("child.kill() failed: {error}"),
+    };
+
+    let _ = child.wait();
+    panic!("{context}：子进程在 {CHILD_TIMEOUT:?} 内未退出，已强制终止。kill 结果：{kill_detail}");
+}
+
+/// 启动 ingest 子进程（显式 `spawn`，以便超时强杀），stdout/stderr 落文件。
+///
+/// 落文件而非 `piped`：无需并发读管道，避免 CLI 日志较多时管道缓冲区写满导致
+/// 子进程阻塞、超时误杀；失败时再读回日志作为断言证据。
+fn spawn_ingest(
+    quest_path: &Path,
+    db_path: &Path,
+    home: &Path,
+    stdout_path: &Path,
+    stderr_path: &Path,
+) -> Child {
+    let stdout = File::create(stdout_path).expect("创建子进程 stdout 日志失败");
+    let stderr = File::create(stderr_path).expect("创建子进程 stderr 日志失败");
+    Command::new(env!("CARGO_BIN_EXE_chimera"))
+        .arg("wiki")
+        .args(["--ingest", quest_path.to_str().expect("路径转 str 失败")])
+        .arg("--json")
+        .env("CHIMERA_REPO_WIKI__DB_PATH", db_path)
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("RUST_LOG", "error")
+        .stdout(Stdio::from(stdout))
+        .stderr(Stdio::from(stderr))
+        .spawn()
+        .expect("执行 chimera wiki --ingest 失败")
+}
+
 /// 读取 auditor 快照里的 `WikiUpdated` 计数（缺键 = 0）。
-fn wiki_updated_count(
-    auditor: &efficiency_monitor::RuntimeAuditor,
-) -> u64 {
+fn wiki_updated_count(auditor: &efficiency_monitor::RuntimeAuditor) -> u64 {
     auditor
         .snapshot()
         .event_counts
@@ -108,24 +173,23 @@ async fn wiki_write_crosses_process_boundary_but_event_does_not() {
     // ══════════════════════════════════════════════════════════════════════
     // 断言 1：进程 A 真实落地（防空测 —— 缺口结论必须建立在"确实写了"之上）
     // ══════════════════════════════════════════════════════════════════════
-    let out = Command::new(env!("CARGO_BIN_EXE_chimera"))
-        .arg("wiki")
-        .args(["--ingest", quest_path.to_str().expect("路径转 str 失败")])
-        .arg("--json")
-        .env("CHIMERA_REPO_WIKI__DB_PATH", &db_path)
-        .env("HOME", home.path())
-        .env("USERPROFILE", home.path())
-        .env("RUST_LOG", "error")
-        .output()
-        .expect("执行 chimera wiki --ingest 失败");
+    let stdout_path = work.path().join("process-a.stdout.log");
+    let stderr_path = work.path().join("process-a.stderr.log");
+    let child = spawn_ingest(
+        &quest_path,
+        &db_path,
+        home.path(),
+        &stdout_path,
+        &stderr_path,
+    );
+    let status = wait_with_timeout(child, "断言 1：进程 A ingest");
 
     assert!(
-        out.status.success(),
+        status.success(),
         "断言 1 失败：进程 A 的 `chimera wiki --ingest` 必须成功落地（防空测前提），\
-         实际退出码 {:?}\nstdout: {}\nstderr: {}",
-        out.status.code(),
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr),
+         实际退出码 {status:?}\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&std::fs::read(&stdout_path).unwrap_or_default()),
+        String::from_utf8_lossy(&std::fs::read(&stderr_path).unwrap_or_default()),
     );
 
     let store_a = WikiStore::open(&db_path).expect("打开进程 A 落盘的 WikiStore 失败");
