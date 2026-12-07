@@ -27,7 +27,10 @@ pub struct EvolutionPolicy {
     pub selection_pressure: f32,
     /// 精英保留比例 [0.0, 1.0]
     pub elite_ratio: f32,
-    /// 每轮采样轨迹数
+    /// 每轮采样轨迹数(运行时权威源)
+    ///
+    /// WHY 是权威源(ADR-359 D-5):采样规模随策略演进并被持久化/恢复
+    /// (`restore_core_state`),`GsoeConfig::default_rollout_count` 只是初始种子。
     pub rollout_count: u32,
 }
 
@@ -166,7 +169,10 @@ pub struct FitnessReport {
 pub struct EvolutionResult {
     /// 进化后的新策略
     pub new_policy: EvolutionPolicy,
-    /// 相对上一代的改进幅度(新平均适应度 - 旧平均适应度)
+    /// 改进幅度 = 新策略平均适应度 - 旧策略平均适应度(可负:负值表示退化)
+    ///
+    /// WHY 可负(ADR-359 D-4):改进幅度按**新旧策略各测一次**同 seed 采样求得,
+    /// 而非「同代 elite 均值 - 同代种群均值」——后者恒 ≥ 0,永远无法表达退化。
     pub improvement: f32,
     /// 进化世代数(从 1 开始)
     pub generation: u64,

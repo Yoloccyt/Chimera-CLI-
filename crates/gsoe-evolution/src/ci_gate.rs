@@ -289,6 +289,7 @@ impl CiFailure {
 /// | `passed` | bool | CI 总体是否通过(test + clippy + INV-7/8/9) |
 /// | `failures` | Vec<CiFailure> | 失败详情(空 Vec 表示无失败) |
 /// | `regression_streak` | u32 | 当前连续回归次数(供显著性检测使用) |
+/// | `coverage` | CiCoverage | 本次结果与候选的因果关系等级(ADR-359 D-1) |
 ///
 /// WHY `regression_streak` 在此处携带:CI 执行门是回归信号的源头,
 /// 显著性检测器从 CiGateResult 中读取 streak 值,避免单独维护状态。
@@ -300,19 +301,56 @@ pub struct CiGateResult {
     pub failures: Vec<CiFailure>,
     /// 当前连续回归次数(由调用方在多次 CI 执行间累积)
     pub regression_streak: u32,
+    /// 本次结果与候选的**因果关系等级**(ADR-359 D-1)。
+    ///
+    /// WHY 必须显式:候选 spec 只被物化到隔离目录、从未进入 cargo 的被测面,
+    /// 若证据面不声明覆盖范围,就会把「工作树是绿的」表述成「候选通过了 CI」。
+    pub coverage: CiCoverage,
     /// 仅生产 CiGate 可写入的候选绑定，防止调用方伪造通过证据。
     candidate_binding: Option<CandidateBinding>,
 }
 
+/// CI 结果与候选的**因果关系等级**(ADR-359 D-1)。
+///
+/// # WHY 需要这一维度
+/// 候选 spec 的规范 TOML 只被物化到隔离临时目录,而 cargo 子进程的 cwd 是
+/// **绑定修订上的工作树** ⇒ cargo 的 test/clippy 结果与候选 spec 无因果关系。
+/// 若证据面不声明覆盖范围,「工作树是绿的」就会被表述成「候选通过了 CI」,
+/// 证据链形式完整、语义为空。本枚举把「这次结果到底查了候选没有」变成可判定的
+/// 机器事实,证据面据此 fail-closed。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CiCoverage {
+    /// 结果与候选**无因果关系**:既未让候选进入被测面,也没有检查候选自身的任何属性。
+    /// ⇒ **不得**作为候选提升证据(ADR-359 D-1 fail-closed)。
+    CandidateUnrelated,
+    /// 结果与候选**有因果关系**:候选自身的属性被实际检查(委托图无环),
+    /// 且绑定修订上的工作树为绿。⇒ 可作为候选提升证据。
+    CandidateRelated,
+}
+
 impl CiGateResult {
     /// 创建"通过"结果(无失败,streak=0)
+    ///
+    /// WHY 覆盖范围默认 `CandidateUnrelated`:手工构造的结果**什么都没验证**,
+    /// 与「候选无关」是事实描述,不是保守猜测。
     pub fn passed() -> Self {
         Self {
             passed: true,
             failures: Vec::new(),
             regression_streak: 0,
+            coverage: CiCoverage::CandidateUnrelated,
             candidate_binding: None,
         }
+    }
+
+    /// 声明本次结果与候选的因果关系等级(ADR-359 D-1)。
+    ///
+    /// WHY 需要显式声明:覆盖范围是**证据的一部分**——`CandidateUnrelated` 的结果
+    /// 不得签发候选提升证据。只有确实检查了候选自身的门才能声明
+    /// `CandidateRelated`。
+    pub fn with_coverage(mut self, coverage: CiCoverage) -> Self {
+        self.coverage = coverage;
+        self
     }
 
     /// 创建"失败"结果(单条失败,streak 由调用方指定)
@@ -321,6 +359,7 @@ impl CiGateResult {
             passed: false,
             failures: vec![failure],
             regression_streak,
+            coverage: CiCoverage::CandidateUnrelated,
             candidate_binding: None,
         }
     }
@@ -331,6 +370,7 @@ impl CiGateResult {
             passed: failures.is_empty(),
             failures,
             regression_streak,
+            coverage: CiCoverage::CandidateUnrelated,
             candidate_binding: None,
         }
     }
@@ -413,9 +453,32 @@ impl PartialEq for CandidateBinding {
 impl Eq for CandidateBinding {}
 
 /// 只能由真实 CI 执行结果提取的候选通过证据。
+///
+/// # WHY 携带覆盖范围(ADR-359 D-1)
+/// 候选 spec 只被物化到隔离目录,cargo 子进程跑的却是绑定修订上的**工作树** ⇒
+/// 「cargo 绿」与「候选通过」是两件事。本证据显式携带二者之间的因果关系等级,
+/// 使「这次到底查了候选没有」成为可判定的机器事实,而非文档措辞。
 #[derive(Debug, Clone)]
 pub struct CandidateCiEvidence {
     binding: CandidateBinding,
+    /// 本证据所依据的 CI 结果与候选的因果关系等级。
+    coverage: CiCoverage,
+}
+
+/// 覆盖范围不足 ⇒ 拒绝签发候选提升证据(ADR-359 D-1 fail-closed)。
+///
+/// WHY 在**证据构造口**拦而不是在门里拦:门只知道自己查了什么,不知道调用方
+/// 会拿结果去做什么。证据是「可提升」的唯一载体,把闸门放在这里才能保证
+/// 「与候选无关的结果永远到不了 active 指针切换」。
+fn ensure_candidate_covered(coverage: CiCoverage) -> Result<(), CiGateError> {
+    match coverage {
+        CiCoverage::CandidateRelated => Ok(()),
+        CiCoverage::CandidateUnrelated => Err(CiGateError::InvalidCandidate {
+            reason:
+                "CI 结果与候选无关(覆盖范围=候选无关)：候选未进入被测面，该结果不能作为候选提升证据"
+                    .to_string(),
+        }),
+    }
 }
 
 impl CandidateCiEvidence {
@@ -426,12 +489,16 @@ impl CandidateCiEvidence {
                 reason: "CI 未通过，不能作为候选提升证据".to_string(),
             });
         }
+        ensure_candidate_covered(result.coverage)?;
         let binding = result
             .candidate_binding
             .ok_or_else(|| CiGateError::InvalidCandidate {
                 reason: "CI 结果缺少真实候选绑定证据".to_string(),
             })?;
-        Ok(Self { binding })
+        Ok(Self {
+            binding,
+            coverage: result.coverage,
+        })
     }
 
     /// AEGIS Critic 内部构造：以**本地物化的候选绑定** + CI 通过裁决生成证据。
@@ -451,7 +518,19 @@ impl CandidateCiEvidence {
                 reason: "CI 未通过，不能作为候选提升证据".to_string(),
             });
         }
-        Ok(Self { binding })
+        ensure_candidate_covered(result.coverage)?;
+        Ok(Self {
+            binding,
+            coverage: result.coverage,
+        })
+    }
+
+    /// 本证据所依据的 CI 结果与候选的因果关系等级。
+    ///
+    /// WHY 暴露给调用方:登记/提升路径需要把「这次验证覆盖到了候选的哪一层」
+    /// 落到审计面,而不是只留一个布尔值。
+    pub fn coverage(&self) -> CiCoverage {
+        self.coverage
     }
 
     /// 注册表单测使用已校验绑定，不启动嵌套 cargo；该入口不会编译进生产库。
@@ -461,7 +540,12 @@ impl CandidateCiEvidence {
         binding: CandidateBinding,
     ) -> Result<Self, CiGateError> {
         binding.validate(spec).await?;
-        Ok(Self { binding })
+        Ok(Self {
+            binding,
+            // WHY:测试专用入口不经 CI,覆盖范围由「已校验绑定」承担;
+            // 该入口不会编译进生产库,不参与生产证据链。
+            coverage: CiCoverage::CandidateRelated,
+        })
     }
 
     pub(crate) fn validate_for_promote(&self, spec: &HarnessSpec) -> Result<(), CiGateError> {
@@ -1029,6 +1113,10 @@ impl CiGate for CargoCiGate {
                 passed,
                 failures,
                 regression_streak: 0,
+                // WHY 覆盖范围=候选相关(ADR-359 D-1):本次执行**确实检查了候选自身**
+                // ——INV-9 委托图无环检查直接作用于候选的 auxiliary;
+                // cargo 子进程跑的则是绑定修订上的工作树(其绿不构成候选证据)。
+                coverage: CiCoverage::CandidateRelated,
                 // 禁用子进程只能用于 INV-9 测试，不能成为生产提升证据。
                 candidate_binding: (passed && self.enable_subprocess).then(|| binding.clone()),
             })
@@ -1327,7 +1415,7 @@ impl MockCiGate {
     /// 创建永远通过的 CI 执行门(streak=0)
     pub fn with_passing_result() -> Self {
         Self {
-            result: Some(CiGateResult::passed()),
+            result: Some(CiGateResult::passed().with_coverage(CiCoverage::CandidateRelated)),
             error: None,
         }
     }
@@ -1339,6 +1427,7 @@ impl MockCiGate {
                 passed: false,
                 failures,
                 regression_streak: 0,
+                coverage: CiCoverage::CandidateRelated,
                 candidate_binding: None,
             }),
             error: None,
@@ -1358,6 +1447,7 @@ impl MockCiGate {
                     format!("mock regression streak = {streak}"),
                 )],
                 regression_streak: streak,
+                coverage: CiCoverage::CandidateRelated,
                 candidate_binding: None,
             }),
             error: None,
@@ -2304,5 +2394,51 @@ Wait-Process -Id $child.Id
         let gate_clone = Arc::clone(&gate);
         let result = gate_clone.execute(&spec, &binding).await.unwrap();
         assert!(result.passed);
+    }
+
+    /// D-1 负控：与候选**无因果关系**的 CI 结果不得签发候选提升证据。
+    ///
+    /// WHY 这是负控而非回归：`CiGateResult::passed()` 是手工构造的结果——它
+    /// 什么都没验证。若证据面只看 `passed` + 绑定，这类结果就能冒充
+    /// 「候选通过了 CI」，证据链形式完整、语义为空（ADR-359 D-1）。
+    #[tokio::test]
+    async fn d1_evidence_refuses_results_unrelated_to_the_candidate() {
+        let spec = make_test_spec();
+        let (_workspace, binding) = bind_materialized(&spec).await;
+        let handmade = CiGateResult::passed();
+        assert_eq!(
+            handmade.coverage,
+            CiCoverage::CandidateUnrelated,
+            "手工构造的结果什么都没验证，覆盖范围必须是「候选无关」"
+        );
+        let error = CandidateCiEvidence::from_materialized_binding(&handmade, binding)
+            .expect_err("与候选无关的结果不得签发提升证据");
+        assert!(
+            error.to_string().contains("候选无关"),
+            "拒绝理由必须点名覆盖缺口；实际: {error}"
+        );
+    }
+
+    /// D-1 正控：真实 CiGate 的执行**确实检查了候选自身** ⇒ 可签发提升证据。
+    ///
+    /// WHY 必须有正控：只有负控时，「覆盖范围恒为候选无关」也能让负控变绿。
+    #[tokio::test]
+    async fn d1_real_gate_result_covers_the_candidate_and_can_mint_evidence() {
+        let spec = make_test_spec();
+        let (_workspace, binding) = bind_materialized(&spec).await;
+        let gate = CargoCiGate::new().with_subprocess_enabled(false);
+        let result = gate
+            .execute(&spec, &binding)
+            .await
+            .expect("门执行应成功（空委托图 + 无子进程）");
+        assert!(result.passed, "空委托图 + 无子进程应通过");
+        assert_eq!(
+            result.coverage,
+            CiCoverage::CandidateRelated,
+            "真实门检查了候选自身的委托图，覆盖范围必须是「候选相关」"
+        );
+        let evidence = CandidateCiEvidence::from_materialized_binding(&result, binding)
+            .expect("真实门检查了候选，应能签发提升证据");
+        assert_eq!(evidence.coverage(), CiCoverage::CandidateRelated);
     }
 }

@@ -398,11 +398,24 @@ async fn parent_event_feedback_influences_subsequent_parent_selection() {
         0.3,
         ExecutionStatus::Success,
     ));
-    let mut unwired = ParentContextProvider::new(ThreeFactorSelector::new(1.414, 0.0, 1.0));
-    let baseline = unwired
-        .select_parent(&card_bus, "task-w4")
-        .expect("候选充足应选出父本");
-    assert_eq!(baseline.parent_card_id, "hot", "未接线基线选首个候选");
+    // 未接线 ⇒ 选择器读不到共享状态 ⇒ node-hot 与 node-new 同为未访问 ⇒ 首轮在
+    // 未访问组内**均匀采样**(ADR-359 D-16),不再恒取候选池首个。
+    let mut baseline_hits = Vec::new();
+    for _ in 0..20 {
+        let mut unwired = ParentContextProvider::new(ThreeFactorSelector::new(1.414, 0.0, 1.0));
+        let baseline = unwired
+            .select_parent(&card_bus, "task-w4")
+            .expect("候选充足应选出父本");
+        baseline_hits.push(baseline.parent_card_id);
+    }
+    assert!(
+        baseline_hits.iter().all(|id| id == "hot" || id == "new"),
+        "未接线基线只能命中候选池成员,实际 {baseline_hits:?}"
+    );
+    assert!(
+        baseline_hits.iter().any(|id| id == "hot"),
+        "未接线基线必须能命中 node-hot(它对 node-hot 的 4 次访问一无所知);实际 {baseline_hits:?}"
+    );
 
     // 接线组:共享存储选择器读到 node-hot 已访问 → UCB MAX 让位未访问的 node-new
     let mut wired = ParentContextProvider::new(
@@ -435,13 +448,14 @@ async fn parent_event_flood_rejuvenates_operator_exploration() {
     let first = router
         .select_operator("t", &default_context())
         .expect("首次选择成功");
-    assert_eq!(
-        first,
-        AtomicOperator::Draft,
-        "空账目全未访问 → 首个算子 MAX 优先"
+    // 空账目 ⇒ 适用算子全未访问 ⇒ 首轮在未访问组内均匀采样(ADR-359 D-16),
+    // 命中哪一个由 RNG 决定 ⇒ 断言集合而非具体算子。
+    assert!(
+        matches!(first, AtomicOperator::Draft | AtomicOperator::Crossover),
+        "首次选择必须命中适用算子,实际 {first:?}"
     );
     assert_eq!(
-        state.lock().unwrap().visit_count("op-Draft"),
+        state.lock().unwrap().visit_count(&format!("op-{first:?}")),
         1,
         "router 选择经共享选择器注册访问"
     );
@@ -479,12 +493,15 @@ async fn parent_event_flood_rejuvenates_operator_exploration() {
         );
     }
 
-    // 再选择:全部算子在共享状态中未访问 → 全部 MAX → 回到首个(Draft),
+    // 再选择:全部算子在共享状态中未访问 → 全部 MAX ⇒ 回到未访问组(组内均匀采样),
     // 与首次选择同路径 —— 证明父本事件真正重塑了算子探索账目。
     let second = router
         .select_operator("t", &default_context())
         .expect("二次选择成功");
-    assert_eq!(second, AtomicOperator::Draft);
+    assert!(
+        matches!(second, AtomicOperator::Draft | AtomicOperator::Crossover),
+        "二次选择必须命中适用算子,实际 {second:?}"
+    );
     handle.abort();
 }
 

@@ -29,7 +29,11 @@ pub struct GsoeConfig {
     pub default_selection_pressure: f32,
     /// 默认精英比例 `[0.0, 1.0]`(直接传承到下一代)
     pub default_elite_ratio: f32,
-    /// 默认每轮采样数(GRPO 要求 ≥ 2,且 ≤ [`MAX_ROLLOUT_COUNT`])
+    /// 初始策略的每轮采样数(GRPO 要求 ≥ 2,且 ≤ [`MAX_ROLLOUT_COUNT`])
+    ///
+    /// WHY 只是种子(ADR-359 D-5):运行时采样规模以
+    /// [`crate::types::EvolutionPolicy::rollout_count`] 为准(随策略演进并持久化),
+    /// 本字段仅在 `to_initial_policy()` 时写入初始策略。
     pub default_rollout_count: u32,
     /// 最大进化世代(防止无限进化消耗资源)
     pub max_generation: u64,

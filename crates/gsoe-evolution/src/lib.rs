@@ -24,6 +24,9 @@
 //!   `SharedOperatorRouter` 由 experience_loop 与 r2_unfreeze 的
 //!   `EvolutionOrchestrator` 共用;four_operators 被 operators::router 内部调用。)
 //! - LIVE(r2_unfreeze,经 chimera evolve 生产消费): engine / policy / formal_gate /
+//!   **口径：此处的 `r2_unfreeze` 指 chimera-cli 的「消费/装配门控」，不是本 crate
+//!   的「编译面门控」**。这些模块随 gsoe-evolution 恒编译；关闭 feature 只移除
+//!   CLI 子命令与组合根装配，并不减少本 crate 的编译符号（D-19 订正）。
 //!   ci_gate / aegis / spec_loader / spec_registry / significance / rtl_shadow /
 //!   epts / self_improvement / meta_adapter / checkpoint_preserver
 //!   (消费入口 `chimera-cli` 的 `Commands::Evolve` 分派臂与
@@ -50,6 +53,11 @@
 //! - LIVE(r2_unfreeze,x-23 Task 10): workflow_adapter —
 //!   进化评估 handler(SpecValidate/CiEvaluate/FitnessEvaluate),
 //!   经 chimera evolve 评估编排 DAG 生产消费(feature 门,默认构建零符号)
+//! - GATED(零生产消费者,ADR-359 D-2/D-3): `policy::model`(策略模型注入缝——
+//!   注入缝已就绪但引擎三处路径均走 None,生产不可达) / `fitness_parallel`
+//!   (影子并行适应度评估——`score_batch`/`select_elite` 零外部消费者;其样本级
+//!   评分与生产口径 `policy/fitness.rs` 的 (reward+1)/2 **无换算关系**,不可
+//!   跨模块比较)
 //! - COMPAT(L4 owner,仅 re-export): formal / unfreeze_scope / unfreeze_governor
 //! - RETIRED(W2 已物理删除):SPEC_DAG 全局快照机器(spec_dag_snapshot/
 //!   reset_spec_dag/SpecNode/SpecEdge/SpecDagSnapshot,TUI 已事件流派生)
@@ -131,6 +139,8 @@ pub mod error;
 ///
 /// ComputeBridge rayon 并行（GsoeEvaluate 阈值已登记）;串行回退 env 开关;
 /// R2 约束:仅加速评估计算,不改变策略写入路径（转正须议会审批 ADR-142）。
+///
+/// GATED：`score_batch` / `select_elite` 零生产消费者（ADR-359 D-3）。
 pub mod fitness_parallel;
 /// 形式化验证兼容别名 — A6 起由 L4 `decay-engine::formal` 唯一实现。
 ///

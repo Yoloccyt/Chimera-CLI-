@@ -192,7 +192,7 @@ impl AegisCritic {
     /// 3. **CiGate 回归门**(昂贵,前两关通过后才执行):烟雾/回归测试
     ///
     /// # 错误
-    /// - `GsoeError::EvolutionFailed`:CiGate 执行本身失败(如 cargo 不可达)
+    /// - `GsoeError::CiGateExecutionFailed`:CiGate 执行本身失败(如 cargo 不可达)
     /// - `GsoeError::FormalVerificationFailed`:M0 守卫验证失败
     pub async fn select(
         &mut self,

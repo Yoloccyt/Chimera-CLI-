@@ -15,8 +15,8 @@ use crate::types::{EvolutionPolicy, MutationCandidate, MutationType};
 ///
 /// 确定性回退:用线性同余 PRNG 生成伪随机数(不引入 rand crate)
 /// // TODO(Week 7): 接入 MCP Mesh 真实模型,用 logits 引导变异方向
-/// // Milestone C-2: 已闭合 —— 经 `mutate_with_direction` 注入模型方向引导;
-/// // 本函数保持 None 回退语义（Lcg 现行为）。
+/// // Milestone C-2: 注入缝已就绪（`mutate_with_direction` 接受模型方向引导），
+/// // 但**生产不可达**（GATED，ADR-359 D-2）;本函数保持 None 回退语义（Lcg 现行为）。
 pub fn mutate(policy: &EvolutionPolicy, rate: f32) -> Result<MutationCandidate, GsoeError> {
     mutate_with_direction(policy, rate, None)
 }
@@ -24,7 +24,7 @@ pub fn mutate(policy: &EvolutionPolicy, rate: f32) -> Result<MutationCandidate, 
 /// 变异候选生成（可选模型方向引导，Milestone C-2）
 ///
 /// - `Some(invoker)` 且 `mutate_direction(seed) != 0`：magnitude = rate × 方向
-///   （真实模型 logits 引导变异方向，Week-7 TODO 闭合）
+///   （真实模型 logits 引导变异方向；**GATED**：注入缝已就绪但生产不可达，ADR-359 D-2）
 /// - `None` 或方向为 0：回退 Lcg 随机扰动（现行为保持不变）
 pub fn mutate_with_direction(
     policy: &EvolutionPolicy,
@@ -61,7 +61,10 @@ pub fn mutate_with_direction(
         }
     }
 
-    let magnitude = match select_mutation_type(policy) {
+    // 只选一次：当前实现虽是纯函数，但同一候选的 magnitude 与返回的
+    // mutation_type 必须来自同一个值（D-7：避免将来引入随机性后二者分叉）。
+    let mutation_type = select_mutation_type(policy);
+    let magnitude = match mutation_type {
         MutationType::Gaussian => {
             // Box-Muller 近似:N(0,1) ≈ (u1 + u2 + u3 - 1.5) * sqrt(2)
             // 用 3 个均匀分布的和近似正态分布(CLT 中心极限定理)
@@ -81,7 +84,7 @@ pub fn mutate_with_direction(
 
     Ok(MutationCandidate {
         policy_id: format!("policy-{}", seed % 10000),
-        mutation_type: select_mutation_type(policy),
+        mutation_type,
         magnitude,
     })
 }

@@ -409,9 +409,7 @@ impl GsoeEvolutionEngine {
         let fitness_reports = evaluate_population(&rollouts);
 
         // 步骤 3:选择精英
-        let old_avg_fitness = Self::average_fitness(&fitness_reports);
         let elite_reports = Self::select_elite(&fitness_reports, self.current_policy.elite_ratio);
-        let elite_avg_fitness = Self::average_fitness(&elite_reports);
 
         // 步骤 4:基于精英生成新策略
         let new_policy = self.generate_new_policy(&elite_reports)?;
@@ -426,10 +424,17 @@ impl GsoeEvolutionEngine {
             new_policy.rollout_count,
         )?;
 
-        // 步骤 5:计算改进幅度
-        // improvement = elite 平均适应度 - 种群平均适应度
-        // (elite 代表新策略方向,种群代表旧策略水平)
-        let improvement = elite_avg_fitness - old_avg_fitness;
+        // 步骤 5:计算改进幅度 —— 「新平均适应度 - 旧平均适应度」
+        //
+        // WHY 重新采样(ADR-359 D-4):旧实现用「同代 elite 均值 - 同代种群均值」,
+        // 而 elite 是同代种群的 top-k 子集 ⇒ 其均值恒 ≥ 种群均值 ⇒ improvement
+        // 恒 ≥ 0,**永远无法表达退化** ⇒ 「进化是否在变好」不可度量。
+        // 此处对新旧策略各做一次同 seed 采样(纯计算,无 IO;Lcg 种子固定 ⇒ 配对
+        // 比较),差值只反映策略参数差异,可正可负。
+        let old_avg_fitness =
+            Self::measure_policy_fitness(&self.current_policy, self.current_policy.rollout_count);
+        let new_avg_fitness = Self::measure_policy_fitness(&new_policy, new_policy.rollout_count);
+        let improvement = new_avg_fitness - old_avg_fitness;
 
         Ok(EvolutionCandidate {
             new_policy,
@@ -470,7 +475,9 @@ impl GsoeEvolutionEngine {
         let mut adjusted_policy = self.current_policy.clone();
         adjusted_policy.mutation_rate = effective_rate;
 
-        let mut rollouts = sample_rollouts(&adjusted_policy, self.config.default_rollout_count);
+        // D-5:运行时权威源是**策略字段** `rollout_count`,不是 config 的默认值——
+        // 策略字段随策略演进并被 `restore_core_state` 持久化/恢复,config 只是初始种子。
+        let mut rollouts = sample_rollouts(&adjusted_policy, self.current_policy.rollout_count);
 
         // consensus 信号:加到 reward 基线(进化奖励)
         if self.pending_consensus_count > 0 {
@@ -512,6 +519,16 @@ impl GsoeEvolutionEngine {
             return 0.0;
         }
         reports.iter().map(|r| r.fitness_score).sum::<f32>() / reports.len() as f32
+    }
+    /// 以给定策略采样一批轨迹并返回其平均适应度(纯计算,无 IO)
+    ///
+    /// WHY 存在:改进幅度必须是**跨策略**比较(新旧策略各测一次);同代 elite
+    /// 均值与种群均值的比较恒非负,无法表达退化(ADR-359 D-4)。采样使用固定的
+    /// Lcg 种子 ⇒ 新旧两次采样配对,差值只反映策略参数差异。
+    fn measure_policy_fitness(policy: &EvolutionPolicy, rollout_count: u32) -> f32 {
+        let rollouts = sample_rollouts(policy, rollout_count);
+        let reports = evaluate_population(&rollouts);
+        Self::average_fitness(&reports)
     }
 
     /// 计算适应度报告列表的平均 confidence

@@ -12,9 +12,12 @@
 //! 三因子归一化(各维度最大值 + 防除零 `1e-8`)、utility = Q+P+N + `exploration_weight·UCB`
 //! − 冷却系数、`ucb_bonus` = 未访问 `f32::MAX`(已访问 `√(2·ln(N)/n)`)、`cooling_factor` =
 //! `cooling_coefficient·ln(N)`,`softmax_sample` 减最大值归一化 + NaN/非有限回退 argmax。
-//! 唯一差异为**增强而非缺失**:①文档用 `sort_by` 把 MAX 前置,本实现改为 `select()`
-//! 内对 UCB MAX 节点显式早返回(数值等价且避免全量排序,红线 R8 `select_nth_unstable`
-//! 对齐);②Task 7 起 visit 计数经 `VisitStore` 间接——`Owned`(默认,语义与文档逐字
+//! 唯一差异为**增强而非缺失**:①文档用 `sort_by` 把 MAX 前置 + Softmax,本实现改为
+//! `select()` 内**把采样限制在未访问组**(组内分值全相等 ⇒ 概率均分 ⇒ RNG 在首轮即
+//! 生效)。二者数值等价:文档路径下 MAX 项的 Softmax 权重同为 `exp(0)=1`、已访问项
+//! 权重为 `exp(-∞)=0`,概率质量同样全部落在未访问组;但旧实现的「find 第一个 MAX」
+//! 与之**不等价**(恒取候选序首个 ⇒ RNG 首轮完全失效),ADR-359 D-16 已修;
+//! ②Task 7 起 visit 计数经 `VisitStore` 间接——`Owned`(默认,语义与文档逐字
 //! 一致)或 `Shared`(生产接线:与变体/父本订阅器共享同一有界 `EvolutionFeedbackState`,
 //! 使 ParentSelected 反馈真实影响后续选择,visit map 上限 1024 LRU)。
 //!
@@ -226,6 +229,20 @@ impl ThreeFactorSelector {
     }
 
     /// Softmax 温度采样 — 减最大值归一化 + NaN/非有限回退 argmax（数值稳定）
+    ///
+    /// # 未访问节点的探索优先（ADR-359 D-16）
+    /// `ucb_bonus = f32::MAX` 表示「未访问 ⇒ 探索优先」。本方法据此把采样**限制在
+    /// 未访问组内**：组内分值全相等（皆为 MAX）⇒ 概率均分 ⇒ 由 RNG 决定命中哪一个。
+    ///
+    /// WHY 不早退取第一个 MAX（旧实现）：同分 MAX 组在 Softmax 下本应等权，早退却恒取
+    /// 候选序首个 ⇒ RNG 在首轮完全失效（`select_with_rng` 声明的「相同候选、状态与
+    /// 种子得到相同选择」退化为恒定首项），首轮探索退化为固定的候选顺序 —— 与
+    /// 《统一架构设计》§10.2「sort_by 把 MAX 前置 + Softmax 采样」的语义不等价
+    /// （审计 D-16）。
+    ///
+    /// WHY 限制在组内而非全体 softmax：已访问节点的权重在全体 softmax 下是
+    /// `exp(-∞) ≈ 0`（浮点下溢），但**不严格为 0** ⇒ 仍存在命中已访问节点的极小
+    /// 概率；限制在组内使「未访问优先」成为**绝对**不变式（与旧实现的语义一致）。
     fn softmax_sample<R: RandomSource + ?Sized>(
         &self,
         scored: &[(ExperienceCard, f32)],
@@ -234,20 +251,24 @@ impl ThreeFactorSelector {
         if scored.is_empty() {
             return None;
         }
-        // 处理 UCB MAX 优先节点（直接返回第一个 MAX）
-        if let Some((card, _)) = scored.iter().find(|(_, s)| *s == f32::MAX) {
-            return Some(card.clone());
-        }
+        // 未访问组（UCB bonus = MAX）优先：只在组内采样。
+        let unexplored: Vec<&(ExperienceCard, f32)> =
+            scored.iter().filter(|(_, s)| *s == f32::MAX).collect();
+        let pool: Vec<&(ExperienceCard, f32)> = if unexplored.is_empty() {
+            scored.iter().collect()
+        } else {
+            unexplored
+        };
         // Softmax: 减最大值防溢出
-        let max_utility = scored.iter().map(|(_, s)| *s).fold(f32::MIN, f32::max);
-        let exp_scores: Vec<f32> = scored
+        let max_utility = pool.iter().map(|(_, s)| *s).fold(f32::MIN, f32::max);
+        let exp_scores: Vec<f32> = pool
             .iter()
             .map(|(_, s)| ((s - max_utility) / self.temperature).exp())
             .collect();
         let sum_exp: f32 = exp_scores.iter().sum();
         // 数值不稳定回退到 argmax
         if sum_exp.is_nan() || sum_exp <= 0.0 || !sum_exp.is_finite() {
-            return scored
+            return pool
                 .iter()
                 .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
                 .map(|(c, _)| c.clone());
@@ -259,10 +280,10 @@ impl ThreeFactorSelector {
         for (i, prob) in probs.iter().enumerate() {
             cumsum += prob;
             if sample <= cumsum {
-                return Some(scored[i].0.clone());
+                return Some(pool[i].0.clone());
             }
         }
-        scored.last().map(|(c, _)| c.clone())
+        pool.last().map(|(c, _)| c.clone())
     }
 
     /// 总访问次数只读访问（可观测性）
@@ -594,5 +615,37 @@ mod tests {
             "under",
             "高 exploration_weight 应补偿低分但欠访问节点"
         );
+    }
+    /// D-16:首轮(候选全未访问)必须由 RNG 决定命中哪一个,不能恒取候选序首个。
+    ///
+    /// WHY:旧实现对 UCB MAX 早退取首个 ⇒ `select_with_rng` 声明的「相同候选、状态与
+    /// 种子得到相同选择」退化为恒定首项,首轮探索退化为候选顺序(与《统一架构设计》
+    /// §10.2「sort_by 把 MAX 前置 + Softmax 采样」不等价)。
+    #[test]
+    fn first_round_sampling_is_rng_driven_not_candidate_order() {
+        let c1 = card("n1", 0.1, 0.0, 0.1);
+        let c2 = card("n2", 0.9, 0.5, 0.9);
+        let mut low = ThreeFactorSelector::new(1.414, 0.0, 1.0);
+        let first = low
+            .select_with_rng(
+                &[c1.clone(), c2.clone()],
+                &mut FixedRng {
+                    unit: 0.0,
+                    index: 0,
+                },
+            )
+            .expect("选择成功");
+        let mut high = ThreeFactorSelector::new(1.414, 0.0, 1.0);
+        let second = high
+            .select_with_rng(
+                &[c1.clone(), c2.clone()],
+                &mut FixedRng {
+                    unit: 0.99,
+                    index: 0,
+                },
+            )
+            .expect("选择成功");
+        assert_eq!(first.node_id.as_ref(), "n1", "RNG 落在低位分位 ⇒ 命中前项");
+        assert_eq!(second.node_id.as_ref(), "n2", "RNG 落在高位分位 ⇒ 命中后项");
     }
 }

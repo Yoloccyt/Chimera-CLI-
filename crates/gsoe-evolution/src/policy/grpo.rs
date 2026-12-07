@@ -64,8 +64,9 @@ impl Lcg {
 /// 3. reward = -|actions - optimal| 的均值(越接近最优解 reward 越高,最高 0.0)
 ///
 /// // TODO(Week 7): 接入 MCP Mesh 真实模型,用 logits 采样替代规则采样
-/// // Milestone C-2: 已闭合 —— 经 `sample_rollouts_with_invoker` 注入
-/// // `PolicyModelInvoker`(真实模型 logits);本函数保持 None 回退语义。
+/// // Milestone C-2: 注入缝已就绪（`sample_rollouts_with_invoker` 接受
+/// // `PolicyModelInvoker`），但**生产不可达**（GATED，ADR-359 D-2）——
+/// // 引擎走的是 None 路径;本函数保持 None 回退语义。
 pub fn sample_rollouts(policy: &EvolutionPolicy, count: u32) -> Vec<GrpoRollout> {
     sample_rollouts_with_invoker(policy, count, None)
 }
@@ -73,7 +74,7 @@ pub fn sample_rollouts(policy: &EvolutionPolicy, count: u32) -> Vec<GrpoRollout>
 /// 采样轨迹（可选模型注入，Milestone C-2）
 ///
 /// - `Some(invoker)`：动作 = OPTIMAL_ACTION + mutation_rate × invoker.logits
-///   （真实模型 logits 采样，Week-7 TODO 闭合）
+///   （真实模型 logits 采样；**GATED**：注入缝已就绪但生产不可达，ADR-359 D-2）
 /// - `None`：回退 Lcg 确定性扰动（现行为保持不变）
 pub fn sample_rollouts_with_invoker(
     policy: &EvolutionPolicy,

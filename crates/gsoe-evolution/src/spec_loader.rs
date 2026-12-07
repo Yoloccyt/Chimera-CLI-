@@ -445,10 +445,9 @@ impl SpecLoader {
     /// WHY 提供: 调用方（如 SpecRegistry P4-W15.2）可能需要枚举不可进化面
     /// 做安全审计。此方法透传 `HarnessSpec::immutable_surfaces()` 避免调用方
     /// 直接依赖 nexus_contracts（虽然 gsoe-evolution 已依赖）
-    // C-64b：冻结面 32→33（SandboxViolation 升 Critical 后 +1），
-    // 本处是委托 `HarnessSpec::immutable_surfaces()`，返回类型长度须同批对齐。
-    // ADR-333 前批 U3（2026-11-22）：冻结面 33→32（ErrorSignatureMatched 随
-    // NexusEvent 变体六锁退役,-CriticalErrorSignatureMatched），同批对齐。
+    // 当前长度 = 32。历史：C-64b 曾 32→33；ADR-333 前批 U3（2026-11-22）
+    // 删除 ErrorSignatureMatched / CriticalErrorSignatureMatched 后 33→32。
+    // 本处仅透传 `HarnessSpec::immutable_surfaces()`，长度由 L0 契约钉住。
     pub fn immutable_surfaces() -> &'static [ImmutableSurface; 32] {
         HarnessSpec::immutable_surfaces()
     }
