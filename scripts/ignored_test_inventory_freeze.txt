@@ -14,8 +14,11 @@
 #   wired 字段(R4 冗余审计接线登记,2026-09-02):记录该条目被哪个 CI workflow 消费,
 #   取值 slo-release-gate / slo-daily / no(manual-only 刻意不接入自动通道)。
 #   与 workflow 对应关系:slo-blocking -> slo.yml 的 slo-release-gate(A1);
-#   slo-daily -> slo.yml 的 slo-daily(A2,`--run-ignored only` + `not(A1)`);
-#   manual-only -> 无(slo.yml A2 的宽过滤器默认排除 criterion bench 惰性属性)。
+#   slo-daily -> slo.yml 的 slo-daily(A2,`--run-ignored only` + **显式包含**本态);
+#   manual-only -> 无(A2 过滤器只含 slo-daily 态 ⇒ manual-only 不被任何自动通道拉起)。
+#   过滤器表达式单源化(2026-12-04):A1 由 `emit-slo-filter`、A2 由 `emit-slo-daily-filter`
+#   从本表生成(两个 mode 共用同一段代码),workflow 只留生成结果 + 防漂移自证步骤 ⇒
+#   登记表是唯一真值源,workflow 不再手写第二份列表。
 # 生成：由 tmp/gen_ignored_registry.py 按显式规则表复算(规则含逐条源码核实注记),
 #       2026-08-31;新增 #[ignore] 必须手工补一行并写明理由。
 # ratchet max_unignore_pending = 0
@@ -96,6 +99,7 @@ nexus-compute|crates/nexus-compute/tests/calibration_observe_datatake.rs#calibra
 ssra-fusion|crates/ssra-fusion/tests/proptest.rs#test_latency_within_deadline|slo-daily|C-118/M78:绝对 ms 阈值(20ms)不得待在默认并行档——全仓 nextest 并跑下调度拖拉即可越阈(实测单跑绿);按仓内 doctrine 入每日 schedule 观测,不阻塞 PR。阈值已改走 perf_scale_ms 以支持 CHIMERA_PERF_SCALE|wired: slo-daily
 osa-coordinator|crates/osa-coordinator/src/coordinator.rs#batch_yields_worker_on_multi_thread_runtime|slo-daily|C-128/M78:让出行为只能用「批窗口速率 / 空闲基线速率 ≥ 10%」来断,而该比值在宿主机被自己超订时会整体塌陷（实测塌到 0.3%）;ADR-222 R9 设计正确,但**只在独占机器上可判定**|wired: slo-daily
 faae-router|crates/faae-router/src/router.rs#t2_multi_thread_batch_does_not_starve_worker|slo-daily|C-128/M78:与 osa 同款速率比判据(阈值 10%,实测两侧 >8x 余量);超订下不可判定|wired: slo-daily
-repo-wiki|crates/repo-wiki/tests/hnsw_rebuild_scale.rs#rebuild_scale_10k_all_invariants|slo-daily|10K 档五条重建不变式(单飞/epoch CAS/取消哨兵/降级双分支);debug 建图 >60s(同 hnsw_p95_test.rs 的 10K 档先例),内存峰值 ~356 MB;先进每日 schedule 观测,不阻塞 PR|wired: slo-daily
-repo-wiki|crates/repo-wiki/tests/hnsw_rebuild_scale.rs#rebuild_scale_50k_all_invariants|slo-daily|50K 档五条重建不变式;内存峰值 ~711 MB 须独占机器(可用内存 2.33 GiB 下与任何并行用例叠加即 OOM);先进每日 schedule 观测,不阻塞 PR|wired: slo-daily
-repo-wiki|crates/repo-wiki/tests/hnsw_rebuild_scale.rs#rebuild_scale_100k_all_invariants|manual-only|100K 档五条重建不变式;内存峰值 ~1_153 MB(×2.0 安全系数 = 2_306 MB)在本机可用 2.33 GiB 下触线,刻意不接入自动通道;须在内存 >=8 GiB 的机器上手跑,或设 CHIMERA_TEST_AVAILABLE_MEM_MIB 覆盖预检|wired: no
+repo-wiki|crates/repo-wiki/tests/hnsw_rebuild_scale.rs#rebuild_scale_10k_all_invariants|slo-daily|10K 档六条重建不变式(单飞/epoch CAS/取消哨兵/降级双分支/召回质量分布门);debug 建图 >60s(同 hnsw_p95_test.rs 的 10K 档先例),内存峰值 ~357 MB;先进每日 schedule 观测,不阻塞 PR|wired: slo-daily
+repo-wiki|crates/repo-wiki/tests/hnsw_rebuild_scale.rs#rebuild_scale_50k_all_invariants|slo-daily|50K 档六条重建不变式;内存峰值 ~711 MB 须独占机器(与任何并行用例叠加即 OOM);先进每日 schedule 观测,不阻塞 PR|wired: slo-daily
+repo-wiki|crates/repo-wiki/tests/hnsw_rebuild_scale.rs#rebuild_scale_100k_all_invariants|manual-only|100K 档六条重建不变式;内存峰值 ~1_154 MB(×2.0 安全系数 = 2_308 MB)超过缺省 2 GiB 预检线,刻意不接入自动通道;须在内存 >=8 GiB 的机器上手跑,或设 CHIMERA_TEST_AVAILABLE_MEM_MIB 覆盖预检|wired: no
+repo-wiki|crates/repo-wiki/tests/hnsw_rebuild_rss_probe.rs#rebuild_rss_probe|manual-only|单次重建峰值 RSS 采样探针:每进程只跑一个 n(CHIMERA_L5_RSS_N),由 scripts/run_l5_hnsw_scale.ps1/.sh 逐档启动三次;不断言性能阈值、刻意不接入任何自动通道|wired: no
