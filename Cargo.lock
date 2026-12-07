@@ -4540,6 +4540,7 @@ dependencies = [
  "chrono",
  "criterion",
  "event-bus",
+ "loom",
  "nexus-compute",
  "nexus-contracts",
  "nexus-core",

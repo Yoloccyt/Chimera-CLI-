@@ -323,7 +323,10 @@ async fn a5_future_entries_schema_version_rolls_back_partial_migration() {
             .vector_dim(4)
             .fts_enabled(true),
     );
-    assert!(matches!(result, Err(WikiError::DatabaseError(_))));
+    assert!(
+        matches!(result, Err(WikiError::SchemaMigration(_))),
+        "未来 schema 版本必须归因于迁移失败（D10），不得伪装成 rusqlite 参数错误"
+    );
 
     let conn = rusqlite::Connection::open(&path).unwrap();
     let index_count: i64 = conn

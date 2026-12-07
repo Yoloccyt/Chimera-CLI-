@@ -46,7 +46,7 @@ use crate::relation::EntryRelation;
 use crate::row::EntryRow;
 use crate::store::ingest::IngestSummary;
 use crate::store::model::{WriteEffect, WriteOp, WriteOutcome};
-use crate::store::{validate_idempotency_key, ArchiveReason, WriteReceipt};
+use crate::store::{validate_idempotency_key, ArchiveReason, WikiStore, WriteReceipt};
 use crate::types::WikiEntry;
 
 /// 写线程持有的共享派生状态句柄 — 由 `WikiStore::open_with_config` 注入,
@@ -225,8 +225,13 @@ fn apply_effect(ctx: &WriterContext, effect: &WriteEffect) {
         ctx.metrics.set_entries(count);
     }
     if effect.epoch_delta > 0 {
+        // WHY Release(D13):与读侧 hnsw_epoch.load(Acquire) 配对,使
+        // 「读者看到 epoch 前进」与「该次写入已提交」之间建立 happens-before。
+        // 两侧皆 Relaxed 时,内存模型允许读者读到陈旧 epoch 而误判索引新鲜
+        // ⇒ 跳过重建 ⇒ dense 召回静默漏条目(store.rs:161 的「失效信号不可能
+        // 丢失」即依赖此配对)。
         ctx.hnsw_epoch
-            .fetch_add(effect.epoch_delta, Ordering::Relaxed);
+            .fetch_add(effect.epoch_delta, Ordering::Release);
     }
     if effect.publish {
         publish_wiki_updated(ctx, &effect.wiki_hash, effect.event_delta);
@@ -760,13 +765,21 @@ fn writer_delete(conn: &mut Connection, entry_id: String) -> Result<WriteOutcome
     )?;
 
     tx.commit()?;
+    // WHY 删除也发布 WikiUpdated(ADR-359 D-12):条目消失是知识库内容变更,
+    // 订阅方(如 auditor 的经验沉淀率)需要看到它。此前 publish=false ⇒
+    // 删除不上报,条目静默消失无任何通知。
+    // WHY epoch 仅在真实删除时前移:幂等删除(条目不存在)不改变任何数据,
+    // 若仍前移 epoch,会让 dense 索引白白失效并触发一次全量重建。
+    // WHY wiki_hash 非空:publish=true 时事件载荷要求指纹;此处用被删条目的
+    // entry_id 指纹(与其它写路径同口径),使事件与「本次变更了哪些条目」一致。
+    let wiki_hash = WikiStore::wiki_update_hash(std::iter::once(entry_id.as_str()));
     Ok(WriteOutcome::new(
         deleted,
         WriteEffect {
-            epoch_delta: 1,
+            epoch_delta: usize::from(deleted),
             count_delta: -i64::from(deleted),
-            wiki_hash: String::new(),
-            publish: false,
+            wiki_hash,
+            publish: true,
             event_delta: 0,
         },
     ))

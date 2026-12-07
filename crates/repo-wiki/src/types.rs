@@ -146,8 +146,9 @@ pub struct HnswConfig {
     ///   解决 100K+ 规模下固定 ef=50 召回率 <95% 的问题
     /// - `Some(n)` = 用户显式指定,适用于已知规模的调优场景
     ///
-    /// 自适应档位见 `HnswStore::adaptive_ef_search`:
-    /// <10K → 50 / 10K-100K → 100 / >100K → 200
+    /// 自适应档位见 `nexus-compute` 的 `adaptive_ef_search`（`HnswStore` 内部）:
+    /// <10K → 50 / 10K-100K → 100 / ≥100K → 200。该函数是计算面私有实现细节，
+    /// 此处只描述可观察档位，不把它当作 repo-wiki 可调用的公开 API。
     #[serde(default)]
     pub ef_search: Option<usize>,
 }

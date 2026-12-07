@@ -74,6 +74,10 @@ criterion = { workspace = true }
 tempfile = { workspace = true }
 # 属性测试框架 — KNN 检索不变量验证
 proptest = { workspace = true }
+# loom:发布协议(epoch/built/index)三变量交错模型检验(ADR-226 D1 口径)
+# WHY 只进 dev 面:loom 仅在 RUSTFLAGS="--cfg loom" 的模型检验跑里拉起,
+# 不进生产二进制;被建模的是生产同一段 publish_protocol 代码(见 store/hnsw.rs)。
+loom = { workspace = true }
 
 
 [[bench]]

@@ -8,28 +8,45 @@
 //! `rebuild_snapshot` / `STORM_WRITE_INTERVAL`。
 //! 改动仅在**规模参数化**：条目数 `n` 由常量变为形参，`sleep` / `deadline` /
 //! 写风暴间隔按规模缩放（依据见各 helper 文档）。
-//! 反向亦然：那份文件的用例语义（断言集合、L1/L2 分层、抓假绿设计）与本文件一一对应，
-//! 任一侧改动都必须同步另一侧。
+//! 反向亦然：那份文件的用例语义（断言集合、L1/L2 分层、抓假绿设计）与本文件**前 5 条**
+//! 一一对应，任一侧改动都必须同步另一侧。本文件额外含第 6 条**规模档专属**的召回质量
+//! 分布门（见下节「六条用例」与 [`case_recall_quality`]）。
 //!
-//! # 五条用例（与 C2 的 5 个 `#[tokio::test]` 一一对应）
-//! 1. **单飞**（`store/hnsw.rs:92` `hnsw_rebuild_lock`）：8 路并发只产生 1 次真实重建；
-//! 2. **epoch CAS**（`store/hnsw.rs:284`）：构建期间 epoch 前移 ⇒ 快照丢弃并基于新
+//! # 六条用例（前 5 条与 C2 的 5 个 `#[tokio::test]` 一一对应；第 6 条是规模档专属）
+//! 1. **单飞**（`store/hnsw.rs:106` `hnsw_rebuild_lock`）：8 路并发只产生 1 次真实重建；
+//! 2. **epoch CAS**（`store/hnsw.rs:388`）：构建期间 epoch 前移 ⇒ 快照丢弃并基于新
 //!    epoch 重试，最终索引含全部后到写入；
-//! 3. **取消哨兵**（`store/hnsw.rs:59-63` + `:241`/`:248`）：被 drop 的重建 future
+//! 3. **取消哨兵**（`store/hnsw.rs:59-63` + `:245`/`:249`）：被 drop 的重建 future
 //!    不得让孤儿 `spawn_blocking` 闭包发布任何索引；
-//! 4. **降级有索引**（`store/hnsw.rs:132-133`）：4 次重试耗尽 ⇒ `Ok(())` 且沿用既有索引；
-//! 5. **降级无索引**（`store/hnsw.rs:134-138`）：4 次重试耗尽 ⇒ fail-closed 报错。
+//! 4. **降级有索引**（`store/hnsw.rs:148-149`）：4 次重试耗尽 ⇒ `Ok(())` 且沿用既有索引；
+//! 5. **降级无索引**（`store/hnsw.rs:150-157`）：4 次重试耗尽 ⇒ fail-closed 报错；
+//! 6. **召回质量分布门**（[`case_recall_quality`]，规模档专属）：重建产物必须把
+//!    「向量完全相同」的探针召回进 dense 通道前排，按**分布**（漏检数 / recall@k /
+//!    recall@1 / rank 中位数）判定，而非单点判定。
+//!
+//! # WHY 第 6 条不进 `hnsw_rebuild_invariants.rs`
+//! 召回质量门要回答的是「**索引规模变大时召回会不会塌**」⇒ 只有 ≥10K 档才有鉴别力；
+//! 1_200 条的图规模下任何实现都能召回，测它等于测彩票。故两份文件的用例集**不是**
+//! 严格一一对应：C2 是前 5 条的 1_200 条基线，本文件在其上追加第 6 条。
 //!
 //! # 内存（3× 拷贝模型：快照 + hnsw_rs 内部 PointData::V + entries 的 to_vec()）
-//! | 档   | 峰值估算 | ×2.0 安全 | 本机可用 2.33 GiB |
-//! |------|----------|-----------|-------------------|
-//! | 10K  | ~356 MB  | 712 MB    | ✅                |
-//! | 50K  | ~711 MB  | 1_422 MB  | ✅ 须独占         |
-//! | 100K | ~1_153 MB| 2_306 MB  | ⚠ 触线 ⇒ manual-only |
+//! 峰值估算取自 [`need_bytes`]（8_856 B/条目 + 256 MiB 基座）；**准入判据**取自
+//! [`memory_precheck`]：**峰值 × 2.0 ≤ 可用内存**，而可用内存的**缺省值是 2 GiB**
+//! （[`available_bytes`]，可由 `CHIMERA_TEST_AVAILABLE_MEM_MIB` 覆盖）——
+//! 缺省值刻意取跨机器保守下界，不是本机实测值。
+//!
+//! | 档   | 峰值估算 | ×2.0 安全 | 缺省 2 GiB 判据 |
+//! |------|----------|-----------|------------------|
+//! | 10K  | ~357 MB  | 714 MB    | ✅ 通过           |
+//! | 50K  | ~711 MB  | 1_422 MB  | ✅ 通过（须独占）|
+//! | 100K | ~1_154 MB| 2_308 MB  | ⚠ 触线 ⇒ manual-only |
 //!
 //! # 为何没有 1M 档（算术否决，非「视情况」）
-//! 3× 拷贝峰值 ≈9.1 GiB vs 本机可用 2.33 GiB；即使按 1× 拷贝算也要 4.7 GiB；
-//! 且需把 `max_elements` 从 `HnswConfig::default()` 的 10_000（types.rs:159）
+//! 按 [`need_bytes`] 同一模型：1M × 8_856 B = 8.856 GB，加 256 MiB 基座 ⇒ 峰值
+//! **9.12 GB**（= 8.50 GiB）；×2.0 安全系数 = **18.25 GB**（= 17.00 GiB），
+//! 超过本机**总**物理内存 **15.19 GiB**（= 16.32 GB，写作时实测）⇒ 算术否决。
+//! （两种单位口径结论一致：17.00 GiB > 15.19 GiB 且 18.25 GB > 16.32 GB。）
+//! 且 1M 档必须把 `max_elements` 从 `HnswConfig::default()` 的 10_000（types.rs:159）
 //! 放大到 1_000_000，会改变生产默认配置语义 ⇒ 独立立项。
 //! （补注：`types.rs:118` 明确 `max_elements` 是「预分配容量提示(非硬性限制)」，
 //! 故 10K/50K/100K 三档**无需**改配置即可跑；1M 档的否决主因仍是内存算术。）
@@ -85,11 +102,11 @@ const SEED_BASELINE: usize = 1_200;
 
 /// seed 分批大小（沿用 `store_read_hardening.rs:63-65` 与 C2 先例）。
 ///
-/// WHY 400：`insert_batch` 的 `epoch_delta` 恒为 1（`writer.rs:799`），批大小只影响
+/// WHY 400：`insert_batch` 的 `epoch_delta` 恒为 1（`writer.rs:812`），批大小只影响
 /// 内存峰值，**不影响 epoch 语义**。`seed(1_200)` 恰好推进 3 个 epoch。
 const SEED_BATCH: usize = 400;
 
-/// `MAX_REBUILD_ATTEMPTS`（`store/hnsw.rs:47`）—— 重试耗尽阈值，用例 4/5 据此断言。
+/// `MAX_REBUILD_ATTEMPTS`（`store/hnsw.rs:55`）—— 重试耗尽阈值，用例 4/5 据此断言。
 const MAX_REBUILD_ATTEMPTS: u64 = 4;
 
 /// 写风暴写入间隔的 **C2 基线值**（n = 1_200 专用）。
@@ -103,6 +120,75 @@ const LATE_WRITE_DELAY_BASELINE: Duration = Duration::from_millis(120);
 
 /// C2 用例 3 的 `deadline = 1500ms` 基线（n = 1_200）。
 const CANCEL_DEADLINE_BASELINE: Duration = Duration::from_millis(1_500);
+
+/// 召回质量探针数（每档固定 64 个，探针索引号在 `[0, n)` 上均匀铺开）。
+///
+/// # WHY 64（2026-12-04 由 24 上调）
+/// 判据作用在**聚合比例**上，样本量决定比例的统计抖动：24 个样本时漏检比例的标准误
+/// ≈ 4.1%，单个样本的抖动就能把比例判据顶到阈值边缘（首轮实测 24 样本里 1 次漏检
+/// 恰好等于当时的「允许 1 个」上限 ⇒ 门在边界上，下一轮即可能假红）。
+/// 64 个样本时标准误降到 ≈ 2.5%，阈值可留出 3σ 以上余量。
+/// 探针本身很便宜（每个 = 一次 dense Top-K 查询），不构成单档墙钟的主要成本
+///（10K 档实测：6 条用例共 930s，其中重建占绝大多数）。
+const RECALL_PROBES: usize = 64;
+
+/// 召回质量探针的 Top-K（与 dense 通道的 `top_k` 一致 ⇒ `dense_rank` 落在 `1..=8`）。
+const RECALL_TOP_K: usize = 8;
+
+/// 允许的 dense 漏检**比例**上限（近似算法容差）。
+///
+/// # WHY 用比例而不是绝对个数
+/// 探针数会随档位调整（见 [`RECALL_PROBES`]），绝对个数会让不同档位的严格程度不同步；
+/// 比例则与档位无关。
+///
+/// # WHY 允许 15%
+/// HNSW 是近似算法：`ef_search` 默认走自适应档（`types.rs:145-152`，10K-100K 档 ⇒ 100），
+/// 图搜索对「精确命中」不提供 100% 保证（10K 档实测漏检率 ≈ 4%）。留 15% 容差是为了把
+/// 「算法近似误差」与「索引内容缺失」分开：后者（快照只覆盖一部分 / 发布错位）会让漏检
+/// 比例随规模线性放大（半缺失 ⇒ ≈50%），直接击穿本阈值。
+const RECALL_MAX_MISS_RATIO: f64 = 0.15;
+
+/// recall@1 下限（**仅 10K 档使用**；50K/100K 见下方 `recall_at1_gate`）。
+///
+/// # WHY 0.70
+/// 10K 档实测 recall@1 = 0.875（64 样本口径下标准误 ≈ 4%）；取 0.70 留 3σ 以上余量，
+/// 同时仍能抓住「近邻排序退化」——排序退化会把 rank-1 命中率压到随机量级（≈1/n）。
+const RECALL_MIN_AT_1: f64 = 0.70;
+
+/// recall@1 硬门是否适用于该规模。
+///
+/// # WHY 50K 起不设 recall@1 硬门（2026-12-06 实测订正）
+/// `dim_vec` 语料近共线，「精确向量 top-1 唯一」在 50K 不再成立：完整重建实测
+/// recall@1=0.438，直接 `HnswStore` 同语料复现 0.406（ef=100）/0.453（ef=400）；
+/// 同期漏检仅 1/64、p50=2。加大 ef 不改善 ⇒ rank1 在近似等距近邻间近似抽签，
+/// 不是发布缺陷。随机正交可区分语料虽能恢复 top-1 唯一性，但 debug 建图 >27 分钟
+/// 仍未完成（handler 预算 1800s），不适合作为每档常规门。
+///
+/// 因此：**漏检率与 rank 中位数仍是所有档位的硬门**（它们直接反映「快照是否覆盖
+/// 全部条目」）；recall@1 在 10K 保留硬门（已标定 0.70），50K/100K 只打印观测值。
+/// 重开条件：用 ADR-192 的「簇心 + 受控噪声」语料完成 50K 标定且建图时间可接受，
+/// 或生产配置改为可注入随机种子的 HNSW 后，再恢复跨档 recall@1 硬门。
+fn recall_at1_gate(n: usize) -> bool {
+    n <= 20_000
+}
+
+/// `dense_rank` 中位数上限（近邻排序质量：精确匹配项不能被排到中游）。
+///
+/// # 分档依据（2026-12-07 100K 实测订正）
+/// - 10K：实测 p50=1；50K：p50=2 ⇒ n≤50K 取 2，允许偶发 rank-2；
+/// - 100K：完整重建 p50=3；直接 `HnswStore` 同语料 ef=100/400 均 p50=3
+///   ⇒ 取 4，仅留 1 位余量。
+///
+/// 与 recall@1 同理，近共线语料在 100K 使精确点的 rank 被大量等距近邻推高；
+/// 这不是快照缺行（漏检仍 5/64）。上限 4 仍能抓住「精确匹配系统性掉到中游」
+/// （随机量级约 n/2）的退化。若未来换用可区分语料，应重新标定并收紧。
+fn recall_max_p50_rank(n: usize) -> usize {
+    if n >= 100_000 {
+        4
+    } else {
+        2
+    }
+}
 
 // --------------------------------------------------------------------------- 夹具
 // 以下夹具与 `hnsw_rebuild_invariants.rs` 同源（逐字复制 + `n` 形参化）。
@@ -151,7 +237,7 @@ fn make_entry(id: &str, embedding: Vec<f32>) -> WikiEntry {
 /// - `n`：条目总数。
 ///
 /// # WHY 分批（`SEED_BATCH = 400`）
-/// `insert_batch` 的 `epoch_delta` 恒为 1（`writer.rs:799`），批大小只影响内存峰值，
+/// `insert_batch` 的 `epoch_delta` 恒为 1（`writer.rs:812`），批大小只影响内存峰值，
 /// 不影响 epoch 语义；分批避免单批过大。**注意**：本函数推进
 /// `n.div_ceil(SEED_BATCH)` 个 epoch，调用方在反解 epoch 上界时必须计入。
 async fn seed(store: &WikiStore, n: usize) {
@@ -174,7 +260,7 @@ fn seed_writes(n: usize) -> usize {
     n.div_ceil(SEED_BATCH)
 }
 
-/// 生产 handler（与 `handler.rs:530` 内嵌单测同源；与 L10 组合根用同一份
+/// 生产 handler（与 `handler.rs:560` 内嵌单测同源；与 L10 组合根用同一份
 /// `into_registry`）。
 ///
 /// # 参数
@@ -202,7 +288,7 @@ fn rebuild_task(store: &WikiStore) -> Arc<dyn WorkflowTask> {
 /// `cancelled = false` / `deadline = Instant::now() + budget` / `attempt = 1` 的上下文。
 ///
 /// # WHY `cancelled` 恒 false
-/// 取消路径由 `deadline` 驱动（`handler.rs:317` 的 `timeout_at` 到期 = drop 重建
+/// 取消路径由 `deadline` 驱动（`handler.rs:347` 的 `timeout_at` 到期 = drop 重建
 /// future → `store/hnsw.rs:59-63` 置位 `cancel_flag`），与协作旗标无关；
 /// 用 deadline 可确定性控制取消时点，无 `sleep` + `abort` 彩票。
 fn ctx(budget: Duration) -> WorkflowContext {
@@ -283,22 +369,22 @@ async fn assert_read_conn_saturated(store: &WikiStore, what: &str) {
 /// 反解 `hnsw_built_epoch`。
 ///
 /// # 背景
-/// `hnsw_built_epoch` 是 `pub(crate)`（`store/hnsw.rs:154`），集成测试无法直读；
-/// 但 `handler.rs:336` 的 `output_digest = sha256_hex(format!("hnsw:{epoch}:{entries}"))`
+/// `hnsw_built_epoch` 是 `pub(crate)`（`store/hnsw.rs:170`），集成测试无法直读；
+/// 但 `handler.rs:366` 的 `output_digest = sha256_hex(format!("hnsw:{epoch}:{entries}"))`
 /// 且 `sha256_hex` 是 `pub`（`handler.rs:44`）⇒ 对候选 epoch 复算比对即可反解。
 ///
 /// # 参数
 /// - `digest`：handler 返回的 `WorkflowOutput::output_digest`；
-/// - `entries`：同一 output 的 `total_entries` metric（`handler.rs:313` 的 `count()` 值）；
+/// - `entries`：同一 output 的 `total_entries` metric（`handler.rs:343` 的 `count()` 值）；
 /// - `upper`：候选 epoch 上界（**必须 ≥ 实际 epoch**）。
 ///
 /// # 返回
-/// - `Some(usize::MAX)`：digest 对应 `"unchanged"` 哨兵（`handler.rs:328`，从未成功构建）；
+/// - `Some(usize::MAX)`：digest 对应 `"unchanged"` 哨兵（`handler.rs:358`，从未成功构建）；
 /// - `Some(epoch)`：`0..=upper` 内唯一匹配的 epoch；
 /// - `None`：`0..=upper` 内无匹配（上界给小了，或 `entries` 传错）。
 ///
 /// # WHY 先试 "unchanged"
-/// `handler.rs:324-328` 在 `hnsw_built_epoch()` 为 `None` 时写入字符串 `"unchanged"`，
+/// `handler.rs:354-358` 在 `hnsw_built_epoch()` 为 `None` 时写入字符串 `"unchanged"`，
 /// 与任何数字 epoch 都不冲突，故先试哨兵可把「从未发布」与「已发布」明确分开。
 fn solve_built_epoch(digest: &str, entries: u32, upper: usize) -> Option<usize> {
     if sha256_hex(format!("hnsw:unchanged:{entries}").as_bytes()) == digest {
@@ -311,7 +397,7 @@ fn solve_built_epoch(digest: &str, entries: u32, upper: usize) -> Option<usize> 
 ///
 /// # 参数
 /// - `output`：handler 产出；
-/// - `key`：指标键（`handler.rs:340-347` 产出 `total_entries` / `rebuild_attempts`
+/// - `key`：指标键（`handler.rs:370-377` 产出 `total_entries` / `rebuild_attempts`
 ///   / `duration_ms`）。
 ///
 /// # 返回
@@ -361,7 +447,7 @@ fn need_bytes(n: usize) -> u64 {
 /// # 返回
 /// `CHIMERA_TEST_AVAILABLE_MEM_MIB`（MiB）解析成功则用它；否则保守缺省 2_048 MiB。
 ///
-/// # WHY 缺省 2_048 而非本机 2.33 GiB
+/// # WHY 缺省 2_048 而非本机实测值
 /// 缺省值是**跨机器的保守下界**，不写死本机实测值：本门禁要保证「任何 CI 机器上
 /// 不通过就跳过」，而不是「本机能跑就冒险跑」。100K 档的 `need_bytes × 2.0 =
 /// 2_308_070_912 > 2_147_483_648` 恰好落在缺省值之下 ⇒ 默认跳过，与
@@ -428,7 +514,7 @@ fn tier_budget(n: usize) -> Duration {
         0..=2_000 => Duration::from_secs(120),
         2_001..=20_000 => Duration::from_secs(600), // 10K 单次 ~56s，4a ~280s
         20_001..=60_000 => Duration::from_secs(1_800), // 50K 单次 ~280s，4a ~1400s
-        _ => Duration::from_secs(3_600),             // 100K
+        _ => Duration::from_secs(3_600),            // 100K
     }
 }
 
@@ -445,9 +531,11 @@ fn tier_budget(n: usize) -> Duration {
 /// 相对「单次重建耗时 6_743ms」标定的相对位置：
 /// - 120ms ≈ 建图耗时的 1.8%，作用是「等快照完成、进入 `spawn_blocking` 建图」；
 /// - 1500ms ≈ 建图耗时的 22%，作用是「落在快照完成与建图完成之间」。
+///
 /// 规模放大后这两个**相对位置**必须保持，否则：
 /// - 窗口过小 ⇒ 后到写入落在快照**之前** ⇒ 无 epoch 前移 ⇒ L2 触发证据断言响亮失败；
 /// - 窗口过大 ⇒ deadline 晚于建图完成 ⇒ handler 提前 `Ok` ⇒ 取消哨兵根本没被触发。
+///
 /// `tier_budget` 已按规模分档（120 / 600 / 1_800 / 3_600s），其比例
 /// 1 / 5 / 15 / 30 即窗口的放大系数，方向与建图耗时一致（单调递增）。
 fn window_scale(n: usize) -> u64 {
@@ -484,6 +572,7 @@ fn late_write_delay(n: usize) -> Duration {
 /// deadline 必须落在「快照完成」与「建图完成」之间：
 /// - 下界 = 快照耗时（10K ≲1s / 50K ≲3s / 100K ≲6s，按 2 KiB blob 读盘线性估）；
 /// - 上界 = 建图耗时（10K 56-73s / 50K 280-429s / 100K 560-913s）。
+///
 /// 7.5s / 22.5s / 45s 在两界之间且保持 C2 的 22% 相对位置。
 /// **未验证假设**：若首跑得到 `Ok`（deadline 太宽）或屏障放行后立刻
 /// `DeadlineExceeded`（deadline 太窄），须按实测 `duration_ms` 重标定。
@@ -529,6 +618,7 @@ fn est_build_ms(n: usize) -> u64 {
 /// ⇒ store 涨到 ~280K 条 ⇒ 内存峰值翻倍（~2.3 GiB），直接 OOM。
 /// 故按「每个建图窗口内写入 n 的 5%」反推间隔：
 /// - 10K：72_960 / 500 = 145ms；50K：428_900 / 2_500 = 171ms；100K：912_800 / 5_000 = 182ms。
+///
 /// 5% n 远大于「每个窗口只需 ≥1 次 epoch 前移」的需求（10K 档每窗口 500 次），
 /// 4 次累计膨胀 ≤ 20% n，内存可控。
 /// **未验证假设**：5% 是否足以让**每个**尝试窗口都被 epoch 前移覆盖，须由
@@ -539,7 +629,7 @@ fn storm_interval(n: usize) -> Duration {
     Duration::from_millis(ms)
 }
 
-// --------------------------------------------------------------------------- 五条用例
+// --------------------------------------------------------------------------- 六条用例
 
 /// 用例 1：8 路并发 `run_async` 只产生 1 次真实重建（单飞闸）。
 ///
@@ -547,7 +637,7 @@ fn storm_interval(n: usize) -> Duration {
 /// - `n`：seed 条目数。
 ///
 /// # 锁什么
-/// `store/hnsw.rs:92` 的 `hnsw_rebuild_lock`（`tokio::sync::Mutex`，跨 await 持有）
+/// `store/hnsw.rs:106` 的 `hnsw_rebuild_lock`（`tokio::sync::Mutex`，跨 await 持有）
 /// 必须把 8 路并发压成 1 次重建。**只有这把锁能解释 `total` 增量 == 1**，
 /// 故本用例的鉴别力最强。
 ///
@@ -559,7 +649,7 @@ fn storm_interval(n: usize) -> Duration {
 /// - 每个 output 的 `total_entries` == n、`rebuild_attempts` == 1.0
 ///
 /// # WHY 用 `Barrier` 对齐起跑
-/// handler 在 `handler.rs:312` 同步读 `rebuilds_before`；`Barrier(8)` 保证 8 路在
+/// handler 在 `handler.rs:342` 同步读 `rebuilds_before`；`Barrier(8)` 保证 8 路在
 /// 微秒级同时进入 `run_async`，使「每路的 `rebuild_attempts` 都等于 1」成为确定性
 /// 结果（否则晚到的一路可能在建图完成后才读 `rebuilds_before`，增量变 0）。
 async fn case_single_flight(n: usize) {
@@ -609,17 +699,17 @@ async fn case_single_flight(n: usize) {
 
     assert_eq!(
         total_delta, 1,
-        "单飞闸（store/hnsw.rs:92 hnsw_rebuild_lock）必须把 8 路并发压成 1 次重建；\
+        "单飞闸（store/hnsw.rs:106 hnsw_rebuild_lock）必须把 8 路并发压成 1 次重建；\
          若为 8 说明锁缺失或被绕过（n={n}）"
     );
     assert_eq!(
         initial_delta, 1,
-        "空 store 首次重建的 reason 必须是 InitialBuild（store/hnsw.rs:107-108）；\
+        "空 store 首次重建的 reason 必须是 InitialBuild（store/hnsw.rs:120-125）；\
          实测 initial_build 增量 {initial_delta}（n={n}）"
     );
     assert_eq!(
         failure_delta, 0,
-        "无并发写时不应有任何 Ok(false) 丢弃（store/hnsw.rs:120 会把 Ok(false) \
+        "无并发写时不应有任何 Ok(false) 丢弃（store/hnsw.rs:135 会把 Ok(false) \
          也计入 failures）；实测 failures 增量 {failure_delta}（n={n}）"
     );
 
@@ -628,18 +718,18 @@ async fn case_single_flight(n: usize) {
         assert_eq!(
             output.output_digest, first_digest,
             "第 {idx} 路的 output_digest 与第 0 路不等：8 路必须读到同一 \
-             hnsw_built_epoch（handler.rs:324-336）。digest 不等说明存在\
+             hnsw_built_epoch（handler.rs:354-366）。digest 不等说明存在\
              「各自建图但只 1 路发布」或「epoch 读取时点分叉」的替代解释（n={n}）"
         );
         assert_eq!(
             metric(output, "total_entries"),
             n as f64,
-            "第 {idx} 路的 total_entries 必须等于 seed 条目数（handler.rs:313 count()）"
+            "第 {idx} 路的 total_entries 必须等于 seed 条目数（handler.rs:343 count()）"
         );
         assert_eq!(
             metric(output, "rebuild_attempts"),
             1.0,
-            "第 {idx} 路的 rebuild_attempts 必须为 1.0（handler.rs:329-335 \
+            "第 {idx} 路的 rebuild_attempts 必须为 1.0（handler.rs:359-365 \
              total 增量）；实测 {}",
             metric(output, "rebuild_attempts")
         );
@@ -656,7 +746,7 @@ async fn case_single_flight(n: usize) {
     drop(tmp);
 }
 
-/// 用例 2：构建期间 epoch 前移 ⇒ 快照在 `store/hnsw.rs:284` 被丢弃并基于新 epoch 重试。
+/// 用例 2：构建期间 epoch 前移 ⇒ 快照在 `store/hnsw.rs:388` 被丢弃并基于新 epoch 重试。
 ///
 /// # 参数
 /// - `n`：seed 条目数。
@@ -672,7 +762,7 @@ async fn case_single_flight(n: usize) {
 /// 3. `release.send(())` 放行；
 /// 4. `sleep(late_write_delay(n))` 等快照完成、进入 `spawn_blocking` 建图；
 /// 5. **3 次独立 `insert`**（不是一次 `insert_batch`：`epoch_delta` 恒为 1，
-///    `writer.rs:470`/`:799`）推进 epoch；
+///    `writer.rs:475`/`:812`）推进 epoch；
 /// 6. await handler 结果。
 ///
 /// # 通过标准（两层）
@@ -726,6 +816,7 @@ async fn case_write_during_build(n: usize) {
 
     let total_delta = after.total.saturating_sub(before.total);
     let failure_delta = after.failures.saturating_sub(before.failures);
+    let stale_delta = after.stale_index.saturating_sub(before.stale_index);
     let entries = metric(&output, "total_entries") as u32;
     let solved = solve_built_epoch(&output.output_digest, entries, total_writes + 8);
 
@@ -740,11 +831,11 @@ async fn case_write_during_build(n: usize) {
 
     // ---- L2（触发证据）先行：前置条件未满足必须响亮失败，绝不允许假绿 ----
     assert!(
-        failure_delta >= 1 && total_delta >= 2,
-        "前置条件未满足：后到写入未落在构建窗口内，本用例未验证 :284 epoch 闸门（n={n}）。\
+        stale_delta >= 1 && total_delta >= 2,
+        "前置条件未满足：后到写入未落在构建窗口内，本用例未验证 epoch 闸门（n={n}）。\
          请按该档实测 duration_ms 重标定 late_write_delay。\
-         实测 failures 增量 = {failure_delta}、total 增量 = {total_delta}\
-         （要求 failures ≥ 1 且 total ≥ 2）"
+         实测 stale_index 增量 = {stale_delta}、total 增量 = {total_delta}\
+         （要求 stale_index ≥ 1 且 total ≥ 2）"
     );
 
     // ---- L1（确定性不变式）----
@@ -786,14 +877,14 @@ async fn case_write_during_build(n: usize) {
 /// - `n`：seed 条目数。
 ///
 /// # 机制链（全部已核实）
-/// `handler.rs:317` `timeout_at(from_std(context.deadline), rebuild)` 到期 = drop 重建
-/// future → `store/hnsw.rs:229` `_cancel_guard` 随 drop → `:59-63` 置位 `cancel_flag`
+/// `handler.rs:347` `timeout_at(from_std(context.deadline), rebuild)` 到期 = drop 重建
+/// future → `store/hnsw.rs:249` `_cancel_guard` 随 drop → `:59-63` 置位 `cancel_flag`
 /// → 孤儿闭包 `:241` / `:248` 读到 flag → `Ok(None)` → `:279-281` `Ok(false)`。
 ///
 /// # 通过标准
 /// - handler 返回 `Err(WorkflowError::DeadlineExceeded)`；
 /// - `rebuilds.total` 增量 == 0（被 drop 的 future 不得记录任何 attempt：
-///   `record_rebuild` 只在 async 侧 `store/hnsw.rs:114/120/124` 调用）；
+///   `record_rebuild` 只在 async 侧 `store/hnsw.rs:128/:136/:140` 调用）；
 /// - 立即 `insert` 一条 `post-cancel` 推进 epoch（把「孤儿迟到发布」在 `:284` /
 ///   `publish_hnsw` 两处钉死）；
 /// - `hybrid_query` 探针触发一次 dense 检索后，`initial_build` 增量 == 1、
@@ -827,7 +918,7 @@ async fn case_deadline_cancelled(n: usize) {
     let result = handle.await.expect("重建 task join 失败");
     assert!(
         matches!(result, Err(WorkflowError::DeadlineExceeded)),
-        "deadline={budget:?} 下重建必须以 DeadlineExceeded 结束（handler.rs:317-319）。\
+        "deadline={budget:?} 下重建必须以 DeadlineExceeded 结束（handler.rs:347-349）。\
          实测 {result:?}。若为 Ok 说明 n={n} 条建图耗时 < {budget:?}，\
          取消哨兵根本未被触发 —— 请上调 n 或下调 deadline 后重标定"
     );
@@ -845,14 +936,16 @@ async fn case_deadline_cancelled(n: usize) {
     assert_eq!(
         total_delta, 0,
         "被 drop 的重建 future 不得记录任何 attempt（record_rebuild 只在 async 侧 \
-         store/hnsw.rs:114/120/124 调用，孤儿闭包不记账）；实测 total 增量 {total_delta}\
+         store/hnsw.rs:128/:136/:140 调用，孤儿闭包不记账）；实测 total 增量 {total_delta}\
          （n={n}）"
     );
 
-    // 探针触发一次 dense 检索（走 cpu_task_kind = None 路径，store/hnsw.rs:277 直建）。
+    // 探针触发一次 dense 检索（走 cpu_task_kind = None 路径，store/hnsw.rs:258 直建）。
     let results = store.hybrid_query("probe", Some(&probe), 8).await.unwrap();
     let after_probe = rebuild_snapshot(&store);
-    let initial_delta = after_probe.initial_build.saturating_sub(before.initial_build);
+    let initial_delta = after_probe
+        .initial_build
+        .saturating_sub(before.initial_build);
     let stale_delta = after_probe.stale_index.saturating_sub(before.stale_index);
 
     eprintln!(
@@ -863,7 +956,7 @@ async fn case_deadline_cancelled(n: usize) {
 
     assert!(
         initial_delta == 1 && stale_delta == 0,
-        "取消哨兵失效：探针重建的 reason 必须是 InitialBuild（store/hnsw.rs:107-108，\
+        "取消哨兵失效：探针重建的 reason 必须是 InitialBuild（store/hnsw.rs:120-125，\
          从未成功构建过）。若为 StaleIndex（initial_build 增量 0 / stale_index 增量 1）\
          说明孤儿闭包在取消后仍发布了索引。实测 initial_build 增量 = {initial_delta}、\
          stale_index 增量 = {stale_delta}（n={n}）"
@@ -879,7 +972,7 @@ async fn case_deadline_cancelled(n: usize) {
     drop(tmp);
 }
 
-/// 用例 4：有索引时 4 次重试耗尽 ⇒ 降级 `Ok(())`（`store/hnsw.rs:132-133`）。
+/// 用例 4：有索引时 4 次重试耗尽 ⇒ 降级 `Ok(())`（`store/hnsw.rs:148-149`）。
 ///
 /// # 参数
 /// - `n`：seed 条目数。
@@ -920,7 +1013,7 @@ async fn case_write_storm_degrade(n: usize) {
     let warm_snap = rebuild_snapshot(&store);
     assert_eq!(
         warm_snap.initial_build, 1,
-        "预热必须是 InitialBuild（store/hnsw.rs:107-108）；实测 {}（n={n}）",
+        "预热必须是 InitialBuild（store/hnsw.rs:120-125）；实测 {}（n={n}）",
         warm_snap.initial_build
     );
     let warm_entries = metric(&warm, "total_entries") as u32;
@@ -955,7 +1048,7 @@ async fn case_write_storm_degrade(n: usize) {
         })
     };
 
-    // 显式推进一次 epoch：保证 handler 入口不命中 is_fresh 快路径（store/hnsw.rs:84-89）。
+    // 显式推进一次 epoch：保证 handler 入口不命中 is_fresh 快路径（store/hnsw.rs:98-103）。
     store
         .insert(make_entry("storm-kick", dim_vec(40_000)))
         .await
@@ -965,7 +1058,7 @@ async fn case_write_storm_degrade(n: usize) {
     let output = task
         .run_async(&[], &ctx(tier_budget(n)))
         .await
-        .expect("有索引时 4 次重试耗尽必须降级 Ok(())（store/hnsw.rs:132-133）");
+        .expect("有索引时 4 次重试耗尽必须降级 Ok(())（store/hnsw.rs:148-149）");
     let after = rebuild_snapshot(&store);
 
     stop.store(true, Ordering::Relaxed);
@@ -974,6 +1067,7 @@ async fn case_write_storm_degrade(n: usize) {
     let storm_writes = writes.load(Ordering::Relaxed);
     let total_delta = after.total.saturating_sub(before.total);
     let failure_delta = after.failures.saturating_sub(before.failures);
+    let stale_delta = after.stale_index.saturating_sub(before.stale_index);
     let entries = metric(&output, "total_entries") as u32;
     let upper = seed_writes(n) + 1 + storm_writes + 8;
     let solved = solve_built_epoch(&output.output_digest, entries, upper);
@@ -987,19 +1081,24 @@ async fn case_write_storm_degrade(n: usize) {
 
     assert_eq!(
         total_delta, MAX_REBUILD_ATTEMPTS,
-        "写风暴必须恰好耗尽 MAX_REBUILD_ATTEMPTS = 4（store/hnsw.rs:47/:93）；\
+        "写风暴必须恰好耗尽 MAX_REBUILD_ATTEMPTS = 4（store/hnsw.rs:55/:107）；\
          实测 total 增量 {total_delta}（n={n}，interval={interval:?}）。\
          若 < 4 说明风暴未覆盖全部尝试窗口 —— 下调 storm_interval 放大写入比例"
     );
     assert_eq!(
-        failure_delta, MAX_REBUILD_ATTEMPTS,
-        "4 次尝试全部在 :284 epoch 闸被丢弃 ⇒ failures 增量必须为 4 \
-         （store/hnsw.rs:120 Ok(false) 也计 failures）；实测 {failure_delta}（n={n}）"
+        stale_delta, MAX_REBUILD_ATTEMPTS,
+        "4 次尝试全部在 epoch 闸被丢弃 ⇒ stale_index 增量必须为 4 \
+         （良性丢弃记 stale_index，见 ADR-359 D-06）；实测 {stale_delta}（n={n}）"
+    );
+    assert_eq!(
+        failure_delta, 0,
+        "良性丢弃不是失败 ⇒ failures 增量必须为 0（失败计数只留给真正的错误）；\
+         实测 {failure_delta}（n={n}）"
     );
     assert_eq!(
         metric(&output, "rebuild_attempts"),
         MAX_REBUILD_ATTEMPTS as f64,
-        "rebuild_attempts metric 必须为 4.0（handler.rs:329-335）；实测 {}",
+        "rebuild_attempts metric 必须为 4.0（handler.rs:359-365）；实测 {}",
         metric(&output, "rebuild_attempts")
     );
     assert_eq!(
@@ -1014,7 +1113,7 @@ async fn case_write_storm_degrade(n: usize) {
     drop(tmp);
 }
 
-/// 用例 5：无索引时 4 次重试耗尽 ⇒ fail-closed 报错（`store/hnsw.rs:134-138`）。
+/// 用例 5：无索引时 4 次重试耗尽 ⇒ fail-closed 报错（`store/hnsw.rs:150-157`）。
 ///
 /// # 参数
 /// - `n`：seed 条目数。
@@ -1023,13 +1122,17 @@ async fn case_write_storm_degrade(n: usize) {
 /// 同用例 4 但**不预热**（store 从未成功构建过）。
 ///
 /// # 通过标准
-/// - `total` 增量 == 4；`initial_build` 增量 == 4；`failures` 增量 == 4；
-/// - 返回 `Err(WorkflowError::Transient(msg))` 且 `msg` 含 `store/hnsw.rs:135-137`
+/// - `total` 增量 == 4；`stale_index` 增量 == 4；`initial_build` 增量 == 0；
+///   `failures` 增量 == 0（良性丢弃不是失败，且未发布的尝试不计入 initial_build）；
+/// - 返回 `Err(WorkflowError::Permanent(msg))` 且 `msg` 含 `store/hnsw.rs:154-156`
 ///   的原文片段 `"hnsw rebuild repeatedly raced with concurrent writes"`。
 ///
-/// # WHY 期望 `Transient`
-/// `handler.rs:56-71` 的 `wiki_workflow_error` 把 `WikiError::VectorIndexError`
-/// 落到 `other => WorkflowError::Transient(other.to_string())`。
+/// # WHY 期望 `Permanent`（ADR-359 D-15）
+/// 重建 fail-closed 已从 `WikiError::VectorIndexError`（字符串袋）拆为**专属变体**
+/// `WikiError::HnswRebuildExhausted`，工作流层映射为 `Permanent`：内部
+/// `MAX_REBUILD_ATTEMPTS` 有界重试已耗尽，外层再退避重试只是重放必然失败的
+/// 重建（应等写入静默后重新提交运行）。这同时使「重建 fail-closed」与
+/// 「写队列满（背压可重试 → Transient）」在错误分类上真正可区分。
 async fn case_write_storm_fail_closed(n: usize) {
     let tmp = tempfile::tempdir().unwrap();
     let mut config = WikiConfig::with_path(tmp.path().join("storm-fail-closed.db"));
@@ -1072,6 +1175,7 @@ async fn case_write_storm_fail_closed(n: usize) {
     let total_delta = after.total.saturating_sub(before.total);
     let initial_delta = after.initial_build.saturating_sub(before.initial_build);
     let failure_delta = after.failures.saturating_sub(before.failures);
+    let stale_delta = after.stale_index.saturating_sub(before.stale_index);
 
     eprintln!(
         "[write_storm_fail_closed n={n}] interval={interval:?} storm_writes={storm_writes} \
@@ -1082,30 +1186,35 @@ async fn case_write_storm_fail_closed(n: usize) {
 
     assert_eq!(
         total_delta, MAX_REBUILD_ATTEMPTS,
-        "写风暴必须恰好耗尽 MAX_REBUILD_ATTEMPTS = 4（store/hnsw.rs:47/:93）；\
+        "写风暴必须恰好耗尽 MAX_REBUILD_ATTEMPTS = 4（store/hnsw.rs:55/:107）；\
          实测 total 增量 {total_delta}（n={n}，interval={interval:?}）。\
          若 < 4 说明风暴未覆盖全部尝试窗口 —— 下调 storm_interval 放大写入比例"
     );
     assert_eq!(
-        initial_delta, MAX_REBUILD_ATTEMPTS,
-        "从未成功构建过 ⇒ 4 次尝试的 reason 必须全是 InitialBuild\
-         （store/hnsw.rs:107-108）；实测 initial_build 增量 {initial_delta}（n={n}）"
+        initial_delta, 0,
+        "4 次尝试全部被丢弃、从未成功发布 ⇒ initial_build（已成功发布的初始构建数）\
+         增量必须为 0（ADR-359 D-06：未发布的尝试不计入）；实测 {initial_delta}（n={n}）"
     );
     assert_eq!(
-        failure_delta, MAX_REBUILD_ATTEMPTS,
-        "4 次尝试全部在 :284 epoch 闸被丢弃 ⇒ failures 增量必须为 4；\
-         实测 {failure_delta}（n={n}）"
+        stale_delta, MAX_REBUILD_ATTEMPTS,
+        "4 次尝试全部在 epoch 闸被丢弃 ⇒ 丢弃的**专属**信号是 stale_index，\
+         增量必须为 4（ADR-359 D-06：良性丢弃记 stale_index，不动 failures）；\
+         实测 {stale_delta}（n={n}）"
+    );
+    assert_eq!(
+        failure_delta, 0,
+        "良性丢弃不是失败 ⇒ failures 增量必须为 0；实测 {failure_delta}（n={n}）"
     );
 
     match result {
-        Err(WorkflowError::Transient(message)) => assert!(
+        Err(WorkflowError::Permanent(message)) => assert!(
             message.contains("hnsw rebuild repeatedly raced with concurrent writes"),
-            "Transient 消息必须含 store/hnsw.rs:135-137 的原文片段；实测 {message:?}（n={n}）"
+            "Permanent 消息必须含 store/hnsw.rs:154-156 的原文片段；实测 {message:?}（n={n}）"
         ),
         other => panic!(
             "无索引时 4 次重试耗尽必须 fail-closed 报 \
-             Err(Transient(\"…hnsw rebuild repeatedly raced with concurrent writes\"))\
-             （store/hnsw.rs:134-138 + handler.rs:69）；实测 {other:?}（n={n}）"
+             Err(Permanent(\"…hnsw rebuild repeatedly raced with concurrent writes\"))\
+             （store/hnsw.rs:150-157 + handler.rs:93）；实测 {other:?}（n={n}）"
         ),
     }
 
@@ -1113,24 +1222,163 @@ async fn case_write_storm_fail_closed(n: usize) {
     drop(tmp);
 }
 
+/// 用例 6：规模档召回质量分布门 —— 重建产物必须把「向量完全相同」的探针召回进
+/// dense 通道前排。
+///
+/// # 参数
+/// - `n`：seed 条目数。
+///
+/// # 锁什么
+/// 「重建出来的东西能不能用」。前 5 条用例锁的是**重建流程**（单飞 / epoch / 取消 /
+/// 降级），没有一条验证**重建产物的检索质量**：快照少覆盖了一批条目、发布时点错位、
+/// 图结构退化 —— 这些缺陷对 5 条不变式全部隐形，却让召回塌到随机水平。本用例把
+/// 「规模」与「召回质量」两个轴接起来。
+///
+/// # 步骤
+/// 1. [`seed`] n 条（向量取 `dim_vec(i)`，512 维伪随机 ⇒ 任意两条几乎正交）；
+/// 2. 经生产 handler 显式重建一次（[`rebuild_task`] + [`ctx`]）——
+///    必须测**重建产物**，不能测惰性构建前的旧索引；
+/// 3. 取 [`RECALL_PROBES`] 个探针，探针索引号 `i = k × n / RECALL_PROBES` 均匀铺开；
+///    每个探针用 `dim_vec(i)` 查询，标准答案 = `seed-{i}`（向量与被索引向量
+///    **完全相同** ⇒ 距离 0 ⇒ 理论 top-1 唯一）；
+/// 4. 记录标准答案的 `dense_rank`（`None` = dense 通道完全没召回）。
+///
+/// # 通过标准
+/// - **前置条件**：`rebuild_attempts ≥ 1`（重建真的发生了）；非成员探针的 dense
+///   通道必须返回满 [`RECALL_TOP_K`] 条（索引点数充足且可服务 —— 否则召回统计会因
+///   「索引里根本没点」而全 0，变成假绿）；
+/// - **分布门**：漏检数 ≤ 探针数 × [`RECALL_MAX_MISS_RATIO`]、`dense_rank` 中位数 ≤
+///   [`recall_max_p50_rank(n)`]（10K/50K=2，100K=4）；recall@1 仅在
+///   [`recall_at1_gate`] 为真的 10K 档受 [`RECALL_MIN_AT_1`] 约束，50K/100K 只观测。
+///   （recall@Top-K 与漏检数同源——dense 通道只返回前 K 条，故 `dense_rank` 必落在
+///   `1..=K`，「被召回」等价于「漏检数 = 探针数 − 命中数」——故只留漏检比例一个口径。）
+///
+/// # WHY 用分布门而非单点断言
+/// HNSW 是近似算法，「每个探针必须命中」是彩票断言（跑一次绿一次红，不能当门）；
+/// 分布门把近似误差容忍成「少数几个漏检 + 多数指标达标」，同时对「索引内容缺失」
+/// 仍然敏感（漏检数随规模线性放大，直接击穿 [`RECALL_MAX_MISS`]）。
+///
+/// # WHY `dense_rank` 可直接当召回名次
+/// dense 通道的结果由 `nexus-compute` 的 `xts_top_k_by` 按相似度降序产出
+/// （`vector/hnsw_store.rs:335-338`），`rrf_fuse` 再按出现次序赋 1-based 名次
+/// （`search.rs:210-226`）⇒ `dense_rank` 是真名次，不是插入序。
+async fn case_recall_quality(n: usize) {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut config = WikiConfig::with_path(tmp.path().join("recall-quality.db"));
+    config.read_pool_size = 2;
+    let store = WikiStore::open_with_config(config).unwrap();
+    seed(&store, n).await;
+
+    // 显式重建（生产 handler 路径）—— 必须测「重建产物」。
+    let task = rebuild_task(&store);
+    let output = task
+        .run_async(&[], &ctx(tier_budget(n)))
+        .await
+        .expect("规模档召回质量用例：重建必须成功（handler 返回了错误）");
+    let attempts = metric(&output, "rebuild_attempts");
+    assert!(
+        attempts >= 1.0,
+        "前置条件未满足：rebuild_attempts = {attempts}（须 ≥ 1）—— 本次没有真正重建，
+        后面测的是陈旧索引而非重建产物（n={n}）"
+    );
+
+    // 前置条件：非成员探针（seed 取 n+7 ⇒ 必不在 `[0, n)` 的 seed 区间内）必须拿到
+    // 满 top-k，证明重建后的索引点数充足且可服务。
+    let outsider = dim_vec(n as u64 + 7);
+    let outsider_hits = store
+        .hybrid_query("recall-outsider", Some(&outsider), RECALL_TOP_K)
+        .await
+        .unwrap();
+    assert_eq!(
+        outsider_hits.len(),
+        RECALL_TOP_K,
+        "前置条件未满足：非成员探针的 dense 通道只返回 {} 条（应满 {RECALL_TOP_K} 条），
+        说明重建后的索引点数不足或不可服务（n={n}）",
+        outsider_hits.len()
+    );
+
+    // 分布采样：探针向量与被索引向量完全相同 ⇒ 理论 top-1 唯一（距离 0）。
+    let mut ranks: Vec<Option<usize>> = Vec::with_capacity(RECALL_PROBES);
+    for k in 0..RECALL_PROBES {
+        let idx = (k * n) / RECALL_PROBES;
+        let ground_truth = format!("seed-{idx}");
+        let probe = dim_vec(idx as u64);
+        let hits = store
+            .hybrid_query("recall-probe", Some(&probe), RECALL_TOP_K)
+            .await
+            .unwrap();
+        ranks.push(
+            hits.iter()
+                .find(|hit| hit.doc_id == ground_truth)
+                .and_then(|hit| hit.dense_rank),
+        );
+    }
+
+    let total = RECALL_PROBES as f64;
+    let misses = ranks.iter().filter(|r| r.is_none()).count();
+    let at_1 = ranks.iter().filter(|r| **r == Some(1)).count();
+    let mut sorted: Vec<usize> = ranks.iter().filter_map(|r| *r).collect();
+    sorted.sort_unstable();
+    let p50 = sorted.get(sorted.len() / 2).copied().unwrap_or(usize::MAX);
+    let recall = 1.0 - misses as f64 / total;
+    let recall_at_1 = at_1 as f64 / total;
+    // 漏检上限按比例折算（见 RECALL_MAX_MISS_RATIO）⇒ 与档位/探针数无关。
+    let max_miss = (total * RECALL_MAX_MISS_RATIO).floor() as usize;
+
+    eprintln!(
+        "[recall_quality n={n}] probes={RECALL_PROBES} rebuild_attempts={attempts} \
+         misses={misses}/{max_miss} recall={recall:.3} \
+         recall@1={recall_at_1:.3} p50_rank={p50} ranks={ranks:?}"
+    );
+
+    assert!(
+        misses <= max_miss,
+        "dense 漏检 {misses} 个（上限 {max_miss} = {RECALL_PROBES} × \
+         {RECALL_MAX_MISS_RATIO:.2}）：重建产物没能召回绝大多数探针的精确匹配项 \
+         ⇒ 索引内容缺失或图质量崩塌；实测 recall={recall:.3} ranks={ranks:?}（n={n}）"
+    );
+    if recall_at1_gate(n) {
+        assert!(
+            recall_at_1 >= RECALL_MIN_AT_1,
+            "recall@1 = {recall_at_1:.3} < 下限 {RECALL_MIN_AT_1:.2}：精确匹配的探针没能 \
+             排进 dense 第一位 ⇒ 近邻排序退化；实测 ranks={ranks:?}（n={n}）"
+        );
+    } else {
+        eprintln!(
+            "[recall_quality n={n}] recall@1={recall_at_1:.3} 仅观测、不设硬门：\
+             近共线语料在 ≥50K 时 top-1 不唯一（详见 recall_at1_gate 文档）"
+        );
+    }
+    let max_p50 = recall_max_p50_rank(n);
+    assert!(
+        p50 <= max_p50,
+        "dense_rank 中位数 {p50} > 上限 {max_p50}：重建产物把精确匹配项 \
+         排到了中游 ⇒ 图搜索质量退化；实测 ranks={ranks:?}（n={n}）"
+    );
+
+    drop(store);
+    drop(tmp);
+}
+
 // --------------------------------------------------------------------------- 档位驱动
 
-/// 顺序跑完一档的五条用例，每档每用例独立 tempdir + 独立 store。
+/// 顺序跑完一档的六条用例，每档每用例独立 tempdir + 独立 store。
 ///
 /// # 参数
 /// - `n`：seed 条目数（10_000 / 50_000 / 100_000）。
 ///
 /// # 行为
 /// 1. [`memory_precheck`] 不通过 ⇒ `eprintln!("[SKIP] ...")` 后 **return**（不 panic）；
-/// 2. 顺序跑 5 个用例（单飞 / epoch CAS / 取消哨兵 / 降级有索引 / 降级无索引），
+/// 2. 顺序跑 6 个用例（单飞 / epoch CAS / 取消哨兵 / 降级有索引 / 降级无索引 /
+///    召回质量分布门），
 ///    每个用例自建 tempdir + store，用完立即 `drop`（用例函数末尾显式 drop）释放内存；
 /// 3. 每个用例的 `WorkflowContext.deadline` 用 [`tier_budget`]（用例 3 用
 ///    [`cancel_deadline`]，它必须落在快照完成与建图完成之间）；
 /// 4. 每档跑完 `eprintln!` 实际耗时，供后续标定。
 ///
 /// # WHY 顺序而非并发
-/// 50K 档的内存峰值（~711 MB）已要求独占机器；并发跑 5 个用例会把峰值叠加 5 倍
-/// ⇒ 必然 OOM。顺序跑 + 立即 drop 是唯一能让 50K 档在 2.33 GiB 机器上成立的形状。
+/// 50K 档的内存峰值（~711 MB）已要求独占机器；并发跑 6 个用例会把峰值叠加 6 倍
+/// ⇒ 必然 OOM。顺序跑 + 立即 drop 是唯一能让 50K 档在 2 GiB 缺省预检线上成立的形状。
 ///
 /// # WHY 内存预检不通过只跳过不 panic
 /// 见 [`memory_precheck`]：内存预算是环境属性，把机器规格标红等于把环境问题
@@ -1155,14 +1403,33 @@ async fn run_all_invariants(n: usize) {
         storm_interval(n),
     );
 
-    case_single_flight(n).await;
-    case_write_during_build(n).await;
-    case_deadline_cancelled(n).await;
-    case_write_storm_degrade(n).await;
-    case_write_storm_fail_closed(n).await;
+    // 诊断/标定入口：CHIMERA_L5_SCALE_CASE=<case> 时只跑指定用例。
+    // 默认不设置 ⇒ 六条顺序全跑，生产/CI 口径不变。
+    let selected = std::env::var("CHIMERA_L5_SCALE_CASE").unwrap_or_default();
+    match selected.as_str() {
+        "single_flight" => case_single_flight(n).await,
+        "write_during_build" => case_write_during_build(n).await,
+        "deadline_cancelled" => case_deadline_cancelled(n).await,
+        "storm_degrade" => case_write_storm_degrade(n).await,
+        "storm_fail_closed" => case_write_storm_fail_closed(n).await,
+        "recall_quality" => case_recall_quality(n).await,
+        "" => {
+            case_single_flight(n).await;
+            case_write_during_build(n).await;
+            case_deadline_cancelled(n).await;
+            case_write_storm_degrade(n).await;
+            case_write_storm_fail_closed(n).await;
+            case_recall_quality(n).await;
+        }
+        other => panic!(
+            "未知 CHIMERA_L5_SCALE_CASE={other:?}；合法值：single_flight / \
+             write_during_build / deadline_cancelled / storm_degrade / \
+             storm_fail_closed / recall_quality（或留空跑全部）"
+        ),
+    }
 
     eprintln!(
-        "[scale n={n}] 全部 5 条用例完成：墙钟 {:?}（供后续标定 tier_budget / 窗口）",
+        "[scale n={n}] 用例组完成（selection={selected:?}）：墙钟 {:?}（供后续标定 tier_budget / 窗口）",
         started.elapsed()
     );
 }
@@ -1185,7 +1452,7 @@ async fn rebuild_scale_50k_all_invariants() {
     run_all_invariants(50_000).await;
 }
 
-#[ignore = "100K 档：内存峰值 ~1_153 MB（×2.0 = 2_306 MB），本机可用仅 2.33 GiB；刻意不接入自动通道，须在内存 >=8 GiB 的机器上手跑"]
+#[ignore = "100K 档：内存峰值 ~1_154 MB（×2.0 = 2_308 MB）超过缺省 2 GiB 预检线；刻意不接入自动通道，须在内存 >=8 GiB 的机器上手跑"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rebuild_scale_100k_all_invariants() {
     run_all_invariants(100_000).await;

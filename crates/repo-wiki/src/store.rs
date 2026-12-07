@@ -27,8 +27,8 @@
 //!   DB 与派生状态永不分叉。实现见 `store::writer` 模块,
 //!   `store::model` 定义 `WriteOp`/`WriteEffect`/`WriteOutcome`。
 //! - **读连接池并发**:配置 `read_pool_size` 个独立只读 `Connection`,用
-//!   `AtomicUsize` round-robin 选取,再在 `spawn_blocking` 中上锁查询。
-//!   配合 WAL 模式,读操作可与写操作真正并发。
+//!   `Arc<AtomicUsize>` round-robin 选取(池级共享计数器：所有 clone 共用同一份),
+//!   再在 `spawn_blocking` 中上锁查询。
 //! - **spawn_blocking 包装所有 SQLite 读操作**(C-01 修复):
 //!   SQLite 查询是同步阻塞 I/O,直接在 async 上下文中调用会阻塞 Tokio
 //!   runtime 的工作线程。`spawn_blocking` 将阻塞操作转移到专用阻塞线程池,
@@ -60,7 +60,7 @@ use rusqlite::params;
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex, RwLock};
 use tokio::sync::mpsc;
 use uuid::Uuid;
@@ -130,7 +130,12 @@ pub struct WikiStore {
     /// 只读连接池
     read_conns: Arc<Vec<Mutex<Connection>>>,
     /// 下一个使用的读连接索引(round-robin)
-    next_reader: AtomicUsize,
+    /// 下一个使用的读连接索引(round-robin)——`Arc` 共享计数器
+    ///
+    /// WHY Arc 共享(ADR-359 D-8):`WikiStore::clone` 共享同一读连接池,若每个
+    /// clone 各持独立计数器,N 个 clone 初始全部命中同一读连接,池级
+    /// round-robin 不成立。此字段曾是 `WikiStore` 中唯一未用 Arc 共享的可变状态。
+    next_reader: Arc<AtomicUsize>,
     /// 存储配置(运行时只读)
     config: WikiConfig,
     /// FTS5 全文索引可用性(运行时检测,决定 search_fulltext 查询路径)
@@ -159,6 +164,11 @@ pub struct WikiStore {
     /// 重建只把"已构建版本号"推进到构建启动时观测到的版本;构建期间
     /// 新增的写入使版本号继续前移,下一次检索必然检测到
     /// `hnsw_epoch != hnsw_built_epoch` 而再次重建——失效信号不可能丢失。
+    ///
+    /// WHY 该断言成立:写侧前移用 `Release`、读侧读取用 `Acquire` 配对
+    /// (writer.rs 的 `apply_effect` ↔ store/hnsw.rs 的快路径),使「读者看到
+    /// epoch 前进」与「该次写入已提交」之间存在 happens-before。两侧皆
+    /// `Relaxed` 时内存模型允许读到陈旧 epoch,失效信号会真的丢失。
     hnsw_epoch: Arc<AtomicUsize>,
     /// 内存索引最近一次重建所对应的数据版本(只增不减,`usize::MAX` = 从未构建)
     ///
@@ -184,7 +194,7 @@ impl Clone for WikiStore {
             write_tx: self.write_tx.clone(),
             writer_handle: Arc::clone(&self.writer_handle),
             read_conns: Arc::clone(&self.read_conns),
-            next_reader: AtomicUsize::new(self.next_reader.load(Ordering::Relaxed)),
+            next_reader: Arc::clone(&self.next_reader),
             config: self.config.clone(),
             fts_capability: self.fts_capability,
             metrics: Arc::clone(&self.metrics),
@@ -353,10 +363,12 @@ impl WikiStore {
         // WHY:在 writer_conn 被移入写入线程之前完成,避免 open 后首次 insert
         // 再执行一次 SELECT COUNT(*),且已有数据库的 gauge 能从启动就反映真实状态。
         let initial_count: u32 = {
-            let count: i64 = writer_conn
-                .query_row("SELECT COUNT(*) FROM entries;", [], |row| row.get(0))
-                .unwrap_or(0);
-            u32::try_from(count).unwrap_or(0)
+            let count: i64 =
+                writer_conn.query_row("SELECT COUNT(*) FROM entries;", [], |row| row.get(0))?;
+            // WHY fail-closed（D11）：查询失败或计数超过 u32 时若静默归零，
+            // gauge 与写线程的 entry_count 会从一个错误基线开始，后续每次
+            // 插入都在错值上累加；open 直接失败比监控静默失真更可诊断。
+            count_to_u32(count)?
         };
 
         // 有界写队列(D-04):容量来自配置,已经 `WikiConfig::validate` 校验
@@ -405,7 +417,7 @@ impl WikiStore {
             write_tx: tx,
             writer_handle: Arc::new(Mutex::new(Some(handle))),
             read_conns: Arc::new(read_conns),
-            next_reader: AtomicUsize::new(0),
+            next_reader: Arc::new(AtomicUsize::new(0)),
             config,
             fts_capability,
             metrics,
@@ -461,14 +473,12 @@ impl WikiStore {
         &self.metrics
     }
 
-    /// 刷新 Prometheus 指标 — 调用 `count()` 后更新 `wiki_entries_total` gauge
+    /// 从数据库全量重读并刷新 Prometheus 条目 gauge（主动校准入口）。
     ///
-    /// WHY 在 insert/delete 后自动调用:保证 gauge 与实际数据库条目数一致。
-    /// `count()` 是 O(1) 的 `SELECT COUNT(*)`(SQLite 维护行计数,无需全表扫描),
-    /// 在 `spawn_blocking` 中执行不阻塞 async runtime,性能开销可接受。
-    ///
-    /// 对于 `open_with_config` 打开已有数据库的场景,调用方应手动调用此方法
-    /// 初始化指标(因 open_with_config 是同步函数,无法调用 async 的 count)。
+    /// 自写线程统一维护计数后，insert/delete 成功路径已直接更新 gauge，
+    /// **不会**再调用本方法；`open_with_config` 也已在打开时用 initial_count
+    /// 初始化。仅当外部直接改库、怀疑计数漂移或运维需要强制校准时调用。
+    /// `count()` 走读连接池的 `SELECT COUNT(*)`，在 `spawn_blocking` 中执行。
     pub async fn refresh_metrics(&self) -> Result<(), WikiError> {
         let count = self.count().await?;
         self.metrics.set_entries(count);
@@ -476,13 +486,45 @@ impl WikiStore {
     }
 }
 
+/// 将 SQLite `COUNT(*)` 的 i64 转为指标/计数缓存使用的 u32。
+///
+/// 负数（不可能由 COUNT 产生，出现即说明查询/绑定异常）与 >u32::MAX 一律
+/// fail-closed（D11），绝不截断为 0。
+fn count_to_u32(count: i64) -> Result<u32, WikiError> {
+    u32::try_from(count).map_err(|_| WikiError::CountOverflow { count })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod count_conversion_tests {
+    use super::count_to_u32;
+    use crate::WikiError;
+
+    #[test]
+    fn count_conversion_preserves_normal_values() {
+        assert_eq!(count_to_u32(0).unwrap(), 0);
+        assert_eq!(count_to_u32(100_000).unwrap(), 100_000);
+        assert_eq!(count_to_u32(u32::MAX as i64).unwrap(), u32::MAX);
+    }
+
+    #[test]
+    fn count_conversion_rejects_negative_and_overflow_without_truncation() {
+        for count in [-1, u32::MAX as i64 + 1] {
+            let error = count_to_u32(count).unwrap_err();
+            assert!(
+                matches!(error, WikiError::CountOverflow { count: actual } if actual == count),
+                "必须保留原始计数用于诊断；实测 {error:?}"
+            );
+        }
+    }
+}
+
 /// 初始化 schema — 由 L1 迁移框架执行连续版本迁移。
 fn init_schema(conn: &Connection) -> Result<(), WikiError> {
     ensure_json1_available(conn)?;
     let migration = crate::schema_migration::WikiMigrationConnection::new(conn);
-    nexus_core::run_migrations(&migration, crate::schema_migration::REPO_WIKI_MIGRATIONS).map_err(
-        |error| WikiError::DatabaseError(rusqlite::Error::InvalidParameterName(error.to_string())),
-    )?;
+    nexus_core::run_migrations(&migration, crate::schema_migration::REPO_WIKI_MIGRATIONS)
+        .map_err(|error| WikiError::SchemaMigration(error.to_string()))?;
     Ok(())
 }
 
@@ -662,6 +704,7 @@ mod tests {
     use crate::store::writer;
     use nexus_contracts::{TemporalMeta, TransitionType};
     use rusqlite::TransactionBehavior;
+    use std::sync::atomic::Ordering;
 
     #[test]
     fn a3_json1_unavailable_is_an_explicit_error() {
@@ -1052,5 +1095,28 @@ mod tests {
             let a_bc = WikiStore::wiki_update_hash(["a", "bc"].iter().copied());
             prop_assert_ne!(ab_c, a_bc, "缺分隔符会造成拼接歧义");
         }
+    }
+    /// D-8:clone 必须共享同一读连接池 round-robin 计数器
+    ///
+    /// WHY:若每个 clone 各持独立计数器,N 个 clone 初始全部命中同一读连接,
+    /// 池级 round-robin 不成立(此字段曾是 `WikiStore` 中唯一未用 Arc 共享的
+    /// 可变状态)。
+    #[test]
+    fn cloned_stores_share_the_read_pool_round_robin_counter() {
+        let dir = tempfile::TempDir::new().expect("创建临时目录");
+        let store = WikiStore::open(&dir.path().join("wiki.db")).expect("打开 store");
+        let cloned = store.clone();
+        assert!(
+            Arc::ptr_eq(&store.next_reader, &cloned.next_reader),
+            "clone 必须共享同一 round-robin 计数器"
+        );
+        // 共享 ⇒ 在 clone 上自增会推进原计数器的读序列
+        let before = store.next_reader.load(Ordering::Relaxed);
+        cloned.next_reader.fetch_add(1, Ordering::Relaxed);
+        assert_eq!(
+            store.next_reader.load(Ordering::Relaxed),
+            before + 1,
+            "clone 上的自增必须对原 store 可见"
+        );
     }
 }

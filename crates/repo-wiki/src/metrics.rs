@@ -17,9 +17,11 @@
 //! 编码正确,运维查询 `wiki_entries_total > 1000` 语义无歧义。
 //!
 //! # 使用方式
-//! `WikiStore` 内部持有 `Arc<WikiMetrics>`,insert/delete 成功后自动调用
-//! `refresh_metrics` 刷新 gauge。外部通过 `store.metrics().entries_total.get()`
-//! 读取当前值,或通过 Prometheus Registry 采集(需上层注册)。
+//! `WikiStore` 内部持有 `Arc<WikiMetrics>`。自写线程统一维护条目计数后，
+//! insert/delete 成功路径直接更新 gauge，**不再调用** `refresh_metrics`；
+//! 该方法只保留给调用方主动全量校准。外部通过
+//! `store.metrics().entries_total.get()` 读取当前值，或通过 Prometheus
+//! Registry 采集（需上层注册）。
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -200,6 +202,13 @@ impl WikiMetrics {
     }
 
     /// 记录一次实际开始的索引重建尝试。
+    ///
+    /// # 参数
+    /// - reason:重建原因(初始构建 / 过期索引)。
+    /// - succeeded:本次尝试是否**成功发布**索引。
+    ///
+    /// WHY 成功与失败同源计数:成功路径记 total + 原因计数;失败路径额外记 failures。
+    /// 「良性丢弃」**不走本方法**(见 record_rebuild_discarded)。
     pub fn record_rebuild(&self, reason: IndexRebuildReason, succeeded: bool) {
         self.rebuilds.total.fetch_add(1, Ordering::Relaxed);
         match reason {
@@ -213,6 +222,26 @@ impl WikiMetrics {
         if !succeeded {
             self.rebuilds.failures.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    /// 记录一次**良性丢弃**的重建尝试(ADR-359 D-06)。
+    ///
+    /// # WHY 独立于 record_rebuild(reason, false)
+    /// 良性丢弃 = 构建期间到达了新写入(epoch 前移)或重建被取消 ⇒ 本次结果
+    /// **被主动丢弃**,调用方会基于最新 epoch 重试。这既不是错误,也不是失败:
+    /// 旧实现把它记入 failures,使失败率指标把「正常的写并发」记成「重建出错」。
+    ///
+    /// # 口径
+    /// - `total` +1:本次尝试确实发生过(与旧实现同)。
+    /// - `stale_index` +1:丢弃是**专属**信号——本次尝试因「数据版本已前移」而被否,
+    ///   既不是成功发布(不入 initial_build)也不是错误(不入 failures),只有 stale_index
+    ///   能把它与「成功发布」区分开。这是「丢弃」唯一可观测的载体。
+    /// - `failures` **不动**:失败计数只留给真正的错误分支。
+    /// - `initial_build` **不动**:它计数「已成功发布的初始构建」,未发布的尝试不该计入,
+    ///   否则「从未构建成功」与「构建成功 1 次」不可区分。
+    pub fn record_rebuild_discarded(&self) {
+        self.rebuilds.total.fetch_add(1, Ordering::Relaxed);
+        self.rebuilds.stale_index.fetch_add(1, Ordering::Relaxed);
     }
 
     /// 记录一次读取发现的损坏行事件，不改变原有 fail-closed 错误。
@@ -277,5 +306,39 @@ mod tests {
         assert_eq!(metrics.entries_total.get(), 100);
         metrics.set_entries(0);
         assert_eq!(metrics.entries_total.get(), 0);
+    }
+    /// D-06:良性丢弃必须记 `stale_index`,且**不动** `failures` 与 `initial_build`
+    ///
+    /// WHY 这条不变量值得钉住:ADR-359 D-06 修的正是「`Ok(false)`(epoch 被超越 /
+    /// 被取消)被记成重建失败」。三个计数器的分工是:
+    /// - `total` = 重建尝试总数;
+    /// - `initial_build` = **已成功发布**的初始构建数(未发布的尝试不计入,否则
+    ///   「从未构建成功」与「构建成功 1 次」不可区分);
+    /// - `stale_index` = 过期/丢弃信号数——丢弃是**专属**信号,只有它能把「被丢弃」
+    ///   与「成功发布」区分开(否则调用方无法识别 epoch 闸门是否触发);
+    /// - `failures` = 真正的错误数。
+    #[test]
+    fn discarded_rebuild_is_counted_as_stale_not_as_failure() {
+        let metrics = WikiMetrics::new();
+        metrics.record_rebuild_discarded();
+        metrics.record_rebuild_discarded();
+        let discarded = metrics.rebuilds.snapshot();
+        assert_eq!(discarded.total, 2, "每次尝试都计入 total");
+        assert_eq!(discarded.stale_index, 2, "良性丢弃记 stale_index");
+        assert_eq!(
+            discarded.initial_build, 0,
+            "未发布的尝试不计入 initial_build"
+        );
+        assert_eq!(discarded.failures, 0, "良性丢弃不是失败");
+
+        metrics.record_rebuild(IndexRebuildReason::InitialBuild, true);
+        let published = metrics.rebuilds.snapshot();
+        assert_eq!(published.total, 3);
+        assert_eq!(
+            published.initial_build, 1,
+            "只有成功发布的初始构建才计入 initial_build"
+        );
+        assert_eq!(published.stale_index, 2, "stale_index 不受成功发布影响");
+        assert_eq!(published.failures, 0);
     }
 }

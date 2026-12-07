@@ -21,6 +21,22 @@ pub enum WikiError {
     #[error("database error: {0}")]
     DatabaseError(#[from] rusqlite::Error),
 
+    /// Schema 迁移失败 — 版本升级/DDL/迁移校验未通过。
+    ///
+    /// WHY 独立于 [`Self::DatabaseError`]（D10）：此前迁移错误被塞进
+    /// `rusqlite::Error::InvalidParameterName`，排障时会被误判为 SQL 参数名
+    /// 配置错误。迁移失败是**确定性**的：同一 DB 版本与二进制重放仍会失败，
+    /// 不应按 SQLite 抖动归为可重试。
+    #[error("wiki schema migration failed: {0}")]
+    SchemaMigration(String),
+
+    /// 条目数超出指标/计数缓存可表示范围 — 拒绝从截断值启动。
+    #[error("entries count {count} exceeds u32; refusing to initialize metrics")]
+    CountOverflow {
+        /// 数据库中实际计数。
+        count: i64,
+    },
+
     /// v2.3 §(b.5): 写入敏感扫描拦截 — 知识条目含私钥/凭证/令牌类硬载荷,拒绝入库
     #[error("sensitive payload blocked at wiki write: {0}")]
     SensitiveContent(String),
@@ -29,6 +45,18 @@ pub enum WikiError {
     #[error("vector index error: {0}")]
     VectorIndexError(String),
 
+    /// HNSW 重建被 fail-closed 拒绝 — 有界重试耗尽且索引从未成功构建。
+    ///
+    /// WHY 独立变体(ADR-359 D-15):此前该场景复用 `VectorIndexError`(字符串袋),
+    /// 与「索引锁中毒/图损坏」等真实索引故障无法用类型区分,调用方只能靠解析
+    /// 错误文本;工作流层因此把「写风暴竞争」与「索引本身故障」混为同一重试类别。
+    #[error(
+        "hnsw rebuild repeatedly raced with concurrent writes (exhausted {attempts} attempts)"
+    )]
+    HnswRebuildExhausted {
+        /// 已耗尽的有界重建尝试次数
+        attempts: usize,
+    },
     /// 查询嵌入维度不匹配(P1-2 hybrid_query dense 通道)
     ///
     /// WHY:query_embedding 维度必须与 `WikiConfig.vector_dim` 一致,
@@ -86,7 +114,11 @@ pub enum WikiError {
     #[error("serialization error: {0}")]
     SerializationError(String),
 
-    /// IO 错误 — 文件读写等底层 IO 失败
+    /// IO 错误 — 文件读写等底层 IO 失败。
+    ///
+    /// 状态：**零生产构造点（GATED）**，仅保留 `From<std::io::Error>` 与
+    /// 公共 API 兼容性；当前 SQLite/向量路径不直接产生 `std::io::Error`。
+    /// 删除属破坏性 API 变更，须独立 ADR，不在缺陷修复波次顺手执行。
     #[error("IO error: {0}")]
     IoError(#[from] std::io::Error),
 
@@ -133,7 +165,11 @@ pub enum WikiError {
         max: usize,
     },
 
-    /// 事件总线错误 — 发布 WikiUpdated 事件失败
+    /// 事件总线错误 — 发布 WikiUpdated 事件失败。
+    ///
+    /// 状态：**零生产构造点（GATED）**。当前写线程发布失败按旁路观测纪律
+    /// `warn!` 记录，不回传写事务；保留变体与 `From` 以兼容既有公共匹配面。
+    /// 若未来改为 fail-closed 发布，应先由生产者实际构造本变体。
     #[error("event bus error: {0}")]
     EventBusError(#[from] event_bus::EventBusError),
 

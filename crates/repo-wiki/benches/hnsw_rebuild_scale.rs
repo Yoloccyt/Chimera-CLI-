@@ -32,13 +32,17 @@
 //! Inline/Rayon 归因前提，也会污染同进程后续测量。
 //!
 //! # 为何不实现 1M 档（算术否决，非「视情况」）
-//! 1. 内存：单次重建期间同时驻留三份向量（SQLite 行快照 `Vec<(String, Vec<f32>)>`
-//!    + `HnswStore.entries` 映射 + `hnsw_rs` 图内点表），1M × 512 × 4B ≈ 2.05 GiB/份，
-//!    3× 拷贝峰值 ≈ **9.1 GiB**，远超本机可用物理内存（2.33 GiB）；
-//!    即使乐观按 1× 拷贝算也要 **4.7 GiB**，同样放不下。
+//! 1. 内存：单次重建期间同时驻留三份向量（SQLite 行快照 `Vec<(String, Vec<f32>)>` +
+//!    `HnswStore.entries` 映射 + `hnsw_rs` 图内点表），1M × 512 × 4B ≈ 2.05 GB/份
+//!    （= 1.91 GiB）⇒ 三份向量本体 ≈ 6.14 GB；再叠加图结构 + SQLite 行 + 进程基座
+//!    （与测试档 `need_bytes` 同一模型，见 `tests/hnsw_rebuild_scale.rs`）⇒ 峰值
+//!    **9.12 GB**（= 8.50 GiB）；按同一套 ×2.0 安全系数算需 **18.25 GB**（= 17.00 GiB），
+//!    超过本机**总**物理内存 **15.19 GiB**（= 16.32 GB，写作时实测）⇒ 算术否决。
+//!    （两种单位口径结论一致：17.00 GiB > 15.19 GiB 且 18.25 GB > 16.32 GB。）
 //! 2. 语义：1M 档必须把 `max_elements` 从 `HnswConfig::default()` 的 `10_000`
 //!    （`types.rs:159`）放大到 `1_000_000` 才不至于退化成纯预分配浪费，
 //!    而那会**改变生产默认配置语义**，使本 bench 不再等价于生产默认路径。
+//!
 //! 结论：1M 档是算术否决，不留「视情况再补」的开口。
 //!
 //! # 50K/100K 档的显式开关
@@ -196,9 +200,8 @@ fn bench_rebuild_scale(c: &mut Criterion) {
         println!("hnsw_rebuild_scale/{n}: route(TaskKind::Generic, {n}) = {plan:?}");
 
         let sinks = Arc::new(WorkflowSinks::default());
-        let registry =
-            WikiWorkflowHandlers::new(store.clone(), ProgressiveSkillLoader::new(0.5))
-                .into_registry(sinks);
+        let registry = WikiWorkflowHandlers::new(store.clone(), ProgressiveSkillLoader::new(0.5))
+            .into_registry(sinks);
         let task = Arc::clone(
             registry
                 .get(&WorkflowKind::WikiIndexRebuild)

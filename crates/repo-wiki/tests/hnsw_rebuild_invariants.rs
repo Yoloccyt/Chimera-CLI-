@@ -5,14 +5,14 @@
 //! 现有集成测试的规模上限是 1_200 条（`tests/store_read_hardening.rs:27`）。本文件
 //! 在默认档 n = 1_200 上把三条不变式钉成**可判别**的断言（不加 `#[ignore]`）：
 //!
-//! 1. **单飞**（`store/hnsw.rs:92` `hnsw_rebuild_lock`）：N 路并发重建只产生 1 次真实重建；
-//! 2. **epoch 闸门**（`store/hnsw.rs:284`）：构建期间 epoch 前移 ⇒ 快照被丢弃并基于
+//! 1. **单飞**（`store/hnsw.rs:106` `hnsw_rebuild_lock`）：N 路并发重建只产生 1 次真实重建；
+//! 2. **epoch 闸门**（`store/hnsw.rs:388`）：构建期间 epoch 前移 ⇒ 快照被丢弃并基于
 //!    新 epoch 重试，最终索引含全部后到写入；
-//! 3. **取消哨兵**（`store/hnsw.rs:59-63` + `:241`/`:248`）：被 drop 的重建 future
+//! 3. **取消哨兵**（`store/hnsw.rs:59-63` + `:245`/`:249`）：被 drop 的重建 future
 //!    不得让孤儿 `spawn_blocking` 闭包发布任何索引。
 //!
-//! 以及重试耗尽后的**降级双分支**（`store/hnsw.rs:130-138`）：有索引 ⇒ `Ok(())`，
-//! 无索引 ⇒ fail-closed `VectorIndexError`。
+//! 以及重试耗尽后的**降级双分支**（`store/hnsw.rs:146-157`）：有索引 ⇒ `Ok(())`，
+//! 无索引 ⇒ fail-closed `HnswRebuildExhausted`。
 //!
 //! # 入口方案（路径 B：直调 handler）
 //! `ensure_hnsw_index` / `ensure_hnsw_index_for_workflow` / `hnsw_built_epoch` 全是
@@ -30,13 +30,14 @@
 //! # 关键语义（决定断言写法）
 //! - `RebuildSnapshot` 只有 `total` / `initial_build` / `stale_index` / `failures`
 //!   四字段，**无 `success`**（`metrics.rs:127-149`）；
-//! - **`failures` 被污染**：`store/hnsw.rs:120` 的 `Ok(false)`（epoch 被超越**或**被取消）
-//!   也调 `record_rebuild(reason, false)` ⇒ `failures` ≠ 重建出错，**绝不**当错误计数用；
-//! - epoch 只能间接观测：`hnsw_built_epoch` 是 `pub(crate)`，但 `handler.rs:336` 的
+//! - **`failures` 只记真正的错误**：`store/hnsw.rs:135` 的 `Ok(false)`（epoch 被超越**或**被取消）
+//!   走 `record_rebuild_discarded(reason)` ⇒ 只计 `total` 与原因计数，**不动** `failures`
+//!   （ADR-359 D-06）；`failures` 是「重建出错」的唯一计数，**绝不**当背压计数用；
+//! - epoch 只能间接观测：`hnsw_built_epoch` 是 `pub(crate)`，但 `handler.rs:366` 的
 //!   `output_digest = sha256_hex(format!("hnsw:{epoch}:{entries}"))` 且 `sha256_hex` 是
 //!   `pub` ⇒ 可对候选 epoch 复算比对反解（见 [`solve_built_epoch`]）；
-//! - `insert_batch` 的 `epoch_delta` **恒为 1**（`writer.rs:799`），单条 `insert` 也是 1
-//!   （`writer.rs:470`）⇒ 推进 K 个 epoch 必须 **K 次独立写调用**，不能靠一个大 batch；
+//! - `insert_batch` 的 `epoch_delta` **恒为 1**（`writer.rs:812`），单条 `insert` 也是 1
+//!   （`writer.rs:475`）⇒ 推进 K 个 epoch 必须 **K 次独立写调用**，不能靠一个大 batch；
 //! - 读连接硬屏障：`read_pool_size = 1` 时所有读路径串行在同一把 `Mutex`
 //!   （`reads.rs:704-707` `next_reader.fetch_add(1) % len` + `pool[idx].lock()`）⇒ 可用
 //!   [`hold_read_conn`] 阻塞占住，实现确定性时序控制（不靠 sleep 碰运气）。
@@ -64,11 +65,11 @@ const SEED_ENTRIES: usize = 1_200;
 
 /// seed 分批大小（沿用 `store_read_hardening.rs:63-65` 先例）。
 ///
-/// WHY 400：`insert_batch` 的 `epoch_delta` 恒为 1（`writer.rs:799`），批大小只影响
+/// WHY 400：`insert_batch` 的 `epoch_delta` 恒为 1（`writer.rs:812`），批大小只影响
 /// 内存峰值，**不影响 epoch 语义**。⇒ `seed(1_200)` 恰好推进 3 个 epoch。
 const SEED_BATCH: usize = 400;
 
-/// `MAX_REBUILD_ATTEMPTS`（`store/hnsw.rs:47`）—— 重试耗尽阈值，用例 4a/4b 据此断言。
+/// `MAX_REBUILD_ATTEMPTS`（`store/hnsw.rs:55`）—— 重试耗尽阈值，用例 4a/4b 据此断言。
 const MAX_REBUILD_ATTEMPTS: u64 = 4;
 
 /// 写风暴的写入间隔 —— 用例 4a/4b 共用。
@@ -79,7 +80,7 @@ const MAX_REBUILD_ATTEMPTS: u64 = 4;
 /// ⇒ 窗口更长 ⇒ 插入更多，形成正反馈失控（实测 4 次尝试叠加超 500s 被 SIGTERM）。
 ///
 /// 风暴的目的是「让每次重建期间 epoch 都前移」，而 `epoch_delta` 恒为 1
-/// （`writer.rs:799`）⇒ 每个窗口几十条即足够，不需要无限量。20ms 把速率压到约
+/// （`writer.rs:812`）⇒ 每个窗口几十条即足够，不需要无限量。20ms 把速率压到约
 /// 50 条/秒：单次 6.7s 窗口内约 335 条，快照膨胀可控（1_200 → ~1_535，
 /// 建图耗时增幅约 28%）。
 const STORM_WRITE_INTERVAL: Duration = Duration::from_millis(20);
@@ -128,7 +129,7 @@ fn make_entry(id: &str, embedding: Vec<f32>) -> WikiEntry {
 /// - `n`：条目总数。
 ///
 /// # WHY 分批（`SEED_BATCH = 400`）
-/// `insert_batch` 的 `epoch_delta` 恒为 1（`writer.rs:799`），批大小只影响内存峰值，
+/// `insert_batch` 的 `epoch_delta` 恒为 1（`writer.rs:812`），批大小只影响内存峰值，
 /// 不影响 epoch 语义；分批避免单批过大。**注意**：本函数推进
 /// `n.div_ceil(SEED_BATCH)` 个 epoch，调用方在反解 epoch 上界时必须计入。
 async fn seed(store: &WikiStore, n: usize) {
@@ -151,7 +152,7 @@ fn seed_writes(n: usize) -> usize {
     n.div_ceil(SEED_BATCH)
 }
 
-/// 生产 handler（与 `handler.rs:530` 内嵌单测同源；与 L10 组合根用同一份
+/// 生产 handler（与 `handler.rs:560` 内嵌单测同源；与 L10 组合根用同一份
 /// `into_registry`）。
 ///
 /// # 参数
@@ -179,7 +180,7 @@ fn rebuild_task(store: &WikiStore) -> Arc<dyn WorkflowTask> {
 /// `cancelled = false` / `deadline = Instant::now() + budget` / `attempt = 1` 的上下文。
 ///
 /// # WHY `cancelled` 恒 false
-/// 取消路径由 `deadline` 驱动（`handler.rs:317` 的 `timeout_at` 到期 = drop 重建
+/// 取消路径由 `deadline` 驱动（`handler.rs:347` 的 `timeout_at` 到期 = drop 重建
 /// future → `store/hnsw.rs:59-63` 置位 `cancel_flag`），与协作旗标无关；
 /// 用 deadline 可确定性控制取消时点，无 `sleep` + `abort` 彩票。
 fn ctx(budget: Duration) -> WorkflowContext {
@@ -255,22 +256,22 @@ async fn assert_read_conn_saturated(store: &WikiStore, what: &str) {
 /// 反解 `hnsw_built_epoch`。
 ///
 /// # 背景
-/// `hnsw_built_epoch` 是 `pub(crate)`（`store/hnsw.rs:154`），集成测试无法直读；
-/// 但 `handler.rs:336` 的 `output_digest = sha256_hex(format!("hnsw:{epoch}:{entries}"))`
+/// `hnsw_built_epoch` 是 `pub(crate)`（`store/hnsw.rs:170`），集成测试无法直读；
+/// 但 `handler.rs:366` 的 `output_digest = sha256_hex(format!("hnsw:{epoch}:{entries}"))`
 /// 且 `sha256_hex` 是 `pub`（`handler.rs:44`）⇒ 对候选 epoch 复算比对即可反解。
 ///
 /// # 参数
 /// - `digest`：handler 返回的 `WorkflowOutput::output_digest`；
-/// - `entries`：同一 output 的 `total_entries` metric（`handler.rs:313` 的 `count()` 值）；
+/// - `entries`：同一 output 的 `total_entries` metric（`handler.rs:343` 的 `count()` 值）；
 /// - `upper`：候选 epoch 上界（**必须 ≥ 实际 epoch**）。
 ///
 /// # 返回
-/// - `Some(usize::MAX)`：digest 对应 `"unchanged"` 哨兵（`handler.rs:328`，从未成功构建）；
+/// - `Some(usize::MAX)`：digest 对应 `"unchanged"` 哨兵（`handler.rs:358`，从未成功构建）；
 /// - `Some(epoch)`：`0..=upper` 内唯一匹配的 epoch；
 /// - `None`：`0..=upper` 内无匹配（上界给小了，或 `entries` 传错）。
 ///
 /// # WHY 先试 "unchanged"
-/// `handler.rs:324-328` 在 `hnsw_built_epoch()` 为 `None` 时写入字符串 `"unchanged"`，
+/// `handler.rs:354-358` 在 `hnsw_built_epoch()` 为 `None` 时写入字符串 `"unchanged"`，
 /// 与任何数字 epoch 都不冲突，故先试哨兵可把「从未发布」与「已发布」明确分开。
 fn solve_built_epoch(digest: &str, entries: u32, upper: usize) -> Option<usize> {
     if sha256_hex(format!("hnsw:unchanged:{entries}").as_bytes()) == digest {
@@ -283,7 +284,7 @@ fn solve_built_epoch(digest: &str, entries: u32, upper: usize) -> Option<usize> 
 ///
 /// # 参数
 /// - `output`：handler 产出；
-/// - `key`：指标键（`handler.rs:340-347` 产出 `total_entries` / `rebuild_attempts`
+/// - `key`：指标键（`handler.rs:370-377` 产出 `total_entries` / `rebuild_attempts`
 ///   / `duration_ms`）。
 ///
 /// # 返回
@@ -310,7 +311,7 @@ fn rebuild_snapshot(store: &WikiStore) -> RebuildSnapshot {
 /// 用例 1：8 路并发 `run_async` 只产生 1 次真实重建（单飞闸）。
 ///
 /// # 锁什么
-/// `store/hnsw.rs:92` 的 `hnsw_rebuild_lock`（`tokio::sync::Mutex`，跨 await 持有）
+/// `store/hnsw.rs:106` 的 `hnsw_rebuild_lock`（`tokio::sync::Mutex`，跨 await 持有）
 /// 必须把 8 路并发压成 1 次重建。**只有这把锁能解释 `total` 增量 == 1**，
 /// 故本用例的鉴别力最强。
 ///
@@ -326,7 +327,7 @@ fn rebuild_snapshot(store: &WikiStore) -> RebuildSnapshot {
 /// - 每个 output 的 `total_entries` == 1200.0、`rebuild_attempts` == 1.0
 ///
 /// # WHY 用 `Barrier` 对齐起跑
-/// handler 在 `handler.rs:312` 同步读 `rebuilds_before`；`Barrier(8)` 保证 8 路在
+/// handler 在 `handler.rs:342` 同步读 `rebuilds_before`；`Barrier(8)` 保证 8 路在
 /// 微秒级同时进入 `run_async`，使「每路的 `rebuild_attempts` 都等于 1」成为确定性
 /// 结果（否则晚到的一路可能在建图完成后才读 `rebuilds_before`，增量变 0）。
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
@@ -377,17 +378,17 @@ async fn single_flight_concurrent_rebuilds_record_exactly_one_attempt() {
 
     assert_eq!(
         total_delta, 1,
-        "单飞闸（store/hnsw.rs:92 hnsw_rebuild_lock）必须把 8 路并发压成 1 次重建；\
+        "单飞闸（store/hnsw.rs:106 hnsw_rebuild_lock）必须把 8 路并发压成 1 次重建；\
          若为 8 说明锁缺失或被绕过"
     );
     assert_eq!(
         initial_delta, 1,
-        "空 store 首次重建的 reason 必须是 InitialBuild（store/hnsw.rs:107-108）；\
+        "空 store 首次重建的 reason 必须是 InitialBuild（store/hnsw.rs:120-125）；\
          实测 initial_build 增量 {initial_delta}"
     );
     assert_eq!(
         failure_delta, 0,
-        "无并发写时不应有任何 Ok(false) 丢弃（store/hnsw.rs:120 会把 Ok(false) \
+        "无并发写时不应有任何 Ok(false) 丢弃（store/hnsw.rs:135 会把 Ok(false) \
          也计入 failures）；实测 failures 增量 {failure_delta}"
     );
 
@@ -396,32 +397,36 @@ async fn single_flight_concurrent_rebuilds_record_exactly_one_attempt() {
         assert_eq!(
             output.output_digest, first_digest,
             "第 {idx} 路的 output_digest 与第 0 路不等：8 路必须读到同一 \
-             hnsw_built_epoch（handler.rs:324-336）。digest 不等说明存在\
+             hnsw_built_epoch（handler.rs:354-366）。digest 不等说明存在\
              「各自建图但只 1 路发布」或「epoch 读取时点分叉」的替代解释"
         );
         assert_eq!(
             metric(output, "total_entries"),
             SEED_ENTRIES as f64,
-            "第 {idx} 路的 total_entries 必须等于 seed 条目数（handler.rs:313 count()）"
+            "第 {idx} 路的 total_entries 必须等于 seed 条目数（handler.rs:343 count()）"
         );
         assert_eq!(
             metric(output, "rebuild_attempts"),
             1.0,
-            "第 {idx} 路的 rebuild_attempts 必须为 1.0（handler.rs:329-335 \
+            "第 {idx} 路的 rebuild_attempts 必须为 1.0（handler.rs:359-365 \
              total 增量）；实测 {}",
             metric(output, "rebuild_attempts")
         );
     }
 
     // 反解出的 epoch 必须是真实数字（已发布），不能是 "unchanged" 哨兵。
-    let solved = solve_built_epoch(&first_digest, SEED_ENTRIES as u32, seed_writes(SEED_ENTRIES) + 8);
+    let solved = solve_built_epoch(
+        &first_digest,
+        SEED_ENTRIES as u32,
+        seed_writes(SEED_ENTRIES) + 8,
+    );
     assert!(
         matches!(solved, Some(epoch) if epoch != usize::MAX),
         "8 路共用的 digest 必须反解出已发布的 hnsw_built_epoch；实测 {solved:?}"
     );
 }
 
-/// 用例 2：构建期间 epoch 前移 ⇒ 快照在 `store/hnsw.rs:284` 被丢弃并基于新 epoch 重试。
+/// 用例 2：构建期间 epoch 前移 ⇒ 快照在 `store/hnsw.rs:388` 被丢弃并基于新 epoch 重试。
 ///
 /// # 锁什么
 /// 「失效信号不可能丢失」：构建期间到达的写入使 `hnsw_epoch` 前移，发布前 epoch 校验
@@ -437,7 +442,7 @@ async fn single_flight_concurrent_rebuilds_record_exactly_one_attempt() {
 /// 3. `release.send(())` 放行；
 /// 4. `sleep(120ms)` 等快照完成、进入 `spawn_blocking` 建图；
 /// 5. **3 次独立 `insert`**（不是一次 `insert_batch`：`epoch_delta` 恒为 1，
-///    `writer.rs:470`/`:799`）推进 epoch；
+///    `writer.rs:475`/`:812`）推进 epoch；
 /// 6. await handler 结果。
 ///
 /// # 通过标准（两层）
@@ -491,6 +496,7 @@ async fn write_during_build_discards_stale_snapshot_and_retries() {
 
     let total_delta = after.total.saturating_sub(before.total);
     let failure_delta = after.failures.saturating_sub(before.failures);
+    let stale_delta = after.stale_index.saturating_sub(before.stale_index);
     let entries = metric(&output, "total_entries") as u32;
     let solved = solve_built_epoch(&output.output_digest, entries, total_writes + 8);
 
@@ -505,10 +511,10 @@ async fn write_during_build_discards_stale_snapshot_and_retries() {
 
     // ---- L2（触发证据）先行：前置条件未满足必须响亮失败，绝不允许假绿 ----
     assert!(
-        failure_delta >= 1 && total_delta >= 2,
-        "前置条件未满足：后到写入未落在构建窗口内，本用例未验证 :284 epoch 闸门。\
-         请增大 N 或缩短 sleep。实测 failures 增量 = {failure_delta}、\
-         total 增量 = {total_delta}（要求 failures ≥ 1 且 total ≥ 2）"
+        stale_delta >= 1 && total_delta >= 2,
+        "前置条件未满足：后到写入未落在构建窗口内，本用例未验证 epoch 闸门。\
+         请增大 N 或缩短 sleep。实测 stale_index 增量 = {stale_delta}、\
+         total 增量 = {total_delta}（要求 stale_index ≥ 1 且 total ≥ 2）"
     );
 
     // ---- L1（确定性不变式）----
@@ -544,8 +550,8 @@ async fn write_during_build_discards_stale_snapshot_and_retries() {
 /// 用例 3：重建 future 被 drop ⇒ 孤儿 `spawn_blocking` 闭包读到哨兵 ⇒ **不发布任何索引**。
 ///
 /// # 机制链（全部已核实）
-/// `handler.rs:317` `timeout_at(from_std(context.deadline), rebuild)` 到期 = drop 重建
-/// future → `store/hnsw.rs:229` `_cancel_guard` 随 drop → `:59-63` 置位 `cancel_flag`
+/// `handler.rs:347` `timeout_at(from_std(context.deadline), rebuild)` 到期 = drop 重建
+/// future → `store/hnsw.rs:249` `_cancel_guard` 随 drop → `:59-63` 置位 `cancel_flag`
 /// → 孤儿闭包 `:241` / `:248` 读到 flag → `Ok(None)` → `:279-281` `Ok(false)`。
 ///
 /// # 前置
@@ -554,7 +560,7 @@ async fn write_during_build_discards_stale_snapshot_and_retries() {
 /// # 通过标准
 /// - handler 返回 `Err(WorkflowError::DeadlineExceeded)`；
 /// - `rebuilds.total` 增量 == 0（被 drop 的 future 不得记录任何 attempt：
-///   `record_rebuild` 只在 async 侧 `store/hnsw.rs:114/120/124` 调用）；
+///   `record_rebuild` 只在 async 侧 `store/hnsw.rs:128/:136/:140` 调用）；
 /// - 立即 `insert` 一条 `post-cancel` 推进 epoch（把「孤儿迟到发布」在 `:284` /
 ///   `publish_hnsw` 两处钉死）；
 /// - `hybrid_query` 探针触发一次 dense 检索后，`initial_build` 增量 == 1、
@@ -589,7 +595,7 @@ async fn deadline_cancelled_rebuild_publishes_no_index() {
     let result = handle.await.expect("重建 task join 失败");
     assert!(
         matches!(result, Err(WorkflowError::DeadlineExceeded)),
-        "deadline=1.5s 下重建必须以 DeadlineExceeded 结束（handler.rs:317-319）。\
+        "deadline=1.5s 下重建必须以 DeadlineExceeded 结束（handler.rs:347-349）。\
          实测 {result:?}。若为 Ok 说明 1_200 条建图耗时 < 1.5s，\
          取消哨兵根本未被触发 —— 请上调 SEED_ENTRIES 或下调 deadline 后重标定"
     );
@@ -607,13 +613,15 @@ async fn deadline_cancelled_rebuild_publishes_no_index() {
     assert_eq!(
         total_delta, 0,
         "被 drop 的重建 future 不得记录任何 attempt（record_rebuild 只在 async 侧 \
-         store/hnsw.rs:114/120/124 调用，孤儿闭包不记账）；实测 total 增量 {total_delta}"
+         store/hnsw.rs:128/:136/:140 调用，孤儿闭包不记账）；实测 total 增量 {total_delta}"
     );
 
-    // 探针触发一次 dense 检索（走 cpu_task_kind = None 路径，store/hnsw.rs:277 直建）。
+    // 探针触发一次 dense 检索（走 cpu_task_kind = None 路径，store/hnsw.rs:258 直建）。
     let results = store.hybrid_query("probe", Some(&probe), 8).await.unwrap();
     let after_probe = rebuild_snapshot(&store);
-    let initial_delta = after_probe.initial_build.saturating_sub(before.initial_build);
+    let initial_delta = after_probe
+        .initial_build
+        .saturating_sub(before.initial_build);
     let stale_delta = after_probe.stale_index.saturating_sub(before.stale_index);
 
     eprintln!(
@@ -624,7 +632,7 @@ async fn deadline_cancelled_rebuild_publishes_no_index() {
 
     assert!(
         initial_delta == 1 && stale_delta == 0,
-        "取消哨兵失效：探针重建的 reason 必须是 InitialBuild（store/hnsw.rs:107-108，\
+        "取消哨兵失效：探针重建的 reason 必须是 InitialBuild（store/hnsw.rs:120-125，\
          从未成功构建过）。若为 StaleIndex（initial_build 增量 0 / stale_index 增量 1）\
          说明孤儿闭包在取消后仍发布了索引。实测 initial_build 增量 = {initial_delta}、\
          stale_index 增量 = {stale_delta}"
@@ -637,7 +645,7 @@ async fn deadline_cancelled_rebuild_publishes_no_index() {
     );
 }
 
-/// 用例 4a：有索引时 4 次重试耗尽 ⇒ 降级 `Ok(())`（`store/hnsw.rs:132-133`）。
+/// 用例 4a：有索引时 4 次重试耗尽 ⇒ 降级 `Ok(())`（`store/hnsw.rs:148-149`）。
 ///
 /// # 步骤
 /// 1. `read_pool_size = 4`（写风暴下不能饿死快照）+ `seed(1_200)`；
@@ -672,7 +680,7 @@ async fn write_storm_exhausts_attempts_and_degrades_to_existing_index() {
     let warm_snap = rebuild_snapshot(&store);
     assert_eq!(
         warm_snap.initial_build, 1,
-        "预热必须是 InitialBuild（store/hnsw.rs:107-108）；实测 {}",
+        "预热必须是 InitialBuild（store/hnsw.rs:120-125）；实测 {}",
         warm_snap.initial_build
     );
     let warm_entries = metric(&warm, "total_entries") as u32;
@@ -694,7 +702,7 @@ async fn write_storm_exhausts_attempts_and_degrades_to_existing_index() {
     // 秒级（SEED_ENTRIES=1_200 实测 6.7s）。无上限的风暴会在单次重建窗口内插入数万条
     // ⇒ 快照膨胀 ⇒ 建图更慢 ⇒ 窗口更长 ⇒ 插入更多，形成正反馈失控（实测 4 次尝试叠加
     // 超 500s）。风暴的目的是「让每次重建期间 epoch 都前移」，而 `epoch_delta` 恒为 1
-    // （writer.rs:799）⇒ 每窗口几十条即足够。20ms 间隔把速率压到约 50 条/秒，
+    // （writer.rs:812）⇒ 每窗口几十条即足够。20ms 间隔把速率压到约 50 条/秒，
     // 单次 6.7s 窗口内约 335 条，快照膨胀可控（1_200 → ~1_535，建图耗时增幅约 28%）。
     let stop = Arc::new(AtomicBool::new(false));
     let writes = Arc::new(AtomicUsize::new(0));
@@ -717,7 +725,7 @@ async fn write_storm_exhausts_attempts_and_degrades_to_existing_index() {
         })
     };
 
-    // 显式推进一次 epoch：保证 handler 入口不命中 is_fresh 快路径（store/hnsw.rs:84-89）。
+    // 显式推进一次 epoch：保证 handler 入口不命中 is_fresh 快路径（store/hnsw.rs:98-103）。
     store
         .insert(make_entry("storm-kick", dim_vec(40_000)))
         .await
@@ -727,7 +735,7 @@ async fn write_storm_exhausts_attempts_and_degrades_to_existing_index() {
     let output = task
         .run_async(&[], &ctx(Duration::from_secs(300)))
         .await
-        .expect("有索引时 4 次重试耗尽必须降级 Ok(())（store/hnsw.rs:132-133）");
+        .expect("有索引时 4 次重试耗尽必须降级 Ok(())（store/hnsw.rs:148-149）");
     let after = rebuild_snapshot(&store);
 
     stop.store(true, Ordering::Relaxed);
@@ -736,6 +744,7 @@ async fn write_storm_exhausts_attempts_and_degrades_to_existing_index() {
     let storm_writes = writes.load(Ordering::Relaxed);
     let total_delta = after.total.saturating_sub(before.total);
     let failure_delta = after.failures.saturating_sub(before.failures);
+    let stale_delta = after.stale_index.saturating_sub(before.stale_index);
     let entries = metric(&output, "total_entries") as u32;
     let upper = seed_writes(SEED_ENTRIES) + 1 + storm_writes + 8;
     let solved = solve_built_epoch(&output.output_digest, entries, upper);
@@ -749,18 +758,23 @@ async fn write_storm_exhausts_attempts_and_degrades_to_existing_index() {
 
     assert_eq!(
         total_delta, MAX_REBUILD_ATTEMPTS,
-        "写风暴必须恰好耗尽 MAX_REBUILD_ATTEMPTS = 4（store/hnsw.rs:47/:93）；\
+        "写风暴必须恰好耗尽 MAX_REBUILD_ATTEMPTS = 4（store/hnsw.rs:55/:107）；\
          实测 total 增量 {total_delta}。若 < 4 说明写风暴未覆盖全部尝试窗口"
     );
     assert_eq!(
-        failure_delta, MAX_REBUILD_ATTEMPTS,
-        "4 次尝试全部在 :284 epoch 闸被丢弃 ⇒ failures 增量必须为 4 \
-         （store/hnsw.rs:120 Ok(false) 也计 failures）；实测 {failure_delta}"
+        stale_delta, MAX_REBUILD_ATTEMPTS,
+        "4 次尝试全部在 epoch 闸被丢弃 ⇒ stale_index 增量必须为 4 \
+         （良性丢弃记 stale_index，见 ADR-359 D-06）；实测 {stale_delta}"
+    );
+    assert_eq!(
+        failure_delta, 0,
+        "良性丢弃不是失败 ⇒ failures 增量必须为 0（失败计数只留给真正的错误）；\
+         实测 {failure_delta}"
     );
     assert_eq!(
         metric(&output, "rebuild_attempts"),
         MAX_REBUILD_ATTEMPTS as f64,
-        "rebuild_attempts metric 必须为 4.0（handler.rs:329-335）；实测 {}",
+        "rebuild_attempts metric 必须为 4.0（handler.rs:359-365）；实测 {}",
         metric(&output, "rebuild_attempts")
     );
     assert_eq!(
@@ -772,19 +786,23 @@ async fn write_storm_exhausts_attempts_and_degrades_to_existing_index() {
     );
 }
 
-/// 用例 4b：无索引时 4 次重试耗尽 ⇒ fail-closed 报错（`store/hnsw.rs:134-138`）。
+/// 用例 4b：无索引时 4 次重试耗尽 ⇒ fail-closed 报错（`store/hnsw.rs:150-157`）。
 ///
 /// # 步骤
 /// 同 4a 但**不预热**（store 从未成功构建过）。
 ///
 /// # 通过标准
-/// - `total` 增量 == 4；`initial_build` 增量 == 4；`failures` 增量 == 4；
-/// - 返回 `Err(WorkflowError::Transient(msg))` 且 `msg` 含 `store/hnsw.rs:135-137`
+/// - `total` 增量 == 4；`stale_index` 增量 == 4；`initial_build` 增量 == 0；
+///   `failures` 增量 == 0（良性丢弃不是失败，且未发布的尝试不计入 initial_build）；
+/// - 返回 `Err(WorkflowError::Permanent(msg))` 且 `msg` 含 `store/hnsw.rs:154-156`
 ///   的原文片段 `"hnsw rebuild repeatedly raced with concurrent writes"`。
 ///
-/// # WHY 期望 `Transient`
-/// `handler.rs:56-71` 的 `wiki_workflow_error` 把 `WikiError::VectorIndexError`
-/// 落到 `other => WorkflowError::Transient(other.to_string())`。
+/// # WHY 期望 `Permanent`（ADR-359 D-15）
+/// 重建 fail-closed 已从 `WikiError::VectorIndexError`（字符串袋）拆为**专属变体**
+/// `WikiError::HnswRebuildExhausted`，工作流层映射为 `Permanent`：内部
+/// `MAX_REBUILD_ATTEMPTS` 有界重试已耗尽，外层再退避重试只是重放必然失败的
+/// 重建（应等写入静默后重新提交运行）。这同时使「重建 fail-closed」与
+/// 「写队列满（背压可重试 → Transient）」在错误分类上真正可区分。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn write_storm_without_index_fails_closed() {
     let tmp = tempfile::tempdir().unwrap();
@@ -818,9 +836,7 @@ async fn write_storm_without_index_fails_closed() {
     };
 
     let before = rebuild_snapshot(&store);
-    let result = task
-        .run_async(&[], &ctx(Duration::from_secs(300)))
-        .await;
+    let result = task.run_async(&[], &ctx(Duration::from_secs(300))).await;
     let after = rebuild_snapshot(&store);
 
     stop.store(true, Ordering::Relaxed);
@@ -830,6 +846,7 @@ async fn write_storm_without_index_fails_closed() {
     let total_delta = after.total.saturating_sub(before.total);
     let initial_delta = after.initial_build.saturating_sub(before.initial_build);
     let failure_delta = after.failures.saturating_sub(before.failures);
+    let stale_delta = after.stale_index.saturating_sub(before.stale_index);
 
     eprintln!(
         "[write_storm_fail_closed] storm_writes={storm_writes} total+={total_delta} \
@@ -840,28 +857,34 @@ async fn write_storm_without_index_fails_closed() {
 
     assert_eq!(
         total_delta, MAX_REBUILD_ATTEMPTS,
-        "写风暴必须恰好耗尽 MAX_REBUILD_ATTEMPTS = 4（store/hnsw.rs:47/:93）；\
+        "写风暴必须恰好耗尽 MAX_REBUILD_ATTEMPTS = 4（store/hnsw.rs:55/:107）；\
          实测 total 增量 {total_delta}。若 < 4 说明写风暴未覆盖全部尝试窗口"
     );
     assert_eq!(
-        initial_delta, MAX_REBUILD_ATTEMPTS,
-        "从未成功构建过 ⇒ 4 次尝试的 reason 必须全是 InitialBuild\
-         （store/hnsw.rs:107-108）；实测 initial_build 增量 {initial_delta}"
+        initial_delta, 0,
+        "4 次尝试全部被丢弃、从未成功发布 ⇒ initial_build（已成功发布的初始构建数）\
+         增量必须为 0（ADR-359 D-06：未发布的尝试不计入）；实测 {initial_delta}"
     );
     assert_eq!(
-        failure_delta, MAX_REBUILD_ATTEMPTS,
-        "4 次尝试全部在 :284 epoch 闸被丢弃 ⇒ failures 增量必须为 4；实测 {failure_delta}"
+        stale_delta, MAX_REBUILD_ATTEMPTS,
+        "4 次尝试全部在 epoch 闸被丢弃 ⇒ 丢弃的**专属**信号是 stale_index，\
+         增量必须为 4（ADR-359 D-06：良性丢弃记 stale_index，不动 failures）；\
+         实测 {stale_delta}"
+    );
+    assert_eq!(
+        failure_delta, 0,
+        "良性丢弃不是失败 ⇒ failures 增量必须为 0；实测 {failure_delta}"
     );
 
     match result {
-        Err(WorkflowError::Transient(message)) => assert!(
+        Err(WorkflowError::Permanent(message)) => assert!(
             message.contains("hnsw rebuild repeatedly raced with concurrent writes"),
-            "Transient 消息必须含 store/hnsw.rs:135-137 的原文片段；实测 {message:?}"
+            "Permanent 消息必须含 store/hnsw.rs:154-156 的原文片段；实测 {message:?}"
         ),
         other => panic!(
             "无索引时 4 次重试耗尽必须 fail-closed 报 \
-             Err(Transient(\"…hnsw rebuild repeatedly raced with concurrent writes\"))\
-             （store/hnsw.rs:134-138 + handler.rs:69）；实测 {other:?}"
+             Err(Permanent(\"…hnsw rebuild repeatedly raced with concurrent writes\"))\
+             （store/hnsw.rs:150-157 + handler.rs:93）；实测 {other:?}"
         ),
     }
 }
