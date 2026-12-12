@@ -46,7 +46,7 @@ use crate::workflow::error_map::wiki_error_to_workflow;
 /// 「先取码、再原样委托」，返回值与直接调用逐字相同——审计面拿得到稳定码，
 /// 信封面一个字节都不变。
 fn record_and_map(error: crate::WikiError) -> WorkflowError {
-    super::record_error_code(error.error_code());
+    super::driver::record_error_code(error.error_code());
     wiki_error_to_workflow(error)
 }
 
@@ -304,7 +304,7 @@ impl WorkflowTask for WikiIndexRebuildTask {
             let entries = self.store.count().await.map_err(record_and_map)?;
             let rebuild = self
                 .store
-                .ensure_hnsw_index_for_workflow(super::current_cpu_task_kind());
+                .ensure_hnsw_index_for_workflow(super::driver::current_cpu_task_kind());
             tokio::time::timeout_at(tokio::time::Instant::from_std(context.deadline), rebuild)
                 .await
                 .map_err(|_| WorkflowError::DeadlineExceeded)?

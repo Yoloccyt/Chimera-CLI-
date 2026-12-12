@@ -37,7 +37,7 @@ use std::time::{Duration, Instant};
 
 use nexus_contracts::workflow_contract::ResourceClass;
 
-use super::resource_wire;
+use super::driver::resource_wire;
 use crate::error::WikiError;
 
 /// 熔断拒绝标记 —— 本层合成的「这一类下游现在不该被打」判定结果。
