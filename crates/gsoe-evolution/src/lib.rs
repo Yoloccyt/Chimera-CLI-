@@ -59,6 +59,13 @@
 //!   评分与生产口径 `policy/fitness.rs` 的 (reward+1)/2 **无换算关系**,不可
 //!   跨模块比较)
 //! - COMPAT(L4 owner,仅 re-export): formal / unfreeze_scope / unfreeze_governor
+//! - 模块面形态(W-V7 P6 SubTask 6.2,ADR-363,零语义变更):`ci_gate` 由单文件
+//!   `src/ci_gate.rs` 拆为**模块入口 + 6 个私有子模块**
+//!   (`src/ci_gate/{cargo,gate,inv9,materialize,mock,supervise}.rs`);
+//!   入口 `src/ci_gate.rs` 仍存在且保留原模块 doc(含 R2 冻结声明,ADR-042),
+//!   `gsoe_evolution::ci_gate::*` 全部既有公开路径与签名逐字不变;
+//!   子模块一律以**私有 `mod`** 声明,不新增任何公开模块路径。
+//!   `spec_registry` / `spec_loader` / `engine` 本波次**不拆**(Q-10 裁决)。
 //! - RETIRED(W2 已物理删除):SPEC_DAG 全局快照机器(spec_dag_snapshot/
 //!   reset_spec_dag/SpecNode/SpecEdge/SpecDagSnapshot,TUI 已事件流派生)
 //!

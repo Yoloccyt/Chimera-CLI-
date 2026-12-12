@@ -5,7 +5,7 @@
 //! INV-9（委托图无环）在仓库里有**两份独立实现**：
 //!
 //! - **L9**：`chimera_mas::invariants::InvariantChecker::check_inv9_delegation_acyclic`
-//! - **L5**：`gsoe_evolution::check_inv9_delegation_acyclic`（`ci_gate.rs:134`）
+//! - **L5**：`gsoe_evolution::check_inv9_delegation_acyclic`（`ci_gate/inv9.rs:82`）
 //!
 //! L5 不能依赖 L9（向上违规），故各留一份镜像；此前两边的"语义镜像"只写在注释里
 //! （`chimera-mas/src/error.rs:208-210`、`gsoe-evolution/src/ci_gate.rs:23-33`）——
@@ -67,7 +67,7 @@ fn l5_verdict(edges: &[DelegationEdge]) -> (bool, Vec<String>) {
 /// 断言 `path` 确实是 `edges` 里的一个环：首尾相同、长度 ≥ 2、每对相邻点皆真实边
 ///
 /// 长度下界取 2 而非 3：**自环 `A→A` 的路径形状就是 `[A, A]`**（见
-/// `gsoe-evolution/src/ci_gate.rs:131` 的边界场景注：单节点环 ⇒ `[A, A]`），
+/// `gsoe-evolution/src/ci_gate/inv9.rs:79` 的边界场景注：单节点环 ⇒ `[A, A]`），
 /// 写 ≥3 会把正确行为误判为红（本轮首跑就是这样假红两个用例，改的是断言不是实现）。
 ///
 /// 为何用普通 `assert!` 而不用 `prop_assert!`：本仓 workspace lints 禁 `unwrap_used`
