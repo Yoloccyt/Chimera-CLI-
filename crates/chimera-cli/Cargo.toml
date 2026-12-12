@@ -162,6 +162,11 @@ human-panic = { workspace = true }
 # futures(Phase 5): `FuturesUnordered` 流式收集任务结果 —— §4.1 口径（优于 join_all），
 # 与 gqep-executor/chimera-mas 同一 crate 版本，Cargo.lock 无新增传递面。
 futures = { workspace = true }
+# prometheus-client（W-V7 D-17 / ADR-367）：组合根把 L5 指标注册进生产 Prometheus
+# Registry（`repo_wiki::metrics::registry::register_l5_metrics` 需要 `&mut Registry`）。
+# 外部基础库（非 workspace crate），不违反依赖铁律；workspace 早已声明同版本，
+# Cargo.lock 无新增包，仅新增一条 chimera-cli → 外部 crate 依赖边。
+prometheus-client = { workspace = true }
 
 [dev-dependencies]
 # A8 故障注入:测试内独立连接删除 L3 表,验证适配器不吞存储错误

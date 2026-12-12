@@ -76,9 +76,30 @@ use crate::types::{WikiConfig, WikiEntry};
 mod hnsw;
 mod ingest;
 mod model;
+mod ports_impl;
 mod reads;
 mod writer;
 mod writes;
+
+/// loom 模型检验专用受控出口 —— **仅 `RUSTFLAGS="--cfg loom"` 构建存在**，非 loom 构建零痕迹。
+///
+/// # 为什么需要它
+/// `hnsw` 是 `store` 的**私有**子模块，`publish_protocol` / `PublishCounter` /
+/// `PublishSlot` 在非 loom 构建下因此**外部不可达**（公开面零变化）。而发布协议的
+/// 交错模型检验需要从 `tests/` 集成测试（独立 crate）复用**生产同一段**协议代码
+/// （ADR-226 D1：模型与生产共用同一段实现，模型绿而生产红的鉴别力归零风险不允许）。
+/// 本模块把同一组条目以 `#[cfg(loom)]` 门控再导出，**不复制协议、不改生产语义**。
+///
+/// # 为什么不在 `tests/` 重写协议副本
+/// 副本会与生产实现分叉 ⇒ 模型证的是副本不是生产（ADR-226 D1 明确禁止）。
+///
+/// # 公开面
+/// 非 loom 构建下本模块**不参与编译**；`store::hnsw` 保持私有 ⇒ 可达公开面零变化。
+#[cfg(loom)]
+#[doc(hidden)]
+pub mod loom_api {
+    pub use super::hnsw::{publish_protocol, PublishCounter, PublishSlot};
+}
 
 /// 显式归档原因 — 仅描述本次操作意图，不改变 Historical 的存储语义。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -431,6 +452,17 @@ impl WikiStore {
         })
     }
 
+    /// 注入事件总线(不消费 self) — `WikiLifecyclePort::with_event_bus` 的实现底座。
+    ///
+    /// WHY 需要不消费 self 的变体:端口面要求 `&self`(L10 持有
+    /// `Arc<dyn WikiLifecyclePort>` 时无法按值消费);语义与消费版
+    /// [`Self::with_event_bus`] 完全一致 —— 覆盖插槽、锁中毒时保留旧值。
+    pub(crate) fn set_event_bus(&self, bus: EventBus) {
+        if let Ok(mut slot) = self.bus.lock() {
+            *slot = Some(bus);
+        }
+    }
+
     /// 链式注入事件总线 — 写线程在提交后路径发布 `WikiUpdated` 的注入点。
     ///
     /// WHY 插槽写入而非按值字段:发布动作已随 D-01 移入写线程,
@@ -438,9 +470,7 @@ impl WikiStore {
     /// 锁中毒时保留旧值 —— 与「发布失败仅 warn」的旁路观测面纪律一致。
     #[must_use]
     pub fn with_event_bus(self, bus: EventBus) -> Self {
-        if let Ok(mut slot) = self.bus.lock() {
-            *slot = Some(bus);
-        }
+        self.set_event_bus(bus);
         self
     }
 
@@ -471,6 +501,19 @@ impl WikiStore {
     /// 保证指标在 store 存活期间可用。
     pub fn metrics(&self) -> &WikiMetrics {
         &self.metrics
+    }
+
+    /// 返回与 [`Self::metrics`] **同一份** `Arc<WikiMetrics>`（注册出口用）。
+    ///
+    /// # WHY 额外出口而非改 `metrics()` 签名
+    /// [`crate::metrics::registry::register_l5_metrics`] 需要 `Arc<WikiMetrics>`
+    /// 才能把存储面指标以 `Collector` 形态挂进调用方的 Prometheus registry；
+    /// `metrics()` 返回的是借用，调用方无法交出同一份实例。本方法只克隆 `Arc`
+    /// 句柄——与所有 `WikiStore::clone` 共享同一份原子量，不新建、不复制状态，
+    /// `metrics()` 的签名与语义零变更。
+    #[must_use]
+    pub fn metrics_arc(&self) -> Arc<WikiMetrics> {
+        Arc::clone(&self.metrics)
     }
 
     /// 从数据库全量重读并刷新 Prometheus 条目 gauge（主动校准入口）。

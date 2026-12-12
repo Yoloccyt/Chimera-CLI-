@@ -29,6 +29,45 @@ pub const MAX_READ_POOL_SIZE: usize = 64;
 /// 上界先例对齐,防止配置错误导致 mpsc 预分配失控(OOM)。
 pub const MAX_WRITE_QUEUE_CAPACITY: usize = 65_536;
 
+/// 嵌入向量维度上界。
+///
+/// WHY 4096:全仓现网已知维度为 CLV 512(`nexus_core::CLV::DIMENSION`)、
+/// nmc-encoder TextPerceptor ONNX 路径 384、字节频率降级 `text_dim`(默认 256);
+/// 4096 = 8 × CLV 维度,给未来更大编码器留出余量,同时把「配置笔误」挡在
+/// 数量级之外。检索确认仓内**无既有维度上界常量**(`nexus-core` 只有
+/// `CLV::DIMENSION = 512` 这一个定值,`nmc-encoder` 只校验 `text_dim > 0` 与
+/// `clv_dim == 512`,`nexus-compute::HnswStore::with_dim` 接受任意 `usize`),
+/// 故此处新建上界而非复用。
+///
+/// WHY 需要上界:HNSW 每个条目按 `dim × 4B(f32)` 落向量载荷,再叠加
+/// 每层邻接表(约 `2 × M × 4B`)。在默认 `max_elements = 10_000` 下,4096 维
+/// 约 164 MB 向量载荷 —— 已是本 crate 规模下的重配置;若维度被笔误写成
+/// 5 万级(少打一位数字),同一索引的向量载荷会线性放大到 GB 级,把
+/// 「配置写错」变成「建图期 OOM / 进程被系统杀掉」,且失效点远晚于配置
+/// 加载,排障成本极高。上界把这类错误在 `validate()` 处 fail-closed 拦下。
+pub const MAX_VECTOR_DIM: usize = 4096;
+
+/// HNSW 每层最大连接数(M)上界。
+///
+/// WHY 64:`HnswConfig` 文档记论文推荐 M ∈ [16, 48],64 已是推荐区间的两倍
+/// 上限;再大只会让邻接表内存与建图耗时非线性增长,而召回收益已被 ef 参数
+/// 覆盖。WHY 私有:该上界只服务 `WikiConfig::validate`,不是配置面可调项,
+/// 不应被外部当作契约常量引用。
+const MAX_HNSW_MAX_NB_CONNECTION: usize = 64;
+
+/// HNSW 最大层级上界。
+///
+/// WHY 64:层级数随 `max_elements` 的对数增长,默认 10_000 条目下理论层数
+/// 远小于此;64 是「层级被笔误放大」的拦截线,不约束正常规模索引。
+const MAX_HNSW_MAX_LAYER: usize = 64;
+
+/// HNSW ef 参数(构建/搜索候选集宽度)上界。
+///
+/// WHY 4096:论文推荐 `ef_construction ∈ [100, 500]`、自适应 `ef_search` 三档
+/// 为 50/100/200,4096 已是推荐上界的 8 倍;超出该量级时搜索退化为近似全表
+/// 扫描(延迟线性上升),且候选集内存随 ef 线性增长。
+const MAX_HNSW_EF: usize = 4096;
+
 /// Wiki 存储配置 — 控制数据库路径、向量维度、WAL 模式与读连接池
 ///
 /// 默认配置:
@@ -199,6 +238,19 @@ impl WikiConfig {
     /// mpsc 退化为 rendezvous 语义;两者又都可能因配置笔误变成超大值,
     /// 造成连接句柄耗尽或队列预分配 OOM。`WikiStore::open_with_config`
     /// 在打开任何连接前调用本方法,保证所有 open 路径都无法绕过。
+    ///
+    /// WHY 校验 `vector_dim`:0 维向量会让 HNSW 建图与余弦相似度计算失去
+    /// 定义(除零/空集),表现为建图期 panic 或全零相似度;超大维度则是
+    /// 配置笔误放大 HNSW 内存的主通道(见 [`MAX_VECTOR_DIM`])。两者都
+    /// 必须在打开任何连接前显式拒绝。
+    ///
+    /// WHY 校验 `hnsw`:M/层级为 0 会让图退化为孤立点(召回恒空),ef 为 0
+    /// 会让构建/搜索候选集为空;超大 M/ef 则把建图耗时与内存推离可预期
+    /// 区间。`ef_search = None` 是**自适应模式**(既有合法语义),不校验。
+    ///
+    /// WHY **不**校验 `hnsw.max_elements`:该字段语义是「预分配容量提示,
+    /// 非硬性限制」(见 `HnswConfig` 字段文档),加界会把超范围行为变更
+    /// 引入本批次,超出 spec 授权面。
     pub fn validate(&self) -> Result<(), WikiError> {
         if !(1..=MAX_READ_POOL_SIZE).contains(&self.read_pool_size) {
             return Err(WikiError::InvalidInput(format!(
@@ -211,6 +263,40 @@ impl WikiConfig {
                 "write_queue_capacity 必须在 1..={MAX_WRITE_QUEUE_CAPACITY} 范围内,实际为 {}",
                 self.write_queue_capacity
             )));
+        }
+        if !(1..=MAX_VECTOR_DIM).contains(&self.vector_dim) {
+            return Err(WikiError::InvalidInput(format!(
+                "vector_dim 必须在 1..={MAX_VECTOR_DIM} 范围内,实际为 {}",
+                self.vector_dim
+            )));
+        }
+        let hnsw = &self.hnsw;
+        if !(1..=MAX_HNSW_MAX_NB_CONNECTION).contains(&hnsw.max_nb_connection) {
+            return Err(WikiError::InvalidInput(format!(
+                "hnsw.max_nb_connection 必须在 1..={MAX_HNSW_MAX_NB_CONNECTION} 范围内,实际为 {}",
+                hnsw.max_nb_connection
+            )));
+        }
+        if !(1..=MAX_HNSW_MAX_LAYER).contains(&hnsw.max_layer) {
+            return Err(WikiError::InvalidInput(format!(
+                "hnsw.max_layer 必须在 1..={MAX_HNSW_MAX_LAYER} 范围内,实际为 {}",
+                hnsw.max_layer
+            )));
+        }
+        if !(1..=MAX_HNSW_EF).contains(&hnsw.ef_construction) {
+            return Err(WikiError::InvalidInput(format!(
+                "hnsw.ef_construction 必须在 1..={MAX_HNSW_EF} 范围内,实际为 {}",
+                hnsw.ef_construction
+            )));
+        }
+        // WHY 只校验 Some 分支:`None` = 自适应模式,由索引规模动态定档
+        // (`HnswConfig::ef_search` 字段文档),是既有合法语义,不得拒绝。
+        if let Some(ef_search) = hnsw.ef_search {
+            if !(1..=MAX_HNSW_EF).contains(&ef_search) {
+                return Err(WikiError::InvalidInput(format!(
+                    "hnsw.ef_search 必须在 1..={MAX_HNSW_EF} 范围内(或置 None 走自适应),实际为 {ef_search}"
+                )));
+            }
         }
         Ok(())
     }

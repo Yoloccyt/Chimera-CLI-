@@ -1,8 +1,8 @@
 //! A3 红灯契约测试 —— 启动间隔 limiter 的等待必须随取消而中断。
 //!
 //! # 锁什么
-//! 1. **结构锁（红）**：`crates/repo-wiki/src/workflow/mod.rs` 的启动间隔 limiter
-//!    获取点**不得**使用永不取消的令牌。今天 `workflow/mod.rs:443-446` 正是
+//! 1. **结构锁（红）**：`crates/repo-wiki/src/workflow/gates.rs` 的启动间隔 limiter
+//!    获取点**不得**使用永不取消的令牌。今天 `workflow/gates.rs:123-127` 正是
 //!    `let _ = limiter.acquire(CancellationToken::new()).await;` —— 与 R-03 记载的
 //!    代码事实逐字对应（注释自陈「此处令牌永不取消(简化面)」）。
 //! 2. **行为护栏（绿）**：取消一个正等在限流窗口上的运行后，该运行必须收敛为
@@ -17,7 +17,7 @@
 //! 因此「取消后运行仍滞留于限流等待」这一端口症状被内核的取消投递**掩盖**，
 //! 今天的代码在端口可观测面上与修复后不可区分。
 //!
-//! 真正残留的缺口是 `workflow/mod.rs:445` 传入的令牌**永不取消**：限流等待自身
+//! 真正残留的缺口是 `workflow/gates.rs:124` 传入的令牌**永不取消**：限流等待自身
 //! 不响应取消，只是被内核 drop 兜住；且 L5 驱动 `let _ = ...` **丢弃**了
 //! `LimitOutcome`，无法区分「取消」与「限流窗口结束」（spec §9.2 风险登记项）。
 //! 修复（Task 2.4：改传运行/节点级取消令牌，并按 `LimitOutcome::Cancelled` 与
@@ -103,19 +103,19 @@ fn io_node(id: &str, depends_on: &[&str]) -> NodeSpec {
 
 /// 红灯（结构锁）：limiter 的启动间隔等待必须由**可取消**的令牌驱动。
 ///
-/// 今天 `crates/repo-wiki/src/workflow/mod.rs:445` 是
+/// 今天 `crates/repo-wiki/src/workflow/gates.rs:124` 是
 /// `limiter.acquire(CancellationToken::new())` —— 令牌永不取消，等待本身不响应
 /// 取消，仅靠内核 drop 节点 future 兜底 ⇒ 本断言失败。
 #[test]
 fn limiter_wait_must_not_use_a_never_cancelled_token() {
-    let source_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/workflow/mod.rs");
+    let source_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/workflow/gates.rs");
     let source = std::fs::read_to_string(&source_path)
         .unwrap_or_else(|e| panic!("读取 {} 应成功: {e}", source_path.display()));
 
     assert!(
         !source.contains("acquire(CancellationToken::new())"),
         "启动间隔 limiter 的等待不得使用永不取消的令牌（R-03）：\
-         crates/repo-wiki/src/workflow/mod.rs 仍向 limiter 传入 CancellationToken::new()，\
+         crates/repo-wiki/src/workflow/gates.rs 仍向 limiter 传入 CancellationToken::new()，\
          等待本身不响应取消，仅靠内核 drop 节点 future 兜底"
     );
 }

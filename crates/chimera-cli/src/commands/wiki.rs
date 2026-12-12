@@ -153,11 +153,15 @@ async fn search(
     let db_path = expand_db_path(&config.repo_wiki.db_path)?;
     // 该 store 仅用于命中条目的 get_many 读取；注入共享 bus 是为了与命令面
     // 其他打开点保持同一装配口径，本身不会因只读查询产生 WikiUpdated。
-    let store = crate::db_open::open_wiki_store_with_bus(db_path, bus).await?;
+    // P1 配置面收敛：与组合根 WorkflowPlane 走同一配置化入口（同一维度/读池/写队列）。
+    let store =
+        crate::db_open::open_wiki_store_with_bus_and_config(db_path, bus, &config.repo_wiki)
+            .await?;
     // x-23 Task 10:检索经 DAG 单节点提交（DbRead 资源类）——typed search 仍由
     // handler 内领域入口执行，CLI 只经 sink 取回命中后走原有 get_many 渲染。
     let plane = workflow.get().await?;
     let sinks = Arc::new(WorkflowSinks::default());
+    #[allow(deprecated)] // WHY: L5 handler 仍以具体 WikiStore 为签名（4.4 倒置）
     let handlers = WikiWorkflowHandlers::new(plane.store.clone(), ProgressiveSkillLoader::new(0.5))
         .into_registry(Arc::clone(&sinks));
     let input = serde_json::to_vec(&WikiSearchInput {
@@ -236,6 +240,7 @@ async fn ingest(path: PathBuf, json: bool, workflow: &WorkflowPlane) -> Result<(
     // 错误前缀保留 "Wiki 沉淀失败"（既有失败归因与 e2e 断言兼容）。
     let plane = workflow.get().await?;
     let sinks = Arc::new(WorkflowSinks::default());
+    #[allow(deprecated)] // WHY: L5 handler 仍以具体 WikiStore 为签名（4.4 倒置）
     let handlers = WikiWorkflowHandlers::new(plane.store.clone(), ProgressiveSkillLoader::new(0.5))
         .into_registry(Arc::clone(&sinks));
     let input = serde_json::to_vec(&quest)
@@ -294,8 +299,8 @@ async fn skills(
 ) -> Result<()> {
     let db_path = expand_db_path(&config.repo_wiki.db_path)?;
     // 此处仅 list_by_tag 读取技能索引；outcome 只更新内存生命周期管理器，
-    // 不落 WikiStore，故无需为只读打开注入 bus（也不会产生 WikiUpdated）。
-    let store = crate::db_open::open_wiki_store(db_path).await?;
+    // 不落 WikiStore，故无需为只读打开注入 bus；P1 起仍走配置化入口（同一维度/读池）。
+    let store = crate::db_open::open_wiki_store_with_config(db_path, &config.repo_wiki).await?;
     let entries = store
         .list_by_tag("skill".into())
         .await
@@ -335,9 +340,8 @@ async fn skills(
     let query_embedding = CLV::from_vec(WikiGenerator::new().embed(&query))
         .map_err(|e| ChimeraCliError::EngineError(format!("查询向量无效: {e}")))?;
 
-    // x-23 Task 10:body on demand 改经并行 DAG（每技能一节点, Io 资源类）。
-    // 门控排序与渐进加载器同数学（相似度阈值 + 降序 Top-limit,select_nth
-    // 部分排序——红线 R8 同款）,保证 DAG 加载集 == load_skills(full_load) 集。
+    // x-23 Task 10:body on demand 改经并行 DAG（每技能一节点, Io 资源类）；门控排序与渐进加载器
+    // 同数学（阈值 + 降序 Top-limit,select_nth 部分排序——红线 R8 同款）,保证 DAG 加载集 == load_skills 集。
     let threshold = loader.similarity_threshold();
     let mut scored: Vec<(String, f32)> = graph
         .iter()
@@ -376,6 +380,7 @@ async fn skills(
     if !load_set.is_empty() {
         let plane = workflow.get().await?;
         let sinks = Arc::new(WorkflowSinks::default());
+        #[allow(deprecated)] // WHY: L5 handler 仍以具体 WikiStore 为签名（4.4 倒置）
         let handlers = WikiWorkflowHandlers::new(plane.store.clone(), loader.clone())
             .into_registry(Arc::clone(&sinks));
         let mut nodes = Vec::with_capacity(load_set.len());
@@ -487,7 +492,8 @@ async fn skills(
 async fn anchors(entity: String, config: &ChimeraConfig, json: bool) -> Result<()> {
     let db_path = expand_db_path(&config.repo_wiki.db_path)?;
     // 锚点查询是纯只读路径，不写 entries，故无需事件投递。
-    let store = crate::db_open::open_wiki_store(db_path).await?;
+    // P1 配置面收敛：仍必须走配置化入口，否则同一 DB 会被两套维度/读池打开。
+    let store = crate::db_open::open_wiki_store_with_config(db_path, &config.repo_wiki).await?;
     let anchors = store
         .list_anchors_by_entity(entity.clone())
         .await

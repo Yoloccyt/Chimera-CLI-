@@ -671,7 +671,7 @@ async fn audit_rows_land_and_entries_version_untouched() {
         wait_terminal(&port, run_id.clone()).await,
         WorkflowRunState::Succeeded
     );
-    port.flush_audit().await;
+    port.flush_audit().await.expect("audit flush");
 
     let connection = rusqlite::Connection::open(dir.path().join("wiki.db")).expect("conn");
     let row = repo_wiki::workflow::audit::read_run_row(&connection, run_id.as_str())
@@ -774,7 +774,7 @@ async fn run_level_deadline_normalizes_leftovers_with_terminal_and_audit() {
         track("b").error
     );
 
-    port.flush_audit().await;
+    port.flush_audit().await.expect("audit flush");
     let connection = rusqlite::Connection::open(dir.path().join("wiki.db")).expect("conn");
     let row = repo_wiki::workflow::audit::read_run_row(&connection, run_id.as_str())
         .expect("read")
@@ -844,7 +844,7 @@ async fn retry_exhaustion_records_failed_terminal_row() {
         wait_terminal(&port, run_id.clone()).await,
         WorkflowRunState::Failed
     );
-    port.flush_audit().await;
+    port.flush_audit().await.expect("audit flush");
     let connection = rusqlite::Connection::open(dir.path().join("wiki.db")).expect("conn");
     let states: Vec<String> = {
         let mut statement = connection

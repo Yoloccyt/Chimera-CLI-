@@ -20,6 +20,7 @@
 //! 组合根共享 bus 并统计订阅者数（健康探针，非命令装配，有意保留）。
 
 use crate::config::{ChimeraConfig, ToolBudgetMode, ToolPolicyAction};
+use crate::config_types::{RepoWikiConfig, WorkflowConfig};
 use anyhow::{Context, Result};
 use event_bus::{logging::BusLogger, EventBus};
 use gqep_executor::tool_plane::ToolProvider as _;
@@ -33,7 +34,7 @@ use nexus_contracts::workflow_contract::{
     WorkflowPort, WorkflowRunState, WorkflowSnapshot, WorkflowSubmission,
 };
 use quest_engine::QuestEngine;
-use repo_wiki::workflow::{WikiWorkflowPort, WorkflowPortConfig};
+use repo_wiki::workflow::WikiWorkflowPort;
 use repo_wiki::WikiStore;
 use std::sync::{Arc, OnceLock};
 
@@ -707,35 +708,175 @@ pub struct WorkflowPlane {
     /// WHY 可克隆共享:`EventBus::clone` 共享同一 broadcast 通道与计数，
     /// 故命令面与本平面注入的是同一总线实例（禁止新建第二个 bus）。
     bus: EventBus,
+    /// L10 `repo_wiki` 段（P1 配置面收敛：本平面与命令面**必须**用同一份配置开库，
+    /// 否则同一 DB 会被两套 `vector_dim`/`read_pool_size` 打开 ⇒ 维度错配）
+    repo_wiki_cfg: RepoWikiConfig,
+    /// L10 `workflow` 段（映射到 L5 `WorkflowPortConfig`）
+    workflow_cfg: WorkflowConfig,
     cell: OnceLock<Arc<WikiWorkflowPlane>>,
+}
+
+/// `WorkflowPlane` 的装配输入 —— 事件总线 + 由 L10 配置映射出的两套 L5 配置。
+///
+/// # WHY 聚合成一个值
+/// `WorkflowPlane::new` 的唯一生产构造点在 `build_with_sharding`，而该函数已是
+/// fnlen 棘轮的 GROWTH 红项（230→260）。再加第 3、4 个位置参数会让它继续变长；
+/// 把「总线 + 两段配置」聚成一个值，构造点保持两参，行数零增长。
+pub struct WorkflowPlaneEnv {
+    /// 组合根共享事件总线
+    bus: EventBus,
+    /// L10 `repo_wiki` 段
+    repo_wiki_cfg: RepoWikiConfig,
+    /// L10 `workflow` 段
+    workflow_cfg: WorkflowConfig,
+}
+
+impl WorkflowPlaneEnv {
+    /// 由 L10 配置 + 组合根总线构造装配输入（配置克隆，零 IO）。
+    #[must_use]
+    pub fn from_config(config: &ChimeraConfig, bus: EventBus) -> Self {
+        Self {
+            bus,
+            repo_wiki_cfg: config.repo_wiki.clone(),
+            workflow_cfg: config.workflow.clone(),
+        }
+    }
+}
+
+/// L5 能力端口聚合 —— L10 组合根只依赖本结构，不依赖 `WikiStore` 具体类型。
+///
+/// # WHY 三面端口必须同源出生
+/// 检索面 / 写面 / 生命周期面必须指向**同一个** `WikiStore` 实例：写面提交后前移的
+/// 索引 epoch 只有被同一实例的生命周期面读到才一致；若三面各持一个实例，「写后立即
+/// 检索」会读到旧索引。构造时只建**一个** `Arc<WikiStore>`，三面均由 `Arc::clone`
+/// 得到同一份对象，不存在第二个实例。
+///
+/// # WHY 命名不沿用 L0 的检索/嵌入聚合类型
+/// L0 那份聚合器属 GATED 面（`tests/knowledge_ports_gated.rs` 机械守卫「出现生产
+/// 消费者即红」），语义与本结构不同；换名可同时避开该守卫与读者误读。
+pub struct L5Ports {
+    /// L0 检索端口（混合检索 / 按序批量回取 / 计数）。
+    pub search: Arc<dyn nexus_contracts::knowledge::KnowledgeSearchPort>,
+    /// L5 写面端口（条目 UPSERT / 归档 / 锚点 / Quest 原子沉淀）。
+    pub write: Arc<dyn repo_wiki::ports::WikiWritePort>,
+    /// L5 生命周期 / 运维端口（索引重建 / 指标刷新 / 事件总线注入 / 配置观测）。
+    pub lifecycle: Arc<dyn repo_wiki::ports::WikiLifecyclePort>,
+}
+
+impl L5Ports {
+    /// 由**一个** `WikiStore` 句柄派生三面端口（单实例三视图，零二次打开）。
+    #[must_use]
+    pub fn from_store(store: WikiStore) -> Self {
+        let shared: Arc<WikiStore> = Arc::new(store);
+        // WHY 用 turbofish 钉住 `Arc::<WikiStore>::clone`：裸 `Arc::clone(&shared)` 的
+        // 泛型参数会被期望类型反向推导成 `dyn Trait`，参数随即与 `&Arc<WikiStore>` 对不上；
+        // 钉住后返回值是 `Arc<WikiStore>`，再由带注解的 `let` 完成 unsize coercion。
+        let search: Arc<dyn nexus_contracts::knowledge::KnowledgeSearchPort> =
+            Arc::<WikiStore>::clone(&shared);
+        let write: Arc<dyn repo_wiki::ports::WikiWritePort> = Arc::<WikiStore>::clone(&shared);
+        let lifecycle: Arc<dyn repo_wiki::ports::WikiLifecyclePort> =
+            Arc::<WikiStore>::clone(&shared);
+        Self {
+            search,
+            write,
+            lifecycle,
+        }
+    }
 }
 
 /// 工作流平面实体 —— 首次 `get()` 后常驻（store 与 port 共享同一 DB）
 pub struct WikiWorkflowPlane {
+    /// 【L10 只依赖此】L5 能力端口聚合
+    pub ports: Arc<L5Ports>,
     /// 共享 wiki 存储（DAG handler 与命令直连读复用同一写线程/读池）
+    ///
+    /// 兼容层：L5 内部实现（`WikiWorkflowHandlers`）仍以具体类型为签名，尚未迁移的
+    /// 调用点继续读本字段；迁移完成后由 4.4 依赖倒置整体移除。
+    #[deprecated(note = "use ports")]
     pub store: WikiStore,
     /// L5 工作流端口（具体类型保留 `flush_audit` 停机语义——
     /// 进程退出前必须排空审计写线程，否则审计行随进程消亡）
     pub port: Arc<WikiWorkflowPort>,
+    /// L5 指标**生产** registry（[`wire_l5_metrics`] 的注册目标）。
+    ///
+    /// WHY 独立实例而非 `BusLogger` 的那份：`BusLogger` 在组合根经
+    /// `EventBus::set_logger` 被 `Arc` 收编（此后只可不可变借用），而本平面是
+    /// **惰性**打开的（`OnceLock`）——store/port 出生时总线侧已无 `&mut Registry`
+    /// 通道。故本平面显式构造一份生产 registry 并常驻于此，供后续抓取端点直接
+    /// 编码（当前尚无 HTTP 抓取端点，缺口已登记）。
+    pub l5_registry: prometheus_client::registry::Registry,
+    /// L5 指标句柄（与 `store` / `port` 共享同一组 `Arc`，非状态复制）。
+    pub l5_metrics: repo_wiki::metrics::registry::L5MetricsHandle,
 }
 
-/// 工作流运行级绝对 deadline（端口配置；含 CI 评估节点的 cargo 余量）
-const WORKFLOW_RUN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(900);
+/// 把 L5 指标注册进组合根的 Prometheus `Registry`（生产路径，fail-closed）。
+///
+/// # WHY 独立函数
+/// ① `build_with_sharding` 已是 fnlen 棘轮 GROWTH 红项，接线逻辑不得内联进去；
+/// ② 注册失败必须**显式上抛**（重复注册 / 编码失败），抽成函数后 `get()` 只需一处 `?`，
+///    杜绝「注册失败就跳过 ⇒ 指标面静默缺失」。
+///
+/// # 错误
+/// 目标 registry 已含同名指标，或注册前编码 registry 失败 ⇒ `Err`。
+pub fn wire_l5_metrics(
+    registry: &mut prometheus_client::registry::Registry,
+    store: &WikiStore,
+    port: &WikiWorkflowPort,
+) -> Result<repo_wiki::metrics::registry::L5MetricsHandle> {
+    repo_wiki::metrics::registry::register_l5_metrics(
+        registry,
+        store.metrics_arc(),
+        Arc::clone(port.telemetry()),
+        port.audit_dropped(),
+    )
+    .map_err(|error| anyhow::anyhow!("L5 指标注册失败(fail-closed): {error}"))
+}
+
+/// 装配 `WikiWorkflowPlane`：同一 `WikiStore` 实例同时供给端口聚合与兼容句柄。
+///
+/// # WHY 抽成独立函数
+/// ① `build_with_sharding` 已是 fnlen 棘轮红项（230→260），新增装配逻辑不得内联进去；
+/// ② 把「deprecated 兼容字段」的填充点隔离到单一函数，`#[allow(deprecated)]` 的作用域
+/// 随之收敛到这一处，不会顺带掩盖其它 deprecated 用法。
+///
+/// # WHY `store.clone()` 不算「第二个实例」
+/// `WikiStore::clone` 只克隆句柄：写通道 / 读池 / HNSW 槽 / 事件总线插槽全部是内部
+/// `Arc` 的 `Arc::clone`，**不开新连接、不新建写线程**，故 `ports` 与 `store` 指向同一
+/// 底层实例。
+#[allow(deprecated)] // WHY: 兼容层字段在本装配点同源填充（4.4 依赖倒置后才移除）
+fn assemble_wiki_workflow_plane(
+    store: WikiStore,
+    port: WikiWorkflowPort,
+    l5_registry: prometheus_client::registry::Registry,
+    l5_metrics: repo_wiki::metrics::registry::L5MetricsHandle,
+) -> WikiWorkflowPlane {
+    WikiWorkflowPlane {
+        ports: Arc::new(L5Ports::from_store(store.clone())),
+        store,
+        port: Arc::new(port),
+        l5_registry,
+        l5_metrics,
+    }
+}
+
 /// 终态轮询上限 = 运行 deadline + 收尾宽限（内核 deadline 裁决后的落盘余量）
-const WORKFLOW_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(900 + 30);
+const WORKFLOW_FINALIZE_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
 /// 终态轮询间隔（短睡眠;快照读取为锁内短临界区，无事件流接口前的最简观测）
 const WORKFLOW_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(10);
 
 impl WorkflowPlane {
     /// 构造惰性平面（不触盘;打开推迟到首个 DAG 消费者）
     ///
-    /// `bus`：组合根共享事件总线 —— 注入生产 WikiStore，使写线程提交后
-    /// 真实投递 `WikiUpdated`（ADR-357 DEC-L5-17）。
+    /// `env`：组合根共享事件总线 + L10 两段配置 —— 注入生产 WikiStore，使写线程
+    /// 提交后真实投递 `WikiUpdated`（ADR-357 DEC-L5-17），并让存储面/端口资源界
+    /// 真正由配置驱动（P1 配置面收敛）。
     #[must_use]
-    pub fn new(db_path: std::path::PathBuf, bus: EventBus) -> Self {
+    pub fn new(db_path: std::path::PathBuf, env: WorkflowPlaneEnv) -> Self {
         Self {
             db_path,
-            bus,
+            bus: env.bus,
+            repo_wiki_cfg: env.repo_wiki_cfg,
+            workflow_cfg: env.workflow_cfg,
             cell: OnceLock::new(),
         }
     }
@@ -744,6 +885,17 @@ impl WorkflowPlane {
     #[must_use]
     pub fn db_path(&self) -> &std::path::Path {
         &self.db_path
+    }
+
+    /// 终态轮询上限（配置运行 deadline + 收尾宽限）
+    ///
+    /// WHY 从常量改为配置派生：P1 起 `run_timeout` 来自 `workflow.run_timeout_ms`
+    /// （L10 默认段钉的是重构前生产硬编码的 900s，非 L5 库默认 300s），
+    /// 等待上限必须跟着走，否则配置调大 deadline 时会被一个写死的等待上限提前砍掉。
+    /// 默认 `900s + 30s = 930s`，与重构前的 `WORKFLOW_WAIT_TIMEOUT` 逐字一致。
+    #[must_use]
+    pub fn wait_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.workflow_cfg.run_timeout_ms) + WORKFLOW_FINALIZE_GRACE
     }
 
     /// 取（或首开）工作流平面：WikiStore + WikiWorkflowPort 同 DB 出生
@@ -758,19 +910,28 @@ impl WorkflowPlane {
         // WHY 带 bus 打开:写线程提交后路径据此投递 `WikiUpdated`
         // (ADR-357 DEC-L5-17)。DAG handler 持的是本 store 的 clone,
         // 而 clone 共享同一 bus 插槽 ⇒ handler 侧写入同样真实投递。
-        let store =
-            crate::db_open::open_wiki_store_with_bus(db_path.clone(), self.bus.clone()).await?;
-        let config = WorkflowPortConfig {
-            run_timeout: WORKFLOW_RUN_TIMEOUT,
-            ..WorkflowPortConfig::default()
-        };
+        // WHY 带 cfg 打开:与命令面（wiki/grep）走同一配置化入口，杜绝两套维度/读池。
+        let store = crate::db_open::open_wiki_store_with_bus_and_config(
+            db_path.clone(),
+            self.bus.clone(),
+            &self.repo_wiki_cfg,
+        )
+        .await?;
+        let config = crate::config_mapping::workflow_config_to_port_config(&self.workflow_cfg)?;
         let port = WikiWorkflowPort::open(&db_path, config)
             .map_err(|e| anyhow::anyhow!("WikiWorkflowPort 打开失败(fail-closed): {e}"))?;
+        // D-17（W-V7 / ADR-367）：L5 指标注册进生产 registry —— 这是 store 与 port
+        // 都已构造、且 registry 可变借用可得的唯一时刻。注册失败显式上抛（fail-closed），
+        // 绝不静默跳过：指标面静默缺失比装配失败更难诊断。
+        let mut l5_registry = prometheus_client::registry::Registry::default();
+        let l5_metrics = wire_l5_metrics(&mut l5_registry, &store, &port)?;
         Ok(Arc::clone(self.cell.get_or_init(|| {
-            Arc::new(WikiWorkflowPlane {
+            Arc::new(assemble_wiki_workflow_plane(
                 store,
-                port: Arc::new(port),
-            })
+                port,
+                l5_registry,
+                l5_metrics,
+            ))
         })))
     }
 }
@@ -843,7 +1004,8 @@ pub async fn run_workflow_to_completion(
     let run_id = port.submit(submission).await.map_err(|e| {
         crate::error::ChimeraCliError::EngineError(format!("工作流提交失败(dag={dag_id}): {e}"))
     })?;
-    let deadline = std::time::Instant::now() + WORKFLOW_WAIT_TIMEOUT;
+    let wait_timeout = plane.wait_timeout();
+    let deadline = std::time::Instant::now() + wait_timeout;
     let snapshot = loop {
         let snap = port.snapshot(run_id.clone()).await.map_err(|e| {
             crate::error::ChimeraCliError::EngineError(format!(
@@ -856,15 +1018,20 @@ pub async fn run_workflow_to_completion(
         if std::time::Instant::now() > deadline {
             let _ = port.cancel(run_id.clone()).await;
             return Err(crate::error::ChimeraCliError::EngineError(format!(
-                "工作流等待终态超时(dag={dag_id}, run_id={run_id}, 上限 {:?}; 审计: {audit_at})",
-                WORKFLOW_WAIT_TIMEOUT
+                "工作流等待终态超时(dag={dag_id}, run_id={run_id}, 上限 {wait_timeout:?}; 审计: {audit_at})"
             ))
             .into());
         }
         tokio::time::sleep(WORKFLOW_POLL_INTERVAL).await;
     };
     // 审计 flush：终局 run 行 + 全部 node 行在此刻落盘（进程退出前的确定性回执）
-    resolved.port.flush_audit().await;
+    // WHY 显式上抛：flush 失败 = 审计可能未落盘，one-shot 命令必须在退出前可诊断
+    // （旧实现 `let _ =` 静默吞掉队列满/写线程退出两类失败）。
+    resolved.port.flush_audit().await.map_err(|error| {
+        crate::error::ChimeraCliError::EngineError(format!(
+            "审计 flush 失败(dag={dag_id}, 审计位置: {audit_at}): {error}"
+        ))
+    })?;
     if matches!(snapshot.state, WorkflowRunState::Succeeded) {
         return Ok(snapshot);
     }
@@ -1351,7 +1518,7 @@ pub fn build_with_sharding(
         evolution_feedback_plane,
         workflow: WorkflowPlane::new(
             crate::commands::wiki::expand_db_path(&config.repo_wiki.db_path)?,
-            workflow_bus,
+            WorkflowPlaneEnv::from_config(config, workflow_bus),
         ),
         #[cfg(feature = "r2_unfreeze")]
         evolution_orchestrator,

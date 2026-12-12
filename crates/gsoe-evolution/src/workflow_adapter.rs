@@ -34,7 +34,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::aegis::TrajectoryOutcome;
-use crate::ci_gate::{CandidateBinding, CiGate, CiGateResult};
+use crate::ci_gate::{CandidateBinding, CiGate, CiGateError, CiGateResult};
 use crate::policy::fitness::evaluate_population;
 use crate::spec_loader::SpecLoader;
 use crate::types::{FitnessReport, GrpoRollout};
@@ -56,6 +56,44 @@ fn check_entry(context: &WorkflowContext) -> Result<(), WorkflowError> {
         return Err(WorkflowError::DeadlineExceeded);
     }
     Ok(())
+}
+
+/// 候选绑定物化错误 → L0 工作流错误信封（**集中映射**，禁止散落 `map_err` 闭包）
+///
+/// # WHY 两个函数而非一个
+/// 物化面与执行面的兜底信封**语义不同**：物化失败是「候选 spec 本身非法」
+/// （提交方缺陷 → `InvalidInput`，编排层在 step 循环前中止）；CI 执行失败是
+/// 「CI 检查未通过」（候选被否决 → `Permanent`，坏候选到不了提交门）。合并成
+/// 一个函数会把两者混为一谈，故按面拆两个集中入口。
+///
+/// # WHY 语义逐字保留
+/// 本波次的强制约束是「`WorkflowError` 变体类别必须与改动前逐变体一致」；
+/// 这里的分类**不**经 `ClassifiedError::retry_class()` 派生——
+/// `CiGateError` 不在本次契约实现范围内（实现面为 `GsoeError` / `GsoeStateError`），
+/// 且经 `RetryClass::to_workflow_message` 派发无法产出 `WorkflowError::InvalidInput`
+/// 这一信封变体，会把「提交方缺陷」降格成 `Permanent`。
+fn materialize_error_to_workflow(error: CiGateError) -> WorkflowError {
+    match error {
+        // 子进程不可达 = 执行面抖动，退避后可重试
+        CiGateError::SubprocessUnavailable { reason } => {
+            WorkflowError::Transient(format!("候选物化不可用: {reason}"))
+        }
+        other => WorkflowError::InvalidInput(format!("候选绑定失败: {other}")),
+    }
+}
+
+/// CI 执行面错误 → L0 工作流错误信封（**集中映射**，禁止散落 `map_err` 闭包）
+///
+/// `SubprocessUnavailable`（cargo 不可达/路径错误）判 `Transient`；其余（超时、
+/// 候选非法、绑定不匹配、输出超限、不变量检查异常）判 `Permanent`——它们是
+/// **裁决结果**，重试只会重放同一必然失败的判定。
+fn ci_execute_error_to_workflow(error: CiGateError) -> WorkflowError {
+    match error {
+        CiGateError::SubprocessUnavailable { reason } => {
+            WorkflowError::Transient(format!("CI 执行面不可用: {reason}"))
+        }
+        other => WorkflowError::Permanent(format!("CI 执行失败: {other}")),
+    }
 }
 
 /// GSOE 评估结果汇 —— 提交方注入，评估正文经本通道回流
@@ -215,22 +253,12 @@ impl WorkflowTask for CiEvaluateTask {
             let spec = parsed.spec;
             let binding = CandidateBinding::materialize(&spec, &parsed.workspace_root)
                 .await
-                .map_err(|error| match error {
-                    crate::ci_gate::CiGateError::SubprocessUnavailable { reason } => {
-                        WorkflowError::Transient(format!("候选物化不可用: {reason}"))
-                    }
-                    other => WorkflowError::InvalidInput(format!("候选绑定失败: {other}")),
-                })?;
-            let result =
-                self.ci_gate
-                    .execute(&spec, &binding)
-                    .await
-                    .map_err(|error| match error {
-                        crate::ci_gate::CiGateError::SubprocessUnavailable { reason } => {
-                            WorkflowError::Transient(format!("CI 执行面不可用: {reason}"))
-                        }
-                        other => WorkflowError::Permanent(format!("CI 执行失败: {other}")),
-                    })?;
+                .map_err(materialize_error_to_workflow)?;
+            let result = self
+                .ci_gate
+                .execute(&spec, &binding)
+                .await
+                .map_err(ci_execute_error_to_workflow)?;
             if !result.passed || !result.failures.is_empty() {
                 let reasons = result
                     .failures
@@ -430,5 +458,97 @@ mod tests {
     #[test]
     fn rollouts_mapping_empty_is_empty() {
         assert!(rollouts_from_trajectories(&[]).is_empty());
+    }
+
+    /// 新旧映射对照表：`CiGateError → WorkflowError` 集中化后必须逐变体等价。
+    ///
+    /// WHY 保留旧闭包副本：期望值是「我以为的旧行为」，副本是「真正的旧行为」；
+    /// 两者对拍才能证明把散落 `map_err` 收敛成集中入口时没有夹带语义变更。
+    #[test]
+    fn centralized_ci_gate_error_map_matches_legacy() {
+        /// 样本行：变体标签 + 构造器（`CiGateError` 不派生 `Clone`，故用 `fn()` 构造器）。
+        type Maker = (&'static str, fn() -> CiGateError);
+
+        fn legacy_materialize(error: CiGateError) -> WorkflowError {
+            match error {
+                CiGateError::SubprocessUnavailable { reason } => {
+                    WorkflowError::Transient(format!("候选物化不可用: {reason}"))
+                }
+                other => WorkflowError::InvalidInput(format!("候选绑定失败: {other}")),
+            }
+        }
+        fn legacy_execute(error: CiGateError) -> WorkflowError {
+            match error {
+                CiGateError::SubprocessUnavailable { reason } => {
+                    WorkflowError::Transient(format!("CI 执行面不可用: {reason}"))
+                }
+                other => WorkflowError::Permanent(format!("CI 执行失败: {other}")),
+            }
+        }
+        fn tag(error: &WorkflowError) -> &'static str {
+            match error {
+                WorkflowError::InvalidInput(_) => "InvalidInput",
+                WorkflowError::Cancelled => "Cancelled",
+                WorkflowError::DeadlineExceeded => "DeadlineExceeded",
+                WorkflowError::Transient(_) => "Transient",
+                WorkflowError::Permanent(_) => "Permanent",
+                WorkflowError::DependencyFailed(_) => "DependencyFailed",
+            }
+        }
+
+        let makers: Vec<Maker> = vec![
+            ("SubprocessUnavailable", || {
+                CiGateError::SubprocessUnavailable {
+                    reason: "cargo not found".into(),
+                }
+            }),
+            ("SubprocessTimeout", || CiGateError::SubprocessTimeout {
+                timeout_secs: 600,
+            }),
+            ("InvalidCandidate", || CiGateError::InvalidCandidate {
+                reason: "bad spec".into(),
+            }),
+            ("CandidateBindingMismatch", || {
+                CiGateError::CandidateBindingMismatch {
+                    reason: "digest drift".into(),
+                }
+            }),
+            ("OutputLimitExceeded", || CiGateError::OutputLimitExceeded {
+                stream: "stdout",
+                limit: 1024,
+            }),
+            ("InvariantCheckFailed", || {
+                CiGateError::InvariantCheckFailed {
+                    reason: "inv9 panic".into(),
+                }
+            }),
+        ];
+
+        assert_eq!(makers.len(), 6, "CiGateError 样本表行数漂移");
+        for (label, make) in makers {
+            let old_materialize = legacy_materialize(make());
+            let new_materialize = materialize_error_to_workflow(make());
+            assert_eq!(
+                tag(&new_materialize),
+                tag(&old_materialize),
+                "物化面 {label}: 集中映射改变了变体类别"
+            );
+            assert_eq!(
+                new_materialize, old_materialize,
+                "物化面 {label}: 集中映射改变了 payload"
+            );
+
+            let old_execute = legacy_execute(make());
+            let new_execute = ci_execute_error_to_workflow(make());
+            assert_eq!(
+                tag(&new_execute),
+                tag(&old_execute),
+                "执行面 {label}: 集中映射改变了变体类别"
+            );
+            assert_eq!(
+                new_execute, old_execute,
+                "执行面 {label}: 集中映射改变了 payload"
+            );
+        }
     }
 }

@@ -40,6 +40,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::Utc;
+use nexus_contracts::spec::l5_error::{ClassifiedError, RetryClass};
 use nexus_events::NexusEvent;
 use rusqlite::{Connection, OptionalExtension};
 use thiserror::Error;
@@ -113,6 +114,41 @@ pub enum GsoeStateError {
         /// 当前代码支持的最新版本。
         supported: u32,
     },
+}
+
+/// L5 错误分类契约（W-V7 P3 / spec §5.2.1）。
+///
+/// # WHY 这样分类
+/// - `Unavailable` → [`RetryClass::Transient`]：文件损坏/权限/SQL 失败/编解码
+///   失败在共享状态文件上多为**瞬时**（另一个进程持锁、磁盘抖动），退避重试
+///   是唯一能自愈的路径。
+/// - `RevisionConflict` → [`RetryClass::Transient`]：CAS 冲突意味着「别人先写
+///   了」，调用方重新 load 最新 revision 后再提交即可成功，不是语义拒绝。
+/// - `BudgetExceeded` → [`RetryClass::Permanent`]：快照超出字节/条目预算属
+///   **确定性**拒绝——重试同一快照必然同样超界，且契约明令绝不静默截断谱系
+///   （Ω₉-Preserve）。
+/// - `FutureSchema` → [`RetryClass::Permanent`]：旧二进制不打开新文件是回滚
+///   安全设计；重试不会让版本降下来，只能升级 chimera。
+///
+/// # WHY `error_code()` 是逐变体字面量
+/// 审计/指标按错误码分桶；`format!` 动态生成会让码随文案演进漂移，历史面板
+/// 静默断链。故每个变体一个 `&'static str` 字面量，编译期固定。
+impl ClassifiedError for GsoeStateError {
+    fn retry_class(&self) -> RetryClass {
+        match self {
+            Self::Unavailable { .. } | Self::RevisionConflict { .. } => RetryClass::Transient,
+            Self::BudgetExceeded { .. } | Self::FutureSchema { .. } => RetryClass::Permanent,
+        }
+    }
+
+    fn error_code(&self) -> &'static str {
+        match self {
+            Self::Unavailable { .. } => "gsoe_state.unavailable",
+            Self::RevisionConflict { .. } => "gsoe_state.revision_conflict",
+            Self::BudgetExceeded { .. } => "gsoe_state.budget_exceeded",
+            Self::FutureSchema { .. } => "gsoe_state.future_schema",
+        }
+    }
 }
 
 /// save 的落盘结果 — 新修订号 + 本批 outbox 上界 seq。

@@ -30,7 +30,9 @@ pub async fn execute(pattern: &str, config: &ChimeraConfig, json: bool) -> Resul
 
     // 2. 打开 WikiStore（连接池 + WAL + FTS5）—— §4.4 红线 2：同步 DB IO 走 blocking 池
     //    （Phase 6A/T6A.2；与 `chimera wiki` 共用同一出口，不再在 async 上下文直接 open）
-    let store = crate::db_open::open_wiki_store(db_path).await?;
+    //    P1 配置面收敛：与 `chimera wiki` / 组合根 WorkflowPlane 走**同一配置化入口**，
+    //    否则同一 DB 会被两套 vector_dim / read_pool_size 打开 ⇒ 维度错配。
+    let store = crate::db_open::open_wiki_store_with_config(db_path, &config.repo_wiki).await?;
 
     // 3. 知识通道检索（同步库 API 在 spawn_blocking 中执行）
     let store = store.clone();

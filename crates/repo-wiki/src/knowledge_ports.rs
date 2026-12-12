@@ -49,7 +49,14 @@ impl KnowledgeSearchPort for WikiStore {
         query: KnowledgeQuery,
         embedding: Option<QueryEmbedding>,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<KnowledgeHit>, KnowledgeError>> + Send + 'a>> {
-        Box::pin(async move { self.search(query, embedding).await.map_err(knowledge_error) })
+        // WHY 显式 `WikiStore::search`(N-04):同名 trait 方法与固有方法并存时,
+        // `self.search(..)` 依赖「固有方法优先于 trait 方法」的隐式解析;显式路径
+        // 把「这里转发的是固有实现」在编译期钉死,与下方 `get_many` 的写法一致。
+        Box::pin(async move {
+            WikiStore::search(self, query, embedding)
+                .await
+                .map_err(knowledge_error)
+        })
     }
 
     fn get_many<'a>(

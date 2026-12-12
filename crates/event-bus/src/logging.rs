@@ -270,6 +270,25 @@ impl BusLogger {
         RegisteredCounter { counter }
     }
 
+    /// 暴露内部 Prometheus `Registry` 的可变借用（组合根注册面）。
+    ///
+    /// # WHY 需要本出口
+    /// [`Self::register_counter`] 只能注册 `Counter`；组合根还要把 L5 的
+    /// Gauge / `Collector`（`repo_wiki::metrics::registry::register_l5_metrics`）
+    /// 注册进**同一个** registry，否则 L5 指标只在进程内自增、永远进不了任何
+    /// Prometheus registry，运维侧恒为「零指标」。
+    ///
+    /// # WHY `&mut self` 而非 `&self`
+    /// prometheus-client 0.22 的 `Registry::register` / `register_collector`
+    /// 都收 `&mut self`。
+    ///
+    /// # 装配时序
+    /// 与 [`Self::register_counter`] 同：注册必须先于 `EventBus::set_logger`
+    /// 的 `Arc` 收编——收编后总线侧只持不可变引用，不再有注册通道。
+    pub fn registry_mut(&mut self) -> &mut Registry {
+        &mut self.registry
+    }
+
     /// 采集 Prometheus 指标(内部辅助方法)
     ///
     /// 在 `log_publish` 内部调用,记录:

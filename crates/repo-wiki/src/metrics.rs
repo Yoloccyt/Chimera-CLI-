@@ -28,6 +28,14 @@ use std::time::{Duration, Instant};
 
 use prometheus_client::metrics::gauge::Gauge;
 
+/// L5 指标注册出口（`register_l5_metrics` / `L5MetricsHandle` / `L5_METRIC_NAMES`）。
+///
+/// WHY 独立子模块而非塞进本文件：本文件是**指标状态**的定义面，注册出口是
+/// **对外装配契约**（依赖 `workflow::telemetry` 与调用方传入的 registry），
+/// 二者依赖方向不同；Rust 2018+ 允许 `src/metrics.rs` + `src/metrics/registry.rs`
+/// 并存，无需改成 `metrics/mod.rs`。
+pub mod registry;
+
 /// M1 触发条件中的条目数阈值(entries > 1000 时触发向量索引升级评估)
 pub const M1_TRIGGER_THRESHOLD: u32 = 1000;
 

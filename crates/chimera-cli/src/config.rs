@@ -279,8 +279,42 @@ thinking_toggle:
 repo_wiki:
   auto_generate: true
   db_path: "~/.chimera/wiki.db"
-  embedding_dim: 256
+  # P1 配置面收敛:8 项 L5 存储面参数全部可调,默认值与 L5 WikiConfig::default() 同值。
+  # 旧键 embedding_dim 是历史上从未生效的死配置,现已废弃:只写它不会改维度(仍按默认
+  # 512 开库)并会告警一次;与 vector_dim 并存且不等时映射入口显式失败——维度静默选一
+  # 会让 HNSW 索引与条目嵌入错配。请改用 vector_dim。
+  vector_dim: 512
   auto_update_on_commit: true
+  wal_enabled: true
+  read_pool_size: 2
+  fts_enabled: true
+  hnsw:
+    max_nb_connection: 16
+    max_elements: 10000
+    max_layer: 16
+    ef_construction: 200
+    # ef_search 缺省 = 自适应模式(按索引规模定档 50/100/200)
+  hybrid_search:
+    rrf_k: 60
+    dense_weight: 1.0
+    sparse_weight: 1.0
+  write_queue_capacity: 1024
+
+workflow:
+  # P1 配置面收敛:L5 WorkflowPort 端口资源界(装配期一次性读取)。
+  # 各项默认值与 L5 WorkflowPortConfig::default() 同值;0 值启动间隔 = 只限并发不限间隔。
+  # 例外 run_timeout_ms:默认钉生产基线 900000(= 重构前 composition.rs 硬编码的 900s),
+  # 不是 L5 库默认 300000——取库默认会把 CI 评估的运行级 deadline 从 900s 缩到 300s。
+  max_runs: 64
+  max_parallel: 8
+  run_timeout_ms: 900000
+  db_read_concurrency: 8
+  cpu_concurrency: 8
+  io_concurrency: 8
+  subprocess_concurrency: 4
+  io_start_interval_ms: 0
+  subprocess_start_interval_ms: 0
+  aging_tick_threshold: 256
 
 model_router:
   strategy: "Auto"  # CostOptimized / SpeedOptimized / QualityOptimized / Auto / Failover
@@ -516,6 +550,7 @@ pub struct LazyConfig {
     quest: LazySection<QuestConfig>,
     thinking_toggle: LazySection<ThinkingToggleConfig>,
     repo_wiki: LazySection<RepoWikiConfig>,
+    workflow: LazySection<WorkflowConfig>,
     model_router: LazySection<ModelRouterConfig>,
     osa: LazySection<OsaConfig>,
     kvbsr: LazySection<KvbsrConfig>,
@@ -555,6 +590,7 @@ impl LazyConfig {
             quest: LazySection::new(),
             thinking_toggle: LazySection::new(),
             repo_wiki: LazySection::new(),
+            workflow: LazySection::new(),
             model_router: LazySection::new(),
             osa: LazySection::new(),
             kvbsr: LazySection::new(),
@@ -592,6 +628,12 @@ impl LazyConfig {
     pub fn repo_wiki(&self) -> Result<&RepoWikiConfig> {
         self.repo_wiki
             .get_or_try_init(|| extract_section(&self.figment, "repo_wiki"))
+    }
+
+    /// L5 工作流端口资源界配置（P1 配置面收敛）。
+    pub fn workflow(&self) -> Result<&WorkflowConfig> {
+        self.workflow
+            .get_or_try_init(|| extract_section(&self.figment, "workflow"))
     }
 
     /// 模型路由器配置。
@@ -687,6 +729,7 @@ impl LazyConfig {
             quest: self.quest()?.clone(),
             thinking_toggle: self.thinking_toggle()?.clone(),
             repo_wiki: self.repo_wiki()?.clone(),
+            workflow: self.workflow()?.clone(),
             model_router: self.model_router()?.clone(),
             osa: self.osa()?.clone(),
             kvbsr: self.kvbsr()?.clone(),

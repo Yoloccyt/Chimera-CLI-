@@ -11,6 +11,8 @@
 //! - LIVE: store / fts / search /
 //!   vector::hnsw_store(仅 `HnswConfigSource` 适配实现;re-export 见 GATED) /
 //!   knowledge_ports(`KnowledgeSearchPort for WikiStore`) /
+//!   ports(`WikiWritePort` / `WikiLifecyclePort` / `IndexState`;W-V7 P4 新增,
+//!   生产消费者 = chimera-cli `L5Ports`,详见下方「P4 端口面与依赖倒置」段) /
 //!   agent_grep / metrics / types / error / generator / contradiction + relation /
 //!   iscm(经 chimera wiki --ingest/--anchors 生产消费) /
 //!   skills(graph/lifecycle/loader,经 chimera wiki --skills 生产消费) /
@@ -66,6 +68,53 @@
 //!   及 `chimera wiki` 查询嵌入使用 —— 上游直接导入数不等于内部生产调用。
 //! - RETIRED(W1 已物理删除):vector 内存 KNN 三面 / rules_layer /
 //!   procedural_blueprint / experience_bank / behavior_localization(BGPD 通道)
+//!
+//! # P4 端口面与依赖倒置(W-V7 / 2026-12-10 / ADR-362)
+//!
+//! - **依赖面变化(BREAKING)**:`nmc-encoder`(L2)自本波次起由 `[dependencies]`
+//!   降级为 `[dev-dependencies]` —— 生产 `src/` 零引用,仅 `generator.rs` 的
+//!   `#[cfg(test)]` 端口适配器用它验证端口语义路径的既有断言。
+//!   **`WikiGenerator::with_text_encoder` 已移除**,取而代之
+//!   `with_embedder(Arc<dyn TextEmbeddingPort>)`;倒置前该关联函数全仓零生产调用方
+//!   ⇒ 生产行为不变。生产装配面因此少一条 L5→L2 边
+//!   (`scripts/dep_edge_freeze.txt` 同批摘除 `repo-wiki|nmc-encoder`),
+//!   `nmc-encoder` 自此在 `chimera-cli` 默认生产图中不再可达,已按 ADR-362
+//!   登记为冻结孤岛(`scripts/crate_reachability_freeze.txt`)。
+//! - **新增 `ports` 面**:`WikiWritePort`(写面 10 方法)/ `WikiLifecyclePort`
+//!   (生命周期 + 运维 6 方法)/ `IndexState`(`epoch` / `built_epoch` / `built`
+//!   三字段快照,不含内部 `Arc`,可自由跨层传递与比较);实现见
+//!   `src/store/ports_impl.rs`,为**纯转发**(零业务逻辑),端口签名与 `WikiStore`
+//!   固有方法**逐字一致**(4 处签名以真实签名为准,详见 ADR-362 决策 2)。
+//!   生产消费者 = `chimera-cli` 的 `L5Ports{search,write,lifecycle}`
+//!   (`composition.rs`,由**单个** `Arc<WikiStore>` 派生三面,同一实例)。
+//!   **WHY 落 L5 内部而非上提 L0**:写面语义是 L5 领域概念(`ArchiveReason` /
+//!   `WriteReceipt` / `IscmAnchor` / `Layer` / `IngestSummary` /
+//!   `ContradictionResult` 全是 repo-wiki 自有领域类型),上提会把领域模型泄漏进
+//!   契约层、违反 ADR-033「L0 = 纯类型 + 受控纯逻辑、零业务依赖」;而 L10→L5 属
+//!   **向下依赖**,在 §2.2 依赖铁律内合法,无需 L0 中转。
+//! - **`embed()` / `embed_async()` 双路径**:
+//!   - `embed()`(同步):恒走 SHA-256 占位路径,输出**逐位不变**(倒置前生产恒为
+//!     无编码器分支);**禁止 `block_on`** —— L0 `TextEmbeddingPort::embed` 是异步
+//!     方法,而同步 `embed()` 被 `generate_from_quest` / `generate_ingest_entries` /
+//!     `knowledge_ports::WikiTextEmbedder`(经 `spawn_blocking`)调用,在同步方法内
+//!     用 `block_on` 驱动异步端口会阻塞当前 runtime 线程、而端口 future 恰恰需要
+//!     该线程推进 ⇒ 在 async 上下文**死锁**。
+//!   - `embed_async()`(异步):优先走注入的 L0 `TextEmbeddingPort`;**未注入端口时
+//!     回退到与同步面逐位一致的 SHA-256 占位**;**端口失败以 `EmbeddingError`
+//!     显式上抛,不 fail-open**(端口是调用方注入的实现,其失败是「注入物不可用」
+//!     的确定信号,吞掉会让调用方误以为拿到语义向量、把故障藏进知识库);降级只保留
+//!     在「端口可用但输出维度与 `with_vector_dim` 错配」这一情形(回退同维度占位 +
+//!     `tracing::warn!`,避免静默破坏 `WikiConfig.vector_dim` 契约)。
+//! - **`store::set_event_bus(&self, bus)` 新增**(`pub(crate)`,不消费 self):
+//!   端口面 `WikiLifecyclePort::with_event_bus(&self, bus)` 的实现底座 —— L10 持有
+//!   `Arc<dyn WikiLifecyclePort>` 时无法按值消费 self。**消费版
+//!   `with_event_bus(self, bus) -> Self` 签名与语义完全不变**(既有调用点零改动),
+//!   body 改为委托 `set_event_bus`;两者语义一致(覆盖插槽、锁中毒时保留旧值)。
+//! - **已知缺口(不在三端口覆盖面内)**:L10 仍有 3 处读操作直连 `store` ——
+//!   `commands/wiki.rs` 的 `list_by_tag` 与 `list_anchors_by_entity`,
+//!   `commands/grep.rs` 的 `with_read_conn_sync`。前两者可经后续波次新增的 L5
+//!   内部 `WikiReadPort` 覆盖;后者是**同步连接级逃生舱**(接收 `&Connection`
+//!   闭包,ADR-351 只读边界),不适合异步端口面,刻意保留在端口之外。
 //!
 //! CRATE-CONTRACT END
 //! 仓库知识沉淀 — 跨层共享索引的代码 Wiki 与知识图谱
@@ -153,6 +202,8 @@ pub mod generator;
 pub mod iscm;
 pub mod knowledge_ports;
 pub mod metrics;
+/// W-V7 P4:L5 自有写面 / 生命周期面端口(与 `knowledge_ports` 的 L0 适配并存)
+pub mod ports;
 pub mod relation;
 mod row;
 /// SQLite schema 迁移适配器与版本表。

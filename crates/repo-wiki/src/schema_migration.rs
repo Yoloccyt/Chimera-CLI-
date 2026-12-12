@@ -330,8 +330,38 @@ fn migrate_workflow_v1(connection: &dyn MigrationConnection) -> Result<(), Nexus
 }
 
 /// 工作流审计迁移表 —— 与 `REPO_WIKI_MIGRATIONS` 并行、版本键独立。
-pub const WORKFLOW_MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    name: "workflow-audit-v1",
-    apply: migrate_workflow_v1,
-}];
+pub const WORKFLOW_MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        name: "workflow-audit-v1",
+        apply: migrate_workflow_v1,
+    },
+    Migration {
+        version: 2,
+        name: "workflow-node-audit-error-code-v2",
+        apply: migrate_workflow_v2,
+    },
+];
+
+/// 工作流审计表 v2 —— 节点审计增 `error_code` 列（W-V7 P3 / SubTask 3.3）。
+///
+/// # WHY additive 而非重建表
+/// `workflow_node_audit` 是 **append-only 审计面**：历史行是已发生的运行事实，
+/// 任何 `DROP`/`RENAME`/改类型都会让「旧运行为什么失败」这一审计能力在升级
+/// 瞬间归零。SQLite 的 `ALTER TABLE ... ADD COLUMN` 是纯元数据操作（O(1)、
+/// 不重写数据页），既有行的新列一律为 `NULL` —— 正好表达「该行产生时还没有
+/// 稳定错误码」，无需回填、也不需要影子表 + 数据搬迁。
+///
+/// # WHY 条件 DDL（`has_column` 探测）
+/// 与 `migrate_v2`（entries 补 `temporal_meta`）同款：迁移幂等语义不依赖
+/// 「版本号一定落后」这一前提——库被更高版本二进制写过又回滚、或手工补列后，
+/// 重复 `ADD COLUMN` 会以 `duplicate column name` 让整批迁移回滚。
+///
+/// # 读路径兼容
+/// 新列可空，读取侧一律按 `Option<String>` 取值；旧行读出 `None`。
+fn migrate_workflow_v2(connection: &dyn MigrationConnection) -> Result<(), NexusError> {
+    if !connection.has_column("workflow_node_audit", "error_code")? {
+        connection.execute_batch("ALTER TABLE workflow_node_audit ADD COLUMN error_code TEXT;")?;
+    }
+    Ok(())
+}

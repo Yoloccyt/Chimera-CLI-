@@ -319,7 +319,7 @@ impl WikiStore {
 /// std 原语、模型用 loom 原语,「发布协议」就会存在两份手抄实现 ⇒ 模型绿而生产
 /// 红,模型的鉴别力归零。此处把协议与原子实现解耦:生产传 std 原语、模型传 loom
 /// 原语,**被建模的是同一段协议代码**。
-trait PublishSlot {
+pub trait PublishSlot {
     /// 槽内承载物(生产:索引实例;模型:索引版本号)。
     type Item;
     /// 换索引;返回被换下的旧承载物(生产忽略,模型用于判定中间态)。
@@ -327,7 +327,7 @@ trait PublishSlot {
 }
 
 /// 发布版本计数器 — 协议所需的最小原子面(Acquire 读 / Release 写)。
-trait PublishCounter {
+pub trait PublishCounter {
     /// Acquire 读当前版本。
     fn load_acquire(&self) -> usize;
     /// Release 写新版本。
@@ -378,7 +378,7 @@ impl PublishSlot for std::sync::RwLockWriteGuard<'_, Option<std::sync::Arc<HnswS
 /// # WHY 单调比较用 load + store 而非 CAS
 /// ② 已保证互斥,故此处 `current <= build_epoch` 恒成立 ⇒ `store` 不会回退版本。
 /// 旧实现需要 CAS,是因为它在锁外交接「比较」与「推进」,中间可被另一发布者插入。
-fn publish_protocol<S: PublishSlot, C: PublishCounter>(
+pub fn publish_protocol<S: PublishSlot, C: PublishCounter>(
     slot: &mut S,
     built: &C,
     epoch: &C,

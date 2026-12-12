@@ -1,5 +1,5 @@
 # G-87 baseline: parallel-offload entry reachability (drift-detector freeze).
-# format: crate/src-path::enclosing-fn|verdict|anchors(';-joined path::sym)|api(chain head for DEAD resurrection)
+# format: crate|src-path::enclosing-fn|verdict|anchors(';' path::sym list)|api(public chain head for DEAD resurrection check)
 # verdict caliber = COMPOSITION ROOT (chimera-cli / nexus-app-server) -- see script header.
 # Machine facts: call-site set, anchor existence, dead-chain resurrection. Human evidence: verdicts/anchors.
 # Ratchet: reality != freeze -> FAIL. Bless via --update-baseline THEN adjudicate every UNVERIFIED row.
@@ -20,6 +20,37 @@
 # 实际调用点所在函数，与本门口径一致；前置闸：逐位等价测已过 + 牙齿探针已验证）。
 # 证据链：build_provider 把 provider 注入 hcw，bridge.run 由
 # action_orchestrator.rs:205 的 overwindow.run 分支（组合根 src）触发。
+#
+# W-V7 P8 收口（2026-12-11，bless + 逐行裁决；原文件备份 tmp/compute_offload_freeze_BEFORE_W-V7.txt）：
+# 新增 4 行（repo-wiki L5 重构把工作流驱动从 workflow/mod.rs 拆到 workflow/driver.rs，
+# 并新增 CPU 分块路径），删除 1 行（见末尾 REMOVED）。
+#   (1) repo-wiki/src/store/hnsw.rs::rebuild_hnsw_index = CRATE_API_LIVE
+#       证据：卸载点在 hnsw.rs:285 的 `Some(kind)` 分支内（`None => build_index()` 不卸载）；
+#       `Some` 只来自 `ensure_hnsw_index_for_workflow`（hnsw.rs:165，pub(crate)），其唯一
+#       生产调用方是 workflow/handler.rs:307 的 `WikiIndexRebuildTask::run_async`（生产 src，
+#       非 cfg(test)；该 handler 由 handler.rs:140 的 `into_registry` 注册进生产注册表）。
+#       但全仓无任何组合根提交 `WorkflowKind::WikiIndexRebuild` 节点（chimera-cli 只提交
+#       WikiSearch/WikiIngest/SkillLoad 与 SpecValidate/FitnessEvaluate/CiEvaluate），
+#       ⇒ 链在 crate 内已接线、但停在组合根之前 = CRATE_API_LIVE（非 DEAD：非测试调用方确实存在）。
+#   (2) repo-wiki/src/workflow/driver.rs::run_chunk_via_bridge = DEAD
+#       证据：卸载点 driver.rs:822 只能经 `run_cpu_chunked` ← `dispatch_chunked`（driver.rs:703）
+#       ← `run_one_attempt` 的 `cpu_chunk_size > 0` 分支到达；`WorkflowPortConfig::default()`
+#       的 `cpu_chunk_size = 0`（workflow/config.rs:116），且 L10 `WorkflowConfig` 无该字段、
+#       `workflow_config_to_port_config` 用 `..WorkflowPortConfig::default()`（chimera-cli/src/
+#       config_mapping.rs:189）⇒ 生产恒为 0；`register_chunked_cpu_handler` 生产零调用方
+#       （全仓命中仅 port.rs:108 定义 + tests/workflow_cpu_cancel_chunked.rs 测试 + chunked.rs:18 文档引用）。
+#       api 取注册入口：一旦出现生产注册方即触发 DEAD_PROMOTED 复裁。
+#   (3) repo-wiki/src/workflow/driver.rs::run_cpu_chunked = DEAD
+#       该键的「调用点」是 driver.rs:791 的 **文档注释**（`/// - \`Rayon\` ⇒
+#       \`bridge().spawn_compute_batch(...)\``）—— 扫描器不剥注释，故计入调用点集合；
+#       其可达性与 (2) 同源（同一 `cpu_chunk_size > 0` + 显式注册双闸门），生产恒不可达。
+#   (4) repo-wiki/src/workflow/driver.rs::run_cpu_via_bridge = WIRED_COMPOSITION
+#       证据：卸载点 driver.rs:873 在**默认**路径（`cpu_chunk_size == 0`），由
+#       `run_one_attempt`（driver.rs:661）经 `WikiDriver::execute` ← `run_dag` ← `drive_run`
+#       ← `WikiWorkflowPort::submit` 到达；组合根侧 chimera-cli/src/commands/evolve.rs:350
+#       `run_evaluation_dag` 提交 `ResourceClass::Cpu` 节点（SpecValidate/FitnessEvaluate），
+#       经 chimera-cli/src/composition.rs:943 `run_workflow_to_completion` → :954 `port.submit`
+#       触发 ⇒ 链在组合根 src 内完整接线。
 chimera-cli/src/overwindow_bridge.rs::dense_scores_pooled|WIRED_COMPOSITION|chimera-cli/src/overwindow_bridge.rs::build_provider;chimera-cli/src/overwindow_bridge.rs::compute_provider_parts|dense_scores_pooled
 decay-engine/src/parallel.rs::decay_batch_parallel|DEAD||parallel_batch
 faae-router/src/parallel.rs::score_parallel|DEAD||score_experts_batch
@@ -28,4 +59,12 @@ gsoe-evolution/src/fitness_parallel.rs::score_batch|DEAD||select_elite
 hcw-window/src/parallel.rs::score_parallel|PUB_API_DIAGNOSTIC_ONLY|hcw-window/src/compressor.rs::compress;hcw-window/src/window.rs::select_window|score_entries
 nmc-encoder/src/parallel.rs::perceive_parallel|DEAD||perceive_batch
 osa-coordinator/src/parallel.rs::compute_five_masks_parallel|DEAD||compute_all_masks_batch
-repo-wiki/src/vector/parallel.rs::knn_batch_parallel|CRATE_API_LIVE|repo-wiki/src/vector.rs::search_batch|search_batch
+repo-wiki/src/store/hnsw.rs::rebuild_hnsw_index|CRATE_API_LIVE|repo-wiki/src/workflow/handler.rs::WikiIndexRebuildTask;repo-wiki/src/store/hnsw.rs::ensure_hnsw_index_for_workflow|ensure_hnsw_index_for_workflow
+repo-wiki/src/workflow/driver.rs::run_chunk_via_bridge|DEAD||register_chunked_cpu_handler
+repo-wiki/src/workflow/driver.rs::run_cpu_chunked|DEAD||register_chunked_cpu_handler
+repo-wiki/src/workflow/driver.rs::run_cpu_via_bridge|WIRED_COMPOSITION|chimera-cli/src/commands/evolve.rs::run_evaluation_dag;chimera-cli/src/composition.rs::run_workflow_to_completion|run_cpu_via_bridge
+# REMOVED(gone): repo-wiki/src/vector/parallel.rs::knn_batch_parallel
+#   核对：crates/repo-wiki/src/vector/parallel.rs 在磁盘与 HEAD 均不存在（`git cat-file -e
+#   HEAD:crates/repo-wiki/src/vector/parallel.rs` 报 does not exist；该行系 cb553285
+#   W0-F3/F4 + W1 架构减法之前的陈旧基线），全仓 `knn_batch_parallel` 仅剩本文件与
+#   scripts/sync_offload_guard_freeze.txt（G-88 自己的台账，本门不动）的登记 ⇒ 条目确已消失。

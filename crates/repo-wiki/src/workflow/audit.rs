@@ -19,6 +19,9 @@
 //! # flush 语义
 //! `Flush(oneshot)` 随通道 FIFO 到达写线程时,其之前的事件均已落盘——
 //! 测试与停机路径用 `flush()` 拿确定性回执。
+//! 队列满时 `flush()` **立即返回 `Err`**（不再静默丢弃 ack）：回执根本没进
+//! 通道，等待它只会永远挂起或拿到一个注定失败的 `Receiver`，调用方必须
+//! 立刻知道「此前审计尚未落盘」。
 
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -84,6 +87,14 @@ pub struct NodeRecord {
     pub duration_ms: Option<u64>,
     /// 错误摘要
     pub error: Option<String>,
+    /// 稳定错误码(`WikiError::error_code()`;非 `WikiError` 归因的失败为 None)
+    ///
+    /// WHY 与 `error` 并存:`error` 是 `Display` 文案,会随排障需要改写;
+    /// `error_code` 是编译期固定的 `&'static str`(见 `crate::error` 的
+    /// `ClassifiedError` impl),审计/指标按它分桶才不会随文案漂移断链。
+    /// WHY 用 `String` 而非 `&'static str`:本字段要落盘并可反序列化,
+    /// `'static` 借用会把它绑死在写入线程的栈帧生命周期上。
+    pub error_code: Option<String>,
     /// 记录时刻(RFC 3339)
     pub recorded_at: String,
 }
@@ -163,8 +174,9 @@ fn insert_node(connection: &Connection, record: &NodeRecord) -> Result<(), WikiE
         .execute(
             "INSERT INTO workflow_node_audit (
                 run_id, node_id, kind, state, attempts,
-                input_digest, output_digest, artifacts, duration_ms, error, recorded_at
-             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                input_digest, output_digest, artifacts, duration_ms, error, error_code,
+                recorded_at
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
             rusqlite::params![
                 record.run_id,
                 record.node_id,
@@ -176,6 +188,7 @@ fn insert_node(connection: &Connection, record: &NodeRecord) -> Result<(), WikiE
                 record.artifacts,
                 record.duration_ms.and_then(|ms| i64::try_from(ms).ok()),
                 record.error,
+                record.error_code,
                 record.recorded_at,
             ],
         )
@@ -189,10 +202,21 @@ fn insert_node(connection: &Connection, record: &NodeRecord) -> Result<(), WikiE
 pub trait WorkflowAuditWriter: Send + Sync {
     /// 提交事件(非阻塞)
     fn submit(&self, event: AuditEvent);
-    /// 等待此前事件全部落盘
-    fn flush(&self) -> oneshot::Receiver<()>;
+    /// 等待此前事件全部落盘。
+    ///
+    /// # WHY 返回 `Result`（显式化）
+    /// 旧实现签名是 `oneshot::Receiver<()>`：队列满时 `try_send` 失败 ⇒ ack 被
+    /// **静默丢弃**，调用方拿到的 `rx` 只会收到 `Err`，而 `flush_audit` 又用
+    /// `let _ =` 吞掉 ⇒ 「审计未落盘」在调用侧完全不可诊断。现在队列满**立即**
+    /// 返回 `Err(WikiError::WorkflowStorage(..))`，不回传一个注定失败的通道。
+    fn flush(&self) -> Result<oneshot::Receiver<()>, WikiError>;
     /// 因队列满被丢弃的事件数
     fn dropped(&self) -> u64;
+    /// 丢弃计数的**共享原子量**（供 `metrics::registry` 注册进 Prometheus）。
+    ///
+    /// WHY 返回 `Arc` 而非只读快照：注册出口要求与写线程**共享同一份**计数，
+    /// 抓取期读当前值；只读快照会让指标与真实丢弃数永久分叉。
+    fn dropped_counter(&self) -> Arc<AtomicU64>;
 }
 
 /// SQLite 审计写线程句柄
@@ -249,17 +273,28 @@ impl WorkflowAuditWriter for SqliteAuditWriter {
         }
     }
 
-    fn flush(&self) -> oneshot::Receiver<()> {
+    fn flush(&self) -> Result<oneshot::Receiver<()>, WikiError> {
         let (ack, rx) = oneshot::channel();
-        // flush 请求本身被丢弃(队列满)时,以空通道应答避免挂起
-        if self.tx.try_send(AuditEvent::Flush(ack)).is_err() {
-            self.dropped.fetch_add(1, Ordering::Relaxed);
-        }
-        rx
+        // WHY 不再静默丢 ack：队列满时 flush 请求根本进不了通道，回执永远
+        // 不会到来；此时必须**立即**显式失败，让调用方（停机/测试路径）知道
+        // 「此前的审计事件尚未落盘」。计数同步 +1：flush 请求同样是通道丢弃。
+        self.tx
+            .try_send(AuditEvent::Flush(ack))
+            .map_err(|error| {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+                WikiError::WorkflowStorage(format!(
+                    "审计通道已满或写线程已退出，flush 请求未入队（容量 {AUDIT_QUEUE_CAPACITY}）: {error}"
+                ))
+            })?;
+        Ok(rx)
     }
 
     fn dropped(&self) -> u64 {
         self.dropped.load(Ordering::Relaxed)
+    }
+
+    fn dropped_counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.dropped)
     }
 }
 
@@ -267,6 +302,8 @@ impl WorkflowAuditWriter for SqliteAuditWriter {
 #[derive(Debug, Default)]
 pub struct NoopAuditWriter {
     submitted: AtomicUsize,
+    /// 恒零丢弃计数（保持 trait 契约的共享语义；空写器永不丢弃）
+    dropped: Arc<AtomicU64>,
 }
 
 impl WorkflowAuditWriter for NoopAuditWriter {
@@ -274,14 +311,18 @@ impl WorkflowAuditWriter for NoopAuditWriter {
         self.submitted.fetch_add(1, Ordering::Relaxed);
     }
 
-    fn flush(&self) -> oneshot::Receiver<()> {
+    fn flush(&self) -> Result<oneshot::Receiver<()>, WikiError> {
         let (ack, rx) = oneshot::channel();
         let _ = ack.send(());
-        rx
+        Ok(rx)
     }
 
     fn dropped(&self) -> u64 {
         0
+    }
+
+    fn dropped_counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.dropped)
     }
 }
 
@@ -301,6 +342,7 @@ pub fn node_record(
     artifacts: Option<Vec<String>>,
     duration_ms: Option<u64>,
     error: Option<String>,
+    error_code: Option<String>,
 ) -> NodeRecord {
     NodeRecord {
         run_id: run_id.to_string(),
@@ -313,6 +355,7 @@ pub fn node_record(
         artifacts: artifacts.and_then(|list| serde_json::to_string(&list).ok()),
         duration_ms,
         error,
+        error_code,
         recorded_at: rfc3339_now(),
     }
 }
@@ -424,7 +467,10 @@ mod tests {
                 |row| row.get(0),
             )
             .expect("workflow 版本键必须存在");
-        assert_eq!(wf_version, "1");
+        // WHY 由 "1" 改 "2"：`WORKFLOW_MIGRATIONS` 追加了 v2(节点审计增
+        // `error_code` 列,additive),版本键随迁移表头递增;断言语义不变
+        // ——仍是「审计库写 workflow 键且不写 entries 键」。
+        assert_eq!(wf_version, "2");
         drop(connection);
 
         // append-only 双节点 + 运行 UPSERT 两写
@@ -454,6 +500,7 @@ mod tests {
                 (state == "succeeded").then(|| vec!["ref://a".to_string()]),
                 Some(12),
                 (state == "failed").then(|| "boom".to_string()),
+                (state == "failed").then(|| "wiki.database_error".to_string()),
             )));
         }
         writer.submit(AuditEvent::Run(run_record(
@@ -469,7 +516,7 @@ mod tests {
             0,
             None,
         )));
-        let flush = writer.flush();
+        let flush = writer.flush().expect("flush 入队");
         drop(writer);
         flush.blocking_recv().expect("flush ack");
 
@@ -498,13 +545,106 @@ mod tests {
             )
             .expect("count");
         assert_eq!(node_rows, 2, "append-only:两行节点审计");
+
+        // error_code 落盘读回:成功节点为 NULL,失败节点带稳定码
+        let codes: Vec<(String, Option<String>)> = {
+            let mut statement = connection
+                .prepare(
+                    "SELECT node_id, error_code FROM workflow_node_audit
+                     WHERE run_id='run-1' ORDER BY seq",
+                )
+                .expect("prepare");
+            statement
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .expect("query")
+                .collect::<Result<_, _>>()
+                .expect("rows")
+        };
+        assert_eq!(
+            codes,
+            vec![
+                ("n1".to_string(), None),
+                ("n2".to_string(), Some("wiki.database_error".to_string())),
+            ],
+            "稳定错误码必须随节点审计行落盘并可读回"
+        );
+    }
+
+    /// `error_code` 落盘/读回 roundtrip —— 与文案列 `error` 并存且互不覆盖。
+    #[test]
+    fn node_audit_persists_error_code_alongside_message() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("wiki.db");
+        let writer = SqliteAuditWriter::open(&path).expect("open");
+
+        writer.submit(AuditEvent::Node(node_record(
+            "run-code",
+            "n-fail",
+            "wiki_search",
+            "failed",
+            2,
+            "sha256:in",
+            None,
+            None,
+            Some(7),
+            Some("search limit exceeded: 1001 (max 1000)".to_string()),
+            Some("wiki.search_limit_exceeded".to_string()),
+        )));
+        // 无稳定码的失败（非 WikiError 归因，如内核 deadline/取消）必须落 NULL
+        writer.submit(AuditEvent::Node(node_record(
+            "run-code",
+            "n-nocode",
+            "wiki_search",
+            "cancelled",
+            1,
+            "sha256:in",
+            None,
+            None,
+            None,
+            None,
+            None,
+        )));
+        let flush = writer.flush().expect("flush 入队");
+        drop(writer);
+        flush.blocking_recv().expect("flush ack");
+
+        let connection = Connection::open(&path).expect("conn");
+        let rows: Vec<(String, Option<String>, Option<String>)> = {
+            let mut statement = connection
+                .prepare(
+                    "SELECT node_id, error, error_code FROM workflow_node_audit
+                     WHERE run_id='run-code' ORDER BY seq",
+                )
+                .expect("prepare");
+            statement
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                .expect("query")
+                .collect::<Result<_, _>>()
+                .expect("rows")
+        };
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    "n-fail".to_string(),
+                    Some("search limit exceeded: 1001 (max 1000)".to_string()),
+                    Some("wiki.search_limit_exceeded".to_string()),
+                ),
+                ("n-nocode".to_string(), None, None),
+            ],
+            "文案列与稳定码列必须并存;无码失败落 NULL"
+        );
     }
 
     #[test]
     fn noop_writer_counts_and_never_drops() {
         let writer = NoopAuditWriter::default();
         writer.submit(AuditEvent::Flush(oneshot::channel().0));
-        writer.flush().blocking_recv().expect("noop flush");
+        writer
+            .flush()
+            .expect("noop flush 入队")
+            .blocking_recv()
+            .expect("noop flush");
         assert_eq!(writer.dropped(), 0);
     }
 }

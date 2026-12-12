@@ -13,6 +13,7 @@ pub mod formal_props;
 pub mod harness_dimensions;
 pub mod harness_spec;
 pub mod knowledge;
+pub mod l5_error;
 pub mod platform_grounding;
 pub mod scheduler_contract;
 pub mod tool_access;

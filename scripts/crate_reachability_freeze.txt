@@ -111,3 +111,5 @@ faae-router   # ADR-340 expert routing retained without a production consumer
 #   可达性棘轮成立（optional 声明 + feature 数组即计入 reachable），不等于生产码已消费。
 #   实测这 7 者在 crates/chimera-cli 的 src/tests/benches 零引用，被 G-56/G-57 判为 DECORATIVE
 #   （见 scripts/gated_wiring_baseline.txt），消化排期 B3-B4。⇒ reachable != wired，两账分开。
+
+nmc-encoder   # ADR-362 dependency inversion: L5 repo-wiki no longer consumes it in production; capability kept on the dev face and the mtpe-executor optional/GATED path

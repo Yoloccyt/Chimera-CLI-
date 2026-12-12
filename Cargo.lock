@@ -574,6 +574,7 @@ dependencies = [
  "nu-ansi-term",
  "omega-learner",
  "parliament",
+ "prometheus-client",
  "proptest",
  "pvl-layer",
  "quest-engine",

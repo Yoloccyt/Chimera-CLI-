@@ -192,7 +192,6 @@ repo-wiki|nexus-contracts
 repo-wiki|nexus-compute        # B1/ADR-311 (2026-11-15): shim-retirement direct connect (vector/parallel.rs KNN batch)
 repo-wiki|nexus-core
 repo-wiki|nexus-events           # ADR-322 (L1-E-2): direct import of the event catalogue (NexusEvent/payloads/EventTopic); v2.31 removes the compat-2x re-export. L(N)->L1 downward, allowed by s2.2.
-repo-wiki|nmc-encoder
 scc-cache|event-bus
 scc-cache|nexus-contracts
 scc-cache|nexus-core

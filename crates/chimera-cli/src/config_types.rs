@@ -34,6 +34,8 @@ pub struct ChimeraConfig {
     pub thinking_toggle: ThinkingToggleConfig,
     /// Repo Wiki 知识库
     pub repo_wiki: RepoWikiConfig,
+    /// L5 工作流端口资源界（P1 配置面收敛；映射到 `WorkflowPortConfig`）
+    pub workflow: WorkflowConfig,
     /// 模型路由器
     pub model_router: ModelRouterConfig,
     /// 全维稀疏架构(OSA)
@@ -210,18 +212,153 @@ pub struct ThresholdEntry {
     pub risk: String,
 }
 
-/// Repo Wiki 知识库配置
+/// `vector_dim` 的默认值（与 L5 `WikiConfig::default().vector_dim` 同值，与 CLV 512 维对齐）
+///
+/// WHY 提为具名常量而不是在两处写 `512`：映射入口的「仅旧键存在 ⇒ 取默认值」
+/// 分支（见 `crate::config_mapping`）与本结构 `Default` 必须取同一个数，
+/// 写字面量就是第二个真值源（本仓已有三次双源死：.sh/.ps1 谓词、
+/// event_types 镜像、layer map）。
+pub const DEFAULT_VECTOR_DIM: u32 = 512;
+
+/// Repo Wiki 知识库配置（P1 配置面收敛：8 项 L5 存储面参数全部可调）
+///
+/// # WHY 从 4 字段扩到 11 字段
+/// 重构前 L10 只有 `auto_generate` / `db_path` / `embedding_dim` /
+/// `auto_update_on_commit` 四个键，而 L5 存储面真正决定行为的 8 项
+/// （`vector_dim` / `wal_enabled` / `read_pool_size` / `fts_enabled` /
+/// `hnsw` / `hybrid_search` / `write_queue_capacity`）全部锁死在
+/// `WikiConfig::default()` 里 —— 用户改 `omega.yaml` 无效，属「配置面谎报」。
+/// 本结构把它们提升为可配置项，经 `crate::config_mapping` 映射到 L5。
+///
+/// # 默认值口径
+/// 每一项默认值都与 L5 `WikiConfig::default()` **同值**，使「配置面扩张」
+/// 不改变任何未显式配置用户的运行时行为（契约测试组 1 逐字段锁定）。
+///
+/// # 维度双键（口径 B：旧键 `embedding_dim` 必须是**死字段**）
+/// `embedding_dim` 历史上是**零消费者**死配置：重构前生产恒以
+/// `WikiConfig::default().vector_dim = 512` 开库，写在 `omega.yaml` 里的
+/// 256 从未生效。若把它 alias 到 `vector_dim`，这个死键会**复活**——
+/// 既有 512 维 SQLite 库会被 256 维打开 ⇒ `BLOB length mismatch`，
+/// 数据面直接不可用。故本结构**不给 `vector_dim` 加 alias**，旧键由独立死字段
+/// [`RepoWikiConfig::embedding_dim`] 承接，仅用于冲突检测与废弃告警，
+/// 判定规则全部落在映射入口（见 `crate::config_mapping`）。
+///
+/// # WHY 需要 `from = RepoWikiConfigWire`
+/// 映射入口要区分「`vector_dim` 缺省」与「`vector_dim` 显式写出」：
+/// 前者 + 旧键存在 ⇒ 必须忽略旧键取默认 512（与重构前逐字等价），
+/// 后者 + 旧键不等 ⇒ 必须显式失败。派生 `Deserialize` 的容器级
+/// `#[serde(default)]` 会把「缺省」与「等于默认值」压成同一个 `u32`，
+/// 这条信息在加载边界就丢了，故由 Wire 以 `Option<u32>` 承接两个维度键。
 #[derive(Serialize, Deserialize, Debug, Clone)]
-#[serde(default)]
+#[serde(from = "RepoWikiConfigWire")]
 pub struct RepoWikiConfig {
     /// 是否自动生成 Wiki
     pub auto_generate: bool,
     /// Wiki 数据库路径
     pub db_path: String,
-    /// 嵌入向量维度
-    pub embedding_dim: u32,
+    /// 嵌入向量维度（默认 [`DEFAULT_VECTOR_DIM`]；**不**接受旧键 `embedding_dim`）
+    pub vector_dim: u32,
+    /// 已废弃的旧键 `embedding_dim`（**死字段**：只承接旧配置里的键，**绝不参与映射**）
+    ///
+    /// WHY `skip_serializing_if`：缺省时不得把 `null` 写进 `config show` 输出
+    /// （一个从未被消费的键不值得在输出面占位）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embedding_dim: Option<u32>,
     /// 提交时自动更新
     pub auto_update_on_commit: bool,
+    /// 是否启用 SQLite WAL 模式（默认 true）
+    pub wal_enabled: bool,
+    /// 只读连接池大小（默认 2；L5 `validate()` 裁决 `1..=MAX_READ_POOL_SIZE`）
+    pub read_pool_size: usize,
+    /// 是否启用 FTS5 全文索引（默认 true；false 强制走 LIKE 降级路径）
+    pub fts_enabled: bool,
+    /// HNSW 索引参数（线格式与 L5 `HnswConfig` 同构，映射是纯搬运）
+    pub hnsw: RepoWikiHnswConfig,
+    /// RAG 混合检索 RRF 融合参数（线格式与 L5 `HybridSearchConfig` 同构）
+    pub hybrid_search: RepoWikiHybridSearchConfig,
+    /// 有界写队列容量（默认 1024；L5 `validate()` 裁决 `1..=MAX_WRITE_QUEUE_CAPACITY`）
+    pub write_queue_capacity: usize,
+    /// `vector_dim` 是否由用户在配置里**显式写出**（仅维度冲突检测用）
+    ///
+    /// WHY 必须留痕：没有它就无法区分「仅旧键存在」（⇒ 忽略旧键 + 告警）
+    /// 与「两键并存且不等」（⇒ 显式失败），两者的处置完全相反。
+    /// `#[serde(skip)]`：它是加载边界的副产物，既不进配置文件也不进输出面。
+    #[serde(skip)]
+    vector_dim_explicit: bool,
+}
+
+/// `RepoWikiConfig` 的 serde 加载边界镜像（仅反序列化用，不导出）
+///
+/// # WHY 存在
+/// 见 [`RepoWikiConfig`] 的「WHY 需要 `from = RepoWikiConfigWire`」：唯一职责是把
+/// 「`vector_dim` 是否显式写出」这条信息从加载边界带到结构上，其余字段纯搬运。
+///
+/// # WHY 默认值委托给 `RepoWikiConfig::default()`
+/// 镜像结构不得成为第二个默认值来源；`Default` 逐字段委托给
+/// [`RepoWikiConfig::default()`]，任一默认值改动只需改一处。
+#[derive(Deserialize)]
+#[serde(default)]
+struct RepoWikiConfigWire {
+    auto_generate: bool,
+    db_path: String,
+    /// `None` = 配置里没写 `vector_dim`（≠ 写了 512）
+    vector_dim: Option<u32>,
+    /// `None` = 配置里没写旧键 `embedding_dim`
+    embedding_dim: Option<u32>,
+    auto_update_on_commit: bool,
+    wal_enabled: bool,
+    read_pool_size: usize,
+    fts_enabled: bool,
+    hnsw: RepoWikiHnswConfig,
+    hybrid_search: RepoWikiHybridSearchConfig,
+    write_queue_capacity: usize,
+}
+
+impl Default for RepoWikiConfigWire {
+    fn default() -> Self {
+        let base = RepoWikiConfig::default();
+        Self {
+            auto_generate: base.auto_generate,
+            db_path: base.db_path,
+            // 两个维度键的缺省语义都是「未写出」，不是「写出默认值」
+            vector_dim: None,
+            embedding_dim: None,
+            auto_update_on_commit: base.auto_update_on_commit,
+            wal_enabled: base.wal_enabled,
+            read_pool_size: base.read_pool_size,
+            fts_enabled: base.fts_enabled,
+            hnsw: base.hnsw,
+            hybrid_search: base.hybrid_search,
+            write_queue_capacity: base.write_queue_capacity,
+        }
+    }
+}
+
+impl From<RepoWikiConfigWire> for RepoWikiConfig {
+    fn from(wire: RepoWikiConfigWire) -> Self {
+        Self {
+            auto_generate: wire.auto_generate,
+            db_path: wire.db_path,
+            vector_dim: wire.vector_dim.unwrap_or(DEFAULT_VECTOR_DIM),
+            embedding_dim: wire.embedding_dim,
+            auto_update_on_commit: wire.auto_update_on_commit,
+            wal_enabled: wire.wal_enabled,
+            read_pool_size: wire.read_pool_size,
+            fts_enabled: wire.fts_enabled,
+            hnsw: wire.hnsw,
+            hybrid_search: wire.hybrid_search,
+            write_queue_capacity: wire.write_queue_capacity,
+            vector_dim_explicit: wire.vector_dim.is_some(),
+        }
+    }
+}
+
+impl RepoWikiConfig {
+    /// `vector_dim` 是否由用户在配置里显式写出（仅维度冲突检测用，不参与映射）
+    #[must_use]
+    pub(crate) fn vector_dim_is_explicit(&self) -> bool {
+        self.vector_dim_explicit
+    }
 }
 
 impl Default for RepoWikiConfig {
@@ -229,8 +366,140 @@ impl Default for RepoWikiConfig {
         Self {
             auto_generate: true,
             db_path: "~/.aether/wiki.db".to_string(),
-            embedding_dim: 256,
+            // WHY 512 而非历史 256：重构前 `embedding_dim`(256) 是零消费者死配置，
+            // 真实落库维度恒为 L5 `WikiConfig::default().vector_dim` = 512（与 CLV 对齐）。
+            // 默认取 512 才能保证「配置面扩张不改运行时行为」。
+            vector_dim: DEFAULT_VECTOR_DIM,
+            // 死字段缺省为空：没有任何配置写出旧键时，映射面无冲突可判
+            embedding_dim: None,
             auto_update_on_commit: true,
+            wal_enabled: true,
+            read_pool_size: 2,
+            fts_enabled: true,
+            hnsw: RepoWikiHnswConfig::default(),
+            hybrid_search: RepoWikiHybridSearchConfig::default(),
+            write_queue_capacity: 1024,
+            vector_dim_explicit: false,
+        }
+    }
+}
+
+/// L10 侧 HNSW 参数段 —— 线格式与 L5 `repo_wiki::types::HnswConfig` 同构。
+///
+/// WHY 独立定义而非直接复用 L5 类型：依赖铁律禁止 L5 反向依赖 L10，但 L10→L5
+/// 向下依赖合法；这里刻意保持「配置段 = L5 结构的镜像」，让映射退化为纯搬运，
+/// 任何一侧字段漂移都会在映射/契约测试处立刻暴露。
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(default)]
+pub struct RepoWikiHnswConfig {
+    /// 每层最大连接数（M 参数）
+    pub max_nb_connection: usize,
+    /// 预分配容量提示（非硬性限制，仅优化分配）
+    pub max_elements: usize,
+    /// 最大层级
+    pub max_layer: usize,
+    /// 构建时 ef 参数
+    pub ef_construction: usize,
+    /// 搜索时 ef 参数；`None` = 自适应模式（按索引规模定档），是合法语义
+    #[serde(default)]
+    pub ef_search: Option<usize>,
+}
+
+impl Default for RepoWikiHnswConfig {
+    fn default() -> Self {
+        // 与 L5 `HnswConfig::default()` 逐字段同值（契约测试组 1 锁定）
+        Self {
+            max_nb_connection: 16,
+            max_elements: 10_000,
+            max_layer: 16,
+            ef_construction: 200,
+            ef_search: None,
+        }
+    }
+}
+
+/// L10 侧混合检索 RRF 参数段 —— 线格式与 L5 `repo_wiki::search::HybridSearchConfig` 同构。
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(default)]
+pub struct RepoWikiHybridSearchConfig {
+    /// RRF 参数 k（默认 60；k 越大对低排名越宽容）
+    pub rrf_k: usize,
+    /// dense 检索权重（默认 1.0）
+    pub dense_weight: f32,
+    /// sparse 检索权重（默认 1.0）
+    pub sparse_weight: f32,
+}
+
+impl Default for RepoWikiHybridSearchConfig {
+    fn default() -> Self {
+        // 与 L5 `HybridSearchConfig::default()` 逐字段同值（契约测试组 1 锁定）
+        Self {
+            rrf_k: 60,
+            dense_weight: 1.0,
+            sparse_weight: 1.0,
+        }
+    }
+}
+
+/// L5 工作流端口资源界配置（P1：把 `WorkflowPortConfig` 的 10 个字段提升为可配置）。
+///
+/// # WHY 只这 10 项
+/// 它们一一映射到 `repo_wiki::workflow::WorkflowPortConfig`；
+/// `cpu_task_kind` 是计算面归因键（非用户可调项）不进配置段，保持 L5 默认
+/// `TaskKind::Generic`。P5（B-3）的 `max_retry_budget` / `cpu_chunk_size` /
+/// `idempotency_enabled` 尚未落地，本段**不**预留占位字段——空占位即死配置。
+///
+/// # 默认值口径
+/// 与 L5 `WorkflowPortConfig::default()` 同值（启动间隔 `0` = 只限并发不限间隔、
+/// `aging_tick_threshold = 256`），使「配置面收敛」不改变未显式配置用户的运行时行为。
+///
+/// # 例外：`run_timeout_ms` 默认 **900_000（900s）**，不是 L5 库默认 300_000
+/// 重构前生产在 `composition.rs` 硬编码 `WORKFLOW_RUN_TIMEOUT = 900s`（等待上限
+/// `WORKFLOW_WAIT_TIMEOUT = 900s + 30s 宽限 = 930s`）。若默认取 L5 库值 300s，
+/// CI 评估（`chimera evolve` 跑 `cargo test`）的运行级 deadline 会从 900s 缩到
+/// 300s —— 一次静默的行为回归。故本段默认钉住**生产基线**，契约测试组 1 亦按
+/// 生产基线断言（而非与 `WorkflowPortConfig::default()` 对拍）。
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(default)]
+pub struct WorkflowConfig {
+    /// 有界 RunRegistry 容量（满载拒绝新提交 = 显式背压）
+    pub max_runs: usize,
+    /// 全局在飞节点窗口上限
+    pub max_parallel: usize,
+    /// 运行级绝对 deadline（毫秒；默认 900_000 = 重构前生产硬编码的 900s）
+    pub run_timeout_ms: u64,
+    /// DbRead 并发上限
+    pub db_read_concurrency: usize,
+    /// Cpu 并发上限
+    pub cpu_concurrency: usize,
+    /// Io 并发上限
+    pub io_concurrency: usize,
+    /// Subprocess 并发上限
+    pub subprocess_concurrency: usize,
+    /// Io 相邻启动最小间隔（毫秒；`0` = 只限并发、不限启动间隔）
+    pub io_start_interval_ms: u64,
+    /// Subprocess 相邻启动最小间隔（毫秒；`0` = 只限并发、不限启动间隔）
+    pub subprocess_start_interval_ms: u64,
+    /// 优先级就绪队列防饥饿阈值（调度循环轮数；`0` = 关闭）
+    pub aging_tick_threshold: u64,
+}
+
+impl Default for WorkflowConfig {
+    fn default() -> Self {
+        // 与 L5 `WorkflowPortConfig::default()` 逐字段同值，**唯一例外**是
+        // `run_timeout_ms`：生产基线是重构前 `composition.rs` 的
+        // `WORKFLOW_RUN_TIMEOUT = 900s`，不是 L5 库默认 300s（见结构体文档）。
+        Self {
+            max_runs: 64,
+            max_parallel: 8,
+            run_timeout_ms: 900_000,
+            db_read_concurrency: 8,
+            cpu_concurrency: 8,
+            io_concurrency: 8,
+            subprocess_concurrency: 4,
+            io_start_interval_ms: 0,
+            subprocess_start_interval_ms: 0,
+            aging_tick_threshold: 256,
         }
     }
 }

@@ -3,11 +3,17 @@
 //! 对应架构层:L5 Knowledge
 //!
 //! `WikiConfig` 核心定义在 `types.rs`,本模块提供常用场景的便捷构造函数。
+//!
+//! `mapping` 子模块承载「外部配置段 → `WikiConfig`」的 fail-closed 映射面
+//! (纯数据入参,零 L10 类型),与本模块的 builder 链互补:builder 面向手写
+//! 构造,mapping 面向已有配置结构的翻译。
 
 use std::path::PathBuf;
 
 use crate::search::HybridSearchConfig;
 use crate::types::{HnswConfig, WikiConfig};
+
+pub mod mapping;
 
 impl WikiConfig {
     /// 创建指定路径的配置,使用默认维度(512)、WAL 启用、读连接池大小 2

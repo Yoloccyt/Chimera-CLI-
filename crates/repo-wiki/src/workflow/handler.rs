@@ -24,6 +24,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use nexus_contracts::knowledge::{KnowledgeHit, KnowledgeQuery, SearchLimit};
+use nexus_contracts::spec::l5_error::ClassifiedError;
 use nexus_contracts::workflow_contract::{
     BoxFuture, WorkflowContext, WorkflowError, WorkflowKind, WorkflowOutput, WorkflowTask,
 };
@@ -35,7 +36,19 @@ use tokio::sync::Mutex;
 
 use crate::skills::loader::{LoadedSkill, ProgressiveSkillLoader};
 use crate::store::{IngestSummary, WikiStore};
-use crate::WikiError;
+use crate::workflow::error_map::wiki_error_to_workflow;
+
+/// 登记稳定错误码后委托信封映射唯一真值源（W-V7 P3 / SubTask 3.3）。
+///
+/// WHY 单独包一层而不在 `error_map.rs` 里加副作用：`wiki_error_to_workflow` 是
+/// 信封映射的唯一真值源，受「零行为变更」承诺约束并由
+/// `tests/workflow_error_map_parity.rs` 逐变体对拍，必须保持纯函数。本包装只做
+/// 「先取码、再原样委托」，返回值与直接调用逐字相同——审计面拿得到稳定码，
+/// 信封面一个字节都不变。
+fn record_and_map(error: crate::WikiError) -> WorkflowError {
+    super::record_error_code(error.error_code());
+    wiki_error_to_workflow(error)
+}
 
 /// SHA-256 hex digest（审计/产出的最小可观测载体）
 ///
@@ -48,60 +61,6 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
-/// Wiki 错误 → 工作流错误信封（重试分类即错误分类，x-23 计划 §3.2）
-///
-/// # WHY 无 catch-all（ADR-359 D-15）
-/// 旧实现的 `other => WorkflowError::Transient(...)` 把**确定性失败**
-/// （`TemporalStateRegression` / `Json1Unavailable` / `CorruptEntry` /
-/// `IdempotencyConflict`）判成可重试，重试策略于是反复重放必然失败的请求；
-/// 同时「重建 fail-closed」与「写队列满（背压可重试）」共用同一 Transient 形态，
-/// 调用方无法区分。本表是**全变体显式分类**——新增 `WikiError` 变体时编译器
-/// 强制补齐对应分支，漏分类即编译失败。
-///
-/// # 分类口径
-/// - 输入/契约类 → `InvalidInput`（同一请求重放必然同样被拒，fail-fast）
-/// - 语义/数据类 → `Permanent`（确定性失败，重试无意义）
-/// - 背压类 → `Transient`（写线程仍在消费，退避后可重试）
-/// - 重建 fail-closed → `Permanent`（内部已耗尽 `MAX_REBUILD_ATTEMPTS` 有界重试，
-///   外层再重试只是重放必然失败的重建；应等写入静默后重新提交运行）
-/// - 存储/执行抖动 → `Transient`（SQLite busy、IO 抖动、事件发布失败等）
-fn wiki_workflow_error(error: WikiError) -> WorkflowError {
-    match error {
-        // —— 输入/契约类：重放必然同样被拒 ——
-        WikiError::InvalidInput(reason) => WorkflowError::InvalidInput(reason),
-        WikiError::SearchInputTooLong { .. }
-        | WikiError::SearchLimitExceeded { .. }
-        | WikiError::EmbeddingDimensionMismatch { .. } => {
-            // Display 已含实际值/上限，直接复用，不再逐变体重列字段
-            WorkflowError::InvalidInput(error.to_string())
-        }
-        // —— 语义/数据类：确定性失败，重试无意义 ——
-        WikiError::SensitiveContent(reason) | WikiError::InvalidEmbedding { reason, .. } => {
-            WorkflowError::Permanent(reason)
-        }
-        WikiError::TemporalStateRegression { .. }
-        | WikiError::IdempotencyConflict(_)
-        | WikiError::CorruptEntry { .. }
-        | WikiError::Json1Unavailable { .. }
-        | WikiError::EntryNotFound(_)
-        | WikiError::AnchorDangling(_)
-        | WikiError::SerializationError(_)
-        | WikiError::SchemaMigration(_)
-        | WikiError::CountOverflow { .. }
-        | WikiError::WriteChannelClosed => WorkflowError::Permanent(error.to_string()),
-        // —— 背压类：写线程仍在消费，退避后可重试 ——
-        WikiError::WriteQueueFull { .. } => WorkflowError::Transient(error.to_string()),
-        // —— 重建 fail-closed：索引从未就绪，内部有界重试已耗尽 ——
-        WikiError::HnswRebuildExhausted { .. } => WorkflowError::Permanent(error.to_string()),
-        // —— 存储/执行抖动：SQLite busy、IO 抖动、事件发布失败等 ——
-        WikiError::DatabaseError(_)
-        | WikiError::VectorIndexError(_)
-        | WikiError::IoError(_)
-        | WikiError::BlockingJoinError(_)
-        | WikiError::EventBusError(_)
-        | WikiError::WorkflowStorage(_) => WorkflowError::Transient(error.to_string()),
-    }
-}
 /// 共享结果汇 —— 提交方注入，handler 执行后回写业务正文
 ///
 /// WHY 存在: 契约 `WorkflowOutput` 只回 digest/artifact ref/metrics，
@@ -227,7 +186,7 @@ impl WorkflowTask for WikiIngestTask {
                 .store
                 .ingest_quest(&quest)
                 .await
-                .map_err(wiki_workflow_error)?;
+                .map_err(record_and_map)?;
             let digest = sha256_hex(
                 format!(
                     "{}:{}:{}",
@@ -300,7 +259,7 @@ impl WorkflowTask for WikiSearchTask {
                     None,
                 )
                 .await
-                .map_err(wiki_workflow_error)?;
+                .map_err(record_and_map)?;
             let digest = sha256_hex(
                 hits.iter()
                     .map(|hit| hit.entry_id.as_str())
@@ -342,14 +301,14 @@ impl WorkflowTask for WikiIndexRebuildTask {
             check_entry(context)?;
             let started = Instant::now();
             let rebuilds_before = self.store.metrics().rebuilds.snapshot().total;
-            let entries = self.store.count().await.map_err(wiki_workflow_error)?;
+            let entries = self.store.count().await.map_err(record_and_map)?;
             let rebuild = self
                 .store
                 .ensure_hnsw_index_for_workflow(super::current_cpu_task_kind());
             tokio::time::timeout_at(tokio::time::Instant::from_std(context.deadline), rebuild)
                 .await
                 .map_err(|_| WorkflowError::DeadlineExceeded)?
-                .map_err(wiki_workflow_error)?;
+                .map_err(record_and_map)?;
             if Instant::now() > context.deadline {
                 return Err(WorkflowError::DeadlineExceeded);
             }
@@ -453,6 +412,7 @@ mod tests {
     use crate::skills::graph::SkillGraph;
     use crate::skills::loader::skill_metadata_from_graph;
     use crate::workflow::{WikiWorkflowPort, WorkflowPortConfig};
+    use crate::WikiError;
 
     fn temp_store() -> (tempfile::TempDir, WikiStore) {
         let tmp = tempfile::tempdir().expect("临时目录");
@@ -759,11 +719,11 @@ mod tests {
     fn wiki_workflow_error_classifies_deterministic_failures_as_non_retryable() {
         // 输入/契约类:同一请求重放必然同样被拒
         assert!(matches!(
-            wiki_workflow_error(WikiError::InvalidInput("bad".into())),
+            wiki_error_to_workflow(WikiError::InvalidInput("bad".into())),
             WorkflowError::InvalidInput(_)
         ));
         assert!(matches!(
-            wiki_workflow_error(WikiError::EmbeddingDimensionMismatch {
+            wiki_error_to_workflow(WikiError::EmbeddingDimensionMismatch {
                 expected: 512,
                 actual: 256,
             }),
@@ -787,19 +747,19 @@ mod tests {
             WikiError::WriteChannelClosed,
         ] {
             assert!(
-                matches!(wiki_workflow_error(error), WorkflowError::Permanent(_)),
+                matches!(wiki_error_to_workflow(error), WorkflowError::Permanent(_)),
                 "确定性失败必须判为 Permanent(重试无意义)"
             );
         }
 
         // 背压类:写线程仍在消费 ⇒ Transient(可退避重试)
         assert!(matches!(
-            wiki_workflow_error(WikiError::WriteQueueFull { capacity: 8 }),
+            wiki_error_to_workflow(WikiError::WriteQueueFull { capacity: 8 }),
             WorkflowError::Transient(_)
         ));
 
         // 重建 fail-closed:内部有界重试已耗尽 ⇒ Permanent,且与背压类可区分
-        let exhausted = wiki_workflow_error(WikiError::HnswRebuildExhausted { attempts: 4 });
+        let exhausted = wiki_error_to_workflow(WikiError::HnswRebuildExhausted { attempts: 4 });
         assert!(
             matches!(exhausted, WorkflowError::Permanent(_)),
             "重建 fail-closed 是闸门拒绝,不是背压"

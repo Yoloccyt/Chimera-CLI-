@@ -4,6 +4,7 @@
 //! 对应架构层:L5 Knowledge
 
 use nexus_compute::VectorError;
+use nexus_contracts::spec::l5_error::{ClassifiedError, RetryClass};
 use thiserror::Error;
 
 /// Repo Wiki 错误枚举 — 覆盖数据库、向量索引、条目生命周期、序列化与 IO
@@ -196,6 +197,131 @@ impl From<VectorError> for WikiError {
 impl From<serde_json::Error> for WikiError {
     fn from(err: serde_json::Error) -> Self {
         Self::SerializationError(format!("json: {err}"))
+    }
+}
+
+/// SQLite 忙/锁判定 —— `SQLITE_BUSY`(5) / `SQLITE_LOCKED`(6) 的类型化形态。
+///
+/// WHY 用 [`rusqlite::ErrorCode`] 而非比较魔数 5/6：libsqlite3-sys 的
+/// `Error::new(result_code)` 先做 `result_code & 0xff` 再映射枚举，故**扩展码**
+/// （如 `SQLITE_BUSY_SNAPSHOT` / `SQLITE_LOCKED_SHAREDCACHE`）也落进
+/// `DatabaseBusy` / `DatabaseLocked`；直接比魔数会漏掉整族扩展码，把「另一个
+/// 写者正持有锁」误判成不可重试的确定性损坏。
+///
+/// WHY 当前无调用点却保留：裁决后**全部** `DatabaseError`（含忙/锁）都判
+/// `Transient`，与改动前 `wiki_workflow_error` 的既有信封一致，分类面因此不再
+/// 需要按忙/锁分流。本函数保留为「按类型化 `ErrorCode` 判定」的唯一实现，供
+/// 后续在独立 ADR 下恢复分流时复用；删除它或把它改成比较 5/6 魔数都会丢掉
+/// 扩展码覆盖，故只标注、不删。
+#[allow(dead_code)]
+fn is_sqlite_busy(error: &rusqlite::Error) -> bool {
+    matches!(
+        error.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+    )
+}
+
+/// L5 错误分类契约（W-V7 P3 / spec §5.2.1）。
+///
+/// # WHY 分类基线以「改动前的既有信封」为权威
+/// 本实现是**事后**收敛的分类面：改动前 `workflow/handler.rs` 的私有映射
+/// `wiki_workflow_error` 已把每个变体钉死在一个 `WorkflowError` 信封上，并有
+/// 既有测试断言（`workflow/handler.rs` 的
+/// `wiki_workflow_error_classifies_deterministic_failures_as_non_retryable`，
+/// 以及 `tests/hnsw_rebuild_invariants.rs` / `tests/hnsw_rebuild_scale.rs` 的
+/// 「WHY 期望 `Permanent`（ADR-359 D-15）」段）。分类若与既有信封互斥，等于
+/// 在没有 ADR 的情况下单方面改动 L5→L0 的可观察语义，故**以既有信封为准**：
+///
+/// - `HnswRebuildExhausted` → [`RetryClass::Permanent`]：变体 doc 明写「有界重试
+///   耗尽且索引从未成功构建」；`tests/hnsw_rebuild_invariants.rs` 进一步写明
+///   「内部 `MAX_REBUILD_ATTEMPTS` 有界重试已耗尽，外层再退避重试只是重放必然
+///   失败的重建（应等写入静默后重新提交运行）」；`workflow/handler.rs` 的既有
+///   测试断言其信封为 `WorkflowError::Permanent`（「重建 fail-closed 是闸门拒绝，
+///   不是背压」）。判 Transient 会让 `RetryPolicy` 反复重放同一必然失败的重建。
+/// - `DatabaseError`（**全部**，含忙/锁）/ `VectorIndexError` / `IoError` /
+///   `EventBusError` → [`RetryClass::Transient`]：改动前 `wiki_workflow_error`
+///   对这四个变体**无条件**走 `WorkflowError::Transient`。因此这里**不**按
+///   [`is_sqlite_busy`] 分流——分流会把非忙/锁的 SQLite 失败从改动前的
+///   `Transient` 翻成 `Permanent`，属语义变更。
+/// - `WriteQueueFull` → [`RetryClass::Backpressure`]：有界写队列满而写线程**仍在
+///   消费**，是显式背压信号；与 `WriteChannelClosed`（写线程已退出 = 终态）必须
+///   分开，否则调用方会把终态当成可退避重试。
+/// - `BlockingJoinError` → [`RetryClass::Transient`]：`spawn_blocking` 任务被取消
+///   或 panic 属执行面抖动，换一次执行即可，与 SQLite 数据面无关。
+/// - `WorkflowStorage` → [`RetryClass::Transient`]：审计库打开/迁移/落盘抖动，
+///   与条目库错误归因独立（见变体 doc），可退避重试。
+/// - 其余全部 → [`RetryClass::Permanent`]：语义/契约/数据类确定性失败，重放
+///   必然同样被拒。零构造点的 `IoError` / `EventBusError` **保留分类但不删
+///   变体**——删除属破坏性 API 变更，须独立 ADR。
+///
+/// # WHY `retry_class()` 不等于信封映射
+/// [`RetryClass`] 只有五个分类，**无法表达 `WorkflowError::InvalidInput`**；而
+/// `InvalidInput` / `SearchInputTooLong` / `SearchLimitExceeded` /
+/// `EmbeddingDimensionMismatch` 四个变体的既有信封正是 `InvalidInput`。因此
+/// `retry_class()` 只提供**调度重试建议**，信封映射的唯一真值源是
+/// `workflow/error_map.rs::wiki_error_to_workflow`（逐变体保留旧信封）。
+///
+/// # WHY `error_code()` 是逐变体字面量
+/// 审计/指标聚合按错误码分桶；用 `format!` 动态生成会让码随文案演进漂移，
+/// 历史面板静默断链。故每个变体一个 `&'static str` 字面量，编译期固定。
+impl ClassifiedError for WikiError {
+    fn retry_class(&self) -> RetryClass {
+        match self {
+            Self::WriteQueueFull { .. } => RetryClass::Backpressure,
+            // 存储/执行抖动：与改动前 `wiki_workflow_error` 的 `Transient` 信封一致
+            Self::BlockingJoinError(_)
+            | Self::DatabaseError(_)
+            | Self::VectorIndexError(_)
+            | Self::IoError(_)
+            | Self::EventBusError(_)
+            | Self::WorkflowStorage(_) => RetryClass::Transient,
+            Self::InvalidInput(_)
+            | Self::IdempotencyConflict(_)
+            | Self::SchemaMigration(_)
+            | Self::CountOverflow { .. }
+            | Self::SensitiveContent(_)
+            | Self::HnswRebuildExhausted { .. }
+            | Self::EmbeddingDimensionMismatch { .. }
+            | Self::InvalidEmbedding { .. }
+            | Self::TemporalStateRegression { .. }
+            | Self::Json1Unavailable { .. }
+            | Self::EntryNotFound(_)
+            | Self::AnchorDangling(_)
+            | Self::CorruptEntry { .. }
+            | Self::SerializationError(_)
+            | Self::WriteChannelClosed
+            | Self::SearchInputTooLong { .. }
+            | Self::SearchLimitExceeded { .. } => RetryClass::Permanent,
+        }
+    }
+
+    fn error_code(&self) -> &'static str {
+        match self {
+            Self::InvalidInput(_) => "wiki.invalid_input",
+            Self::IdempotencyConflict(_) => "wiki.idempotency_conflict",
+            Self::DatabaseError(_) => "wiki.database_error",
+            Self::SchemaMigration(_) => "wiki.schema_migration",
+            Self::CountOverflow { .. } => "wiki.count_overflow",
+            Self::SensitiveContent(_) => "wiki.sensitive_content",
+            Self::VectorIndexError(_) => "wiki.vector_index_error",
+            Self::HnswRebuildExhausted { .. } => "wiki.hnsw_rebuild_exhausted",
+            Self::EmbeddingDimensionMismatch { .. } => "wiki.embedding_dimension_mismatch",
+            Self::InvalidEmbedding { .. } => "wiki.invalid_embedding",
+            Self::TemporalStateRegression { .. } => "wiki.temporal_state_regression",
+            Self::Json1Unavailable { .. } => "wiki.json1_unavailable",
+            Self::EntryNotFound(_) => "wiki.entry_not_found",
+            Self::AnchorDangling(_) => "wiki.anchor_dangling",
+            Self::CorruptEntry { .. } => "wiki.corrupt_entry",
+            Self::SerializationError(_) => "wiki.serialization_error",
+            Self::IoError(_) => "wiki.io_error",
+            Self::BlockingJoinError(_) => "wiki.blocking_join_error",
+            Self::WriteChannelClosed => "wiki.write_channel_closed",
+            Self::WriteQueueFull { .. } => "wiki.write_queue_full",
+            Self::SearchInputTooLong { .. } => "wiki.search_input_too_long",
+            Self::SearchLimitExceeded { .. } => "wiki.search_limit_exceeded",
+            Self::EventBusError(_) => "wiki.event_bus_error",
+            Self::WorkflowStorage(_) => "wiki.workflow_storage",
+        }
     }
 }
 

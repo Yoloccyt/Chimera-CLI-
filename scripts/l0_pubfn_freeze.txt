@@ -345,3 +345,4 @@ spec/tool_access::with_read
 spec/tool_access::with_write
 spec/tool_access::write
 spec/tool_access::writes
+spec/l5_error::to_workflow_message  # W-V7 P3: RetryClass 五分类 -> WorkflowError 信封的集中映射(L5 错误分类契约 spec 5.2.1)

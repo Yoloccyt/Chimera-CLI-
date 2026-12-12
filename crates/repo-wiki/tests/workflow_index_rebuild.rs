@@ -10,10 +10,10 @@
 //! # 红灯根因（ADR-357 DEC-L5-18）
 //! - `crates/nexus-contracts/src/spec/workflow_contract.rs:110-125`：L0 契约声明
 //!   `WorkflowKind` 七变体，`WikiIndexRebuild` 在 `:114`；
-//! - `crates/repo-wiki/src/workflow/handler.rs:152-186`：`into_registry` 只注册
+//! - `crates/repo-wiki/src/workflow/handler.rs:113-147`：`into_registry` 只注册
 //!   `WikiIngest` / `WikiSearch` / `SkillLoad` 三种 ⇒ `WikiIndexRebuild` 是
 //!   「有定义无实现」的死面；
-//! - `crates/repo-wiki/src/workflow/mod.rs:309-338`：`build_graph_and_nodes` 按
+//! - `crates/repo-wiki/src/workflow/port.rs:280-349`：`build_graph_and_nodes` 按
 //!   kind 查注册表，缺失即 `InvalidInput("no handler registered for kind ...")`。
 //!
 //! # 本测试不依赖未实现 API

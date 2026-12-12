@@ -6,33 +6,50 @@
 //! 将 `nexus_contracts::domain::Quest` 中已完成的 Task 转化为 `WikiEntry`,
 //! 实现知识沉淀(ISCM:跨层共享索引)。
 //!
-//! # 嵌入生成两条路径(WHY,P1-1)
-//! 1. **NMC 语义路径**(`with_text_encoder`):注入 L2 nmc-encoder 的
-//!    `TextPerceptor` — ONNX 模型可用时输出 384 维语义嵌入(all-MiniLM-L6-v2),
-//!    无模型时自动降级为字节频率统计(text_dim 维,默认 256)。
-//! 2. **占位哈希路径**(默认,`new()`/关联函数):内容 SHA-256 扩展为 512-dim
-//!    确定性占位向量(与 `nexus_core::CLV::DIMENSION` 对齐),满足去重与测试需求。
+//! # 嵌入生成两条路径(WHY,W-V7 P4 依赖倒置后)
+//! 1. **L0 端口语义路径**(`with_embedder` + [`WikiGenerator::embed_async`]):
+//!    注入 `nexus_contracts::knowledge::TextEmbeddingPort` 的**任意**实现 —— L5
+//!    不再认识任何具体编码器,只认 L0 契约(依赖倒置)。维度由端口实现决定
+//!    (原实现是 L2 nmc-encoder 的 `TextPerceptor`:ONNX 可用时 384 维语义嵌入
+//!    all-MiniLM-L6-v2,无模型时降级为字节频率统计 text_dim 维,默认 256;
+//!    该适配现由调用方在 L10/L9 侧提供)。
+//! 2. **占位哈希路径**(默认,`new()`/关联函数/同步 [`WikiGenerator::embed`]):
+//!    内容 SHA-256 扩展为 512-dim 确定性占位向量(与 `nexus_core::CLV::DIMENSION`
+//!    对齐),满足去重与测试需求。
 //!
 //! # 维度契约(WHY)
 //! 两条路径输出维度不同,调用方须保证 `WikiConfig.vector_dim` 与所选路径的
 //! 嵌入维度一致(详见 `types.rs` 注释)。占位路径保持历史 512 维零破坏;
-//! `with_vector_dim` 显式指定输出维度,编码器维度不符时回退到该维度的占位向量。
+//! `with_vector_dim` 显式指定输出维度,端口输出维度不符时回退到该维度的占位向量。
+//!
+//! # WHY 同步 `embed()` 只能走占位路径(不可用 `block_on`)
+//! L0 `TextEmbeddingPort::embed` 是**异步**方法,而 [`WikiGenerator::embed`] 是
+//! **同步**方法,且被 `generate_from_quest` / `generate_ingest_entries` /
+//! `knowledge_ports::WikiTextEmbedder`(经 `spawn_blocking`)调用。若在同步方法内
+//! 用 `block_on` / `futures::executor::block_on` 驱动异步端口,会阻塞当前 runtime
+//! 线程,而端口 future 恰恰需要该线程推进 ⇒ 在 async 上下文**死锁**。
+//! 因此:同步面恒走 SHA-256 占位(生产零端口注入 ⇒ 行为逐位不变),语义嵌入只经
+//! 新增的异步 [`WikiGenerator::embed_async`] 暴露。
+
+use std::sync::Arc;
 
 use chrono::Utc;
+use nexus_contracts::knowledge::{EmbeddingError, TextEmbeddingPort};
 use nexus_contracts::{Quest, TaskStatus};
-use nmc_encoder::{PerceptionInput, Perceptor};
 use sha2::{Digest, Sha256};
 
 use crate::types::WikiEntry;
 
-/// Wiki 生成器 — 可选注入 NMC 文本编码器,默认占位哈希嵌入
+/// Wiki 生成器 — 可选注入 L0 文本嵌入端口,默认占位哈希嵌入
 pub struct WikiGenerator {
-    /// 可选的 NMC 文本语义编码器
+    /// 可选的 L0 文本嵌入端口(W-V7 P4 依赖倒置)
     ///
-    /// `None` 时走占位哈希路径(默认,向后兼容);`Some` 时走 NMC 语义路径
-    /// (ONNX 384 维 / 字节频率降级 text_dim 维)。
-    text_encoder: Option<nmc_encoder::TextPerceptor>,
-    /// 显式输出维度;None 时占位路径用 512,编码器路径保留感知器自身维度
+    /// 字段名保留历史 `text_encoder` 字样以便 diff 可追溯,但类型已由 L2
+    /// `nmc_encoder::TextPerceptor` 倒置为 L0 `TextEmbeddingPort`:L5 只认契约,
+    /// 不再认识任何具体编码器。`None` 时走占位哈希路径(默认,向后兼容);
+    /// `Some` 时经 [`Self::embed_async`] 走端口语义路径。
+    text_encoder: Option<Arc<dyn TextEmbeddingPort>>,
+    /// 显式输出维度;None 时占位路径用 512,端口路径保留端口自身维度
     vector_dim: Option<usize>,
 }
 
@@ -60,12 +77,22 @@ impl WikiGenerator {
         self
     }
 
-    /// 创建注入 NMC 文本编码器的生成器(语义嵌入路径,P1-1)
-    pub fn with_text_encoder(encoder: nmc_encoder::TextPerceptor) -> Self {
-        Self {
-            text_encoder: Some(encoder),
-            vector_dim: None,
-        }
+    /// 注入 L0 文本嵌入端口(语义嵌入路径,W-V7 P4 依赖倒置)
+    ///
+    /// **BREAKING**:取代已移除的 `with_text_encoder(encoder: nmc_encoder::TextPerceptor)`
+    /// —— 后者把 L5 焊死在 L2 具体编码器上。倒置后 L5 只认 L0
+    /// `TextEmbeddingPort`,具体编码器(如 nmc-encoder 的 `TextPerceptor`)由调用方
+    /// 在 L10/L9 侧适配后注入;`repo-wiki` 的生产依赖面因此不再含 `nmc-encoder`。
+    ///
+    /// WHY 取 `self` 而非关联函数:保留链式构造中已设置的 `vector_dim`
+    /// (旧 `with_text_encoder` 是关联函数,会静默把 `vector_dim` 重置为 `None`)。
+    ///
+    /// WHY 注入端口只对 [`Self::embed_async`] 生效:同步 [`Self::embed`] 不得
+    /// `block_on` 异步端口(死锁,见模块文档),故同步面恒走占位路径。
+    #[must_use]
+    pub fn with_embedder(mut self, embedder: Arc<dyn TextEmbeddingPort>) -> Self {
+        self.text_encoder = Some(embedder);
+        self
     }
 
     /// 关联函数入口(向后兼容):默认占位哈希路径
@@ -76,14 +103,14 @@ impl WikiGenerator {
         Self::new().generate_from_quest(quest)
     }
 
-    /// 从 Quest 结果生成 Wiki 条目(实例方法,按注入编码器选择嵌入路径)
+    /// 从 Quest 结果生成 Wiki 条目(实例方法,同步面恒走占位嵌入)
     ///
     /// 为每个 `TaskStatus::Completed` 的 Task 生成一个 `WikiEntry`:
     /// - `entry_id`:`{quest_id}::{task_id}`(保证全局唯一)
     /// - `title`:Task description 前 50 字符(防止过长)
     /// - `content`:Task description 全文
     /// - `tags`:`["quest", quest_id]`(便于按 Quest 过滤)
-    /// - `embedding`:NMC 语义路径(有编码器)或 SHA-256 占位(默认)
+    /// - `embedding`:SHA-256 占位(同步 [`Self::embed`];注入端口不改变本路径)
     pub fn generate_from_quest(&self, quest: &Quest) -> Vec<WikiEntry> {
         self.generate_task_entries(quest)
     }
@@ -155,41 +182,61 @@ impl WikiGenerator {
             .collect()
     }
 
-    /// 生成内容嵌入 — 编码器可用时走 NMC 语义路径,否则占位哈希
+    /// 生成内容嵌入 — 同步面,恒走 SHA-256 占位哈希路径
     ///
-    /// # 错误策略(WHY)
-    /// NMC 编码失败(如 ONNX 模型损坏)时回退占位哈希并记录 warning,
-    /// 保证知识沉淀路径永不因编码器故障而中断(fail-open 于降级路径)。
+    /// # WHY 不再按注入端口分支(依赖倒置的必然结果)
+    /// L0 `TextEmbeddingPort::embed` 是异步的;在同步方法内用 `block_on` 驱动它会
+    /// 阻塞当前 runtime 线程,而端口 future 恰恰需要该线程推进 ⇒ 在 async 上下文
+    /// **死锁**(见模块文档)。故同步面只保留占位路径。
+    ///
+    /// # 行为不变性(WHY 可以断言逐位不变)
+    /// 倒置前全仓 `with_text_encoder` **零生产调用方**,生产恒走 `None` 分支
+    /// ⇒ 本方法对生产调用方(`generate_from_quest` / `generate_ingest_entries` /
+    /// `knowledge_ports::WikiTextEmbedder` 的 `spawn_blocking`)输出与倒置前
+    /// **逐位一致**(同维度、同 SHA-256 扩展、同归一化)。需要语义嵌入的调用方
+    /// 改走 [`Self::embed_async`]。
     pub fn embed(&self, content: &str) -> Vec<f32> {
         let dim = self.vector_dim.unwrap_or(512);
-        match &self.text_encoder {
-            Some(encoder) => {
-                let input = PerceptionInput::Text(content.to_string());
-                match encoder.perceive(&input) {
-                    Ok(element) if self.vector_dim.is_none() || element.embedding.len() == dim => {
-                        element.embedding
-                    }
-                    Ok(element) => {
-                        tracing::warn!(
-                            expected = dim,
-                            actual = element.embedding.len(),
-                            "NMC 文本编码维度不符,回退同维度占位哈希嵌入"
-                        );
-                        Self::placeholder_embedding_with_dim(content, dim)
-                    }
-                    Err(err) => {
-                        tracing::warn!(error = %err, "NMC 文本编码失败,回退占位哈希嵌入");
-                        Self::placeholder_embedding_with_dim(content, dim)
-                    }
-                }
-            }
-            None => Self::placeholder_embedding_with_dim(content, dim),
+        Self::placeholder_embedding_with_dim(content, dim)
+    }
+
+    /// 生成内容嵌入 — 异步面,优先使用注入的 L0 文本嵌入端口
+    ///
+    /// # 语义
+    /// - **未注入端口**:回退到与同步 [`Self::embed`] **逐位一致**的 SHA-256 占位向量。
+    /// - **已注入端口**:取端口输出;当 `with_vector_dim` 显式指定了维度而端口输出
+    ///   维度不符时,回退到该维度的占位向量并记录 warning —— 避免静默破坏
+    ///   `WikiConfig.vector_dim` 契约(与倒置前 `embed()` 的维度守卫同口径)。
+    /// - **端口失败**:以 [`EmbeddingError`] **显式上抛**。WHY 不再 fail-open:
+    ///   端口是调用方注入的实现,其失败是「注入物不可用」的确定信号;吞掉它会让
+    ///   调用方误以为拿到了语义向量,把故障藏进知识库。降级只保留在**维度不符**
+    ///   这一「端口可用但与存储契约错配」的情形。
+    ///
+    /// # WHY 必须是 async 而非同步
+    /// 端口契约 `TextEmbeddingPort::embed` 返回 boxed future;本方法在 async 上下文
+    /// 直接 `.await` 它,不引入任何 `block_on`,因此无死锁面。
+    pub async fn embed_async(&self, content: &str) -> Result<Vec<f32>, EmbeddingError> {
+        let dim = self.vector_dim.unwrap_or(512);
+        let Some(port) = self.text_encoder.as_ref() else {
+            return Ok(Self::placeholder_embedding_with_dim(content, dim));
+        };
+
+        let embedding = port.embed(content).await?;
+        if self.vector_dim.is_none() || embedding.values.len() == dim {
+            return Ok(embedding.values);
         }
+
+        tracing::warn!(
+            expected = dim,
+            actual = embedding.values.len(),
+            "注入端口的嵌入维度不符,回退同维度占位哈希嵌入"
+        );
+        Ok(Self::placeholder_embedding_with_dim(content, dim))
     }
 
     /// 将 SHA-256 哈希(32 字节)扩展为 512-dim f32 向量
     ///
-    /// WHY:无 NMC 编码器时的确定性占位向量,用于验证检索流程与去重。
+    /// WHY:无注入端口时的确定性占位向量,用于验证检索流程与去重。
     ///
     /// 算法:32 字节哈希 → 每字节重复 16 次 → 归一化到 [0, 1]
     /// 32 × 16 = 512,正好填满 CLV 维度。
@@ -226,7 +273,51 @@ impl WikiGenerator {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use nexus_contracts::knowledge::{EmbeddingSpec, EncoderId, QueryEmbedding};
     use nexus_contracts::{Task, ThinkingMode};
+    use nmc_encoder::{PerceptionInput, Perceptor};
+    use std::future::Future;
+    use std::pin::Pin;
+
+    /// 测试面 L0 端口实现 — 把 L2 `nmc_encoder::TextPerceptor` 适配为
+    /// `TextEmbeddingPort`。
+    ///
+    /// WHY 只存在于测试面:依赖倒置后 L5 生产代码不再引用 nmc-encoder(该依赖已
+    /// 降为 `[dev-dependencies]`),具体编码器的适配由调用方在 L10/L9 侧提供;
+    /// 这里保留同一适配是为了让原「端口语义路径」的断言语义逐条可验证。
+    struct NmcTextEmbedder {
+        perceptor: nmc_encoder::TextPerceptor,
+    }
+
+    impl TextEmbeddingPort for NmcTextEmbedder {
+        fn embed<'a>(
+            &'a self,
+            text: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<QueryEmbedding, EmbeddingError>> + Send + 'a>>
+        {
+            Box::pin(async move {
+                let input = PerceptionInput::Text(text.to_string());
+                let element = self
+                    .perceptor
+                    .perceive(&input)
+                    .map_err(|error| EmbeddingError::Failed(error.to_string()))?;
+                Ok(QueryEmbedding {
+                    spec: EmbeddingSpec {
+                        dim: element.embedding.len(),
+                        encoder: EncoderId::new("nmc-text-perceptor"),
+                    },
+                    values: element.embedding,
+                })
+            })
+        }
+    }
+
+    /// 默认 `NmcConfig`(model_dir 空)⇒ 字节频率降级路径,输出 text_dim 维。
+    fn nmc_embedder() -> Arc<dyn TextEmbeddingPort> {
+        Arc::new(NmcTextEmbedder {
+            perceptor: nmc_encoder::TextPerceptor::new(nmc_encoder::NmcConfig::default()),
+        })
+    }
 
     fn make_quest_with_tasks(tasks: Vec<Task>) -> Quest {
         Quest {
@@ -346,31 +437,45 @@ mod tests {
         assert_eq!(entries[0].content, "实现 Wiki 存储层");
     }
 
-    // === P1-1:NMC 语义编码路径测试 ===
+    // === P1-1:端口语义编码路径测试(依赖倒置后经 embed_async) ===
+    //
+    // WHY 这三例从同步 `embed()` 迁到异步 `embed_async()`:倒置后端口是 L0
+    // 异步契约,同步面不得 `block_on` 它(死锁,见模块文档),故端口语义路径只能
+    // 经异步面验证。断言语义(维度 / 确定性 / 可区分 / 维度不符回退占位)逐条不变,
+    // 变的只是被测入口与端口实现来源。
 
-    /// 注入编码器后 embed 走 NMC 字节频率降级路径(无 ONNX 模型时 text_dim 维)
-    #[test]
-    fn test_embed_with_text_encoder_byte_frequency_fallback() {
-        let config = nmc_encoder::NmcConfig::default(); // model_dir 空 → 降级字节频率
-        let encoder = nmc_encoder::TextPerceptor::new(config);
-        let generator = WikiGenerator::with_text_encoder(encoder);
+    /// 注入端口后 `embed_async` 走 NMC 字节频率降级路径(无 ONNX 模型时 text_dim 维)
+    #[tokio::test]
+    async fn test_embed_async_with_port_byte_frequency_fallback() {
+        let generator = WikiGenerator::new().with_embedder(nmc_embedder());
 
-        let embedding = generator.embed("Tokio 是 Rust 的异步运行时");
+        let embedding = generator
+            .embed_async("Tokio 是 Rust 的异步运行时")
+            .await
+            .expect("端口路径必须成功");
         // 字节频率降级路径输出维度 = text_dim(默认 256),而非占位路径的 512
         assert_eq!(embedding.len(), 256);
         // 确定性:相同输入两次嵌入结果一致
-        let again = generator.embed("Tokio 是 Rust 的异步运行时");
+        let again = generator
+            .embed_async("Tokio 是 Rust 的异步运行时")
+            .await
+            .expect("端口路径必须成功");
         assert_eq!(embedding, again);
     }
 
-    /// 语义路径下不同文本产生不同嵌入(字节频率桶计数)
-    #[test]
-    fn test_embed_with_text_encoder_distinguishes_content() {
-        let encoder = nmc_encoder::TextPerceptor::new(nmc_encoder::NmcConfig::default());
-        let generator = WikiGenerator::with_text_encoder(encoder);
+    /// 端口语义路径下不同文本产生不同嵌入(字节频率桶计数)
+    #[tokio::test]
+    async fn test_embed_async_with_port_distinguishes_content() {
+        let generator = WikiGenerator::new().with_embedder(nmc_embedder());
 
-        let a = generator.embed("异步并发");
-        let b = generator.embed("同步串行");
+        let a = generator
+            .embed_async("异步并发")
+            .await
+            .expect("端口路径必须成功");
+        let b = generator
+            .embed_async("同步串行")
+            .await
+            .expect("端口路径必须成功");
         assert_ne!(a, b);
     }
 
@@ -386,12 +491,16 @@ mod tests {
         assert_eq!(entries[0].embedding.len(), 256);
     }
 
-    #[test]
-    fn test_explicit_dimension_mismatch_uses_configured_placeholder() {
-        let encoder = nmc_encoder::TextPerceptor::new(nmc_encoder::NmcConfig::default());
-        let generator = WikiGenerator::with_text_encoder(encoder).with_vector_dim(128);
+    #[tokio::test]
+    async fn test_explicit_dimension_mismatch_uses_configured_placeholder() {
+        let generator = WikiGenerator::new()
+            .with_embedder(nmc_embedder())
+            .with_vector_dim(128);
 
-        let embedding = generator.embed("显式维度优先");
+        let embedding = generator
+            .embed_async("显式维度优先")
+            .await
+            .expect("端口路径必须成功");
         assert_eq!(embedding.len(), 128);
         assert_eq!(
             embedding,

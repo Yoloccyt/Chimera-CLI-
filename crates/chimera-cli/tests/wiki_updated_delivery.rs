@@ -100,8 +100,11 @@ async fn production_assembly_path_delivers_wiki_updated_to_shared_bus() {
         .get()
         .await
         .expect("工作流平面（生产 store 持有者）应可打开");
+    // WHY 走 `plane.ports.write` 而非兼容句柄：端口聚合与 store 由同一 `WikiStore`
+    // 实例同源派生，故本断言同时锁住「端口面也持有注入了共享总线的那个实例」。
     plane
-        .store
+        .ports
+        .write
         .insert(entry("a1-production"))
         .await
         .expect("写入条目失败");
