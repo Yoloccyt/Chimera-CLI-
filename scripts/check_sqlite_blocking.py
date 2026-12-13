@@ -84,6 +84,25 @@ DB_CALL = re.compile(
 TEST_MARKER = re.compile(r"#\[cfg\(test\)\]")
 INCLUDE_TESTS = False  # flipped by scan_tree(include_tests=...)
 
+# WHY 需要 `.await` 判定（精度修复，W-V8 2026-12-13）：`DB_CALL` 是纯词法正则，
+# 既不区分接收者类型（async trait 的 `.query_by_error_signature` / `.execute`
+# 与 rusqlite 同步方法同名），也不区分调用是否被 `.await`。但**同步 rusqlite
+# 方法不可能被 `.await`** —— 它返回的是同步值，`.await` 会直接编译失败。因此
+# 「括号配平后的 `)` 之后紧跟 `.await`（中间无 `?` 等其它 token）」在编译期就
+# 证明该调用返回 Future ⇒ 它是 async 方法而非阻塞同步 rusqlite 调用 ⇒ 不应判红。
+# 三条保守边界（宁可误报、绝不漏报）：
+#   1. 括号必须在**本行内**配平；跨行未配平的多行调用一律维持判红；
+#   2. `.await` 必须紧跟配平后的 `)`（允许跨行空白），中间出现 `?` 等其它 token
+#      即不得跳过 —— `)?.await` 是「同步调用 `?` 展开后得到 Future 再 await」的
+#      反例形态，仍可能真实阻塞；
+#   3. `.await` 之后不得紧跟标识符字符（排除 `.await_foo` 这类方法名）。
+AWAIT_AFTER_CALL = re.compile(r"\.await(?![A-Za-z0-9_])")
+# 配平 `)` 在行尾、`.await` 在后续行时允许的最大前瞻行数。
+AWAIT_LOOKAHEAD_LINES = 3
+# 匹配末尾与调用左括号之间允许出现的字符：仅标识符续写与空白
+# （`Connection::open` 分支只吃到 `open`，由 `_in_memory` 这类后缀续写到 `(`）。
+CALL_GAP = re.compile(r"[A-Za-z0-9_ \t]*\(")
+
 
 def strip_noise(line):
     """Remove string literals and line comments so braces/parens are real.
@@ -113,6 +132,70 @@ def strip_noise(line):
         out.append(c)
         i += 1
     return "".join(out)
+
+
+def _call_directly_awaited(code, lines, lineno, match):
+    """判断一个 DB_CALL 命中是否「被紧随的 `.await` 直接等待」。
+
+    WHY（精度修复，W-V8 2026-12-13）：`DB_CALL` 是纯词法正则，不区分接收者类型，
+    于是 async trait 的同名方法（`CardQuery::query_by_error_signature` /
+    `ToolExecutor::execute` 等）与 rusqlite 同步方法一并命中。但**同步 rusqlite
+    方法的返回值不可能被 `.await`**（它返回同步值，`.await` 会直接编译失败），
+    所以「调用自身的 `)` 之后紧跟 `.await`」在编译期就证明该调用返回 Future
+    ⇒ 它是 async 方法而非阻塞同步 rusqlite 调用 ⇒ 不应判红。
+
+    三条保守边界（宁可误报、绝不漏报）：
+      1. 括号必须在**本行内**配平；跨行未配平的多行调用一律维持判红（无法在本
+         行确认 `)` 就是本次调用的收尾）；
+      2. 配平 `)` 与 `.await` 之间不得有 `?` 等其它 token —— `)?.await` 是
+         「同步调用 `?` 展开后得到 Future 再 await」的反例形态，仍可能真实阻塞；
+      3. `.await` 之后不得紧跟标识符字符（排除 `.await_foo` 这类方法名）。
+    """
+    end = match.end()
+    if code[end - 1:end] == "(":
+        open_idx = end - 1
+    else:
+        gap = CALL_GAP.match(code, end)
+        if not gap:
+            return False            # 找不到本次调用的 `(` ⇒ 保守判红
+        open_idx = gap.end() - 1
+
+    # --- 本行内括号配平；未配平（多行调用）⇒ 保守判红 ---
+    depth = 0
+    close_idx = None
+    for i in range(open_idx, len(code)):
+        if code[i] == "(":
+            depth += 1
+        elif code[i] == ")":
+            depth -= 1
+            if depth == 0:
+                close_idx = i
+                break
+    if close_idx is None:
+        return False
+
+    # --- 紧随其后的非空白 token 是否恰为 `.await`（允许跨行空白） ---
+    tail = code[close_idx + 1:]
+    nxt = lineno                      # lines 为 0 基，lineno 为 1 基 ⇒ 下一行下标
+    while (not tail.strip() and nxt < len(lines)
+           and nxt < lineno + AWAIT_LOOKAHEAD_LINES):
+        tail += strip_noise(lines[nxt])
+        nxt += 1
+    return bool(AWAIT_AFTER_CALL.match(tail.lstrip()))
+
+
+def _line_all_db_calls_directly_awaited(code, lines, lineno):
+    """本行的**每一个** DB_CALL 命中都被直接 await 时返回 True。
+
+    WHY 取「全部」而非「任一」：一行内可能同时存在被 await 的 async 方法与真正的
+    同步阻塞调用，任一命中未被直接 await 就必须维持判红（保守方向：只消除
+    编译期可证的非阻塞命中，绝不新增漏报）。
+    """
+    matches = list(DB_CALL.finditer(code))
+    if not matches:
+        return False
+    return all(_call_directly_awaited(code, lines, lineno, m)
+               for m in matches)
 
 
 def scan_text(text, relpath):
@@ -173,7 +256,9 @@ def scan_text(text, relpath):
         # second `not in_test` here would make --include-tests a no-op, which
         # the fixture for exactly that flag now guards against.)
         if (async_body_depth is not None and DB_CALL.search(code)
-                and not sync_ctxs):
+                and not sync_ctxs
+                and not _line_all_db_calls_directly_awaited(
+                    code, lines, lineno)):
             findings.append((relpath, lineno))
 
         # --- advance depth AFTER attribution (same as await gate) ---
@@ -332,6 +417,22 @@ pub async fn multiline_l1_wrapper() {   // S1'': ADR-328 S5-6 converged form --
     let _c = rusqlite::Connection::open_in_memory().unwrap(); // MARK_ML_TAIL_GAP
 }
 
+pub async fn awaited_async_method() {     // S5: directly awaited async method
+    let _ = x.query_by_error_signature(1).await;   // MARK_AWAITED_ASYNC (clean)
+}
+
+pub async fn try_then_await() {           // S6: `?)` + `.await` -> STILL GAP
+    let _ = c.query_row("s", [], |_| Ok(fut))?.await;  // MARK_TRY_AWAIT (GAP)
+}
+
+pub async fn multiline_unbalanced() {     // S7: parens NOT balanced in-line
+    let _ = c.execute_transaction(        // MARK_ML_UNBALANCED (GAP)
+        vec![1],
+        "tool",
+    )
+    .await;
+}
+
 #[cfg(test)]
 mod tests {                         // L26
     #[tokio::test]
@@ -370,6 +471,9 @@ def selftest():
         L_WRAP = ln("MARK_WRAP_INNER")
         L_ML1, L_ML2 = ln("MARK_ML_INNER "), ln("MARK_ML_INNER2")
         L_ML_TAIL = ln("MARK_ML_TAIL_GAP")
+        L_AWAITED = ln("MARK_AWAITED_ASYNC")
+        L_TRY_AWAIT = ln("MARK_TRY_AWAIT")
+        L_ML_UNBAL = ln("MARK_ML_UNBALANCED")
         ROOT = base
         CRATES = fixture_crates
         ALLOWLIST = os.path.join(base, "scripts", "sqlite_blocking_allowlist.txt")
@@ -404,6 +508,19 @@ def selftest():
         # async fn body).
         cases.append(("post-call DB line after multi-line wrapper -> GAP",
                       ("crates/fixture-store/src/lib.rs", L_ML_TAIL) in keys))
+        # W-V8 precision teeth (2026-12-13): a DB_CALL hit whose own `)` is
+        # immediately followed by `.await` is a compile-time proof that the call
+        # returns a Future (a sync rusqlite method cannot be awaited) => not a
+        # blocking call => must NOT be red. The two counter-directions stay red:
+        # `)?.await` (the `?` means the sync value was unwrapped first) and a
+        # multi-line call whose parens are not balanced on the hit line.
+        cases.append(("awaited async method -> not GAP",
+                      ("crates/fixture-store/src/lib.rs", L_AWAITED)
+                      not in keys))
+        cases.append(("`?)` + `.await` -> still GAP",
+                      ("crates/fixture-store/src/lib.rs", L_TRY_AWAIT) in keys))
+        cases.append(("multi-line unbalanced call -> still GAP",
+                      ("crates/fixture-store/src/lib.rs", L_ML_UNBAL) in keys))
         # allowlist mechanics: live keys suppress; unknown key = GAP stands;
         # stale key (no matching finding) fails. Register ALL findings so the
         # fixture cannot drift from the scanner's output (L27 lesson: every DB
