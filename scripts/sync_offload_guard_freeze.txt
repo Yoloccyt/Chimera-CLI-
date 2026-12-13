@@ -28,4 +28,9 @@ gsoe-evolution/src/fitness_parallel.rs::score_batch|NO_ASYNC_BOUNDARY
 hcw-window/src/parallel.rs::score_parallel|NO_ASYNC_BOUNDARY
 nmc-encoder/src/parallel.rs::perceive_parallel|NO_ASYNC_BOUNDARY
 osa-coordinator/src/parallel.rs::compute_five_masks_parallel|NO_ASYNC_BOUNDARY
-repo-wiki/src/vector/parallel.rs::knn_batch_parallel|NO_ASYNC_BOUNDARY
+# REMOVED(gone): repo-wiki/src/vector/parallel.rs::knn_batch_parallel|NO_ASYNC_BOUNDARY
+#   W-V8 8.3（2026-12-13）删除失效锚点行。核对：crates/repo-wiki/src/vector/parallel.rs
+#   磁盘不存在（src/vector/ 下仅 hnsw_store.rs）；全仓 crates/** 零命中 `knn_batch_parallel`
+#   （仅剩 docs/ 与本文件 / compute_offload_reachability_freeze.txt 的历史登记）。
+#   同符号在 G-87 台账已按同一事实登记为 REMOVED(gone)（见该文件 :82-86）。
+#   本行为注释（load_freeze 跳过 `#` 开头行），不构成锚点行；台账锚点 13 → 12，只减不增。
