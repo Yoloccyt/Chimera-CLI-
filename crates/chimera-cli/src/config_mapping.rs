@@ -186,6 +186,10 @@ pub fn workflow_config_to_port_config(
         io_start_interval: Duration::from_millis(cfg.io_start_interval_ms),
         subprocess_start_interval: Duration::from_millis(cfg.subprocess_start_interval_ms),
         aging_tick_threshold: cfg.aging_tick_threshold,
+        // W-V8 P3（ADR-370）：CPU 分块开关。默认 0 ⇒ L5 driver 走单闭包路径，
+        // 与本映射引入该字段前逐字等价；> 0 时未注册分块执行体的 kind 由 L5
+        // 分派面 fail-closed 拒绝（不在本映射面判定）。
+        cpu_chunk_size: cfg.cpu_chunk_size,
         ..WorkflowPortConfig::default()
     };
     port.validate().map_err(|e| {

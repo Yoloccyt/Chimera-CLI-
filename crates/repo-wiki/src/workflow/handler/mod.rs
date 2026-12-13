@@ -23,20 +23,25 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use nexus_contracts::knowledge::{KnowledgeHit, KnowledgeQuery, SearchLimit};
+use nexus_contracts::knowledge::KnowledgeHit;
 use nexus_contracts::spec::l5_error::ClassifiedError;
 use nexus_contracts::workflow_contract::{
-    BoxFuture, WorkflowContext, WorkflowError, WorkflowKind, WorkflowOutput, WorkflowTask,
+    WorkflowContext, WorkflowError, WorkflowKind, WorkflowTask,
 };
-use nexus_contracts::Quest;
-use nexus_core::CLV;
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 
 use crate::skills::loader::{LoadedSkill, ProgressiveSkillLoader};
 use crate::store::{IngestSummary, WikiStore};
 use crate::workflow::error_map::wiki_error_to_workflow;
+
+mod ingest;
+mod rebuild;
+mod search;
+mod skill_load;
+
+pub use search::WikiSearchInput;
+pub use skill_load::SkillLoadInput;
 
 /// 登记稳定错误码后委托信封映射唯一真值源（W-V7 P3 / SubTask 3.3）。
 ///
@@ -167,62 +172,6 @@ struct WikiIngestTask {
     sinks: Arc<WorkflowSinks>,
 }
 
-impl WorkflowTask for WikiIngestTask {
-    fn kind(&self) -> WorkflowKind {
-        WorkflowKind::WikiIngest
-    }
-
-    fn run_async<'a>(
-        &'a self,
-        input: &'a [u8],
-        context: &'a WorkflowContext,
-    ) -> BoxFuture<'a, Result<WorkflowOutput, WorkflowError>> {
-        Box::pin(async move {
-            check_entry(context)?;
-            let quest: Quest = serde_json::from_slice(input).map_err(|error| {
-                WorkflowError::InvalidInput(format!("Quest JSON 解析失败: {error}"))
-            })?;
-            let summary = self
-                .store
-                .ingest_quest(&quest)
-                .await
-                .map_err(record_and_map)?;
-            let digest = sha256_hex(
-                format!(
-                    "{}:{}:{}",
-                    summary.quest_id, summary.entries_written, summary.anchors_written
-                )
-                .as_bytes(),
-            );
-            let metrics = vec![
-                (
-                    "entries_written".to_string(),
-                    summary.entries_written as f64,
-                ),
-                (
-                    "anchors_written".to_string(),
-                    summary.anchors_written as f64,
-                ),
-            ];
-            *self.sinks.ingest.lock().await = Some(summary);
-            Ok(WorkflowOutput {
-                output_digest: digest,
-                artifacts: Vec::new(),
-                metrics,
-            })
-        })
-    }
-}
-
-/// WikiSearch 节点输入（JSON）
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WikiSearchInput {
-    /// 关键词查询文本
-    pub text: String,
-    /// 结果上限（SearchLimit 校验，0 = 空结果）
-    pub limit: usize,
-}
-
 /// WikiSearch —— 单节点读路径（`chimera wiki <query>`）
 ///
 /// 经 typed `WikiStore::search`（HNSW dense + FTS5 sparse + RRF 融合），
@@ -232,52 +181,6 @@ struct WikiSearchTask {
     sinks: Arc<WorkflowSinks>,
 }
 
-impl WorkflowTask for WikiSearchTask {
-    fn kind(&self) -> WorkflowKind {
-        WorkflowKind::WikiSearch
-    }
-
-    fn run_async<'a>(
-        &'a self,
-        input: &'a [u8],
-        context: &'a WorkflowContext,
-    ) -> BoxFuture<'a, Result<WorkflowOutput, WorkflowError>> {
-        Box::pin(async move {
-            check_entry(context)?;
-            let parsed: WikiSearchInput = serde_json::from_slice(input).map_err(|error| {
-                WorkflowError::InvalidInput(format!("WikiSearch 输入解析失败: {error}"))
-            })?;
-            let limit = SearchLimit::new(parsed.limit)
-                .map_err(|error| WorkflowError::InvalidInput(format!("检索上限非法: {error}")))?;
-            let hits = self
-                .store
-                .search(
-                    KnowledgeQuery {
-                        text: parsed.text,
-                        limit,
-                    },
-                    None,
-                )
-                .await
-                .map_err(record_and_map)?;
-            let digest = sha256_hex(
-                hits.iter()
-                    .map(|hit| hit.entry_id.as_str())
-                    .collect::<Vec<_>>()
-                    .join(",")
-                    .as_bytes(),
-            );
-            let hit_count = hits.len() as f64;
-            *self.sinks.search.lock().await = hits;
-            Ok(WorkflowOutput {
-                output_digest: digest,
-                artifacts: Vec::new(),
-                metrics: vec![("hits".to_string(), hit_count)],
-            })
-        })
-    }
-}
-
 /// WikiIndexRebuild —— HNSW 全量重建的 DAG 执行体。
 ///
 /// 异步入口是唯一可行的不阻塞 runtime 方案：快照是 SQLite 异步读，建图已由
@@ -285,69 +188,6 @@ impl WorkflowTask for WikiSearchTask {
 /// `Cpu` 节点的外层 `run_cpu_via_bridge` 必须对本 kind 放行 async 入口。
 struct WikiIndexRebuildTask {
     store: WikiStore,
-}
-
-impl WorkflowTask for WikiIndexRebuildTask {
-    fn kind(&self) -> WorkflowKind {
-        WorkflowKind::WikiIndexRebuild
-    }
-
-    fn run_async<'a>(
-        &'a self,
-        _input: &'a [u8],
-        context: &'a WorkflowContext,
-    ) -> BoxFuture<'a, Result<WorkflowOutput, WorkflowError>> {
-        Box::pin(async move {
-            check_entry(context)?;
-            let started = Instant::now();
-            let rebuilds_before = self.store.metrics().rebuilds.snapshot().total;
-            let entries = self.store.count().await.map_err(record_and_map)?;
-            let rebuild = self
-                .store
-                .ensure_hnsw_index_for_workflow(super::driver::current_cpu_task_kind());
-            tokio::time::timeout_at(tokio::time::Instant::from_std(context.deadline), rebuild)
-                .await
-                .map_err(|_| WorkflowError::DeadlineExceeded)?
-                .map_err(record_and_map)?;
-            if Instant::now() > context.deadline {
-                return Err(WorkflowError::DeadlineExceeded);
-            }
-            let epoch = self
-                .store
-                .hnsw_built_epoch()
-                .map(|value| value.to_string())
-                .unwrap_or_else(|| "unchanged".to_string());
-            let rebuilds = self
-                .store
-                .metrics()
-                .rebuilds
-                .snapshot()
-                .total
-                .saturating_sub(rebuilds_before);
-            let digest = sha256_hex(format!("hnsw:{epoch}:{entries}").as_bytes());
-            Ok(WorkflowOutput {
-                output_digest: digest,
-                artifacts: Vec::new(),
-                metrics: vec![
-                    ("total_entries".to_string(), f64::from(entries)),
-                    ("rebuild_attempts".to_string(), rebuilds as f64),
-                    (
-                        "duration_ms".to_string(),
-                        started.elapsed().as_millis() as f64,
-                    ),
-                ],
-            })
-        })
-    }
-}
-
-/// SkillLoad 节点输入（JSON）
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SkillLoadInput {
-    /// 目标技能 ID（加载器索引键）
-    pub skill_id: String,
-    /// 技能自身嵌入（CLV 分量，自相似度 = 1.0 恒过门控）
-    pub embedding: Vec<f32>,
 }
 
 /// SkillLoad —— 每技能一节点并行 body on demand（`chimera wiki --skills`）
@@ -364,47 +204,6 @@ struct SkillLoadTask {
     sinks: Arc<WorkflowSinks>,
 }
 
-impl WorkflowTask for SkillLoadTask {
-    fn kind(&self) -> WorkflowKind {
-        WorkflowKind::SkillLoad
-    }
-
-    fn run_async<'a>(
-        &'a self,
-        input: &'a [u8],
-        context: &'a WorkflowContext,
-    ) -> BoxFuture<'a, Result<WorkflowOutput, WorkflowError>> {
-        Box::pin(async move {
-            check_entry(context)?;
-            let parsed: SkillLoadInput = serde_json::from_slice(input).map_err(|error| {
-                WorkflowError::InvalidInput(format!("SkillLoad 输入解析失败: {error}"))
-            })?;
-            let clv = CLV::from_vec(parsed.embedding)
-                .map_err(|error| WorkflowError::InvalidInput(format!("技能嵌入非法: {error}")))?;
-            let window = self.loader.index_count().max(1);
-            // 见模块级 doc：full_load 取全集（并列嵌入正确性），缓存去重
-            let loaded = self.loader.load_skills(&clv, window, window).await;
-            let skill = loaded
-                .iter()
-                .find(|item| item.metadata.skill_id == parsed.skill_id)
-                .ok_or_else(|| {
-                    WorkflowError::Permanent(format!(
-                        "技能 '{}' 未在加载窗内命中(索引数 {window})",
-                        parsed.skill_id
-                    ))
-                })?;
-            let body_bytes = skill.body.code.len() as f64;
-            let digest = sha256_hex(skill.body.code.as_bytes());
-            self.sinks.skills.lock().await.push(skill.clone());
-            Ok(WorkflowOutput {
-                output_digest: digest,
-                artifacts: vec![parsed.skill_id],
-                metrics: vec![("body_bytes".to_string(), body_bytes)],
-            })
-        })
-    }
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -413,6 +212,8 @@ mod tests {
     use crate::skills::loader::skill_metadata_from_graph;
     use crate::workflow::{WikiWorkflowPort, WorkflowPortConfig};
     use crate::WikiError;
+    use nexus_contracts::Quest;
+    use nexus_core::CLV;
 
     fn temp_store() -> (tempfile::TempDir, WikiStore) {
         let tmp = tempfile::tempdir().expect("临时目录");

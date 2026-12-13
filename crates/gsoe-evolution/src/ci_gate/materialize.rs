@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::gate::{CiCoverage, CiGateError, CiGateResult};
+use super::sandbox_exit::run_sandboxed_to_completion;
 
 // ============================================================
 // CandidateBinding — 候选与物化工作树的内容绑定
@@ -313,11 +314,13 @@ impl WorkspaceRevision {
             std::fs::canonicalize(root).map_err(|error| CiGateError::SubprocessUnavailable {
                 reason: format!("解析工作树根目录 {} 失败: {error}", root.display()),
             })?;
-        let head = std::process::Command::new("git")
-            .current_dir(&root)
-            .args(["rev-parse", "HEAD"])
-            .output()
-            .ok()
+        // W-V8 Phase 3b(Q5):经**执行级沙箱**执行(`cwd = root`,`SandboxStdio::Piped`)。
+        // 策略拒绝 / 策略退化 / 沙箱不可用 ⇒ **显式失败**(`?` 上抛),不再静默降级为
+        // "ungit"(那会削弱候选绑定的 HEAD 证据链)。
+        // `git` **本身**执行失败(启动失败 / exit≠0)的既有 fail-open 行为逐字保留:
+        // `run_sandboxed_to_completion` 对启动失败返回 `Ok(None)`、对非零退出返回
+        // `Ok(Some(output))`,二者都落到 `filter(success)` 之后的 "ungit"。
+        let head = run_sandboxed_to_completion("git", &["rev-parse", "HEAD"], &root)?
             .filter(|output| output.status.success())
             .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
             .unwrap_or_else(|| "ungit".to_string());
@@ -362,17 +365,23 @@ fn workspace_files(root: &Path) -> Result<Vec<PathBuf>, CiGateError> {
         files.sort();
         return Ok(files);
     }
-    if let Ok(output) = std::process::Command::new("git")
-        .current_dir(root)
-        .args([
+    // W-V8 Phase 3b(Q5):经**执行级沙箱**执行(`cwd = root`,`SandboxStdio::Piped`)。
+    // 策略拒绝 / 策略退化 / 沙箱不可用 ⇒ **显式失败**(`?` 上抛),不再静默回落到
+    // `collect_workspace_files`。
+    // `git` **本身**执行失败(启动失败 / exit≠0)的既有回落行为逐字保留;原始字节
+    // NUL 切分(`output.stdout.split(|byte| *byte == 0)`)不受影响 —— 沙箱句柄给的是
+    // raw bytes(不得改用 `String` 解码,否则 NUL 分隔被破坏)。
+    if let Some(output) = run_sandboxed_to_completion(
+        "git",
+        &[
             "ls-files",
             "--cached",
             "--others",
             "--exclude-standard",
             "-z",
-        ])
-        .output()
-    {
+        ],
+        root,
+    )? {
         if output.status.success() {
             let mut files: Vec<PathBuf> = output
                 .stdout

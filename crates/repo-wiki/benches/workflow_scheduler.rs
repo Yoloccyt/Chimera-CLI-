@@ -17,9 +17,11 @@ use std::time::Duration;
 use criterion::{criterion_group, criterion_main, Criterion};
 use nexus_contracts::workflow_contract::{
     DagId, DagSpec, NodeId, NodeSpec, ResourceBudget, ResourceClass, RetryPolicy, WorkflowContext,
-    WorkflowError, WorkflowKind, WorkflowOutput, WorkflowPort, WorkflowSubmission, WorkflowTask,
+    WorkflowError, WorkflowKind, WorkflowOutput, WorkflowPort, WorkflowRunId, WorkflowRunState,
+    WorkflowSubmission, WorkflowTask,
 };
 use nexus_contracts::TaskPriority;
+use repo_wiki::workflow::chunked::ChunkedCpuTask;
 use repo_wiki::workflow::{WikiWorkflowPort, WorkflowPortConfig};
 
 /// 内存桩 handler —— 立即成功,零 IO
@@ -196,6 +198,17 @@ fn bench_workflow(c: &mut Criterion) {
         });
     }
     group.finish();
+    // W-V8 P3（ADR-370）：分块 vs 单闭包的**调度开销**对拍（阈值 [待校准]）。
+    // WHY 另起一组：既有三组全是 DbRead/Io/DbWrite 节点，driver 的分块分派面只在
+    // `ResourceClass::Cpu` + `cpu_chunk_size > 0` 下进入，三组都测不到分块开销。
+    let mut chunk_group = c.benchmark_group("workflow_scheduler_chunked");
+    chunk_group.bench_function("single_closure", |b| {
+        b.iter(|| rt.block_on(run_single_closure()));
+    });
+    chunk_group.bench_function("chunked_8x1", |b| {
+        b.iter(|| rt.block_on(run_chunked()));
+    });
+    chunk_group.finish();
     // 单行采样打印(阈值 [待校准],仅人工观测)
     for (name, shape) in [
         ("chain64", chain64() as Vec<NodeSpec>),
@@ -205,7 +218,143 @@ fn bench_workflow(c: &mut Criterion) {
         let elapsed = rt.block_on(run_shape(shape));
         println!("workflow_scheduler/{name}: {elapsed:?}  [待校准]");
     }
+    println!(
+        "workflow_scheduler_chunked/single_closure: {:?}  [待校准]",
+        rt.block_on(run_single_closure())
+    );
+    println!(
+        "workflow_scheduler_chunked/chunked_8x1: {:?}  [待校准]",
+        rt.block_on(run_chunked())
+    );
 }
 
 criterion_group!(benches, bench_workflow);
 criterion_main!(benches);
+
+// ───────────────────────── W-V8 P3：分块 vs 单闭包调度开销 ─────────────────────────
+
+/// 单块工作量（纯 CPU 记账,零 IO）
+const CHUNK_WORK: u64 = 20_000;
+/// 分块数（`cpu_chunk_size = 1` ⇒ 每块 1 个工作单元）
+const CHUNK_COUNT: usize = 8;
+
+/// 固定量纯 CPU 记账（两侧总量相同:分块 `CHUNK_COUNT × CHUNK_WORK`,
+/// 单闭包 `CHUNK_WORK × CHUNK_COUNT`）
+fn burn(work: u64) {
+    let mut acc = 0u64;
+    for i in 0..work {
+        acc = acc.wrapping_add(i);
+    }
+    std::hint::black_box(acc);
+}
+
+/// 单闭包对照桩 —— 一次做完与分块相同的总工作量
+struct WholeWorkStub;
+
+impl WorkflowTask for WholeWorkStub {
+    fn kind(&self) -> WorkflowKind {
+        WorkflowKind::WikiSearch
+    }
+
+    fn run_cpu(
+        &self,
+        _input: &[u8],
+        _context: &WorkflowContext,
+    ) -> Result<WorkflowOutput, WorkflowError> {
+        burn(CHUNK_WORK * CHUNK_COUNT as u64);
+        Ok(WorkflowOutput {
+            output_digest: "whole".into(),
+            artifacts: Vec::new(),
+            metrics: Vec::new(),
+        })
+    }
+}
+
+/// 分块桩 —— 每块做 `CHUNK_WORK`,共 `CHUNK_COUNT` 个产出块 + 1 个终止块
+struct ChunkWorkStub;
+
+impl ChunkedCpuTask for ChunkWorkStub {
+    fn kind(&self) -> WorkflowKind {
+        WorkflowKind::WikiSearch
+    }
+
+    fn run_chunk(
+        &self,
+        _input: &[u8],
+        chunk_index: usize,
+        _chunk_size: usize,
+        _context: &WorkflowContext,
+    ) -> Result<Option<WorkflowOutput>, WorkflowError> {
+        if chunk_index >= CHUNK_COUNT {
+            return Ok(None);
+        }
+        burn(CHUNK_WORK);
+        Ok(Some(WorkflowOutput {
+            output_digest: format!("chunk-{chunk_index}"),
+            artifacts: Vec::new(),
+            metrics: Vec::new(),
+        }))
+    }
+
+    fn merge(&self, parts: Vec<WorkflowOutput>) -> Result<WorkflowOutput, WorkflowError> {
+        Ok(WorkflowOutput {
+            output_digest: format!("merged-{}", parts.len()),
+            artifacts: Vec::new(),
+            metrics: Vec::new(),
+        })
+    }
+}
+
+/// 单 `Cpu` 节点提交（handlers 表必须带该 kind，分块路径下它不会被调用）
+fn cpu_submission(handler: Arc<dyn WorkflowTask>) -> WorkflowSubmission {
+    let mut handlers: HashMap<WorkflowKind, Arc<dyn WorkflowTask>> = HashMap::new();
+    handlers.insert(WorkflowKind::WikiSearch, handler);
+    WorkflowSubmission {
+        spec: DagSpec {
+            id: DagId::new("bench-cpu"),
+            nodes: vec![spec_node(
+                "cpu",
+                WorkflowKind::WikiSearch,
+                Vec::new(),
+                ResourceClass::Cpu,
+            )],
+        },
+        inputs: HashMap::new(),
+        handlers,
+    }
+}
+
+/// 紧轮询终态 —— 既有三组用 1ms sleep，会把 µs 级的分块调度开销整个掩掉
+async fn wait_terminal_tight(port: &WikiWorkflowPort, run_id: WorkflowRunId) -> Duration {
+    let started = std::time::Instant::now();
+    loop {
+        let snapshot = port.snapshot(run_id.clone()).await.expect("snapshot");
+        if !matches!(snapshot.state, WorkflowRunState::Running) {
+            return started.elapsed();
+        }
+        tokio::task::yield_now().await;
+    }
+}
+
+async fn run_single_closure() -> Duration {
+    let port = WikiWorkflowPort::in_memory(WorkflowPortConfig::default());
+    let run_id = port
+        .submit(cpu_submission(Arc::new(WholeWorkStub)))
+        .await
+        .expect("submit 受理");
+    wait_terminal_tight(&port, run_id).await
+}
+
+async fn run_chunked() -> Duration {
+    let port = WikiWorkflowPort::in_memory(WorkflowPortConfig {
+        cpu_chunk_size: 1,
+        ..WorkflowPortConfig::default()
+    });
+    port.register_chunked_cpu_handler(Arc::new(ChunkWorkStub))
+        .expect("首次注册必须成功");
+    let run_id = port
+        .submit(cpu_submission(Arc::new(WholeWorkStub)))
+        .await
+        .expect("submit 受理");
+    wait_terminal_tight(&port, run_id).await
+}

@@ -443,11 +443,13 @@ impl Default for RepoWikiHybridSearchConfig {
 
 /// L5 工作流端口资源界配置（P1：把 `WorkflowPortConfig` 的 10 个字段提升为可配置）。
 ///
-/// # WHY 只这 10 项
+/// # WHY 只这 10 项 + `cpu_chunk_size`
 /// 它们一一映射到 `repo_wiki::workflow::WorkflowPortConfig`；
 /// `cpu_task_kind` 是计算面归因键（非用户可调项）不进配置段，保持 L5 默认
-/// `TaskKind::Generic`。P5（B-3）的 `max_retry_budget` / `cpu_chunk_size` /
-/// `idempotency_enabled` 尚未落地，本段**不**预留占位字段——空占位即死配置。
+/// `TaskKind::Generic`。P5（B-3）的 `max_retry_budget` / `idempotency_enabled`
+/// 仍未落地，本段**不**预留占位字段——空占位即死配置。
+/// `cpu_chunk_size` 于 W-V8 P3（ADR-370）落地：它是唯一必须由 L10 暴露、才能让
+/// 「分块执行体已注册」这件事真正可配的开关。
 ///
 /// # 默认值口径
 /// 与 L5 `WorkflowPortConfig::default()` 同值（启动间隔 `0` = 只限并发不限间隔、
@@ -482,6 +484,19 @@ pub struct WorkflowConfig {
     pub subprocess_start_interval_ms: u64,
     /// 优先级就绪队列防饥饿阈值（调度循环轮数；`0` = 关闭）
     pub aging_tick_threshold: u64,
+    /// CPU 节点分块的工作单元上限（**默认 `0` = 不分块**，W-V8 P3 / ADR-370）
+    ///
+    /// # WHY 默认 0
+    /// `0` 时 L5 driver 走**单闭包**路径，与本字段引入前逐字等价（零行为变更）。
+    /// `> 0` 时该 kind 必须已注册分块执行体，否则 L5 分派面 fail-closed 拒绝
+    /// （稳定前缀 `CHUNKED_HANDLER_MISSING_PREFIX`）——不静默回退单闭包。
+    ///
+    /// # 旧配置兼容
+    /// 结构体级 `#[serde(default)]` 已覆盖缺省字段，旧 `omega.yaml` 缺本键时取 0；
+    /// 字段级 `#[serde(default)]` 显式再钉一次，避免未来去掉容器级属性时静默变成
+    /// 「缺键即反序列化失败」。
+    #[serde(default)]
+    pub cpu_chunk_size: usize,
 }
 
 impl Default for WorkflowConfig {
@@ -500,6 +515,8 @@ impl Default for WorkflowConfig {
             io_start_interval_ms: 0,
             subprocess_start_interval_ms: 0,
             aging_tick_threshold: 256,
+            // 0 = 不分块：默认配置与本字段引入前逐字等价（单闭包路径）
+            cpu_chunk_size: 0,
         }
     }
 }

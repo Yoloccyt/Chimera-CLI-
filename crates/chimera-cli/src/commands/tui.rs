@@ -234,7 +234,7 @@ pub async fn execute_with_ctx(
     // (与 TuiBible 回退同款错误处理准则)。
     let (pipeline, experience_result) = tokio::join!(
         build_data_pipeline(subscriber, &tui_config),
-        crate::experience_loop::spawn_experience_loop(
+        crate::experience_loop::spawn_experience_loop_with_l5_metrics(
             bus.clone(),
             Arc::clone(&engine),
             config.enable_strategy_cap,
@@ -244,6 +244,10 @@ pub async fn execute_with_ctx(
             // Task 7(D-20):组合根唯一进化反馈接线束 —— 经验闭环与 evolve
             // 编排器共享同一 router/反馈状态,不再各自建第二实例。
             ctx.evolution_feedback_plane.clone(),
+            // W-V8 P5（ADR-372）：L5 指标 registry 只读句柄 —— 既有
+            // CHIMERA_METRICS_DUMP_PATH 落盘路径追加编码 L5 段（D-17 残留闭合）。
+            // 句柄不触发惰性打开：wiki 平面未开时落盘写显式降级标记。
+            Some(ctx.workflow.l5_registry_source()),
         )
     );
     // WHY 下划线前缀持有:绑定存活至函数结束,保持后台任务与 Arc 句柄生命周期。

@@ -19,7 +19,7 @@ use anyhow::{bail, ensure, Result};
 use gsoe_evolution::rtl_shadow::{CandidateKind, FeedbackSignal};
 #[cfg(feature = "r2_unfreeze")]
 use gsoe_evolution::workflow_adapter::{
-    rollouts_from_trajectories, CiEvaluateInput, GsoeWorkflowHandlers, GsoeWorkflowSinks,
+    rollouts_from_trajectories, CiEvaluateInput, GsoeWorkflowHandlers,
 };
 use gsoe_evolution::{
     CargoCiGate, Checkpoint, EptsStatus, ExternalHarnessDescriptor, ImprovementRequirements,
@@ -432,7 +432,10 @@ async fn run_evaluation_dag(
     if nodes.is_empty() {
         return Ok(());
     }
-    let sinks = Arc::new(GsoeWorkflowSinks::default());
+    // WHY 取平面持有的 sinks（W-V8 P3）：分块执行体在端口打开时一次性注册，
+    // 且必须与整体路径 handler 写**同一个** sinks —— 否则 `cpu_chunk_size > 0` 时
+    // 下方 `fitness_reports()` 会静默变空（分块路径写进了另一个实例）。
+    let sinks = workflow.gsoe_sinks();
     // 生产 CI gate：cargo test + clippy + INV-9（与 AEGIS 同一实现族）
     let handlers =
         GsoeWorkflowHandlers::new(Arc::new(CargoCiGate::new())).into_registry(Arc::clone(&sinks));

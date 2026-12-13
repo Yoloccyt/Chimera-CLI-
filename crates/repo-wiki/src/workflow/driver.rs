@@ -1,10 +1,11 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use nexus_compute::workflow::{BoxFuture, Commit, DagDriver, DagNode, ReadyEdit, Termination};
 use nexus_compute::{bridge, DispatchPlan, TaskKind};
+use nexus_contracts::spec::l5_error::RetryClass;
 use nexus_contracts::workflow_contract::{
     NodeId, NodeSpec, ResourceClass, WorkflowError, WorkflowKind, WorkflowNodeState,
     WorkflowOutput, WorkflowRunId, WorkflowRunState, WorkflowTask,
@@ -18,6 +19,7 @@ use crate::workflow::breaker::FailureRateBreaker;
 use crate::workflow::chunked::{ChunkedCpuTask, CHUNKED_HANDLER_MISSING_PREFIX, CHUNKED_NO_CHUNKS};
 use crate::workflow::gates::{QueueWaitMetrics, ResourceGates};
 use crate::workflow::registry::SnapshotData;
+use crate::workflow::retry_class::workflow_error_retry_class;
 use crate::workflow::telemetry::WorkflowTelemetry;
 
 /// 优先级 → u8 排名（Low < Medium < High < Critical）
@@ -208,106 +210,26 @@ impl<'a> DagDriver<'a, NodeId, NodeCtx, WorkflowOutput, WorkflowError> for WikiD
                 };
                 // 排队等待可观测(P2-4 span 字段口径不变:permit + limiter 合计)
                 record_queue_wait(&span_inner, &telemetry, &snapshot, &node_id, &spec, &wait);
-
-                // 业务重试环:只包 Transient / DeadlineExceeded,指数退避双界。
-                // 共享内核不实现通用 retry(brief Step 5)——重试只包在节点 future 外层。
-                let max_attempts = spec.retry.max_attempts.max(1);
-                let mut backoff = spec.retry.initial_backoff;
-                let mut last_error = WorkflowError::Permanent("unattempted".into());
-                for attempt in 1..=max_attempts {
-                    if cancelled.load(Ordering::Relaxed) {
-                        // 重试环顶部早退:已消耗尝试数 = `attempt - 1`(见 `cancel_exit` doc)
-                        return cancel_exit(&sink, &spec, attempt - 1);
-                    }
-                    attempts_counter.store(attempt, Ordering::Relaxed);
-                    span_inner.record("attempt", attempt);
-                    let context = attempt_context(&cancelled, &spec, attempt);
-                    let started = Instant::now();
-                    let (result, error_code) = run_one_attempt(
-                        &spec,
-                        &handler,
-                        &input,
-                        &context,
-                        cpu_task_kind,
-                        &chunked,
-                        cpu_chunk_size,
-                    )
-                    .await;
-                    let duration_ms = started.elapsed().as_millis() as u64;
-                    // 只统计 handler 结果：内核级 Deadline / Cancelled 终止不经本路径
-                    // （节点 future 被 drop），不计入窗口——否则取消会伪装成下游劣化。
-                    if let Some(breaker) = breaker.as_ref() {
-                        breaker.record(spec.resource, result.is_ok());
-                    }
-                    match result {
-                        Ok(output) => {
-                            // 观测三字段与审计行**同源**：同一个 `duration_ms` /
-                            // `None` 码 / `output.output_digest` 同时写审计与 track。
-                            return finish_success(
-                                &snapshot,
-                                &node_id,
-                                &spec,
-                                &sink,
-                                attempt,
-                                duration_ms,
-                                output,
-                            );
-                        }
-                        Err(error) => {
-                            // 自报取消归一:不耗预算/不进退避/不记 retry_wait(见 `cancel_exit` doc)
-                            if matches!(error, WorkflowError::Cancelled) {
-                                return cancel_exit(&sink, &spec, attempt);
-                            }
-                            last_error = error.clone();
-                            let (retryable, exhausted, state) =
-                                failure_verdict(&error, attempt, max_attempts);
-                            // run 级预算判定同样**先于记账**:预算耗尽是终态失败,
-                            // 本跳必须记 "failed" 而非 "retry_wait"(否则观测面会把
-                            // 一次调度决策误读成"还在等下一次重试")。
-                            // 上限为 0 = 不限时短路在第二个条件上 ⇒ 默认路径零行为变更。
-                            if retryable
-                                && !exhausted
-                                && retry_budget_limit > 0
-                                && !consume_retry_budget(&retry_budget)
-                            {
-                                return budget_exhausted_exit(
-                                    &snapshot,
-                                    &node_id,
-                                    &spec,
-                                    &sink,
-                                    &telemetry,
-                                    attempt,
-                                    duration_ms,
-                                );
-                            }
-                            // 只有 `WikiError` 归因的失败才有稳定码;handler 直接
-                            // 构造的 `WorkflowError`（取消/超时/输入解析等）落 None。
-                            record_node_observation(
-                                &snapshot,
-                                &node_id,
-                                Some(duration_ms),
-                                error_code,
-                                None,
-                            );
-                            record_failed_attempt(
-                                &sink,
-                                &spec,
-                                state,
-                                attempt,
-                                duration_ms,
-                                &error,
-                                error_code,
-                            );
-                            if !retryable || exhausted {
-                                return Termination::Completed(Err(error));
-                            }
-                            // 指数退避(双界封顶),取消即由内核 drop 中断
-                            tokio::time::sleep(backoff).await;
-                            backoff = (backoff.saturating_mul(2)).min(spec.retry.max_backoff);
-                        }
-                    }
-                }
-                Termination::Completed(Err(last_error))
+                // 业务重试环(纯抽取为 `run_retry_loop`;口径与等价性论证见其 doc)
+                let attempt_ctx = AttemptCtx {
+                    spec,
+                    node_id,
+                    input,
+                    handler,
+                    attempts_counter,
+                    sink,
+                    cancelled,
+                    snapshot,
+                    telemetry,
+                    cpu_task_kind,
+                    retry_budget,
+                    retry_budget_limit,
+                    breaker,
+                    chunked,
+                    cpu_chunk_size,
+                    span_inner,
+                };
+                run_retry_loop(&attempt_ctx).await
             }
             .instrument(span),
         )
@@ -484,6 +406,51 @@ fn breaker_precheck(
                 None,
             );
             Err(WorkflowError::Permanent(message))
+        }
+    }
+}
+
+/// 把一次 handler 结果记进 per-class 失败率熔断窗口（W-V8 P4 语义修正）。
+///
+/// # WHY 取消不入窗
+/// 熔断回答的是「这一类下游**现在还要不要打**」；取消是**调用方主动撤回**，
+/// 不是下游劣化。把取消计入失败窗口，会让「用户取消一批任务」把熔断器打开，
+/// 进而拒绝后续**健康**的同类请求 —— 这是把调用方行为误判为下游故障。
+///
+/// # WHY 与内核 drop 路径口径一致
+/// 内核级 Deadline / Cancelled 终止**不经本路径**（节点 future 被 drop，`record`
+/// 根本不被调用）。自报取消若仍入窗，同一个「节点被取消」的事实在熔断面上就会
+/// **取决于竞态**（`run_cpu_chunked` 的块间 `tokio::task::yield_now().await` 正是
+/// 两条路径的竞争点）。本函数让两条路径在熔断面上归一为「都不入窗」。
+///
+/// # WHY 走 `workflow_error_retry_class` 而非硬编码 `matches!`
+/// 分类真值源必须唯一且**穷举**（新增 `WorkflowError` 变体而漏分类即编译失败）。
+/// 硬编码 `matches!(result, Err(WorkflowError::Cancelled))` 会在变体新增时
+/// **静默漏判**，把新的失败类型误归入「不入窗」——熔断器于是对真实劣化视而不见。
+///
+/// # 作用域边界（**不得**外溢到重试环）
+/// 本判定**只**作用于熔断窗口。`failure_verdict` 的
+/// `matches!(error, Transient(_) | DeadlineExceeded)` 是既有重试语义，本波次不动；
+/// 分类函数**不得**用于改变它，否则会改变重试行为。
+///
+/// # `breaker = None`（默认）
+/// 整段不执行，零开销、零行为变更（与 W-V7 逐字等价）。
+fn record_breaker_outcome(
+    breaker: Option<&Arc<FailureRateBreaker>>,
+    resource: ResourceClass,
+    result: &Result<WorkflowOutput, WorkflowError>,
+) {
+    let Some(breaker) = breaker else {
+        return;
+    };
+    match result {
+        Ok(_) => breaker.record(resource, true),
+        Err(error) => {
+            // 取消 = 调用方主动撤回 ⇒ 既不记失败也不记成功（窗口样本数不变）。
+            // 其余五类真失败照旧入窗（未误伤）。
+            if workflow_error_retry_class(error) != RetryClass::Cancelled {
+                breaker.record(resource, false);
+            }
         }
     }
 }
@@ -1128,5 +1095,237 @@ pub(super) fn derive_run_state(
         WorkflowRunState::Partial
     } else {
         WorkflowRunState::Failed
+    }
+}
+
+/// `WikiDriver::execute` 预绑定捕获面的显式化包（重试环与单跳裁决共用）。
+///
+/// # WHY 收成结构体
+/// 重试环要拿到的捕获局部共 16 个。逐个具名传参会触发
+/// `clippy::too_many_arguments`（默认阈值 7），而本波次**禁止新增 `#[allow]`**；
+/// 结构体是 clippy 自身推荐的收法。字段名与 `execute` 的捕获局部**逐字同名**，
+/// 故搬移进辅助函数的语句保持原样（仅在参数已是引用时去掉多余的 `&`）。
+///
+/// # WHY 字段按值持有
+/// `execute` 的预绑定本就是 owned 局部；按值搬进结构体**不新增任何 clone**。
+/// 资源门 permit（`_permit`）**不**进本结构体 —— 它必须继续留在 `execute` 的
+/// future 里覆盖整个节点执行区间（见 `execute` 内 `gates.acquire` 的注释）。
+struct AttemptCtx {
+    spec: NodeSpec,
+    node_id: NodeId,
+    input: Arc<Vec<u8>>,
+    handler: Arc<dyn WorkflowTask>,
+    attempts_counter: Arc<AtomicU32>,
+    sink: AuditSink,
+    cancelled: Arc<AtomicBool>,
+    snapshot: Arc<Mutex<SnapshotData>>,
+    telemetry: Arc<WorkflowTelemetry>,
+    cpu_task_kind: TaskKind,
+    retry_budget: Arc<AtomicU32>,
+    retry_budget_limit: u32,
+    breaker: Option<Arc<FailureRateBreaker>>,
+    chunked: Arc<Mutex<HashMap<WorkflowKind, Arc<dyn ChunkedCpuTask>>>>,
+    cpu_chunk_size: usize,
+    span_inner: tracing::Span,
+}
+
+/// 单跳裁决结果 —— 把原 `execute` 重试环里的 `return` 语义**逐字还原**成返回值。
+///
+/// # WHY 不用 `Option<Termination>`
+/// 「继续重试」这一支还要带回下一跳退避与末次错误（原为循环承载的两个可变局部）；
+/// `Option<Termination>` 表达不了「终态 vs 继续 + 两个回传值」，元组则会让终态分支
+/// 也去解构两个用不到的回传值。
+enum AttemptOutcome {
+    /// 终态出口 —— 调用方必须 `return` 它（原四处 `return`：重试环顶部早退
+    /// `cancel_exit` / 成功跳 `finish_success` / 预算耗尽 `budget_exhausted_exit` /
+    /// 不可重试或已耗尽 `Termination::Completed(Err(error))`）。
+    Terminal(Termination<WorkflowOutput, WorkflowError>),
+    /// 继续下一跳 —— 原循环尾部的「退避 + backoff 倍增」，带回下一跳退避与末次错误。
+    Retry {
+        backoff: Duration,
+        last_error: WorkflowError,
+    },
+}
+
+/// 业务重试环（原 `execute` 的内联重试环，纯抽取）。
+///
+/// # WHY 抽出来
+/// `WikiDriver::execute` 逼近 200 行红线（`scripts/audit_fnlen.py`）；重试环是
+/// 「判定 + 记账 + 退避」的自洽整体，抽出后 `execute` 只剩编排骨架。
+///
+/// # 等价性
+/// `max_attempts` / `backoff` / `last_error` 三个初值、`for attempt in 1..=max_attempts`
+/// 循环头与尾部 `Termination::Completed(Err(last_error))` 逐字搬移。原循环体的每一条
+/// `return` 经 [`AttemptOutcome`] 还原为「返回值 + 调用方 `return`」——**未**改成 `?`
+/// 或 `break`；原循环体不含 `break` / `continue`，故无控制流语义需要还原。
+/// 循环承载的两个可变局部（`backoff` / `last_error`）由 `Retry` 变体带回，赋值点在
+/// 「本跳退避完成之后」，其间无任何读取，故与原逐跳赋值**语义等价**。
+async fn run_retry_loop(ctx: &AttemptCtx) -> Termination<WorkflowOutput, WorkflowError> {
+    let AttemptCtx { spec, .. } = ctx;
+    // 业务重试环:只包 Transient / DeadlineExceeded,指数退避双界。
+    // 共享内核不实现通用 retry(brief Step 5)——重试只包在节点 future 外层。
+    let max_attempts = spec.retry.max_attempts.max(1);
+    let mut backoff = spec.retry.initial_backoff;
+    let mut last_error = WorkflowError::Permanent("unattempted".into());
+    for attempt in 1..=max_attempts {
+        match run_attempt(ctx, attempt, max_attempts, backoff).await {
+            AttemptOutcome::Terminal(termination) => return termination,
+            AttemptOutcome::Retry {
+                backoff: next_backoff,
+                last_error: failed,
+            } => {
+                backoff = next_backoff;
+                last_error = failed;
+            }
+        }
+    }
+    Termination::Completed(Err(last_error))
+}
+
+/// 单跳执行 + 成功跳出口（原 `execute` 重试环的单跳体，纯抽取）。
+///
+/// # 等价性
+/// - `.await` 点唯一且位置不变（`run_one_attempt(...)` 之后紧跟 `duration_ms`）；
+/// - `record_breaker_outcome` 仍在 `match result` **之前**、每跳恰好一次
+///   （P4/ADR-371 语义：取消既不记失败也不记成功）；
+/// - 重试环顶部早退与成功跳两条 `return` 经 [`AttemptOutcome::Terminal`] 还原；
+/// - 失败臂整体交给 [`handle_failed_attempt`]（判据顺序见其 doc）。
+async fn run_attempt(
+    ctx: &AttemptCtx,
+    attempt: u32,
+    max_attempts: u32,
+    backoff: Duration,
+) -> AttemptOutcome {
+    let AttemptCtx {
+        cancelled,
+        attempts_counter,
+        span_inner,
+        spec,
+        handler,
+        input,
+        chunked,
+        breaker,
+        sink,
+        snapshot,
+        node_id,
+        ..
+    } = ctx;
+    let cpu_task_kind = ctx.cpu_task_kind;
+    let cpu_chunk_size = ctx.cpu_chunk_size;
+    if cancelled.load(Ordering::Relaxed) {
+        // 重试环顶部早退:已消耗尝试数 = `attempt - 1`(见 `cancel_exit` doc)
+        return AttemptOutcome::Terminal(cancel_exit(sink, spec, attempt - 1));
+    }
+    attempts_counter.store(attempt, Ordering::Relaxed);
+    span_inner.record("attempt", attempt);
+    let context = attempt_context(cancelled, spec, attempt);
+    let started = Instant::now();
+    let (result, error_code) = run_one_attempt(
+        spec,
+        handler,
+        input,
+        &context,
+        cpu_task_kind,
+        chunked,
+        cpu_chunk_size,
+    )
+    .await;
+    let duration_ms = started.elapsed().as_millis() as u64;
+    // 只统计 handler 结果：内核级 Deadline / Cancelled 终止不经本路径
+    // （节点 future 被 drop），不计入窗口——否则取消会伪装成下游劣化。
+    // 自报取消同样不入窗（WHY 见 `record_breaker_outcome` doc）。
+    record_breaker_outcome(breaker.as_ref(), spec.resource, &result);
+    match result {
+        Ok(output) => {
+            // 观测三字段与审计行**同源**：同一个 `duration_ms` /
+            // `None` 码 / `output.output_digest` 同时写审计与 track。
+            AttemptOutcome::Terminal(finish_success(
+                snapshot,
+                node_id,
+                spec,
+                sink,
+                attempt,
+                duration_ms,
+                output,
+            ))
+        }
+        Err(error) => {
+            handle_failed_attempt(
+                ctx,
+                error,
+                attempt,
+                max_attempts,
+                duration_ms,
+                error_code,
+                backoff,
+            )
+            .await
+        }
+    }
+}
+
+/// 失败跳裁决 + 记账 + 退避（原 `execute` 重试环 `Err` 臂，纯抽取）。
+///
+/// # 等价性
+/// - 语句顺序逐字不变：自报取消归一 → `last_error` 赋值 → `failure_verdict` →
+///   run 级预算判定（**先于记账**）→ 观测/审计记账 → 终态或退避；
+/// - `failure_verdict` 的 `retryable` 判据**一行未改**（P4/ADR-371：分类函数不得
+///   驱动重试环）；
+/// - 退避 `tokio::time::sleep(backoff).await` 的位置与 `.await` 点不变；
+/// - 四条 `return` 经 [`AttemptOutcome::Terminal`] 还原；`Retry` 变体带回下一跳
+///   退避与末次错误。
+async fn handle_failed_attempt(
+    ctx: &AttemptCtx,
+    error: WorkflowError,
+    attempt: u32,
+    max_attempts: u32,
+    duration_ms: u64,
+    error_code: Option<&'static str>,
+    mut backoff: Duration,
+) -> AttemptOutcome {
+    let AttemptCtx {
+        spec,
+        sink,
+        snapshot,
+        node_id,
+        telemetry,
+        retry_budget,
+        ..
+    } = ctx;
+    let retry_budget_limit = ctx.retry_budget_limit;
+    // 自报取消归一:不耗预算/不进退避/不记 retry_wait(见 `cancel_exit` doc)
+    if matches!(error, WorkflowError::Cancelled) {
+        return AttemptOutcome::Terminal(cancel_exit(sink, spec, attempt));
+    }
+    let last_error = error.clone();
+    let (retryable, exhausted, state) = failure_verdict(&error, attempt, max_attempts);
+    // run 级预算判定同样**先于记账**:预算耗尽是终态失败,
+    // 本跳必须记 "failed" 而非 "retry_wait"(否则观测面会把
+    // 一次调度决策误读成"还在等下一次重试")。
+    // 上限为 0 = 不限时短路在第二个条件上 ⇒ 默认路径零行为变更。
+    if retryable && !exhausted && retry_budget_limit > 0 && !consume_retry_budget(retry_budget) {
+        return AttemptOutcome::Terminal(budget_exhausted_exit(
+            snapshot,
+            node_id,
+            spec,
+            sink,
+            telemetry,
+            attempt,
+            duration_ms,
+        ));
+    }
+    // 只有 `WikiError` 归因的失败才有稳定码;handler 直接
+    // 构造的 `WorkflowError`（取消/超时/输入解析等）落 None。
+    record_node_observation(snapshot, node_id, Some(duration_ms), error_code, None);
+    record_failed_attempt(sink, spec, state, attempt, duration_ms, &error, error_code);
+    if !retryable || exhausted {
+        return AttemptOutcome::Terminal(Termination::Completed(Err(error)));
+    }
+    // 指数退避(双界封顶),取消即由内核 drop 中断
+    tokio::time::sleep(backoff).await;
+    backoff = (backoff.saturating_mul(2)).min(spec.retry.max_backoff);
+    AttemptOutcome::Retry {
+        backoff,
+        last_error,
     }
 }

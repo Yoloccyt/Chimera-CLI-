@@ -51,6 +51,8 @@ use gsoe_evolution::formal_gate::FormalEvidenceCollector;
 #[cfg(feature = "r2_unfreeze")]
 use gsoe_evolution::types::EvolutionPolicy;
 #[cfg(feature = "r2_unfreeze")]
+use gsoe_evolution::workflow_adapter::GsoeWorkflowSinks;
+#[cfg(feature = "r2_unfreeze")]
 use gsoe_evolution::{GsoeConfig, GsoeEvolutionEngine};
 #[cfg(feature = "r2_unfreeze")]
 use nexus_contracts::formal_props::{
@@ -713,7 +715,45 @@ pub struct WorkflowPlane {
     repo_wiki_cfg: RepoWikiConfig,
     /// L10 `workflow` 段（映射到 L5 `WorkflowPortConfig`）
     workflow_cfg: WorkflowConfig,
-    cell: OnceLock<Arc<WikiWorkflowPlane>>,
+    /// gsoe 评估正文回流通道（`r2_unfreeze` 专用）
+    ///
+    /// # WHY 归平面而非每次提交新建
+    /// 分块执行体在端口打开时**一次性注册**（`register_chunked_cpu_handler` 拒绝同
+    /// kind 重复注册），而分块路径与整体路径必须写**同一个** sinks —— 否则提交方
+    /// `run_evaluation_dag` 读到的适应度报告会在分块开启时静默变空。故 sinks 由平面
+    /// 持有并经 [`Self::gsoe_sinks`] 同源分发给提交方与分块执行体。
+    #[cfg(feature = "r2_unfreeze")]
+    gsoe_sinks: Arc<GsoeWorkflowSinks>,
+    // WHY `Arc<OnceLock<…>>` 而非裸 `OnceLock`：指标落盘任务（`experience_loop`
+    // 的 5s 周期任务）是 `'static` 的 `tokio::spawn`，无法借用本平面；把 cell 放进
+    // `Arc` 后 [`Self::l5_registry_source`] 可零成本克隆出一个**只读**句柄交给后台
+    // 任务，任务在每次 tick 时现取 registry（平面可能晚于 dump 任务打开）。语义不变：
+    // `OnceLock` 仍保证单次初始化，`get()` 的返回值仍是同一 `Arc<WikiWorkflowPlane>`。
+    cell: Arc<OnceLock<Arc<WikiWorkflowPlane>>>,
+}
+
+/// L5 指标 registry 的**只读**后台句柄（W-V8 P5 / ADR-372）。
+///
+/// # WHY 需要独立句柄
+/// 指标落盘任务（`experience_loop::dump_metrics_once`）是 `'static` 的
+/// `tokio::spawn` 任务，拿不到 `&WorkflowPlane`；本句柄只持有一个
+/// `Arc<OnceLock<…>>`，**不打开**惰性平面、不触盘、不注册任何执行体。
+///
+/// # 为什么不是快照
+/// 平面是惰性打开的（`get()` 可能晚于 dump 任务启动）。快照会让「dump 早于
+/// 首次 DAG 消费」的场景永远拿不到 L5 指标；句柄每次 tick 现取，平面一旦
+/// 打开，下一个 tick 即自动带上 L5 段。
+#[derive(Clone)]
+pub struct L5RegistrySource {
+    cell: Arc<OnceLock<Arc<WikiWorkflowPlane>>>,
+}
+
+impl L5RegistrySource {
+    /// 当前已装配的 L5 生产 registry；平面未打开（`get()` 未调用）时为 `None`。
+    #[must_use]
+    pub fn registry(&self) -> Option<&prometheus_client::registry::Registry> {
+        self.cell.get().map(|plane| &plane.l5_registry)
+    }
 }
 
 /// `WorkflowPlane` 的装配输入 —— 事件总线 + 由 L10 配置映射出的两套 L5 配置。
@@ -745,10 +785,10 @@ impl WorkflowPlaneEnv {
 
 /// L5 能力端口聚合 —— L10 组合根只依赖本结构，不依赖 `WikiStore` 具体类型。
 ///
-/// # WHY 三面端口必须同源出生
-/// 检索面 / 写面 / 生命周期面必须指向**同一个** `WikiStore` 实例：写面提交后前移的
-/// 索引 epoch 只有被同一实例的生命周期面读到才一致；若三面各持一个实例，「写后立即
-/// 检索」会读到旧索引。构造时只建**一个** `Arc<WikiStore>`，三面均由 `Arc::clone`
+/// # WHY 四面端口必须同源出生
+/// 检索面 / 写面 / 生命周期面 / 读面必须指向**同一个** `WikiStore` 实例：写面提交后前移的
+/// 索引 epoch 只有被同一实例的生命周期面读到才一致；若四面各持一个实例，「写后立即
+/// 检索」会读到旧索引。构造时只建**一个** `Arc<WikiStore>`，四面均由 `Arc::clone`
 /// 得到同一份对象，不存在第二个实例。
 ///
 /// # WHY 命名不沿用 L0 的检索/嵌入聚合类型
@@ -761,10 +801,12 @@ pub struct L5Ports {
     pub write: Arc<dyn repo_wiki::ports::WikiWritePort>,
     /// L5 生命周期 / 运维端口（索引重建 / 指标刷新 / 事件总线注入 / 配置观测）。
     pub lifecycle: Arc<dyn repo_wiki::ports::WikiLifecyclePort>,
+    /// L5 读面端口（列举 / 精确读取 / 分页 / 锚点审计 / 能力查询；W-V8 P2 / ADR-369）。
+    pub read: Arc<dyn repo_wiki::ports::WikiReadPort>,
 }
 
 impl L5Ports {
-    /// 由**一个** `WikiStore` 句柄派生三面端口（单实例三视图，零二次打开）。
+    /// 由**一个** `WikiStore` 句柄派生四面端口（单实例四视图，零二次打开）。
     #[must_use]
     pub fn from_store(store: WikiStore) -> Self {
         let shared: Arc<WikiStore> = Arc::new(store);
@@ -776,10 +818,12 @@ impl L5Ports {
         let write: Arc<dyn repo_wiki::ports::WikiWritePort> = Arc::<WikiStore>::clone(&shared);
         let lifecycle: Arc<dyn repo_wiki::ports::WikiLifecyclePort> =
             Arc::<WikiStore>::clone(&shared);
+        let read: Arc<dyn repo_wiki::ports::WikiReadPort> = Arc::<WikiStore>::clone(&shared);
         Self {
             search,
             write,
             lifecycle,
+            read,
         }
     }
 }
@@ -802,8 +846,12 @@ pub struct WikiWorkflowPlane {
     /// WHY 独立实例而非 `BusLogger` 的那份：`BusLogger` 在组合根经
     /// `EventBus::set_logger` 被 `Arc` 收编（此后只可不可变借用），而本平面是
     /// **惰性**打开的（`OnceLock`）——store/port 出生时总线侧已无 `&mut Registry`
-    /// 通道。故本平面显式构造一份生产 registry 并常驻于此，供后续抓取端点直接
-    /// 编码（当前尚无 HTTP 抓取端点，缺口已登记）。
+    /// 通道。故本平面显式构造一份生产 registry 并常驻于此。
+    ///
+    /// **消费面（W-V8 P5 / ADR-372）**：`experience_loop` 的既有
+    /// `CHIMERA_METRICS_DUMP_PATH` 落盘路径追加编码本 registry
+    /// （[`WorkflowPlane::l5_registry_source`] 提供 `'static` 只读句柄）。
+    /// 仍无 HTTP 抓取端点（ADR-259 已否决 `/metrics` 端口暴露），该缺口不变。
     pub l5_registry: prometheus_client::registry::Registry,
     /// L5 指标句柄（与 `store` / `port` 共享同一组 `Arc`，非状态复制）。
     pub l5_metrics: repo_wiki::metrics::registry::L5MetricsHandle,
@@ -877,8 +925,40 @@ impl WorkflowPlane {
             bus: env.bus,
             repo_wiki_cfg: env.repo_wiki_cfg,
             workflow_cfg: env.workflow_cfg,
-            cell: OnceLock::new(),
+            // WHY 在构造点建（零 IO）：`GsoeWorkflowSinks` 是纯内存容器；惰性打开的
+            // 语义不变（`get()` 未调用前不触盘、不注册任何执行体）。
+            #[cfg(feature = "r2_unfreeze")]
+            gsoe_sinks: Arc::new(GsoeWorkflowSinks::default()),
+            cell: Arc::new(OnceLock::new()),
         }
+    }
+
+    /// L5 生产 registry 的**只读**出口（`None` = 平面尚未打开）。
+    ///
+    /// WHY 返回 `Option` 而非触发 `get()`：指标落盘 / 抓取面**不得**为观测而
+    /// 打开 wiki 库（那会给非消费者命令付「建库 + 审计写线程」的行为税，与
+    /// 惰性平面「零打开税」的立意直接冲突）。未初始化时调用方必须**显式降级**。
+    #[must_use]
+    pub fn l5_registry(&self) -> Option<&prometheus_client::registry::Registry> {
+        self.cell.get().map(|plane| &plane.l5_registry)
+    }
+
+    /// 克隆一个可移入 `'static` 后台任务的只读 L5 registry 句柄（零 IO）。
+    #[must_use]
+    pub fn l5_registry_source(&self) -> L5RegistrySource {
+        L5RegistrySource {
+            cell: Arc::clone(&self.cell),
+        }
+    }
+
+    /// gsoe 评估正文回流通道（与本平面注册的分块执行体**同源**）
+    ///
+    /// 提交方（`commands::evolve::run_evaluation_dag`）必须用本句柄构造 handler
+    /// 注册表，否则分块开启时整体路径与分块路径会写进两个不同的 sinks。
+    #[cfg(feature = "r2_unfreeze")]
+    #[must_use]
+    pub fn gsoe_sinks(&self) -> Arc<GsoeWorkflowSinks> {
+        Arc::clone(&self.gsoe_sinks)
     }
 
     /// wiki DB 路径（审计诊断输出用）
@@ -920,6 +1000,16 @@ impl WorkflowPlane {
         let config = crate::config_mapping::workflow_config_to_port_config(&self.workflow_cfg)?;
         let port = WikiWorkflowPort::open(&db_path, config)
             .map_err(|e| anyhow::anyhow!("WikiWorkflowPort 打开失败(fail-closed): {e}"))?;
+        // W-V8 P3（ADR-370）：注册 `FitnessEvaluate` 分块 CPU 执行体。
+        // WHY 注册失败必须显式上抛：静默跳过会让「配了 cpu_chunk_size > 0 却没生效」
+        // 在观测面上不可见（driver 侧对未注册 kind 本就 fail-closed 拒绝，此处只是
+        // 把装配错误提前到打开点）。默认 `cpu_chunk_size = 0` ⇒ driver 不进分派面，
+        // 注册本身零行为变更。
+        #[cfg(feature = "r2_unfreeze")]
+        port.register_chunked_cpu_handler(Arc::new(
+            crate::workflow_chunked::FitnessEvaluateChunked::new(Arc::clone(&self.gsoe_sinks)),
+        ))
+        .map_err(|e| anyhow::anyhow!("分块 CPU 执行体注册失败(fail-closed): {e}"))?;
         // D-17（W-V7 / ADR-367）：L5 指标注册进生产 registry —— 这是 store 与 port
         // 都已构造、且 registry 可变借用可得的唯一时刻。注册失败显式上抛（fail-closed），
         // 绝不静默跳过：指标面静默缺失比装配失败更难诊断。

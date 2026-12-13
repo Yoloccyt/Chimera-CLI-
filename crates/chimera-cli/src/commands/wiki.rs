@@ -301,7 +301,13 @@ async fn skills(
     // 此处仅 list_by_tag 读取技能索引；outcome 只更新内存生命周期管理器，
     // 不落 WikiStore，故无需为只读打开注入 bus；P1 起仍走配置化入口（同一维度/读池）。
     let store = crate::db_open::open_wiki_store_with_config(db_path, &config.repo_wiki).await?;
-    let entries = store
+    // W-V8 P2 / ADR-369：读路径改走 L5 读面端口，消除 L10 直读 `WikiStore` 具体类型。
+    // WHY 由本命令自开的 store 派生端口、而不走组合根 `WorkflowPlane`：`--skills` 是
+    // 只读命令，刻意不触发惰性 `WorkflowPlane::get()`（那会连带装配 DAG handler 与审计
+    // 写线程）；端口与 store 指向**同一个**实例（`Arc::new(store)` 直接收编句柄），故
+    // 读到的连接池 / 维度与直读逐字相同。
+    let read: Arc<dyn repo_wiki::ports::WikiReadPort> = Arc::new(store);
+    let entries = read
         .list_by_tag("skill".into())
         .await
         .map_err(|e| ChimeraCliError::EngineError(format!("技能索引读取失败: {e}")))?;
@@ -425,7 +431,55 @@ async fn skills(
     // 组装输出:与 `load_skills` 语义逐字段对齐（描述 = 复用率索引串,
     // 正文 = DAG 回流实体 / 懒加载占位 `// Not loaded (sim: X.XX)`）。
     let success = outcome.map(|value| matches!(value, crate::cli::SkillOutcome::Success));
-    let results: Vec<SkillOutput> = scored
+    let results = assemble_skill_outputs(
+        &scored,
+        &graph,
+        full_load,
+        &mut loaded_bodies,
+        &mut lifecycle,
+        success,
+    )?;
+
+    if json {
+        output::print_json(&results)?;
+    } else if results.is_empty() {
+        output::print_info(&format!("未找到与「{query}」匹配的技能"));
+    } else {
+        let rows: Vec<Vec<String>> = results
+            .iter()
+            .map(|skill| {
+                vec![
+                    skill.skill_id.clone(),
+                    skill.lifecycle_state.clone(),
+                    skill.code.clone(),
+                ]
+            })
+            .collect();
+        output::print_table(&["技能", "生命周期", "正文"], &rows);
+    }
+    Ok(())
+}
+
+/// 组装 `--skills` 的输出行(W-V8 8.2:自 `skills()` 拆出,守「单函数 ≤200 行」红线)。
+///
+/// # WHY 拆出
+/// `skills()` 在 W-V8 P2 读面端口化后达 206 行、越过红线(nuxus规则 §0 决策表 / §6.1)。
+/// 输出组装与其余三段(读技能索引 / 渐进加载器 / DAG 正文加载)之间没有共享可变状态,
+/// 拆出后 `skills()` 只保留编排,行为逐字不变:描述仍取复用率索引串,正文仍为 DAG
+/// 回流实体或懒加载占位 `// Not loaded (sim: X.XX)`。
+///
+/// # 副作用
+/// 调用会按 `success` 记录技能生命周期结果,并以 `remove` 取走 `loaded_bodies` 中已
+/// 回流的正文 —— 调用方不得在调用后复用这两个入参。
+fn assemble_skill_outputs(
+    scored: &[(String, f32)],
+    graph: &SkillGraph,
+    full_load: usize,
+    loaded_bodies: &mut HashMap<String, SkillBody>,
+    lifecycle: &mut SkillLifecycleManager,
+    success: Option<bool>,
+) -> Result<Vec<SkillOutput>> {
+    scored
         .iter()
         .enumerate()
         .map(|(index, (skill_id, similarity))| {
@@ -467,26 +521,7 @@ async fn skills(
                 lifecycle_state: state,
             })
         })
-        .collect::<Result<Vec<_>>>()?;
-
-    if json {
-        output::print_json(&results)?;
-    } else if results.is_empty() {
-        output::print_info(&format!("未找到与「{query}」匹配的技能"));
-    } else {
-        let rows: Vec<Vec<String>> = results
-            .iter()
-            .map(|skill| {
-                vec![
-                    skill.skill_id.clone(),
-                    skill.lifecycle_state.clone(),
-                    skill.code.clone(),
-                ]
-            })
-            .collect();
-        output::print_table(&["技能", "生命周期", "正文"], &rows);
-    }
-    Ok(())
+        .collect::<Result<Vec<_>>>()
 }
 
 async fn anchors(entity: String, config: &ChimeraConfig, json: bool) -> Result<()> {
@@ -494,7 +529,10 @@ async fn anchors(entity: String, config: &ChimeraConfig, json: bool) -> Result<(
     // 锚点查询是纯只读路径，不写 entries，故无需事件投递。
     // P1 配置面收敛：仍必须走配置化入口，否则同一 DB 会被两套维度/读池打开。
     let store = crate::db_open::open_wiki_store_with_config(db_path, &config.repo_wiki).await?;
-    let anchors = store
+    // W-V8 P2 / ADR-369：改走 L5 读面端口（理由同 `skills()`：只读命令不触发惰性
+    // `WorkflowPlane::get()`；端口与本命令自开的 store 是同一个实例）。
+    let read: Arc<dyn repo_wiki::ports::WikiReadPort> = Arc::new(store);
+    let anchors = read
         .list_anchors_by_entity(entity.clone())
         .await
         .map_err(|e| ChimeraCliError::EngineError(format!("ISCM 锚点查询失败: {e}")))?;
@@ -517,6 +555,40 @@ async fn anchors(entity: String, config: &ChimeraConfig, json: bool) -> Result<(
         output::print_table(&["锚点", "层", "来源 crate", "悬空"], &rows);
     }
     Ok(())
+}
+
+/// 旧直读路径（**保留一个发布周期**；W-V8 P2 / ADR-369）。
+///
+/// # WHY 保留
+/// 端口化是 additive 变更：旧直读表达式逐字留在此处，供下一周期核对「端口路径与旧路径
+/// 行为等价」后整体移除。**当前无生产调用点** —— `skills()` 已改走
+/// `Arc<dyn repo_wiki::ports::WikiReadPort>::list_by_tag`。
+#[deprecated(note = "use Arc<dyn repo_wiki::ports::WikiReadPort>::list_by_tag")]
+pub async fn legacy_list_skill_index(
+    store: &repo_wiki::WikiStore,
+) -> Result<Vec<repo_wiki::WikiEntry>> {
+    let entries = store
+        .list_by_tag("skill".into())
+        .await
+        .map_err(|e| ChimeraCliError::EngineError(format!("技能索引读取失败: {e}")))?;
+    Ok(entries)
+}
+
+/// 旧直读路径（**保留一个发布周期**；W-V8 P2 / ADR-369）。
+///
+/// # WHY 保留
+/// 同 [`legacy_list_skill_index`]：**当前无生产调用点** —— `anchors()` 已改走
+/// `Arc<dyn repo_wiki::ports::WikiReadPort>::list_anchors_by_entity`。
+#[deprecated(note = "use Arc<dyn repo_wiki::ports::WikiReadPort>::list_anchors_by_entity")]
+pub async fn legacy_list_anchors_by_entity(
+    store: &repo_wiki::WikiStore,
+    entity: String,
+) -> Result<Vec<repo_wiki::IscmAnchor>> {
+    let anchors = store
+        .list_anchors_by_entity(entity)
+        .await
+        .map_err(|e| ChimeraCliError::EngineError(format!("ISCM 锚点查询失败: {e}")))?;
+    Ok(anchors)
 }
 
 /// 展开 `~` 为 home 目录,返回 PathBuf

@@ -129,6 +129,11 @@ pub mod tool_plane;
 /// `WikiGenerator` 嵌入端口注入的迁移出口（W-V7 P4 依赖倒置；因本 crate 无
 /// `nmc-encoder` 依赖而简化为不引用 L2 类型的便利函数）
 pub mod wiki_compat;
+/// W-V8 P3：`FitnessEvaluate` 的分块 CPU 执行体适配器（`ChunkedCpuTask` 属 L5
+/// `repo-wiki`，本 crate 是 workspace 内唯一同时依赖 `repo-wiki` 与 `gsoe-evolution`
+/// 的落点 ⇒ 零新增依赖）。仅 `r2_unfreeze` 编译（gsoe 的 `workflow_adapter` 同门）。
+#[cfg(feature = "r2_unfreeze")]
+pub mod workflow_chunked;
 
 // === 公开 API 重导出 ===
 pub use cli::{Cli, Commands, ConfigAction, QuestAction};

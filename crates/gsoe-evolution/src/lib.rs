@@ -1,7 +1,7 @@
 //! CRATE-CONTRACT BEGIN
 //! LAYER:    L5
 //! ROLE:     在线进化引擎 — GRPO 风格的引导式自组织在线进化
-//! BACKEND:  sqlite+fs
+//! BACKEND:  sqlite
 //! PRODUCERS: 5 EvolutionTriggered,FormalVerificationFailed,GsoePolicyUpdated,ShadowBreakerTripped,SpecRegistered
 //! CONSUMERS: 1 chimera-cli
 //! MATURITY: TRUE
@@ -47,12 +47,22 @@
 //!   本模块恒编译,但生产 store 仅在 chimera-cli `r2_unfreeze` 组合根装配 ——
 //!   `composition.rs` 的 `SqliteEvolutionStateStore::open` eager 打开、
 //!   失败 fail-closed,`store` 经 `with_state_store` 注入;
-//!   BACKEND 自 fs 更正为 sqlite+fs:spec 面仍走 fs TOML(`src/spec_loader.rs`
-//!   读 HarnessSpec TOML),核心状态走 sqlite(`src/state/store.rs` 的
-//!   `SqliteEvolutionStateStore`,独立 `~/.chimera/gsoe/state.db`))
+//!   BACKEND 口径(2026-12-12 W-V8 P1 订正):契约头机器字段由
+//!   `scripts/crate_contract.py::derive_backend` 从磁盘派生,判定链优先级为
+//!   sqlite > fs > memory > none —— 本 crate 声明 `rusqlite` 即判 `sqlite`,
+//!   故 `BACKEND: sqlite`。早先「自 fs 更正为 sqlite+fs」的记述把「spec 面读
+//!   TOML 文件」也计进了机器字段,与派生口径不符,已撤回;fs 事实仍如实保留在
+//!   本段叙述里(`src/spec_loader.rs` 读 HarnessSpec TOML),核心状态走 sqlite
+//!   (`src/state/store.rs` 的 `SqliteEvolutionStateStore`,独立
+//!   `~/.chimera/gsoe/state.db`))
 //! - LIVE(r2_unfreeze,x-23 Task 10): workflow_adapter —
 //!   进化评估 handler(SpecValidate/CiEvaluate/FitnessEvaluate),
 //!   经 chimera evolve 评估编排 DAG 生产消费(feature 门,默认构建零符号)
+//!   (W-V8 P3 / ADR-370 起另导出三个 **additive `pub` 入口** —— `check_entry` /
+//!   `parse_fitness_rollouts` / `summarize_fitness_reports` —— 供 L10 `chimera-cli`
+//!   的 `FitnessEvaluateChunked` 分块执行体复用**同一**取消/解析/汇总口径;
+//!   分块执行体**本体不在本 crate**:`ChunkedCpuTask` 属 L5 `repo-wiki`,本 crate
+//!   **不新增**该依赖 ⇒ 零新增依赖)
 //! - GATED(零生产消费者,ADR-359 D-2/D-3): `policy::model`(策略模型注入缝——
 //!   注入缝已就绪但引擎三处路径均走 None,生产不可达) / `fitness_parallel`
 //!   (影子并行适应度评估——`score_batch`/`select_elite` 零外部消费者;其样本级
@@ -82,8 +92,11 @@
 //! 变异与选择。信号经 `handle_consensus_reached()` / `handle_red_team_audit()`
 //! 手动注入(W2-G2 裁决修订:lib.rs 原文档宣称"订阅 ConsensusReached/
 //! RedTeamAudit 事件"属设计愿景,实际生产接线在 `r2_unfreeze` feature 门后
-//! (chimera-cli composition.rs,默认构建关闭,ADR-330)——事件订阅接线
-//! 随该 feature 解冻时落地,见 ADR-L5-2)。
+//! (chimera-cli composition.rs,默认构建关闭)——事件订阅接线随该 feature
+//! 解冻时落地。该「文档修正为如实声明」的裁决源是 **ADR-335 决策 1**
+//! (L5 半实现面接线裁决);2026-12-12 W-V8 P1 订正:原文此处引用的编号指向
+//! L4 安全层重构(seccore 三死面删除 / Sandbox 接线 / formal_gate 实装),
+//! 该 ADR 文件内零 gsoe 订阅内容,属权威源错指,已改指 ADR-335。
 //!
 //! # 文档-代码偏差记录(《最新版》§10 对齐,P1-3 深度优化)
 //! - **AEGIS 落点偏差**:文档 §10.3.1/§20 规划独立 `aegis-engine` crate,

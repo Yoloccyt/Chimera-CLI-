@@ -3,7 +3,7 @@
 //! ROLE:     零信任执行核心 — SecCore
 //! BACKEND:  fs
 //! PRODUCERS: 4 AsaIntervention,AuditLogged,SandboxViolation,SecurityInterceptionReported
-//! CONSUMERS: 4 chimera-cli,gqep-executor,nexus-hook,pvl-layer
+//! CONSUMERS: 5 chimera-cli,gqep-executor,gsoe-evolution,nexus-hook,pvl-layer
 //! MATURITY: TRUE
 //! CRATE-CONTRACT END
 //! 零信任执行核心 — SecCore
@@ -116,6 +116,8 @@ pub use policy::{
 // polish-v2.7 P1-4: 不可学习安全红线常量表(ADR-049 决策 3,AEGIS/Variant 审议否决依据)
 pub use policy::UNLEARNABLE_SECURITY_RULES;
 pub use sandbox::Sandbox;
+// W-V8 前置:spawn 风格入口的两个公开类型(策略判决 + env 白名单 + 可监管子进程句柄)
+pub use sandbox::{SandboxStdio, SandboxedChild};
 // §16.5(Phase 10 Wave 6):沙箱拦截率周期报告器(真实采集,组合根装配)
 pub use sandbox::spawn_interception_reporter;
 // §16.5(Phase 10 Wave 6):拦截率统计器(原子计数,可独立采样)

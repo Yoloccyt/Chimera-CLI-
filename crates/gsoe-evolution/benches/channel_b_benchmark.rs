@@ -33,6 +33,16 @@
 //!
 //! 验收标准:无 bus < 50µs,带 bus < 200µs(含 broadcast 发布开销)
 //!
+//! ## 4. ci_gate_sandbox_exit — 子进程启动 / 策略判决开销(W-V8 P6,ADR-373)
+//!
+//! 测量 `ci_gate` 唯一子进程出口的两侧开销,三条臂**全部真实执行**:
+//! - `policy_verdict_only`:经 crate 公开面可达的**策略判决开销**
+//!   (`ci_gate_sandbox_policy()` + `validate_command_verdict` + `validate_env`)
+//! - `bare_spawn`:`tokio::process::Command::new(program).args(args)` 的**裸 spawn 开销**
+//! - `gated_spawn`:判决 + spawn(出口语义的端到端开销;判决开销 = 本臂 − `bare_spawn`)
+//!
+//! 阈值待校准,**不得**写入 `scripts/perf_thresholds.toml`。
+//!
 //! # 基准配置
 //!
 //! - warmup: 500ms(与 evolution_benchmark 一致)
@@ -320,6 +330,109 @@ fn bench_spec_registry_register_with_bus(c: &mut Criterion) {
 }
 
 // ============================================================
+// 基准 4: ci_gate_sandbox_exit — 子进程启动 / 策略判决开销(W-V8 P6)
+// ============================================================
+
+/// W-V8 P6(2026-12-13,ADR-373):`ci_gate` 唯一子进程出口的**策略判决开销** vs **裸 spawn 开销**。
+///
+/// WHY 按四道守卫经公开面重放:出口内部的 `enforce_policy_with` 是私有函数,bench 目标
+/// 与集成测试同级**不可直接调用** ⇒ 本基准按其四道守卫(blocked_patterns 空 / program
+/// 未授权 / `validate_command_verdict` / `validate_env`)经 **crate 公开面**逐条重放,
+/// 再与裸 `tokio::process::Command` 启动对拍。
+///
+/// 阈值待校准,**不得**写入 `scripts/perf_thresholds.toml`。
+fn bench_ci_gate_sandbox_exit(c: &mut Criterion) {
+    use gsoe_evolution::ci_gate::ci_gate_sandbox_policy;
+    use seccore::policy::{validate_command_verdict, validate_env, EnvPolicy};
+    use std::collections::HashMap;
+    use std::process::Stdio;
+
+    const PROGRAM: &str = "git";
+    const ARGS: [&str; 1] = ["--version"];
+
+    let rt = match tokio::runtime::Runtime::new() {
+        Ok(runtime) => runtime,
+        Err(error) => panic!("基准前提: tokio runtime 构造失败: {error}"),
+    };
+
+    let env_policy = EnvPolicy::default_secure();
+    let explicit_env: HashMap<String, String> = HashMap::new();
+
+    // 基准前提自证:判决必须**放行**(否则测到的是拒绝路径,与生产 5 点语义不符)。
+    if let Err(error) = validate_command_verdict(PROGRAM, &ARGS, ci_gate_sandbox_policy()) {
+        panic!("基准前提被破坏: {PROGRAM} {ARGS:?} 必须通过策略判决,实际: {error}");
+    }
+    if let Err(error) = validate_env(&explicit_env, &env_policy) {
+        panic!("基准前提被破坏: 空显式 env 必须通过 env 判决,实际: {error}");
+    }
+
+    let mut group = c.benchmark_group("ci_gate_sandbox_exit");
+    group.sample_size(10);
+    group.warm_up_time(Duration::from_millis(500));
+    group.measurement_time(Duration::from_secs(5));
+
+    // 臂 1:策略判决开销(四道守卫,经公开面重放;不 spawn 任何子进程)。
+    group.bench_function("policy_verdict_only", |b| {
+        b.iter(|| {
+            let policy = ci_gate_sandbox_policy();
+            let degraded = policy.blocked_patterns.is_empty();
+            let authorized = policy.allowed_commands.contains(&PROGRAM.to_lowercase());
+            let command_verdict =
+                validate_command_verdict(black_box(PROGRAM), black_box(&ARGS), policy);
+            let env_verdict = validate_env(black_box(&explicit_env), &env_policy);
+            black_box((
+                degraded,
+                authorized,
+                command_verdict.is_ok(),
+                env_verdict.is_ok(),
+            ))
+        });
+    });
+
+    // 臂 2:裸 spawn 开销(无策略判决)。
+    group.bench_function("bare_spawn", |b| {
+        b.iter(|| {
+            rt.block_on(async {
+                let mut command = tokio::process::Command::new(black_box(PROGRAM));
+                command
+                    .args(black_box(&ARGS))
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                let status = command.status().await;
+                black_box(status.is_ok())
+            })
+        });
+    });
+
+    // 臂 3:判决 + spawn(出口语义端到端;策略拒绝 ⇒ 不 spawn,与生产出口一致)。
+    group.bench_function("gated_spawn", |b| {
+        b.iter(|| {
+            rt.block_on(async {
+                let policy = ci_gate_sandbox_policy();
+                let allowed = !policy.blocked_patterns.is_empty()
+                    && policy.allowed_commands.contains(&PROGRAM.to_lowercase())
+                    && validate_command_verdict(black_box(PROGRAM), black_box(&ARGS), policy)
+                        .is_ok()
+                    && validate_env(black_box(&explicit_env), &env_policy).is_ok();
+                let spawned = if allowed {
+                    let mut command = tokio::process::Command::new(black_box(PROGRAM));
+                    command
+                        .args(black_box(&ARGS))
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null());
+                    command.status().await.is_ok()
+                } else {
+                    false
+                };
+                black_box((allowed, spawned))
+            })
+        });
+    });
+
+    group.finish();
+}
+
+// ============================================================
 // criterion 入口
 // ============================================================
 
@@ -336,7 +449,8 @@ criterion_group! {
         bench_significance_is_veto_justified_three_streak,
         bench_significance_is_veto_justified_five_streak,
         bench_spec_registry_register_no_bus,
-        bench_spec_registry_register_with_bus
+        bench_spec_registry_register_with_bus,
+        bench_ci_gate_sandbox_exit
 }
 
 criterion_main!(benches);

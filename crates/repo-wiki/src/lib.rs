@@ -11,13 +11,21 @@
 //! - LIVE: store / fts / search /
 //!   vector::hnsw_store(仅 `HnswConfigSource` 适配实现;re-export 见 GATED) /
 //!   knowledge_ports(`KnowledgeSearchPort for WikiStore`) /
-//!   ports(`WikiWritePort` / `WikiLifecyclePort` / `IndexState`;W-V7 P4 新增,
+//!   ports(`WikiWritePort` / `WikiLifecyclePort` / `WikiReadPort` / `IndexState`;
+//!   W-V7 P4 新增写面 + 生命周期面,W-V8 P2 新增读面(ADR-369),
 //!   生产消费者 = chimera-cli `L5Ports`,详见下方「P4 端口面与依赖倒置」段) /
 //!   agent_grep / metrics / types / error / generator / contradiction + relation /
 //!   iscm(经 chimera wiki --ingest/--anchors 生产消费) /
 //!   skills(graph/lifecycle/loader,经 chimera wiki --skills 生产消费) /
 //!   workflow(port + handler,x-23 Task 10 起经组合根 WorkflowPlane 装配,
-//!   chimera wiki --ingest/--skills/<query> 生产消费 DAG 流量) /
+//!   chimera wiki --ingest/--skills/<query> 生产消费 DAG 流量;
+//!   **chunked(`ChunkedCpuTask`)自 W-V8 P3(ADR-370)起由「生产零消费者」改判 LIVE**:
+//!   生产消费者 = L10 `chimera-cli` 的 `FitnessEvaluateChunked`
+//!   (`chimera-cli/src/workflow_chunked.rs`,经 `WorkflowPlane::get` 在
+//!   `WikiWorkflowPort::open` 之后调 `register_chunked_cpu_handler` 注册,
+//!   注册失败 fail-closed 上抛);
+//!   ⚠ 默认 `cpu_chunk_size = 0` ⇒ driver 分派面不进入,运行时仍逐字走单闭包
+//!   `run_cpu_via_bridge`,注册本身**零行为变更**) /
 //!   schema_migration(entries 迁移集 + 工作流审计迁移集:每次 `WikiStore::open`
 //!   与工作流审计落库经 `nexus_core::run_migrations` 执行)
 //! - LIVE(2026-12-04 A1 修复落地后订正):`WikiUpdated` **投递面** —— 变体在
@@ -45,10 +53,15 @@
 //!   `spawn_experience_loop`(唯一 `RuntimeAuditor` 生产构造点)全仓仅
 //!   `chimera-cli/src/commands/tui.rs:237` 装配。缺口证据见
 //!   `crates/chimera-cli/tests/auditor_cross_process_gap.rs`。
-//! - GATED(生产零消费面,2026-12-03 对拍补登记):`config` 模块只承载
-//!   `WikiConfig` 的便捷构造器(`with_path` / builder 链),全仓调用点仅本 crate
-//!   测试面(`config.rs` 自测 + `store.rs` 自测),生产装配零命中 —— 类型本体
-//!   `WikiConfig` 在 `types`(已列 LIVE),故本 crate 不因该模块而虚增能力面。
+//! - LIVE(2026-12-12 W-V8 P1 订正;原 GATED 记述已过期):`config` 模块 ——
+//!   生产装配面**已命中**:`chimera-cli/src/config_mapping.rs:28` 导入
+//!   `repo_wiki::config::mapping::WikiConfigParts`,`:80` 构造、`:102` 调
+//!   `WikiConfig::from_parts`(映射点自身即 fail-closed,ADR-360);L10 两条生产
+//!   打开入口 `chimera-cli/src/db_open.rs:90` 与 `:108` 均经该映射拿到
+//!   `WikiConfig` 再 `open_with_config`。类型本体 `WikiConfig` 在 `types`
+//!   (已列 LIVE),故本模块不虚增能力面 —— 它现在同样**已被装配**。
+//!   WHY 由 GATED 改判 LIVE:原「全仓调用点仅本 crate 测试面」的对拍结论早于
+//!   ADR-360 的 L10 配置映射落地;保留过期记述会让后续波次误判该面可自由改动。
 //! - GATED(A5 公开面,2026-12-03 全仓 Grep 对拍):
 //!   `knowledge_ports::WikiTextEmbedder` —— 全仓构造/导入仅 `a5_typed_api`
 //!   集成测试与 crate 自身重导出;L10 `KnowledgePorts` 只消费调用方注入的
@@ -85,13 +98,41 @@
 //!   三字段快照,不含内部 `Arc`,可自由跨层传递与比较);实现见
 //!   `src/store/ports_impl.rs`,为**纯转发**(零业务逻辑),端口签名与 `WikiStore`
 //!   固有方法**逐字一致**(4 处签名以真实签名为准,详见 ADR-362 决策 2)。
-//!   生产消费者 = `chimera-cli` 的 `L5Ports{search,write,lifecycle}`
-//!   (`composition.rs`,由**单个** `Arc<WikiStore>` 派生三面,同一实例)。
+//!   生产消费者 = `chimera-cli` 的 `L5Ports{search,write,lifecycle,read}`
+//!   (`composition.rs`,由**单个** `Arc<WikiStore>` 派生四面,同一实例;
+//!   `read` 面为 W-V8 P2 新增,见下方「新增读面端口」段)。
 //!   **WHY 落 L5 内部而非上提 L0**:写面语义是 L5 领域概念(`ArchiveReason` /
 //!   `WriteReceipt` / `IscmAnchor` / `Layer` / `IngestSummary` /
 //!   `ContradictionResult` 全是 repo-wiki 自有领域类型),上提会把领域模型泄漏进
 //!   契约层、违反 ADR-033「L0 = 纯类型 + 受控纯逻辑、零业务依赖」;而 L10→L5 属
 //!   **向下依赖**,在 §2.2 依赖铁律内合法,无需 L0 中转。
+//! - **新增读面端口 `WikiReadPort`(W-V8 P2 / ADR-369)**:`src/ports/read.rs` 承载
+//!   **单 trait 11 方法**(`journal_mode` / `get` / `list_by_tag` /
+//!   `list_by_tag_bounded` / `list_by_tag_current` / `search_fulltext_ids` /
+//!   `list_all` / `list_all_page` / `list_all_current` /
+//!   `list_anchors_by_entity` / `list_anchors_by_layer`),实现落
+//!   `src/store/ports_impl.rs`(`impl WikiReadPort for WikiStore`,**纯转发零逻辑**,
+//!   签名与固有方法逐字一致)。
+//!   **WHY 单 trait 而非按语义分面**:既有端口面按**变更频率 / 权限**分面(写面=每次
+//!   调用都改存储状态;生命周期面=低频运维 + 只读观测),读面 11 方法**全部**是无存储
+//!   副作用的查询,变更频率、权限与失败处置同质,拆三面只让 L10 多持两个 `Arc<dyn>`
+//!   而获得不到隔离收益(读面没有「只读观测 vs 改状态」这种需要隔离的语义差)。
+//!   **WHY 不并入 L0 `KnowledgeSearchPort`**:后者语义是**检索**(查询 + 可选嵌入 →
+//!   按相关度排序的 `KnowledgeHit`),本端口覆盖**列举 / 锚点 / 能力查询**;合并会让
+//!   `KnowledgeSearchPort` 由 3 方法膨胀到 14 方法且语义混杂,更会把 L5 自有领域类型
+//!   (`IscmAnchor` / `Layer`)拖进 L0 —— 与 ADR-344 的所有权划分冲突。
+//!   **WHY 落 L5 内部而非上提 L0**:锚点方法返回 `IscmAnchor`、入参是 `Layer`(均为
+//!   L5 类型),上提必须先把两者一起上提(领域模型泄漏 + `l0_pubfn_freeze` 棘轮)。
+//!   **WHY `search_fulltext` 不纳入**:它物化按相关度排序的条目,属**检索**语义
+//!   (与 L0 `KnowledgeSearchPort` 同族),纳入会让读面同时承载两种语义;`search_fulltext_ids`
+//!   只回 ID、不带相关度分数、不物化条目,归列举面。
+//!   **可观察行为变更(DEC-L5-81)**:`list_anchors_by_entity` 自本波次起施加
+//!   `DEFAULT_LIST_LIMIT` 上限(此前**无上限**),与 `list_by_tag` / `list_all` 的
+//!   D-13 有界物化同口径;`created_at ASC` 顺序不变。**已知不对称(登记,本波次不改)**:
+//!   `list_anchors_by_layer` 仍无上限(施加属另一项可观察行为变更,超出本波次授权范围)。
+//!   等价性由 `crates/repo-wiki/tests/l5_contract/read_port.rs` 逐方法对拍
+//!   (11 方法序列等价 + 结构相等 + 边界逐字一致含错误类型 + proptest 随机参数
+//!   + 上限行为变更单独断言)。
 //! - **`embed()` / `embed_async()` 双路径**:
 //!   - `embed()`(同步):恒走 SHA-256 占位路径,输出**逐位不变**(倒置前生产恒为
 //!     无编码器分支);**禁止 `block_on`** —— L0 `TextEmbeddingPort::embed` 是异步
@@ -110,11 +151,15 @@
 //!   `Arc<dyn WikiLifecyclePort>` 时无法按值消费 self。**消费版
 //!   `with_event_bus(self, bus) -> Self` 签名与语义完全不变**(既有调用点零改动),
 //!   body 改为委托 `set_event_bus`;两者语义一致(覆盖插槽、锁中毒时保留旧值)。
-//! - **已知缺口(不在三端口覆盖面内)**:L10 仍有 3 处读操作直连 `store` ——
-//!   `commands/wiki.rs` 的 `list_by_tag` 与 `list_anchors_by_entity`,
-//!   `commands/grep.rs` 的 `with_read_conn_sync`。前两者可经后续波次新增的 L5
-//!   内部 `WikiReadPort` 覆盖;后者是**同步连接级逃生舱**(接收 `&Connection`
-//!   闭包,ADR-351 只读边界),不适合异步端口面,刻意保留在端口之外。
+//! - **已知缺口(不在四端口覆盖面内)**:L10 仍有 **1 处**读操作直连 `store` ——
+//!   `commands/grep.rs` 的 `with_read_conn_sync`。它是**同步连接级逃生舱**(接收
+//!   `&Connection` 闭包,ADR-351 只读边界),不适合异步端口面,刻意保留在端口之外
+//!   (ADR-369 DEC-L5-82:端口面一旦纳入连接级逃生舱就退化为 `&Connection` 的转发器,
+//!   任何 SQL 都能绕过端口面执行,依赖倒置在该方法上完全失效;且它返回同步 `Result`,
+//!   与端口的 `BoxFuture` 异步面不同构)。
+//!   **原 3 处缺口中的另 2 处已闭合**(W-V8 P2 / ADR-369):`commands/wiki.rs` 的
+//!   `list_by_tag` 与 `list_anchors_by_entity` 已改走 `Arc<dyn WikiReadPort>`;
+//!   旧直读路径以 `#[deprecated]` 辅助函数保留一个发布周期。
 //!
 //! CRATE-CONTRACT END
 //! 仓库知识沉淀 — 跨层共享索引的代码 Wiki 与知识图谱
@@ -131,8 +176,12 @@
 //!   注入,见契约头「模块面状态」;跨进程仍无通道)
 //!
 //! # 文档-代码偏差记录(《最新版》§10 对齐,P1-3 深度优化)
-//! - **P1-1 嵌入接入**(2026-08):`WikiGenerator::with_text_encoder` 接入 L2
-//!   nmc-encoder TextPerceptor,替换此前的 T8-3 Audit 延迟占位状态;
+//! - **P1-1 嵌入接入**(2026-08 登记;2026-12-10 已随依赖倒置**移除**):原
+//!   `WikiGenerator::with_text_encoder` 关联函数把 L2 nmc-encoder 的
+//!   `TextPerceptor` 注入生成器(替换此前的 T8-3 Audit 延迟占位状态),该路径
+//!   已随 ADR-362 依赖倒置整体移除(`nmc-encoder` 降级 `[dev-dependencies]`,
+//!   详见契约头「P4 端口面与依赖倒置」段),取而代之
+//!   `with_embedder(Arc<dyn TextEmbeddingPort>)`;
 //!   默认路径(无编码器)保持 SHA-256 占位 512 维,向后兼容。
 //! - **P1-2 检索收敛**(2026-08,A5 端口化):typed `WikiStore::search` 为融合
 //!   检索入口(HNSW dense + FTS5 sparse + RRF),CLI 经 L0 `KnowledgeSearchPort`
@@ -140,7 +189,7 @@
 //!   仅保留为 deprecated wrapper。
 //! - **Task 5 双层经验库**(2026-08 登记,2026-11 W1-R3 退役):repo-wiki 版
 //!   `DualExperienceBank` 已物理删除(零生产构造点;唯一实现归属 L2
-//!   mlc-engine,见 ADR-L5-5);`distilled_insights` 表保留零写入。
+//!   mlc-engine,见 ADR-338);`distilled_insights` 表保留零写入。
 //! - 文档 §20 规划的独立 crate(dual-experience-bank 等)经 ADR-049 决策 1
 //!   否决,以模块形式落地于现有 crate。
 //! - **测试外移**(2026-08):store.rs 公共 API 测试迁至

@@ -1,4 +1,4 @@
-//! 端口适配 — `WikiStore` 对 `ports` 两个 trait 的薄转发实现。
+//! 端口适配 — `WikiStore` 对 `ports` 三个 trait 的薄转发实现。
 //!
 //! # WHY 实现落在 `store` 子模块而非 `ports/`
 //! `WikiLifecyclePort` 要读 `hnsw_epoch` / `hnsw` 私有字段并写 `bus` 插槽,而这些
@@ -23,7 +23,7 @@ use crate::contradiction::ContradictionResult;
 use crate::error::WikiError;
 use crate::fts::FtsCapability;
 use crate::iscm::{IscmAnchor, Layer};
-use crate::ports::{BoxFuture, IndexState, WikiLifecyclePort, WikiWritePort};
+use crate::ports::{BoxFuture, IndexState, WikiLifecyclePort, WikiReadPort, WikiWritePort};
 use crate::store::{ArchiveReason, IngestSummary, WikiStore, WriteReceipt};
 use crate::types::{WikiConfig, WikiEntry};
 
@@ -127,5 +127,81 @@ impl WikiLifecyclePort for WikiStore {
 
     fn fts_capability(&self) -> FtsCapability {
         WikiStore::fts_capability(self)
+    }
+}
+
+/// 读面端口实现(W-V8 P2 / ADR-369)—— **纯转发,零逻辑**。
+///
+/// 每个方法一行委托到 `store::reads` 的既有固有实现;签名与固有方法逐字一致,
+/// 因此适配层不需要任何拆包 / 重建 / 归一(见 `ports/read.rs` 的
+/// 「WHY 签名逐字一致」段)。
+impl WikiReadPort for WikiStore {
+    fn journal_mode<'a>(&'a self) -> BoxFuture<'a, Result<String, WikiError>> {
+        Box::pin(async move { WikiStore::journal_mode(self).await })
+    }
+
+    fn get<'a>(&'a self, entry_id: String) -> BoxFuture<'a, Result<Option<WikiEntry>, WikiError>> {
+        Box::pin(async move { WikiStore::get(self, entry_id).await })
+    }
+
+    fn list_by_tag<'a>(&'a self, tag: String) -> BoxFuture<'a, Result<Vec<WikiEntry>, WikiError>> {
+        Box::pin(async move { WikiStore::list_by_tag(self, tag).await })
+    }
+
+    fn list_by_tag_bounded<'a>(
+        &'a self,
+        tag: String,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<WikiEntry>, WikiError>> {
+        Box::pin(async move { WikiStore::list_by_tag_bounded(self, tag, limit).await })
+    }
+
+    fn list_by_tag_current<'a>(
+        &'a self,
+        tag: String,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<WikiEntry>, WikiError>> {
+        Box::pin(async move { WikiStore::list_by_tag_current(self, tag, limit).await })
+    }
+
+    fn search_fulltext_ids<'a>(
+        &'a self,
+        query: String,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<String>, WikiError>> {
+        Box::pin(async move { WikiStore::search_fulltext_ids(self, query, limit).await })
+    }
+
+    fn list_all<'a>(&'a self) -> BoxFuture<'a, Result<Vec<WikiEntry>, WikiError>> {
+        Box::pin(async move { WikiStore::list_all(self).await })
+    }
+
+    fn list_all_page<'a>(
+        &'a self,
+        limit: usize,
+        offset: usize,
+    ) -> BoxFuture<'a, Result<Vec<WikiEntry>, WikiError>> {
+        Box::pin(async move { WikiStore::list_all_page(self, limit, offset).await })
+    }
+
+    fn list_all_current<'a>(
+        &'a self,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<WikiEntry>, WikiError>> {
+        Box::pin(async move { WikiStore::list_all_current(self, limit).await })
+    }
+
+    fn list_anchors_by_entity<'a>(
+        &'a self,
+        entity_id: String,
+    ) -> BoxFuture<'a, Result<Vec<IscmAnchor>, WikiError>> {
+        Box::pin(async move { WikiStore::list_anchors_by_entity(self, entity_id).await })
+    }
+
+    fn list_anchors_by_layer<'a>(
+        &'a self,
+        layer: Layer,
+    ) -> BoxFuture<'a, Result<Vec<IscmAnchor>, WikiError>> {
+        Box::pin(async move { WikiStore::list_anchors_by_layer(self, layer).await })
     }
 }

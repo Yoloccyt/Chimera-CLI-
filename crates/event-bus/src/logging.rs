@@ -285,6 +285,17 @@ impl BusLogger {
     /// # 装配时序
     /// 与 [`Self::register_counter`] 同：注册必须先于 `EventBus::set_logger`
     /// 的 `Arc` 收编——收编后总线侧只持不可变引用，不再有注册通道。
+    ///
+    /// # 现状（W-V8 P5 / ADR-372，2026-12-12）：本轮**无生产调用点**
+    /// L5 指标自 ADR-367 起注册进 `WikiWorkflowPlane` **自持**的生产 registry
+    /// （`BusLogger` 在 `build_with_sharding` 已被 `Arc` 收编，而 L5 平面是惰性
+    /// 打开的，二者无「store/port 已构造 + `&mut Registry` 可得」的公共时刻），
+    /// 导出侧走 `WorkflowPlane::l5_registry_source()` 只读句柄编码，**不经本方法**。
+    /// 本方法因此**保留为「未来合并两份 registry」的接缝**，其取舍（保留 vs 删除）
+    /// 已登记为待裁决项：删除需同批删除唯一测试引用
+    /// `chimera-cli/tests/l5_metrics_composition_root.rs` 的断言 2，且会让
+    /// 「合并两份 registry」这一备选路径失去唯一接缝。**未加任何
+    /// `#[allow(dead_code)]`**（`pub` 方法在库 crate 不触发死代码告警）。
     pub fn registry_mut(&mut self) -> &mut Registry {
         &mut self.registry
     }

@@ -64,6 +64,7 @@ impl SandboxGate for LegacySeccoreGate {
             program: req.tool_name.clone(),
             args: vec![req.args_json.clone()],
             env: HashMap::new(),
+            cwd: None,
         };
         seccore::validate_command(&cmd, &policy)
             .map_err(|e| DispatchError::Sandbox(format!("{e}")))?;
@@ -130,6 +131,7 @@ impl SandboxGate for DashMapSeccoreGate {
             program: req.tool_name.clone(),
             args: vec![req.args_json.clone()],
             env: HashMap::new(),
+            cwd: None,
         };
         seccore::validate_command(&cmd, policy.as_ref())
             .map_err(|e| DispatchError::Sandbox(format!("{e}")))?;

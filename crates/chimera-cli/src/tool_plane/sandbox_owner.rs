@@ -184,6 +184,7 @@ mod tests {
                                 program: "echo".to_string(),
                                 args: vec!["$(whoami)".to_string()],
                                 env: std::collections::HashMap::new(),
+                                cwd: None,
                             })
                             .await
                             .expect_err("注入型命令应被拦截");
@@ -220,6 +221,7 @@ mod tests {
                         program: "echo".to_string(),
                         args: vec!["$(whoami)".to_string()],
                         env: std::collections::HashMap::new(),
+                        cwd: None,
                     })
                     .await
             })
@@ -234,6 +236,7 @@ mod tests {
                         program: "whoami".to_string(),
                         args: Vec::new(),
                         env: std::collections::HashMap::new(),
+                        cwd: None,
                     })
                     .await
             })

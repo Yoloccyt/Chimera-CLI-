@@ -47,6 +47,10 @@ fn make_result() -> ExecutionResult {
         stderr: String::new(),
         duration: Duration::from_millis(10),
         audit_hash: "0".repeat(64),
+        pid: None,
+        stdout_bytes: b"hello\n".to_vec(),
+        stderr_bytes: Vec::new(),
+        output_truncated: false,
     }
 }
 

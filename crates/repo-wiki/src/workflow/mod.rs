@@ -35,6 +35,7 @@ pub mod error_map;
 pub mod gates;
 pub mod handler;
 pub mod registry;
+pub mod retry_class;
 pub mod state;
 pub mod telemetry;
 

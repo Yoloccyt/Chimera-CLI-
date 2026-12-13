@@ -14,6 +14,7 @@
 //! | [`idempotency`] | 幂等 | `IdempotencyKey` 的**顺序无关性**（节点/依赖/inputs 声明序）与**内容敏感性**（依赖/优先级/资源/种类扰动必变键） |
 //! | [`config`] | 配置边界 | `WikiConfig::from_parts` 的 fail-closed **完备性**（随机越界必 `Err`）与**零副作用**（非法入参不创建 db 文件）；`WorkflowPortConfig::validate` 的零容量拒绝；旧 4 字段线格式与生产基线逐字相等 |
 //! | [`spans`] | 调度 span | `submit` / `execute` / `commit` 三个 span 的**运行时**字段断言（`Empty` 字段必须已被 `record`，非 `Empty`） |
+//! | [`read_port`] | 读面端口（W-V8 P2） | `WikiReadPort` 的对象安全静态面；11 个读方法在同一输入序列下与 `WikiStore` 固有方法**逐项相等**；边界（`limit=0` / `limit>MAX` / 空 tag / 不存在 entity）逐字一致含错误类型；随机参数等价；`list_anchors_by_entity` 的 `DEFAULT_LIST_LIMIT` 上限行为变更 |
 //!
 //! # 与既有 47 个 test target 的分工（**不重复**）
 //! 既有 target 锁的是**单 crate 内的行为**：每个方法/每个变体/每条路径各自正确。
@@ -51,9 +52,12 @@
 mod backpressure;
 mod cancel;
 mod config;
+mod contract_header;
 mod errors;
 mod idempotency;
 mod ports;
+mod read_port;
 mod spans;
+mod split_surface;
 mod support;
 mod timeout;

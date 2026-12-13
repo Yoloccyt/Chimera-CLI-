@@ -35,6 +35,13 @@ pub async fn execute(pattern: &str, config: &ChimeraConfig, json: bool) -> Resul
     let store = crate::db_open::open_wiki_store_with_config(db_path, &config.repo_wiki).await?;
 
     // 3. 知识通道检索（同步库 API 在 spawn_blocking 中执行）
+    //
+    // WHY 刻意不走 L5 读面端口（W-V8 P2 / ADR-369）：`with_read_conn_sync` 是**同步
+    // 连接级逃生舱** —— 它把 `&rusqlite::Connection` 交给调用方闭包，由调用方自行组织
+    // SQL（`AgentGrep::search` 即如此）。一旦进端口，端口就退化为 `&Connection` 的转发器，
+    // 任何 SQL 都能绕过端口面执行，依赖倒置在该方法上完全失效；且它返回同步 `Result`，
+    // 与端口的 `BoxFuture` 异步面不同构（强行纳入需 `spawn_blocking` 包装，改变调用方既有
+    // 的阻塞语义）。故**刻意保留在端口之外**（本命令是现网唯一消费者）。
     let store = store.clone();
     let pattern_display = pattern.to_string(); // 输出阶段回显（闭包 move 后仍可用）
     let pattern = pattern.to_string();

@@ -48,7 +48,13 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 /// 协作取消 + 绝对 deadline 的入口回读（x-23 计划 §3.4 节点自裁纪律）
-fn check_entry(context: &WorkflowContext) -> Result<(), WorkflowError> {
+///
+/// # WHY 是 `pub`（W-V8 P3）
+/// 分块执行体的 trait 宿主在 L5 `repo-wiki`，而本 crate **不得**新增该依赖
+/// （本波次「零新增依赖」硬约束）⇒ 分块执行体落在 L10 `chimera-cli`，其每块入口
+/// 必须与本模块的取消/超时口径**同源**。若 L10 另写一份判定，两处对
+/// `cancelled` / `deadline` 的解释一旦漂移，「分块与整体行为一致」这条硬门会静默失效。
+pub fn check_entry(context: &WorkflowContext) -> Result<(), WorkflowError> {
     if context.cancelled.load(std::sync::atomic::Ordering::Relaxed) {
         return Err(WorkflowError::Cancelled);
     }
@@ -193,6 +199,21 @@ impl WorkflowTask for SpecValidateTask {
         WorkflowKind::SpecValidate
     }
 
+    /// 候选 spec 全量校验 —— **本 kind 刻意不注册分块执行体（不可切分）**
+    ///
+    /// # WHY 不可切分
+    /// 输入是**单个** `HarnessSpec` 对象（下方 `serde_json::from_slice`），不是可按
+    /// 条目切分的数组：`strict_check_auxiliary` 与 `HarnessSpec::validate()` 都是
+    /// **整体语义**校验（引用完整性 / 不可进化面），把一个对象劈成两半只会让校验
+    /// 失去意义（半截 JSON 解析必失败，或更糟——解析「成功」却校验了错误的对象）。
+    ///
+    /// # WHY 不注册分块执行体是预期行为，而非缺口
+    /// 若未来 `cpu_chunk_size > 0` 且 `WorkflowKind::SpecValidate` 未注册分块执行体
+    /// （`ChunkedCpuTask`，属 L5 `repo-wiki`），`repo-wiki` 的 `driver.rs` 分派面会
+    /// **fail-closed** 返回 `Permanent`（稳定前缀 `CHUNKED_HANDLER_MISSING_PREFIX`）——这是**预期行为**：
+    /// 静默回退单闭包会让「配了分块却没生效」在观测面上完全不可见。运维侧若要让
+    /// evolve 评估 DAG 在分块开启时继续跑通，必须先把 `cpu_chunk_size` 保持为 `0`
+    /// （默认值），本波次**不**为该 kind 伪造一个「单块」执行体来绕过这条告警。
     fn run_cpu(
         &self,
         input: &[u8],
@@ -294,6 +315,70 @@ impl WorkflowTask for CiEvaluateTask {
     }
 }
 
+/// 解析 `FitnessEvaluate` 节点输入（整体路径与分块路径**共用的唯一解析入口**）
+///
+/// # WHY 是 `pub`（W-V8 P3）
+/// `ChunkedCpuTask` 属 L5 `repo-wiki`，本 crate **不得**新增该依赖 ⇒ 分块执行体落在
+/// L10 `chimera-cli`。L10 若自己写一份解析，错误信封（`InvalidInput` + 文案）就会与
+/// 整体路径分叉——同一份坏输入在 `cpu_chunk_size = 0` 与 `> 0` 下报出两种错误，
+/// 那是比「慢」更坏的静默语义漂移。
+///
+/// # 错误
+/// 输入不是 `Vec<GrpoRollout>` 的 JSON ⇒ [`WorkflowError::InvalidInput`]（与整体路径逐字同款）。
+pub fn parse_fitness_rollouts(input: &[u8]) -> Result<Vec<GrpoRollout>, WorkflowError> {
+    serde_json::from_slice(input).map_err(|error| {
+        WorkflowError::InvalidInput(format!("FitnessEvaluate 输入解析失败: {error}"))
+    })
+}
+
+/// 汇总适应度报告 → 节点输出（整体路径与分块 `merge` **共用的唯一汇总入口**）
+///
+/// # WHY 必须单一真值源
+/// 等价性硬门要求分块与整体产出 ① 逐项相同的 `sinks.fitness` ② 逐字相同的
+/// `output_digest` ③ 逐项相同的 `metrics`。其中 `output_digest` 是各 `fitness_score`
+/// 的 `"{:.6}"` 以 `,` join 后的 SHA-256，`mean_fitness` 是**按报告顺序**的 f64 求和
+/// ——若 L10 按块各自求均值再平均，浮点求和顺序改变 ⇒ 均值与 digest 都会漂移。
+/// 把汇总收进本函数后，两条路径调用的是同一段代码，等价性由结构保证而非靠对拍运气。
+///
+/// # 副作用
+/// 覆写 `sinks.fitness`（与整体路径同款**赋值**而非追加）；锁内只存 `Vec`，无 await。
+pub fn summarize_fitness_reports(
+    reports: Vec<FitnessReport>,
+    sinks: &GsoeWorkflowSinks,
+) -> WorkflowOutput {
+    let mean_fitness = if reports.is_empty() {
+        0.0
+    } else {
+        reports
+            .iter()
+            .map(|report| report.fitness_score as f64)
+            .sum::<f64>()
+            / reports.len() as f64
+    };
+    let digest = sha256_hex(
+        reports
+            .iter()
+            .map(|report| format!("{:.6}", report.fitness_score))
+            .collect::<Vec<_>>()
+            .join(",")
+            .as_bytes(),
+    );
+    let count = reports.len() as f64;
+    // 锁内只存 Vec（短临界区，锁内无 await——§4.4 持锁纪律）
+    *sinks
+        .fitness
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = reports;
+    WorkflowOutput {
+        output_digest: digest,
+        artifacts: Vec::new(),
+        metrics: vec![
+            ("rollouts".to_string(), count),
+            ("mean_fitness".to_string(), mean_fitness),
+        ],
+    }
+}
+
 /// FitnessEvaluate —— 轨迹适应度批量评估（`Cpu` 资源类，纯计算）
 ///
 /// 输入 = GRPO 轨迹 JSON 数组；`evaluate_population` 逐轨迹产出
@@ -313,42 +398,9 @@ impl WorkflowTask for FitnessEvaluateTask {
         context: &WorkflowContext,
     ) -> Result<WorkflowOutput, WorkflowError> {
         check_entry(context)?;
-        let rollouts: Vec<GrpoRollout> = serde_json::from_slice(input).map_err(|error| {
-            WorkflowError::InvalidInput(format!("FitnessEvaluate 输入解析失败: {error}"))
-        })?;
+        let rollouts = parse_fitness_rollouts(input)?;
         let reports = evaluate_population(&rollouts);
-        let mean_fitness = if reports.is_empty() {
-            0.0
-        } else {
-            reports
-                .iter()
-                .map(|report| report.fitness_score as f64)
-                .sum::<f64>()
-                / reports.len() as f64
-        };
-        let digest = sha256_hex(
-            reports
-                .iter()
-                .map(|report| format!("{:.6}", report.fitness_score))
-                .collect::<Vec<_>>()
-                .join(",")
-                .as_bytes(),
-        );
-        let count = reports.len() as f64;
-        // 锁内只存 Vec（短临界区，锁内无 await——§4.4 持锁纪律）
-        *self
-            .sinks
-            .fitness
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = reports;
-        Ok(WorkflowOutput {
-            output_digest: digest,
-            artifacts: Vec::new(),
-            metrics: vec![
-                ("rollouts".to_string(), count),
-                ("mean_fitness".to_string(), mean_fitness),
-            ],
-        })
+        Ok(summarize_fitness_reports(reports, &self.sinks))
     }
 }
 

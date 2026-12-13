@@ -130,11 +130,55 @@ fn bench_handle_op_turn_submit(c: &mut Criterion) {
     });
 }
 
+/// W-V8 P5（ADR-372）：指标落盘编码开销 —— BusLogger 单独渲染 vs 追加 L5 registry 段。
+///
+/// WHY 加在既有 dev-only 登记的 `composition_root_bench`（`scripts/bench_inventory_freeze.txt`）
+/// 而不是新建 bench 文件：新建文件必须改 `Cargo.toml` 的 `[[bench]] harness = false`
+/// （本波次禁止改 `Cargo.toml`），且四态门会判 `unknown` 报红。
+/// **阈值待校准，禁止写入 `scripts/perf_thresholds.toml`**。
+fn bench_metrics_dump_encode(c: &mut Criterion) {
+    use std::sync::atomic::AtomicU64;
+    use std::sync::Arc;
+
+    use chimera_cli::experience_loop::compose_metrics_dump;
+    use event_bus::logging::BusLogger;
+
+    let logger = BusLogger::new("bench-metrics-dump");
+    let mut registry = prometheus_client::registry::Registry::default();
+    repo_wiki::metrics::registry::register_l5_metrics(
+        &mut registry,
+        Arc::new(repo_wiki::metrics::WikiMetrics::new()),
+        Arc::new(repo_wiki::workflow::telemetry::WorkflowTelemetry::new()),
+        Arc::new(AtomicU64::new(0)),
+    )
+    .expect("L5 指标注册应成功");
+
+    let mut group = c.benchmark_group("metrics_dump_encode");
+    // 对照臂：重构前既有行为（只渲染 BusLogger）
+    group.bench_function("bus_logger_only", |b| {
+        b.iter(|| {
+            let text = logger.render_metrics();
+            black_box(text.len())
+        })
+    });
+    // 实施臂：L5 段 + BusLogger 段（一次完整 dump 编码，不含落盘 IO）
+    group.bench_function("l5_plus_bus_logger", |b| {
+        b.iter(|| {
+            let bus_text = logger.render_metrics();
+            let mut out = String::with_capacity(bus_text.len() + 4096);
+            compose_metrics_dump(&mut out, Some(&registry), &bus_text).expect("编码应成功");
+            black_box(out.len())
+        })
+    });
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_build_app_context_off,
     bench_build_app_context_auto,
     bench_build_app_server,
-    bench_handle_op_turn_submit
+    bench_handle_op_turn_submit,
+    bench_metrics_dump_encode
 );
 criterion_main!(benches);

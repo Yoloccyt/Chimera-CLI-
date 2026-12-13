@@ -54,6 +54,7 @@ mod gate;
 mod inv9;
 mod materialize;
 mod mock;
+mod sandbox_exit;
 mod supervise;
 
 pub use gate::{
@@ -62,3 +63,8 @@ pub use gate::{
 pub use inv9::{check_inv9_delegation_acyclic, DelegationEdge};
 pub use materialize::{CandidateBinding, CandidateCiEvidence, SpecDigest, WorkspaceRevision};
 pub use mock::MockCiGate;
+// W-V8 P6:ci_gate 沙箱出口策略的**唯一公开审计面**(非新模块路径)。
+// WHY 公开:安全策略必须可被 crate 外机器审计;它是「策略不降级」硬锁的唯一来源。
+// W-V8 Phase 3b:追加 env 白名单常量 —— 同一理由(机器可审计),且 G7/G8 集成测试
+// 需要按**同一份**白名单重建沙箱,不得在测试里复制第二份清单。
+pub use sandbox_exit::{ci_gate_sandbox_policy, CI_GATE_SANDBOX_ENV_ALLOWLIST};

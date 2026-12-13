@@ -155,6 +155,7 @@ impl ToolProvider for ProcessToolProvider {
             program: program.to_string(),
             args,
             env: std::collections::HashMap::new(),
+            cwd: None,
         };
         let result = self
             .owner

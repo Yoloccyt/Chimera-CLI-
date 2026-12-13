@@ -177,6 +177,38 @@ pub async fn spawn_experience_loop(
     // Task 7(D-20):组合根单实例接线束(router/feedback state/metric sinks)。
     evolution: crate::composition::EvolutionFeedbackPlane,
 ) -> anyhow::Result<ExperienceLoopHandles> {
+    // 无 L5 registry 来源 ⇒ 落盘路径走**显式降级**（写 UNAVAILABLE 标记行）。
+    spawn_experience_loop_with_l5_metrics(
+        nexus_bus,
+        engine,
+        enable_strategy_cap,
+        sandbox_owner,
+        evolution,
+        None,
+    )
+    .await
+}
+
+/// 同 [`spawn_experience_loop`]，额外注入 L5 指标 registry 的只读句柄
+/// （W-V8 P5 / ADR-372，闭合 D-17 残留）。
+///
+/// # WHY 独立入口而非给 `spawn_experience_loop` 加参数
+/// 本函数是**加性**入口：既有 5 参签名与全部既有调用点（含 4 个集成测试
+/// target）**一字未改**，零回归面；生产调用点 `commands/tui.rs` 改调本函数
+/// 并传入 `Some(ctx.workflow.l5_registry_source())`。
+///
+/// # 参数
+/// - `l5_source`:`None` ⇒ 落盘文本只含 BusLogger 段 + 显式降级标记；
+///   `Some(句柄)` ⇒ 平面已打开时追加编码 L5 registry，未打开时同样显式降级
+///   （句柄不触发惰性打开，观测面不得为抓指标而建库）。
+pub async fn spawn_experience_loop_with_l5_metrics(
+    nexus_bus: EventBus,
+    engine: Arc<QuestEngine>,
+    enable_strategy_cap: bool,
+    sandbox_owner: Arc<crate::tool_plane::sandbox_owner::SandboxOwner>,
+    evolution: crate::composition::EvolutionFeedbackPlane,
+    l5_source: Option<crate::composition::L5RegistrySource>,
+) -> anyhow::Result<ExperienceLoopHandles> {
     let mut join_handles: Vec<JoinHandle<()>> = Vec::new();
 
     // 1. L1 卡片总线(闭环心脏)
@@ -205,6 +237,7 @@ pub async fn spawn_experience_loop(
         enable_strategy_cap,
         Arc::clone(&sandbox_owner),
         Arc::clone(&evolution.state),
+        l5_source,
     );
 
     // 5. 并行汇合:storage 打开 ↔ 订阅器群装配(任一失败即整装配失败)。
@@ -253,6 +286,8 @@ async fn spawn_bus_sidecars(
     sandbox_owner: Arc<crate::tool_plane::sandbox_owner::SandboxOwner>,
     // Task 7:组合根共享的有界反馈状态 —— 变体/父本订阅器写入与 router 选择读取同源。
     feedback_state: Arc<std::sync::Mutex<EvolutionFeedbackState>>,
+    // W-V8 P5 / ADR-372：L5 指标 registry 只读句柄（落盘导出追加编码用）。
+    l5_source: Option<crate::composition::L5RegistrySource>,
 ) -> anyhow::Result<(Arc<efficiency_monitor::RuntimeAuditor>, Vec<JoinHandle<()>>)> {
     let mut handles: Vec<JoinHandle<()>> = Vec::new();
 
@@ -288,7 +323,7 @@ async fn spawn_bus_sidecars(
         }
     }));
 
-    attach_observability(&nexus_bus, &mut handles);
+    attach_observability(&nexus_bus, l5_source, &mut handles);
     handles.push(quest_engine::spawn_metrics_subscriber(
         Arc::clone(&engine),
         &nexus_bus,
@@ -463,11 +498,105 @@ fn spawn_card_persistence_subscriber(
     })
 }
 
+/// L5 指标段在 dump 文本中的**显式降级标记**（W-V8 P5 / ADR-372）。
+///
+/// WHY 需要标记而非静默跳过：平面是惰性打开的，`get()` 未调用时 L5 registry
+/// 不存在。若此时只写 BusLogger 文本，运维侧会拿到一个**看起来完整**的
+/// Prometheus 文件而 L5 指标恒缺席 —— 正是 D-17 的病灶。标记行以 `#` 开头
+/// （Prometheus/OpenMetrics 注释），不产生 `# TYPE` 行、不干扰解析。
+pub const L5_SECTION_UNAVAILABLE_MARKER: &str =
+    "# CHIMERA_L5_SECTION unavailable: WorkflowPlane::get() not called (L5 metrics absent)\n";
+
+/// 指标落盘导出错误（编码 / 落盘均**显式上抛**，零 `let _ =`）。
+#[derive(Debug, thiserror::Error)]
+pub enum MetricsDumpError {
+    /// Prometheus 文本编码失败（`fmt::Write` 上抛）。
+    #[error("指标 dump 编码失败: {0}")]
+    Encode(#[from] std::fmt::Error),
+    /// 落盘失败（目录不存在 / 无权限 / 磁盘满）。
+    #[error("指标 dump 写入 {path} 失败: {source}")]
+    Write {
+        /// 目标路径（诊断用）
+        path: String,
+        /// 底层 IO 错误
+        #[source]
+        source: std::io::Error,
+    },
+}
+
+/// 组合一次 dump 文本 = **L5 段**（在前）+ 既有 BusLogger 文本（在后）。
+///
+/// # WHY L5 段在前
+/// `BusLogger::render_metrics()` 走 `encode()`，末尾带 `# EOF`。OpenMetrics
+/// 要求 EOF 位于整条消息末尾；若把 L5 段追加在 EOF 之后，严格解析器会在 EOF
+/// 处收尾、**静默丢掉** L5 指标 —— 等价于没接。故先把 L5 registry 编码进缓冲，
+/// 再接既有 BusLogger 文本（`# EOF` 天然留在末尾），**既有 BusLogger 编码逻辑
+/// 逐字不变**。
+///
+/// # 显式降级
+/// `l5_registry` 为 `None`（平面未打开）时写入
+/// [`L5_SECTION_UNAVAILABLE_MARKER`]，不 panic、不静默产出不完整文件。
+///
+/// # 错误
+/// 任一写入失败（含降级标记写入）⇒ `Err(MetricsDumpError::Encode)`。
+pub fn compose_metrics_dump<W: std::fmt::Write>(
+    out: &mut W,
+    l5_registry: Option<&prometheus_client::registry::Registry>,
+    bus_text: &str,
+) -> Result<(), MetricsDumpError> {
+    match l5_registry {
+        Some(registry) => {
+            prometheus_client::encoding::text::encode_registry(out, registry)?;
+        }
+        None => {
+            out.write_str(L5_SECTION_UNAVAILABLE_MARKER)?;
+        }
+    }
+    out.write_str(bus_text)?;
+    Ok(())
+}
+
+/// 执行一次指标落盘导出（读 `CHIMERA_METRICS_DUMP_PATH`）。
+///
+/// # 返回
+/// `Ok(true)` = 已落盘；`Ok(false)` = 未设 env 或总线无 logger（既有语义：
+/// 不写文件、不报错，与重构前逐字一致）。
+///
+/// # 错误
+/// 编码失败 / 落盘失败均**显式上抛**（重构前是 `let _ = tokio::fs::write(..)`，
+/// 把磁盘满 / 无权限吞成静默丢数）。
+pub async fn dump_metrics_once(
+    nexus_bus: &EventBus,
+    l5_source: Option<&crate::composition::L5RegistrySource>,
+) -> Result<bool, MetricsDumpError> {
+    let Ok(dump_path) = std::env::var("CHIMERA_METRICS_DUMP_PATH") else {
+        return Ok(false);
+    };
+    // WHY 先取 owned String：registry 借用不可跨 `.await`（避免 &borrow 跨 await），
+    // 且既有行为就是「logger 缺失 ⇒ 不写文件」。
+    let Some(bus_text) = nexus_bus.logger().map(|logger| logger.render_metrics()) else {
+        return Ok(false);
+    };
+    let mut text = String::with_capacity(bus_text.len() + 4096);
+    compose_metrics_dump(&mut text, l5_source.and_then(|s| s.registry()), &bus_text)?;
+    tokio::fs::write(&dump_path, text)
+        .await
+        .map_err(|source| MetricsDumpError::Write {
+            path: dump_path.clone(),
+            source,
+        })?;
+    Ok(true)
+}
+
 /// O-1 + O-3 (ADR-191 D1/D3) 可观测装配：EfficiencyMonitor 告警链 + 可选
 /// Prometheus 指标落盘导出。从 `spawn_experience_loop` 抽出入独立 fn 以守
 /// fn-length 棘轮(≤200)，行为与原内联逐字一致：5b 默认仅在有真实丢弃时
 /// 告警⇒零常态变化；5c 未设 `CHIMERA_METRICS_DUMP_PATH` 则不 spawn。
-fn attach_observability(nexus_bus: &EventBus, join_handles: &mut Vec<JoinHandle<()>>) {
+fn attach_observability(
+    nexus_bus: &EventBus,
+    l5_source: Option<crate::composition::L5RegistrySource>,
+    join_handles: &mut Vec<JoinHandle<()>>,
+) {
     // 5b. EfficiencyMonitor:闭合 ADR-191 D3 —— 周期采样 Critical 旁路丢弃计数,
     //     计数增加时发布 `CriticalEventDropped`(metric_name=CRITICAL_DROPPED_METRIC_NAME),
     //     由 TUI `CriticalDroppedSync` 消费。start_event_subscriber 内部先同步 subscribe
@@ -486,19 +615,22 @@ fn attach_observability(nexus_bus: &EventBus, join_handles: &mut Vec<JoinHandle<
         }
     }
 
-    // 5c. O-1(ADR-191 D1 后半)：可选 Prometheus 文本指标落盘导出。设
-    //     CHIMERA_METRICS_DUMP_PATH 则周期(5s)把 bus.logger().render_metrics() 写该
-    //     文件(供无 HTTP 环境抓取/巡检);未设=不 spawn,零常态行为变化。用 tokio::fs::write
-    //     异步写不在 publish 热路径同步导出(红线);先取 owned String 避免 &borrow 跨 await。
-    if let Ok(dump_path) = std::env::var("CHIMERA_METRICS_DUMP_PATH") {
+    // 5c. O-1(ADR-191 D1 后半) + W-V8 P5(ADR-372)：可选 Prometheus 文本指标落盘导出。
+    //     设 CHIMERA_METRICS_DUMP_PATH 则周期(5s)把 **L5 registry + BusLogger** 两段
+    //     文本写该文件(供无 HTTP 环境抓取/巡检);未设=不 spawn,零常态行为变化。用
+    //     tokio::fs::write 异步写不在 publish 热路径同步导出(红线);先取 owned String
+    //     避免 &borrow 跨 await。L5 句柄是 `Arc<OnceLock<..>>` 的廉价克隆,平面晚于
+    //     本任务打开时下一 tick 自动带上 L5 段(未打开则写显式降级标记)。
+    if std::env::var("CHIMERA_METRICS_DUMP_PATH").is_ok() {
         let dump_bus = nexus_bus.clone();
         join_handles.push(tokio::spawn(async move {
             let mut it = tokio::time::interval(Duration::from_secs(5));
             it.tick().await; // 首个 tick 立即返回，跳过
             loop {
                 it.tick().await;
-                if let Some(text) = dump_bus.logger().map(|l| l.render_metrics()) {
-                    let _ = tokio::fs::write(&dump_path, text).await;
+                // 编码/落盘失败显式可观测(重构前 `let _ =` 把磁盘满/无权限吞成静默丢数)
+                if let Err(error) = dump_metrics_once(&dump_bus, l5_source.as_ref()).await {
+                    warn!(error = %error, "Prometheus 指标落盘导出失败(本轮跳过)");
                 }
             }
         }));

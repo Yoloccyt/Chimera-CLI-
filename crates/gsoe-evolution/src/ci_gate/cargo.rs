@@ -1,6 +1,7 @@
 use std::path::Path;
 
 use super::gate::CiGateError;
+use super::sandbox_exit::sandboxed_tokio_command;
 use super::supervise::SupervisedChild;
 
 /// 单条子进程诊断最多保留的 UTF-8 字节数(含截断标记)。
@@ -70,20 +71,13 @@ async fn run_cargo_with_timeout_in(
     workspace_root: &Path,
     timeout: std::time::Duration,
 ) -> Result<std::process::Output, CiGateError> {
-    let mut command = tokio::process::Command::new("cargo");
-    #[cfg(unix)]
-    command.process_group(0);
-    let child = command
-        .args(args)
-        .current_dir(workspace_root)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| CiGateError::SubprocessUnavailable {
-            reason: format!("{e}"),
-        })?;
-    SupervisedChild::new(child).wait_with_timeout(timeout).await
+    // W-V8 Phase 3b:唯一子进程出口 —— 经**执行级沙箱**(`Sandbox::audit_and_spawn`)spawn。
+    // cwd / stdio(Piped) / unix `process_group(0)` / `kill_on_drop` 由沙箱统一设置;
+    // 600s 超时、1 MiB 输出上限、进程树 kill 由 `SupervisedChild` 逐字保留。
+    let child = sandboxed_tokio_command("cargo", args, workspace_root)?;
+    SupervisedChild::from_sandboxed(child)
+        .wait_with_timeout(timeout)
+        .await
 }
 
 // ============================================================

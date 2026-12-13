@@ -1,250 +1,17 @@
-//! EvolutionStateStore — GSOE 状态持久化端口与 SQLite 实现(计划 §3.7,Task 6 / D-07)
-//!
-//! # 端口语义
-//!
-//! 对象安全 trait(方法返回 boxed future),组合根按
-//! `Option<Arc<dyn EvolutionStateStore>>` 注入:
-//!
-//! - **默认无 store(非 r2_unfreeze 装配)**:引擎/注册表行为与 Task 5 之前
-//!   完全一致(纯内存态),`save`/`load` 从不被调用;
-//! - **r2_unfreeze 组合根**:`SqliteEvolutionStateStore::open` eager 打开,
-//!   失败 fail-closed(错误上抛,绝不静默退回内存态——裁决 3)。
-//!
-//! # 事务与 CAS(计划 §3.7 Step 3)
-//!
-//! `save` 在**单事务**内完成:snapshot 行(revision CAS 守卫)+ outbox 行。
-//! CAS 语义:`expected_revision` 与库内当前 revision 不等即整事务回滚并返回
-//! `RevisionConflict { expected, actual }`——并发写者(两个进程共享同一
-//! 状态文件)的后者显式失败,不覆盖前者。空库当前 revision 视为 0,
-//! 首个快照以 `expected_revision = 0` 落盘。
-//!
-//! # 崩溃语义(至少一次 outbox)
-//!
-//! 正常序:`save(state+events)` → 发布事件 → `mark_outbox_published`。
-//! 「save 后、mark 前崩溃」→ 下次启动 `drain_outbox` 重放未发布事件;
-//! 「发布后、mark 前崩溃」→ 事件重复发布。**重复发布由事件消费方幂等承担**
-//! (至少一次语义,裁决 4);事件总线订阅者本就必须容忍重复。
-//!
-//! # 异步边界(裁决 2)
-//!
-//! rusqlite 非 async(AGENTS.md §4.4 反模式 2):所有 trait 实现内部经
-//! `tokio::task::spawn_blocking` 执行,`std::sync::Mutex<Connection>` 的
-//! 临界区全部在 blocking 闭包内获取与释放,**锁不跨任何 await 点**。
-//! `open` 保持同步(仅文件创建 + 迁移 + 版本守卫,亚毫秒),
-//! 使组合根可在 sync 的 `build()` 内 fail-closed。
-
-use std::future::Future;
-use std::path::{Path, PathBuf};
-use std::pin::Pin;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::Utc;
-use nexus_contracts::spec::l5_error::{ClassifiedError, RetryClass};
 use nexus_events::NexusEvent;
 use rusqlite::{Connection, OptionalExtension};
-use thiserror::Error;
 
-use super::migration::{migrate_and_guard, SCHEMA_VERSION};
-use super::outbox::OutboxEvent;
-use super::snapshot::EvolutionSnapshot;
-
-/// 对象安全 future 别名(等价 `futures::future::BoxFuture`,但零新增依赖)。
-pub type StateBoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
-
-/// 带 CAS 守卫的 state 行 upsert(参数序:schema_version, new_revision,
-/// payload, updated_at, expected_revision)。
-///
-/// `ON CONFLICT … WHERE state.revision = ?5` 把「比较 + 写入」合并进单条
-/// SQL 语句:SQLite 语句执行期间持有写锁且对最新已提交行求值,并发写者
-/// 后提交时 WHERE 判假 → 0 行 → `RevisionConflict`——不存在
-/// read-check-write 的 TOCTOU 窗口(评审 I-1 修复)。
-///
-/// 空库 + `expected != 0` 的洞由前置快读拦截(见 `save`);并发抢先插入的
-/// 情况同样落到 ON CONFLICT 路径,被 WHERE 判假拒绝。
-const UPSERT_STATE_GUARDED_SQL: &str = "
-    INSERT INTO state (id, schema_version, revision, payload, updated_at)
-    VALUES (1, ?1, ?2, ?3, ?4)
-    ON CONFLICT (id) DO UPDATE SET
-        schema_version = excluded.schema_version,
-        revision = excluded.revision,
-        payload = excluded.payload,
-        updated_at = excluded.updated_at
-    WHERE state.revision = ?5";
-
-/// 环境变量:覆盖 GSOE 状态库路径(测试封闭专用;生产默认 `~/.chimera/gsoe/state.db`)。
-pub const STATE_DB_PATH_ENV: &str = "CHIMERA_GSOE_STATE_DB";
-
-/// GSOE 状态存储错误 — 库层 thiserror enum(§4.1)。
-#[derive(Debug, Error)]
-pub enum GsoeStateError {
-    /// 存储不可用(文件损坏/权限不足/SQL 失败/编解码失败)。
-    #[error("GSOE 状态存储不可用: {reason}")]
-    Unavailable {
-        /// 失败原因。
-        reason: String,
-    },
-
-    /// 修订号 CAS 冲突 — `expected_revision` 与库内实际值不符。
-    ///
-    /// 触发场景:两个进程共享同一状态文件并发写;或加载后外部改写。
-    /// 处理策略:调用方显式失败(fail-closed),不得静默以内存态继续。
-    #[error("修订号 CAS 冲突: expected={expected}, actual={actual}")]
-    RevisionConflict {
-        /// 调用方持有的预期修订号。
-        expected: u64,
-        /// 库内实际修订号。
-        actual: u64,
-    },
-
-    /// 快照超出字节/条目预算 — 显式拒绝,**绝不静默截断谱系**(Ω₉-Preserve)。
-    #[error("快照超出预算: {limit},实际 {actual}")]
-    BudgetExceeded {
-        /// 预算上限(人类可读)。
-        limit: String,
-        /// 实际值(人类可读)。
-        actual: String,
-    },
-
-    /// 状态文件 schema 版本高于当前代码 — 旧二进制不打开新文件(回滚安全)。
-    #[error("状态文件 schema 版本过新: found={found}, supported={supported}(请升级 chimera)")]
-    FutureSchema {
-        /// 文件中的 schema 版本。
-        found: u32,
-        /// 当前代码支持的最新版本。
-        supported: u32,
-    },
-}
-
-/// L5 错误分类契约（W-V7 P3 / spec §5.2.1）。
-///
-/// # WHY 这样分类
-/// - `Unavailable` → [`RetryClass::Transient`]：文件损坏/权限/SQL 失败/编解码
-///   失败在共享状态文件上多为**瞬时**（另一个进程持锁、磁盘抖动），退避重试
-///   是唯一能自愈的路径。
-/// - `RevisionConflict` → [`RetryClass::Transient`]：CAS 冲突意味着「别人先写
-///   了」，调用方重新 load 最新 revision 后再提交即可成功，不是语义拒绝。
-/// - `BudgetExceeded` → [`RetryClass::Permanent`]：快照超出字节/条目预算属
-///   **确定性**拒绝——重试同一快照必然同样超界，且契约明令绝不静默截断谱系
-///   （Ω₉-Preserve）。
-/// - `FutureSchema` → [`RetryClass::Permanent`]：旧二进制不打开新文件是回滚
-///   安全设计；重试不会让版本降下来，只能升级 chimera。
-///
-/// # WHY `error_code()` 是逐变体字面量
-/// 审计/指标按错误码分桶；`format!` 动态生成会让码随文案演进漂移，历史面板
-/// 静默断链。故每个变体一个 `&'static str` 字面量，编译期固定。
-impl ClassifiedError for GsoeStateError {
-    fn retry_class(&self) -> RetryClass {
-        match self {
-            Self::Unavailable { .. } | Self::RevisionConflict { .. } => RetryClass::Transient,
-            Self::BudgetExceeded { .. } | Self::FutureSchema { .. } => RetryClass::Permanent,
-        }
-    }
-
-    fn error_code(&self) -> &'static str {
-        match self {
-            Self::Unavailable { .. } => "gsoe_state.unavailable",
-            Self::RevisionConflict { .. } => "gsoe_state.revision_conflict",
-            Self::BudgetExceeded { .. } => "gsoe_state.budget_exceeded",
-            Self::FutureSchema { .. } => "gsoe_state.future_schema",
-        }
-    }
-}
-
-/// save 的落盘结果 — 新修订号 + 本批 outbox 上界 seq。
-///
-/// WHY 携带 `outbox_up_to_seq`:outbox `seq` 是 AUTOINCREMENT 主键,与
-/// revision 无等值关系(每批事件递增 seq 数不定);调用方 mark 必须以
-/// 本批最大 seq 为上界,否则少标/多标(评审 I-2 修复)。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SaveReceipt {
-    /// CAS 成功后的新修订号(`expected_revision + 1`)。
-    pub revision: u64,
-    /// 本批入箱事件的 seq 上界;本批无事件时为 0(此时无须 mark)。
-    pub outbox_up_to_seq: u64,
-}
-
-/// GSOE 进化状态存储端口 — 快照 load/save + outbox 至少一次队列。
-///
-/// 实现须满足:
-///
-/// - `save` 快照与 outbox **同一事务**(崩溃不产生「状态已存、事件未入箱」);
-/// - `save` 的 revision CAS 在 **SQL 语句层原子生效**(`ON CONFLICT … WHERE`
-///   守卫,无 read-check-write 窗口,trait 承诺无并发覆盖);
-/// - `drain_outbox` 只读未发布行,`mark_outbox_published` 按 seq 上界整批置标(幂等)。
-pub trait EvolutionStateStore: Send + Sync {
-    /// 加载最新快照;空库返回 `Ok(None)`。
-    ///
-    /// 载荷内 schema_version 大于当前代码时返回 `FutureSchema`(双保险,
-    /// 打开侧守卫之外的载荷级检查)。
-    fn load(&self) -> StateBoxFuture<'_, Result<Option<EvolutionSnapshot>, GsoeStateError>>;
-
-    /// 单事务写快照 + outbox 事件,revision CAS(SQL 层原子)。
-    ///
-    /// # 参数
-    /// - `snapshot`:待存快照(`revision` 字段由本方法以 CAS 结果覆写);
-    /// - `expected_revision`:调用方持有的当前修订号(空库 = 0);
-    /// - `outbox_events`:本次提交产生、随事务入箱的待发布事件。
-    ///
-    /// # 返回
-    /// [`SaveReceipt`]:新修订号 + 本批 outbox seq 上界(供发布后 mark)。
-    fn save(
-        &self,
-        snapshot: &EvolutionSnapshot,
-        expected_revision: u64,
-        outbox_events: Vec<NexusEvent>,
-    ) -> StateBoxFuture<'_, Result<SaveReceipt, GsoeStateError>>;
-
-    /// 读取全部未发布 outbox 事件(按 seq 升序);不修改任何状态。
-    fn drain_outbox(&self) -> StateBoxFuture<'_, Result<Vec<OutboxEvent>, GsoeStateError>>;
-
-    /// 把 seq ≤ `up_to_seq` 的 outbox 行整批标记为已发布(幂等)。
-    fn mark_outbox_published(
-        &self,
-        up_to_seq: u64,
-    ) -> StateBoxFuture<'_, Result<(), GsoeStateError>>;
-}
-
-/// 解析默认状态库路径:`CHIMERA_GSOE_STATE_DB` 覆盖优先,否则
-/// `~/.chimera/gsoe/state.db`。
-///
-/// # 展开约定
-/// 本 crate 无 nexus-core 依赖(B1/ADR-311 生产边已删),`~` 展开内联实现:
-/// 取 `HOME`(类 Unix)/ `USERPROFILE`(Windows)环境变量;取不到则返回
-/// 原字面路径(调用方 `open` 会因目录创建失败而显式报错,fail-closed,
-/// 不静默落到进程 CWD)。
-///
-/// WHY env 覆盖:集成测试需要进程级 hermetic(真实二进制子进程无法注入
-/// 路径参数);生产用户不应设置该变量。
-#[must_use]
-pub fn default_state_db_path() -> PathBuf {
-    if let Ok(override_path) = std::env::var(STATE_DB_PATH_ENV) {
-        if !override_path.trim().is_empty() {
-            return PathBuf::from(override_path);
-        }
-    }
-    expand_tilde(Path::new("~/.chimera/gsoe/state.db"))
-}
-
-/// 内联 `~` 家目录展开(仅前缀展开;非 `~` 开头原样返回)。
-fn expand_tilde(path: &Path) -> PathBuf {
-    let Some(first) = path.components().next() else {
-        return path.to_path_buf();
-    };
-    let std::path::Component::Normal(os_str) = first else {
-        return path.to_path_buf();
-    };
-    if os_str != "~" {
-        return path.to_path_buf();
-    }
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from);
-    let Some(home) = home else {
-        return path.to_path_buf();
-    };
-    home.join(path.strip_prefix("~").unwrap_or(path))
-}
+use super::super::migration::{migrate_and_guard, SCHEMA_VERSION};
+use super::super::outbox::OutboxEvent;
+use super::super::snapshot::EvolutionSnapshot;
+use super::error::GsoeStateError;
+use super::sql::UPSERT_STATE_GUARDED_SQL;
+use super::trait_def::{EvolutionStateStore, SaveReceipt, StateBoxFuture};
 
 /// SQLite 实现 — 独立状态库(与 repo-wiki 知识库完全隔离,全局约束)。
 ///
@@ -500,10 +267,11 @@ fn join_err(error: tokio::task::JoinError) -> GsoeStateError {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use super::super::snapshot::{
+    use super::super::expand_tilde;
+    use super::*;
+    use crate::state::snapshot::{
         PersistedSpec, RegistrySnapshot, SignificanceState, MAX_SPEC_VERSIONS,
     };
-    use super::*;
     use crate::types::EvolutionPolicy;
     use nexus_contracts::spec::formal_props::SignalCounts;
     use nexus_contracts::EventMetadata;
