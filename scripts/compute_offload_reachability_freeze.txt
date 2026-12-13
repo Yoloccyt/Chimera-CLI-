@@ -33,7 +33,7 @@
 #       WikiSearch/WikiIngest/SkillLoad 与 SpecValidate/FitnessEvaluate/CiEvaluate），
 #       ⇒ 链在 crate 内已接线、但停在组合根之前 = CRATE_API_LIVE（非 DEAD：非测试调用方确实存在）。
 #   (2) repo-wiki/src/workflow/driver.rs::run_chunk_via_bridge = DEAD
-#       证据：卸载点 driver.rs:822 只能经 `run_cpu_chunked` ← `dispatch_chunked`（driver.rs:703）
+#       证据：卸载点 driver.rs:915 只能经 `run_cpu_chunked` ← `dispatch_chunked`（driver.rs:781）
 #       ← `run_one_attempt` 的 `cpu_chunk_size > 0` 分支到达；`WorkflowPortConfig::default()`
 #       的 `cpu_chunk_size = 0`（workflow/config.rs:116），且 L10 `WorkflowConfig` 无该字段、
 #       `workflow_config_to_port_config` 用 `..WorkflowPortConfig::default()`（chimera-cli/src/
@@ -41,12 +41,12 @@
 #       （全仓命中仅 port.rs:108 定义 + tests/workflow_cpu_cancel_chunked.rs 测试 + chunked.rs:18 文档引用）。
 #       api 取注册入口：一旦出现生产注册方即触发 DEAD_PROMOTED 复裁。
 #   (3) repo-wiki/src/workflow/driver.rs::run_cpu_chunked = DEAD
-#       该键的「调用点」是 driver.rs:791 的 **文档注释**（`/// - \`Rayon\` ⇒
+#       该键的「调用点」是 driver.rs:884 的 **文档注释**（`/// - \`Rayon\` ⇒
 #       \`bridge().spawn_compute_batch(...)\``）—— 扫描器不剥注释，故计入调用点集合；
 #       其可达性与 (2) 同源（同一 `cpu_chunk_size > 0` + 显式注册双闸门），生产恒不可达。
 #   (4) repo-wiki/src/workflow/driver.rs::run_cpu_via_bridge = WIRED_COMPOSITION
-#       证据：卸载点 driver.rs:873 在**默认**路径（`cpu_chunk_size == 0`），由
-#       `run_one_attempt`（driver.rs:661）经 `WikiDriver::execute` ← `run_dag` ← `drive_run`
+#       证据：卸载点 driver.rs:966 在**默认**路径（`cpu_chunk_size == 0`），由
+#       `run_one_attempt`（driver.rs:725）经 `WikiDriver::execute` ← `run_dag` ← `drive_run`
 #       ← `WikiWorkflowPort::submit` 到达；组合根侧 chimera-cli/src/commands/evolve.rs:350
 #       `run_evaluation_dag` 提交 `ResourceClass::Cpu` 节点（SpecValidate/FitnessEvaluate），
 #       经 chimera-cli/src/composition.rs:943 `run_workflow_to_completion` → :954 `port.submit`
@@ -59,10 +59,26 @@ gsoe-evolution/src/fitness_parallel.rs::score_batch|DEAD||select_elite
 hcw-window/src/parallel.rs::score_parallel|PUB_API_DIAGNOSTIC_ONLY|hcw-window/src/compressor.rs::compress;hcw-window/src/window.rs::select_window|score_entries
 nmc-encoder/src/parallel.rs::perceive_parallel|DEAD||perceive_batch
 osa-coordinator/src/parallel.rs::compute_five_masks_parallel|DEAD||compute_all_masks_batch
-repo-wiki/src/store/hnsw.rs::rebuild_hnsw_index|CRATE_API_LIVE|repo-wiki/src/workflow/handler.rs::WikiIndexRebuildTask;repo-wiki/src/store/hnsw.rs::ensure_hnsw_index_for_workflow|ensure_hnsw_index_for_workflow
-repo-wiki/src/workflow/driver.rs::run_chunk_via_bridge|DEAD||register_chunked_cpu_handler
-repo-wiki/src/workflow/driver.rs::run_cpu_chunked|DEAD||register_chunked_cpu_handler
+repo-wiki/src/store/hnsw.rs::rebuild_hnsw_index|CRATE_API_LIVE|repo-wiki/src/workflow/handler/mod.rs::WikiIndexRebuildTask;repo-wiki/src/store/hnsw.rs::ensure_hnsw_index_for_workflow|ensure_hnsw_index_for_workflow
+repo-wiki/src/workflow/driver.rs::run_chunk_via_bridge|WIRED_COMPOSITION|chimera-cli/src/composition.rs::get;chimera-cli/src/commands/evolve.rs::run_evaluation_dag;chimera-cli/src/config_mapping.rs::workflow_config_to_port_config|register_chunked_cpu_handler
+repo-wiki/src/workflow/driver.rs::run_cpu_chunked|WIRED_COMPOSITION|chimera-cli/src/composition.rs::get;chimera-cli/src/commands/evolve.rs::run_evaluation_dag;chimera-cli/src/config_mapping.rs::workflow_config_to_port_config|register_chunked_cpu_handler
 repo-wiki/src/workflow/driver.rs::run_cpu_via_bridge|WIRED_COMPOSITION|chimera-cli/src/commands/evolve.rs::run_evaluation_dag;chimera-cli/src/composition.rs::run_workflow_to_completion|run_cpu_via_bridge
+# W-V8 P3 复裁（2026-12-12，ADR-370；无 NEW_ENTRY —— 调用点集合仍 12 条，仅 verdict 漂移）：
+#   `run_chunk_via_bridge` / `run_cpu_chunked` 由 DEAD 改判 **WIRED_COMPOSITION**。
+#   触发：W-V7 台账第 (2) 行自陈「api 取注册入口：一旦出现生产注册方即触发 DEAD_PROMOTED 复裁」，
+#   本波次 P3 正是那个生产注册方。
+#   证据链（组合根口径）：① `chimera-cli/src/composition.rs` 的 `WorkflowPlane::get` 在
+#   `WikiWorkflowPort::open` 之后调用 `port.register_chunked_cpu_handler(Arc::new(
+#   FitnessEvaluateChunked::new(..)))`（失败 fail-closed 上抛）；② `chimera-cli/src/
+#   config_mapping.rs` 的 `workflow_config_to_port_config` 现映射 `cpu_chunk_size`
+#   （L10 `WorkflowConfig.cpu_chunk_size`，`#[serde(default)]` 默认 0）；③ 组合根
+#   `chimera-cli/src/commands/evolve.rs` 的 `run_evaluation_dag` 提交 `ResourceClass::Cpu`
+#   的 `FitnessEvaluate` 节点 ⇒ 链在组合根 src 内完整接线。
+#   ⚠ 诚实披露：`cpu_chunk_size` **默认 0**，driver 的分块分派面在默认配置下不进入；
+#   本裁决按本门口径「组合根 src 是否接线」判定为 WIRED_COMPOSITION，**不**代表默认
+#   运行时已走分块路径（默认恒走 `run_cpu_via_bridge` 单闭包）。未执行 `--update-baseline`：
+#   调用点集合零变化（无 NEW_ENTRY / ENTRY_GONE），而 bless 会整表重写并抹掉本文件内
+#   既有的裁决证据注释；故按门自述「update verdicts/anchors」逐行裁决后直接复跑本门。
 # REMOVED(gone): repo-wiki/src/vector/parallel.rs::knn_batch_parallel
 #   核对：crates/repo-wiki/src/vector/parallel.rs 在磁盘与 HEAD 均不存在（`git cat-file -e
 #   HEAD:crates/repo-wiki/src/vector/parallel.rs` 报 does not exist；该行系 cb553285
