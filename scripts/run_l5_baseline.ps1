@@ -29,6 +29,16 @@
 #   System.Diagnostics.Process 启动被测进程 -> 启动即轮询 PeakWorkingSet64（取峰值）
 #   -> 双流 ReadAsync 记录首字节到达时刻 -> WaitForExit 后取 ExitCode / TotalProcessorTime。
 #   （不用 Start-Process -PassThru：本机实测其 ExitCode 恒为 $null，无法判失败率。）
+#
+# 测量有效性（W-V8 Phase 2 修正，两项）：
+#   1. 被测二进制**显式、确定性构建**：采样前执行
+#      `cargo build -p chimera-cli --bin chimera --profile test --jobs 2 --message-format=json`，
+#      构建前先删除被测路径（保证 cargo uplift 一定发生，杜绝「上一次测试运行的副作用产物」）。
+#      构建命令 / profile / 产物路径 / 字节数 / SHA256 / mtime 全部写入 metadata.json 与
+#      build/cli_binary_build.json；该构建**不计入 build_time 统计**（build_time 口径不变）。
+#   2. **采样前预热**：每个系列先跑 k 次预热（本脚本 k=5），预热样本**不计入任何统计**、
+#      不写入主 CSV（另存 <series>.warmup.csv），但脚本输出显式打印预热次数与预热读数范围。
+#      预热不改变 primary_series / n / p95 口径。
 
 [CmdletBinding()]
 param(
@@ -49,17 +59,19 @@ run_l5_baseline.ps1 - L5 八项核心指标基线采集（W-V7 / SubTask 8.2）
 
 参数：
   -OutDir <path>   产物目录（缺省 tmp/l5-baseline-<YYYY-MM-DD>）
-  -Quick           自检小档：每系列 n=100；构建只跑 cargo check；bench 用短测量窗口
-  -SkipBuild       跳过构建步骤，复用既有产物（build_time 记 executed=false + skipped_by_flag）
+  -Quick           自检小档：每系列 n=100；build_time 只跑 cargo check ×2；bench 用短测量窗口
+                   （被测二进制的确定性构建独立于 build_time 统计，Quick / 非 Quick 均执行）
+  -SkipBuild       跳过构建步骤，复用既有产物（build_time 记 executed=false + skipped_by_flag；
+                   被测二进制确定性构建同样跳过，但二进制身份仍记录）
   -Help            显示本帮助
 
 环境变量：
   L5_MIN_FREE_GIB  磁盘预检阈值（GiB），默认 40
-  L5_CLI_BIN       被测 CLI 二进制路径，默认 target/debug/chimera.exe
+  L5_CLI_BIN       被测 CLI 二进制路径，默认 target/debug/chimera.exe（覆盖时不做确定性构建覆写）
 
 步骤顺序：
-  元数据 -> 构建 -> 启动延迟 -> 工具调用延迟 -> 吞吐 -> CPU -> 内存 -> 调度开销 -> 失败率
-  -> 聚合 summary.json + report.md
+  元数据 -> 构建时间 -> 被测二进制确定性构建 -> 启动延迟（含预热）-> 工具调用延迟（含预热）
+  -> 吞吐 -> CPU -> 内存 -> 调度开销 -> 失败率 -> 聚合 summary.json + report.md
 
 退出码：0 全绿 / 1 有步骤失败或零执行 / 2 硬前置拒绝（不产出成功报告）
 "@
@@ -88,6 +100,16 @@ $nPerSeries = if ($Quick) { 100 } else { 300 }
 $benchWarmup = if ($Quick) { 1 } else { 3 }
 $benchMeasure = if ($Quick) { 2 } else { 5 }
 $benchSampleSize = 100
+
+# 测量有效性参数（W-V8 Phase 2）
+# - 每个系列采样前的预热次数：预热样本不计入任何统计，不写主 CSV。
+$warmupPerSeries = 5
+# - 被测二进制的确定性构建口径：固定 --profile test，与历史被测二进制同 profile
+#   （.cargo/config.toml [profile.test] = opt-level 0 / codegen-units 16 / debug 0），
+#   保证读数可与历史基线对拍；改 profile 会让读数口径跳变。
+$cliBuildProfile = 'test'
+$cliBuildPackage = 'chimera-cli'
+$cliBuildBinName = 'chimera'
 
 $minFreeGiB = 40.0
 if ($env:L5_MIN_FREE_GIB) {
@@ -281,13 +303,15 @@ function Invoke-Sample {
 
 function Invoke-Series {
     # 连续 n 次采样同一命令；返回逐样本数组 + 统计
+    # W-V8 Phase 2：采样前先跑 -Warmup 次预热；预热样本不计入任何统计、不写主 CSV。
     param(
         [string]$SeriesName,
         [string]$Exe,
         [string]$Arguments,
         [int]$N,
         [string]$CsvPath,
-        [string]$WorkingDirectory
+        [string]$WorkingDirectory,
+        [int]$Warmup = 0
     )
     $rows = New-Object System.Collections.ArrayList
     $firstOut = New-Object System.Collections.ArrayList
@@ -300,6 +324,41 @@ function Invoke-Series {
     $unmeasurableRss = 0
     $totalWallS = 0.0
     $successOps = 0
+
+    # ---- 预热（不计入统计）----
+    $warmRows = New-Object System.Collections.ArrayList
+    $warmFirst = New-Object System.Collections.ArrayList
+    $warmWall = New-Object System.Collections.ArrayList
+    $warmFailures = 0
+    for ($w = 1; $w -le $Warmup; $w++) {
+        $wr = Invoke-Sample -Exe $Exe -Arguments $Arguments -WorkingDirectory $WorkingDirectory
+        $wFailed = $false
+        if ($wr.status -ne 'exited' -or $null -eq $wr.exit_code -or $wr.exit_code -ne 0) { $wFailed = $true }
+        if ($wFailed) { $warmFailures++ }
+        if ($null -ne $wr.first_output_ms) { [void]$warmFirst.Add([double]$wr.first_output_ms) }
+        if ($null -ne $wr.wall_ms) { [void]$warmWall.Add([double]$wr.wall_ms) }
+        [void]$warmRows.Add([pscustomobject]@{
+                idx             = $w
+                exit_code       = $wr.exit_code
+                status          = $wr.status
+                wall_ms         = $wr.wall_ms
+                first_output_ms = $wr.first_output_ms
+                error           = $wr.error
+            })
+    }
+    $warmFirstStats = Get-Stats -Values $warmFirst.ToArray() -Round 3
+    $warmWallStats = Get-Stats -Values $warmWall.ToArray() -Round 3
+    $warmupCsv = $null
+    if ($CsvPath -and $Warmup -gt 0) {
+        $warmupCsv = [System.IO.Path]::ChangeExtension($CsvPath, '.warmup.csv')
+        $wlines = New-Object System.Collections.Generic.List[string]
+        $wlines.Add('idx,exit_code,status,wall_ms,first_output_ms,error')
+        foreach ($wrow in $warmRows) {
+            $wlines.Add(('{0},{1},{2},{3},{4},{5}' -f `
+                        $wrow.idx, $wrow.exit_code, $wrow.status, $wrow.wall_ms, $wrow.first_output_ms, ($wrow.error -replace ',', ';')))
+        }
+        Write-TextFile -Path $warmupCsv -Content ($wlines -join "`n")
+    }
 
     for ($i = 1; $i -le $N; $i++) {
         $r = Invoke-Sample -Exe $Exe -Arguments $Arguments -WorkingDirectory $WorkingDirectory
@@ -360,6 +419,14 @@ function Invoke-Series {
         peak_mb          = $peakMb
         cpu_ratio        = $cpuRatio
         fail_flags       = $failFlags
+        warmup           = [ordered]@{
+            n                 = $Warmup
+            counted_in_stats  = $false
+            failures          = $warmFailures
+            first_output_ms   = $warmFirstStats
+            wall_ms           = $warmWallStats
+            raw_csv           = $warmupCsv
+        }
     }
 }
 
@@ -392,6 +459,52 @@ function Invoke-Native {
         wall_s   = [Math]::Round($sw.Elapsed.TotalSeconds, 3)
         log      = $LogFile
         error    = $err
+    }
+}
+
+function Invoke-CargoCapture {
+    # 被测二进制确定性构建专用：stdout / stderr 分离捕获（stdout 为 --message-format=json 的
+    # 机器可读流，不能与 stderr 进度混流，也不能经 Tee-Object 落成 UTF-16）。
+    param(
+        [string]$Exe,
+        [string[]]$Arguments,
+        [string]$WorkingDirectory
+    )
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $Exe
+    $psi.Arguments = ($Arguments -join ' ')
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.CreateNoWindow = $true
+    $psi.WorkingDirectory = $WorkingDirectory
+
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $rc = $null
+    $err = $null
+    $outText = ''
+    $errText = ''
+    try {
+        $proc = [System.Diagnostics.Process]::Start($psi)
+        $outTask = $proc.StandardOutput.ReadToEndAsync()
+        $errTask = $proc.StandardError.ReadToEndAsync()
+        $proc.WaitForExit()
+        $outText = $outTask.GetAwaiter().GetResult()
+        $errText = $errTask.GetAwaiter().GetResult()
+        $rc = $proc.ExitCode
+        try { $proc.Dispose() } catch { }
+    } catch {
+        $err = $_.Exception.Message
+        $rc = -1
+    } finally {
+        $sw.Stop()
+    }
+    return [pscustomobject]@{
+        exit_code = $rc
+        wall_s    = [Math]::Round($sw.Elapsed.TotalSeconds, 3)
+        stdout    = $outText
+        stderr    = $errText
+        error     = $err
     }
 }
 
@@ -640,6 +753,121 @@ Write-JsonFile -Path (Join-Path $outDirAbs 'build/build_time.json') -Object $mBu
 $metrics['build_time'] = $mBuild
 
 # ---------------------------------------------------------------------------
+# 5b. 被测二进制确定性构建（W-V8 Phase 2：杜绝「上一次测试运行的副作用产物」）
+# ---------------------------------------------------------------------------
+Write-Host "`n=== 2b. 被测二进制确定性构建 ===" -ForegroundColor Cyan
+$buildDir2 = Join-Path $outDirAbs 'build'
+New-Item -ItemType Directory -Force -Path $buildDir2 | Out-Null
+
+$cliBinFull = [System.IO.Path]::GetFullPath($cliBin)
+$defaultBinFull = [System.IO.Path]::GetFullPath((Join-Path $repoRoot 'target/debug/chimera.exe'))
+$isDefaultBin = ($cliBinFull.TrimEnd('\') -ieq $defaultBinFull.TrimEnd('\'))
+
+$binBuildArgs = @('build', '-p', $cliBuildPackage, '--bin', $cliBuildBinName,
+    '--profile', $cliBuildProfile, '--jobs', '2', '--message-format=json')
+$binBuildCommand = ('cargo ' + ($binBuildArgs -join ' '))
+$binBuildJsonLog = Join-Path $buildDir2 'cli_binary_build.stdout.json'
+$binBuildErrLog = Join-Path $buildDir2 'cli_binary_build.stderr.log'
+$binBuildRecordPath = Join-Path $buildDir2 'cli_binary_build.json'
+
+$binBuildRecord = [ordered]@{
+    command                 = $binBuildCommand
+    profile                 = $cliBuildProfile
+    package                 = $cliBuildPackage
+    bin                     = $cliBuildBinName
+    skipped_by_flag         = [bool]$SkipBuild
+    pre_removed_bin         = $false
+    exit_code               = $null
+    wall_s                  = $null
+    artifact_executable     = $null
+    artifact_fresh          = $null
+    artifact_profile        = $null
+    measured_bin            = $cliBin
+    measured_bin_is_default = $isDefaultBin
+    measured_bin_exists     = $null
+    measured_bin_bytes      = $null
+    measured_bin_sha256     = $null
+    measured_bin_mtime      = $null
+    json_log                = $binBuildJsonLog
+    stderr_log              = $binBuildErrLog
+    error                   = $null
+    note                    = '本构建不计入 build_time 统计（build_time 口径保持不变）'
+}
+$binGuardReason = $null
+
+if ($SkipBuild) {
+    Write-Host '[SKIP] -SkipBuild：跳过被测二进制确定性构建（复用既有产物，二进制身份仍记录）' -ForegroundColor Yellow
+} else {
+    # 构建前删除被测路径：dev / test 两个 profile 共用 target/debug 输出目录，被测二进制
+    # 取决于「上一次跑过什么」；删除后 cargo 即使 unit fresh 也会重新 uplift（已实测），
+    # 从而保证被测二进制一定是本次确定性构建的产物。
+    if ($isDefaultBin -and (Test-Path $cliBinFull)) {
+        try { Remove-Item $cliBinFull -Force; $binBuildRecord.pre_removed_bin = $true } catch { }
+    }
+    $r = Invoke-CargoCapture -Exe 'cargo' -Arguments $binBuildArgs -WorkingDirectory $repoRoot
+    $binBuildRecord.exit_code = $r.exit_code
+    $binBuildRecord.wall_s = $r.wall_s
+    $binBuildRecord.error = $r.error
+    Write-TextFile -Path $binBuildJsonLog -Content $r.stdout
+    Write-TextFile -Path $binBuildErrLog -Content $r.stderr
+    $artifact = $null
+    foreach ($line in ($r.stdout -split "`r?`n")) {
+        if (-not $line) { continue }
+        try { $j = $line | ConvertFrom-Json } catch { continue }
+        if ($j.reason -ne 'compiler-artifact') { continue }
+        if ($j.target.name -ne $cliBuildBinName) { continue }
+        if (@($j.target.kind) -notcontains 'bin') { continue }
+        $artifact = $j
+    }
+    if ($null -ne $artifact) {
+        $binBuildRecord.artifact_executable = $artifact.executable
+        $binBuildRecord.artifact_fresh = [bool]$artifact.fresh
+        $binBuildRecord.artifact_profile = $artifact.profile
+    }
+    $binOk = ($r.exit_code -eq 0) -and (Test-Path $cliBinFull)
+    if (-not $binOk) {
+        $binGuardReason = "零执行：被测二进制确定性构建失败（command=$binBuildCommand exit=$($r.exit_code)）"
+    }
+    Add-Step -Name 'build-cli-binary' -Ok $binOk `
+        -Error $(if ($binOk) { $null } else { "exit=$($r.exit_code) $($r.error)" }) `
+        -DurationS $r.wall_s -Log $binBuildJsonLog
+    Write-Host ("[ {0} ] build-cli-binary profile={1} wall={2}s fresh={3}" -f `
+            $(if ($binOk) { ' OK ' } else { 'FAIL' }), $cliBuildProfile, $r.wall_s, $binBuildRecord.artifact_fresh) `
+        -ForegroundColor $(if ($binOk) { 'Green' } else { 'Red' })
+}
+
+# 构建后重新读取被测二进制身份，写入 metadata.json 与 build/cli_binary_build.json
+$binExists = Test-Path $cliBinFull
+$binMtime = $null
+$binSize = $null
+$binSha = $null
+if ($binExists) {
+    $bi = Get-Item $cliBinFull
+    $binMtime = $bi.LastWriteTime.ToString('o')
+    $binSize = $bi.Length
+    try { $binSha = (Get-FileHash -Path $cliBinFull -Algorithm SHA256).Hash } catch { $binSha = $null }
+}
+$binBuildRecord.measured_bin_exists = $binExists
+$binBuildRecord.measured_bin_bytes = $binSize
+$binBuildRecord.measured_bin_sha256 = $binSha
+$binBuildRecord.measured_bin_mtime = $binMtime
+Write-JsonFile -Path $binBuildRecordPath -Object $binBuildRecord -Depth 8
+
+$metadata.cli_bin = $cliBin
+$metadata.cli_bin_exists = $binExists
+$metadata.cli_bin_mtime = $binMtime
+$metadata.cli_bin_bytes = $binSize
+$metadata.cli_bin_sha256 = $binSha
+$metadata['cli_bin_build'] = $binBuildRecord
+$metadata['rustflags'] = $(if ($env:RUSTFLAGS) { $env:RUSTFLAGS } else { $null })
+$metadata['warmup_per_series'] = $warmupPerSeries
+Write-JsonFile -Path (Join-Path $outDirAbs 'metadata.json') -Object $metadata
+
+Write-Host ("被测二进制：{0}（profile={1}）bytes={2} mtime={3}" -f $cliBin, $cliBuildProfile, $binSize, $binMtime)
+Write-Host ("被测二进制 SHA256：{0}" -f $binSha)
+if ($null -ne $binGuardReason) { Write-Host "[FAIL] $binGuardReason" -ForegroundColor Red }
+
+# ---------------------------------------------------------------------------
 # 6. 启动延迟
 # ---------------------------------------------------------------------------
 Write-Host "`n=== 3. 启动延迟 ===" -ForegroundColor Cyan
@@ -657,13 +885,13 @@ $startupTotal = 0
 $startupAllFailFlags = New-Object System.Collections.ArrayList
 
 if (-not $binExists) {
-    $mStartup.failure_reason = "零执行：被测二进制不存在 $cliBin"
-    Write-Host "[FAIL] 被测二进制不存在：$cliBin" -ForegroundColor Red
+    $mStartup.failure_reason = $(if ($null -ne $binGuardReason) { $binGuardReason } else { "零执行：被测二进制不存在 $cliBin" })
+    Write-Host ("[FAIL] {0}" -f $mStartup.failure_reason) -ForegroundColor Red
 } else {
     foreach ($c in $startupCommands) {
         $csv = Join-Path $startupDir ("$($c.name).raw.csv")
         $t0 = Get-Date
-        $s = Invoke-Series -SeriesName $c.name -Exe $cliBin -Arguments $c.args -N $nPerSeries -CsvPath $csv -WorkingDirectory $repoRoot
+        $s = Invoke-Series -SeriesName $c.name -Exe $cliBin -Arguments $c.args -N $nPerSeries -CsvPath $csv -WorkingDirectory $repoRoot -Warmup $warmupPerSeries
         $dur = ((Get-Date) - $t0).TotalSeconds
         $st = Get-Stats -Values $s.first_output.ToArray() -Round 3
         $stWall = Get-Stats -Values $s.wall.ToArray() -Round 3
@@ -679,6 +907,7 @@ if (-not $binExists) {
             no_output_samples = $s.no_output
             first_output_ms   = $st
             wall_ms           = $stWall
+            warmup            = $s.warmup
             raw_csv           = $csv
         }
         $startupSeries += $rec
@@ -689,6 +918,9 @@ if (-not $binExists) {
         Write-Host ("[ {0} ] startup-{1} n={2} median_first_output={3}ms failures={4}" -f `
                 $(if ($s.failures -eq 0 -and $st.n -gt 0) { ' OK ' } else { 'FAIL' }), $c.name, $st.n, $st.median, $s.failures) `
             -ForegroundColor $(if ($s.failures -eq 0 -and $st.n -gt 0) { 'Green' } else { 'Red' })
+        Write-Host ("        warmup k={0}（不计入统计）first_output 范围 {1}~{2} ms / wall 范围 {3}~{4} ms / failures={5}" -f `
+                $s.warmup.n, $s.warmup.first_output_ms.min, $s.warmup.first_output_ms.max, `
+                $s.warmup.wall_ms.min, $s.warmup.wall_ms.max, $s.warmup.failures) -ForegroundColor DarkGray
     }
     if ($null -ne $primaryStats -and $primaryStats.n -gt 0) {
         $mStartup.executed = $true
@@ -720,13 +952,13 @@ $toolSeries = $null
 $toolStats = $null
 
 if (-not $binExists) {
-    $mTool.failure_reason = "零执行：被测二进制不存在 $cliBin"
-    Write-Host "[FAIL] 被测二进制不存在：$cliBin" -ForegroundColor Red
+    $mTool.failure_reason = $(if ($null -ne $binGuardReason) { $binGuardReason } else { "零执行：被测二进制不存在 $cliBin" })
+    Write-Host ("[FAIL] {0}" -f $mTool.failure_reason) -ForegroundColor Red
 } else {
     $toolCsv = Join-Path $toolDir 'tool_call.raw.csv'
     $t0 = Get-Date
     $toolArgs = "--no-banner grep $toolCallPattern"
-    $toolSeries = Invoke-Series -SeriesName 'grep' -Exe $cliBin -Arguments $toolArgs -N $nPerSeries -CsvPath $toolCsv -WorkingDirectory $repoRoot
+    $toolSeries = Invoke-Series -SeriesName 'grep' -Exe $cliBin -Arguments $toolArgs -N $nPerSeries -CsvPath $toolCsv -WorkingDirectory $repoRoot -Warmup $warmupPerSeries
     $dur = ((Get-Date) - $t0).TotalSeconds
     $toolStats = Get-Stats -Values $toolSeries.wall.ToArray() -Round 3
     if ($toolStats.n -gt 0) {
@@ -744,8 +976,12 @@ if (-not $binExists) {
             $(if ($toolSeries.failures -eq 0 -and $toolStats.n -gt 0) { ' OK ' } else { 'FAIL' }), `
             $toolStats.n, $toolStats.median, $toolStats.p95, $toolSeries.failures) `
         -ForegroundColor $(if ($toolSeries.failures -eq 0 -and $toolStats.n -gt 0) { 'Green' } else { 'Red' })
+    Write-Host ("        warmup k={0}（不计入统计）first_output 范围 {1}~{2} ms / wall 范围 {3}~{4} ms / failures={5}" -f `
+            $toolSeries.warmup.n, $toolSeries.warmup.first_output_ms.min, $toolSeries.warmup.first_output_ms.max, `
+            $toolSeries.warmup.wall_ms.min, $toolSeries.warmup.wall_ms.max, $toolSeries.warmup.failures) -ForegroundColor DarkGray
 }
 $mTool['command'] = "--no-banner grep $toolCallPattern"
+$mTool['warmup'] = $(if ($null -ne $toolSeries) { $toolSeries.warmup } else { $null })
 $mTool['raw_csv'] = (Join-Path $toolDir 'tool_call.raw.csv')
 Write-JsonFile -Path (Join-Path $toolDir 'tool_call_latency.json') -Object $mTool
 $metrics['tool_call_latency'] = $mTool
@@ -1032,7 +1268,10 @@ $lines.Add("- 归档目录：``$outDirAbs``")
 $lines.Add("- commit ``$commit`` / branch ``$branch`` / dirty files $dirtyCount / run_count $runCount")
 $lines.Add("- rustc ``$($precheck.rustc)`` / cargo ``$($precheck.cargo)``")
 $lines.Add("- 磁盘可用 $($precheck.disk_free_gib) GiB（预检阈值 $minFreeGiB GiB）")
-$lines.Add("- 被测二进制：``$cliBin``（mtime=$binMtime）")
+$lines.Add("- 被测二进制：``$cliBin``（mtime=$binMtime，bytes=$binSize）")
+$lines.Add("- 被测二进制 SHA256：``$binSha``")
+$lines.Add("- 被测二进制构建命令：``$binBuildCommand``（profile=$cliBuildProfile，rc=$($binBuildRecord.exit_code)，wall=$($binBuildRecord.wall_s)s，fresh=$($binBuildRecord.artifact_fresh)；不计入 build_time 统计）")
+$lines.Add("- 采样前预热：每系列 k=$warmupPerSeries 次，**不计入任何统计**（warmup 原始样本见 ``<series>.warmup.csv``）")
 $lines.Add("- 模式：quick=$([bool]$Quick) skip_build=$([bool]$SkipBuild) n_per_series=$nPerSeries")
 $lines.Add("- **整体结果：$(if ($overallOk) { 'PASS' } else { 'FAIL' })**")
 $lines.Add('')

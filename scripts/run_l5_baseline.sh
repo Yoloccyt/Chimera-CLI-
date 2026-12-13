@@ -10,6 +10,16 @@
 #     GNU time 提供 peak RSS 与 user+sys CPU；无 GNU time 时 RSS/CPU 采不到 =>
 #     对应指标 executed=false + 整体非零退出（不伪造数值）。
 #
+# 测量有效性（W-V8 Phase 2 修正，两项；与 .ps1 版同口径）：
+#   1. 被测二进制**显式、确定性构建**：采样前执行
+#      `cargo build -p chimera-cli --bin chimera --profile test --jobs 2 --message-format=json`，
+#      构建前先删除被测路径（保证 cargo uplift 一定发生，杜绝「上一次测试运行的副作用产物」）。
+#      构建命令 / profile / 产物路径 / 字节数 / SHA256 / mtime 写入 metadata.json 与
+#      build/cli_binary_build.json；该构建**不计入 build_time 统计**（build_time 口径不变）。
+#   2. **采样前预热**：每个系列先跑 k 次预热（本脚本 k=5），预热样本**不计入任何统计**、
+#      不写入主 CSV（另存 <series>.warmup.csv），脚本输出显式打印预热次数与预热读数范围。
+#      预热不改变 primary_series / n / p95 口径。
+#
 # 硬纪律（不得放宽）：
 #   1. 硬前置：工具链 + 磁盘可用量 >= 阈值（默认 40 GiB）+ workspace 根；任一不过 =>
 #      立即非零退出，且不产出 summary.json / report.md。
@@ -64,18 +74,20 @@ run_l5_baseline.sh - L5 八项核心指标基线采集（W-V7 / SubTask 8.2）
 
 参数：
   --out-dir <path>  产物目录（缺省 tmp/l5-baseline-<YYYY-MM-DD>）
-  --quick           自检小档：每系列 n=100；构建只跑 cargo check；bench 用短测量窗口
-  --skip-build      跳过构建步骤，复用既有产物（build_time 记 executed=false + skipped_by_flag）
+  --quick           自检小档：每系列 n=100；build_time 只跑 cargo check ×2；bench 用短测量窗口
+                    （被测二进制的确定性构建独立于 build_time 统计，quick / 非 quick 均执行）
+  --skip-build      跳过构建步骤，复用既有产物（build_time 记 executed=false + skipped_by_flag；
+                    被测二进制确定性构建同样跳过，但二进制身份仍记录）
   --help            显示本帮助
 
 环境变量：
   L5_MIN_FREE_GIB   磁盘预检阈值（GiB），默认 40
-  L5_CLI_BIN        被测 CLI 二进制路径
+  L5_CLI_BIN        被测 CLI 二进制路径（覆盖时不做确定性构建覆写）
   L5_SAMPLER        auto | powershell | bash（默认 auto）
 
 步骤顺序：
-  元数据 -> 构建 -> 启动延迟 -> 工具调用延迟 -> 吞吐 -> CPU -> 内存 -> 调度开销 -> 失败率
-  -> 聚合 summary.json + report.md
+  元数据 -> 构建时间 -> 被测二进制确定性构建 -> 启动延迟（含预热）-> 工具调用延迟（含预热）
+  -> 吞吐 -> CPU -> 内存 -> 调度开销 -> 失败率 -> 聚合 summary.json + report.md
 
 退出码：0 全绿 / 1 有步骤失败或零执行 / 2 硬前置拒绝（不产出成功报告）
 USAGE
@@ -137,6 +149,18 @@ esac
 if [ "$QUICK" -eq 1 ]; then N_PER_SERIES=100; BENCH_WARMUP=1; BENCH_MEASURE=2
 else N_PER_SERIES=300; BENCH_WARMUP=3; BENCH_MEASURE=5; fi
 BENCH_SAMPLE_SIZE=100
+
+# 测量有效性参数（W-V8 Phase 2）
+# - 每个系列采样前的预热次数：预热样本不计入任何统计，不写主 CSV。
+WARMUP_PER_SERIES=5
+# - 被测二进制的确定性构建口径：固定 --profile test，与历史被测二进制同 profile
+#   （.cargo/config.toml [profile.test] = opt-level 0 / codegen-units 16 / debug 0），
+#   保证读数可与历史基线对拍；改 profile 会让读数口径跳变。
+CLI_BUILD_PROFILE="test"
+CLI_BUILD_PACKAGE="chimera-cli"
+CLI_BUILD_BIN="chimera"
+CLI_BIN_IS_DEFAULT=1
+if [ -n "${L5_CLI_BIN:-}" ]; then CLI_BIN_IS_DEFAULT=0; fi
 
 MIN_FREE_GIB="${L5_MIN_FREE_GIB:-40}"
 if ! printf '%s' "$MIN_FREE_GIB" | grep -Eq '^[0-9]+(\.[0-9]+)?$'; then
@@ -297,37 +321,77 @@ PY
     RUN_COUNT="$PREV_RC"
 fi
 
-{
-    echo "{"
-    echo "  \"schema_version\": 1,"
-    echo "  \"run_count\": $RUN_COUNT,"
-    echo "  \"started_at\": \"$(date -Iseconds)\","
-    echo "  \"repo_root\": \"$REPO_ROOT\","
-    echo "  \"commit\": \"$COMMIT\","
-    echo "  \"branch\": \"$BRANCH\","
-    echo "  \"dirty_files\": $DIRTY,"
-    echo "  \"quick\": $([ "$QUICK" -eq 1 ] && echo true || echo false),"
-    echo "  \"skip_build\": $([ "$SKIP_BUILD" -eq 1 ] && echo true || echo false),"
-    echo "  \"n_per_series\": $N_PER_SERIES,"
-    echo "  \"bench_warmup_s\": $BENCH_WARMUP,"
-    echo "  \"bench_measure_s\": $BENCH_MEASURE,"
-    echo "  \"bench_sample_size\": $BENCH_SAMPLE_SIZE,"
-    echo "  \"cpu_logical\": $(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 0),"
-    echo "  \"rustc\": \"$(printf '%s' "$RUSTC_VER" | sed 's/"/\\"/g')\","
-    echo "  \"cargo\": \"$(printf '%s' "$CARGO_VER" | sed 's/"/\\"/g')\","
-    echo "  \"disk_free_gib\": $DISK_FREE_GIB,"
-    echo "  \"min_free_gib\": $MIN_FREE_GIB,"
-    echo "  \"cli_bin\": \"$CLI_BIN\","
-    echo "  \"cli_bin_exists\": $BIN_EXISTS,"
-    echo "  \"cli_bin_mtime\": \"$BIN_MTIME\","
-    echo "  \"cli_bin_bytes\": \"$BIN_BYTES\","
-    echo "  \"cli_bin_sha256\": \"$BIN_SHA\","
-    echo "  \"tool_call_command\": \"$TOOL_CALL_ARGS\","
-    echo "  \"tool_call_pattern\": \"$TOOL_CALL_PATTERN\","
-    echo "  \"sampler_backend\": \"$SAMPLER\","
-    echo "  \"gnu_time_available\": $([ "$GNU_TIME_OK" -eq 1 ] && echo true || echo false)"
-    echo "}"
-} > "$OUT_ABS/metadata.json"
+json_escape() { printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'; }
+
+# 被测二进制确定性构建记录（W-V8 Phase 2）：step 1 先置空，2b 构建后回填并重发 metadata.json
+CLI_BUILD_CMD="cargo build -p $CLI_BUILD_PACKAGE --bin $CLI_BUILD_BIN --profile $CLI_BUILD_PROFILE --jobs 2 --message-format=json"
+BIN_PRE_REMOVED=false
+BIN_BUILD_RC=""
+BIN_BUILD_WALL=""
+BIN_ARTIFACT_EXE=""
+BIN_ARTIFACT_FRESH=""
+BIN_JSON_LOG=""
+BIN_ERR_LOG=""
+BIN_GUARD_REASON=""
+
+emit_metadata() {
+    {
+        echo "{"
+        echo "  \"schema_version\": 1,"
+        echo "  \"run_count\": $RUN_COUNT,"
+        echo "  \"started_at\": \"$(date -Iseconds)\","
+        echo "  \"repo_root\": \"$REPO_ROOT\","
+        echo "  \"commit\": \"$COMMIT\","
+        echo "  \"branch\": \"$BRANCH\","
+        echo "  \"dirty_files\": $DIRTY,"
+        echo "  \"quick\": $([ "$QUICK" -eq 1 ] && echo true || echo false),"
+        echo "  \"skip_build\": $([ "$SKIP_BUILD" -eq 1 ] && echo true || echo false),"
+        echo "  \"n_per_series\": $N_PER_SERIES,"
+        echo "  \"bench_warmup_s\": $BENCH_WARMUP,"
+        echo "  \"bench_measure_s\": $BENCH_MEASURE,"
+        echo "  \"bench_sample_size\": $BENCH_SAMPLE_SIZE,"
+        echo "  \"cpu_logical\": $(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 0),"
+        echo "  \"rustc\": \"$(printf '%s' "$RUSTC_VER" | sed 's/"/\\"/g')\","
+        echo "  \"cargo\": \"$(printf '%s' "$CARGO_VER" | sed 's/"/\\"/g')\","
+        echo "  \"disk_free_gib\": $DISK_FREE_GIB,"
+        echo "  \"min_free_gib\": $MIN_FREE_GIB,"
+        echo "  \"cli_bin\": \"$(json_escape "$CLI_BIN")\","
+        echo "  \"cli_bin_exists\": $BIN_EXISTS,"
+        echo "  \"cli_bin_mtime\": \"$BIN_MTIME\","
+        echo "  \"cli_bin_bytes\": \"$BIN_BYTES\","
+        echo "  \"cli_bin_sha256\": \"$BIN_SHA\","
+        echo "  \"tool_call_command\": \"$TOOL_CALL_ARGS\","
+        echo "  \"tool_call_pattern\": \"$TOOL_CALL_PATTERN\","
+        echo "  \"sampler_backend\": \"$SAMPLER\","
+        echo "  \"gnu_time_available\": $([ "$GNU_TIME_OK" -eq 1 ] && echo true || echo false),"
+        echo "  \"warmup_per_series\": $WARMUP_PER_SERIES,"
+        echo "  \"rustflags\": \"$(json_escape "${RUSTFLAGS:-}")\","
+        echo "  \"cli_bin_build\": {"
+        echo "    \"command\": \"$(json_escape "$CLI_BUILD_CMD")\","
+        echo "    \"profile\": \"$CLI_BUILD_PROFILE\","
+        echo "    \"package\": \"$CLI_BUILD_PACKAGE\","
+        echo "    \"bin\": \"$CLI_BUILD_BIN\","
+        echo "    \"skipped_by_flag\": $([ "$SKIP_BUILD" -eq 1 ] && echo true || echo false),"
+        echo "    \"pre_removed_bin\": $BIN_PRE_REMOVED,"
+        echo "    \"exit_code\": $([ -n "$BIN_BUILD_RC" ] && echo "$BIN_BUILD_RC" || echo null),"
+        echo "    \"wall_s\": $([ -n "$BIN_BUILD_WALL" ] && echo "$BIN_BUILD_WALL" || echo null),"
+        echo "    \"artifact_executable\": \"$(json_escape "$BIN_ARTIFACT_EXE")\","
+        echo "    \"artifact_fresh\": $([ -n "$BIN_ARTIFACT_FRESH" ] && echo "$BIN_ARTIFACT_FRESH" || echo null),"
+        echo "    \"measured_bin\": \"$(json_escape "$CLI_BIN")\","
+        echo "    \"measured_bin_is_default\": $([ "$CLI_BIN_IS_DEFAULT" -eq 1 ] && echo true || echo false),"
+        echo "    \"measured_bin_exists\": $BIN_EXISTS,"
+        echo "    \"measured_bin_bytes\": \"$BIN_BYTES\","
+        echo "    \"measured_bin_sha256\": \"$BIN_SHA\","
+        echo "    \"measured_bin_mtime\": \"$BIN_MTIME\","
+        echo "    \"stdout_log\": \"$(json_escape "$BIN_JSON_LOG")\","
+        echo "    \"stderr_log\": \"$(json_escape "$BIN_ERR_LOG")\","
+        echo "    \"guard_reason\": \"$(json_escape "$BIN_GUARD_REASON")\","
+        echo "    \"note\": \"本构建不计入 build_time 统计（build_time 口径保持不变）\""
+        echo "  }"
+        echo "}"
+    } > "$OUT_ABS/metadata.json"
+}
+emit_metadata
 echo "commit=$COMMIT branch=$BRANCH dirty=$DIRTY n_per_series=$N_PER_SERIES run_count=$RUN_COUNT sampler=$SAMPLER"
 
 # ---- 采样器 -----------------------------------------------------------------
@@ -342,11 +406,15 @@ param(
     [int]$N,
     [string]$Csv,
     [string]$WorkDir,
+    [string]$WarmupCsv = '',
+    [int]$Warmup = 0,
     [int]$TimeoutSec = 300
 )
 $ErrorActionPreference = 'Stop'
-'idx,exit_code,status,wall_ms,first_output_ms,first_stdout_ms,peak_rss_bytes,cpu_s,stdout_bytes,stderr_bytes,polls,error' | Set-Content -Path $Csv -Encoding UTF8
-for ($i = 1; $i -le $N; $i++) {
+$header = 'idx,exit_code,status,wall_ms,first_output_ms,first_stdout_ms,peak_rss_bytes,cpu_s,stdout_bytes,stderr_bytes,polls,error'
+
+function Invoke-OneSample {
+    param([int]$Idx)
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $Exe
     $psi.Arguments = $Arguments
@@ -432,61 +500,111 @@ for ($i = 1; $i -le $N; $i++) {
         $wall = [Math]::Round($sw.Elapsed.TotalMilliseconds, 3)
     }
     $errSafe = ("$errMsg" -replace ',', ';')
-    "$i,$exit,$status,$wall,$firstOut,$firstStdout,$peak,$cpu,$outLen,$errLen,$polls,$errSafe" | Add-Content -Path $Csv -Encoding UTF8
+    return "$Idx,$exit,$status,$wall,$firstOut,$firstStdout,$peak,$cpu,$outLen,$errLen,$polls,$errSafe"
+}
+
+$warmLines = New-Object System.Collections.Generic.List[string]
+for ($w = 1; $w -le $Warmup; $w++) { $warmLines.Add((Invoke-OneSample -Idx $w)) }
+if ($Warmup -gt 0) {
+    if ($WarmupCsv) {
+        $header | Set-Content -Path $WarmupCsv -Encoding UTF8
+        $warmLines | Add-Content -Path $WarmupCsv -Encoding UTF8
+    }
+    $wf = @()
+    foreach ($ln in $warmLines) {
+        $parts = $ln -split ','
+        if ($parts.Count -gt 4 -and $parts[4] -ne '') { $wf += [double]$parts[4] }
+    }
+    if ($wf.Count -gt 0) {
+        $lo = ($wf | Measure-Object -Minimum).Minimum
+        $hi = ($wf | Measure-Object -Maximum).Maximum
+        Write-Host ("warmup k={0} (not counted) first_output range {1}~{2} ms" -f $Warmup, $lo, $hi)
+    } else {
+        Write-Host ("warmup k={0} (not counted) first_output range n/a" -f $Warmup)
+    }
+}
+$header | Set-Content -Path $Csv -Encoding UTF8
+for ($i = 1; $i -le $N; $i++) {
+    Invoke-OneSample -Idx $i | Add-Content -Path $Csv -Encoding UTF8
 }
 PSSAMPLER
 fi
 
+sample_one() {
+    # name idx exe args -> stdout 打印一行 CSV（bash 后端单次采样）
+    local name="$1" idx="$2" exe="$3" args="$4"
+    local base="$OUT_ABS/.sample_${name}_$idx"
+    local fifo="$base.fifo" outf="$base.out" errf="$base.err" timef="$base.time"
+    rm -f "$fifo" "$outf" "$errf" "$timef"
+    mkfifo "$fifo" || return 1
+    local t0 t1 t2 pid rc
+    t0=$(date +%s%N)
+    if [ "$GNU_TIME_OK" -eq 1 ]; then
+        ( cd "$REPO_ROOT" && exec /usr/bin/time -v -o "$timef" "$exe" $args > "$fifo" 2> "$errf" ) &
+    else
+        ( cd "$REPO_ROOT" && exec "$exe" $args > "$fifo" 2> "$errf" ) &
+    fi
+    pid=$!
+    exec 3< "$fifo"
+    IFS= read -r -t 300 _first_line <&3 || true
+    t1=$(date +%s%N)
+    cat <&3 > "$outf" 2>/dev/null || true
+    exec 3<&-
+    wait "$pid"; rc=$?
+    t2=$(date +%s%N)
+    local wall_ms first_ms peak cpu out_bytes
+    wall_ms=$(awk -v a="$t0" -v b="$t2" 'BEGIN { printf "%.3f", (b-a)/1000000 }')
+    first_ms=$(awk -v a="$t0" -v b="$t1" 'BEGIN { printf "%.3f", (b-a)/1000000 }')
+    out_bytes=$(wc -c < "$outf" 2>/dev/null | tr -d ' ')
+    peak=0
+    cpu=""
+    if [ "$GNU_TIME_OK" -eq 1 ] && [ -f "$timef" ]; then
+        local maxrss
+        maxrss=$(grep 'Maximum resident set size' "$timef" | awk '{print $NF}' | tail -n1)
+        if [ -n "$maxrss" ]; then peak=$(( maxrss * 1024 )); fi
+        local usr sys
+        usr=$(grep 'User time (seconds)' "$timef" | awk '{print $NF}' | tail -n1)
+        sys=$(grep 'System time (seconds)' "$timef" | awk '{print $NF}' | tail -n1)
+        if [ -n "$usr" ] && [ -n "$sys" ]; then cpu=$(awk -v u="$usr" -v s="$sys" 'BEGIN { printf "%.6f", u+s }'); fi
+    fi
+    printf '%s,%s,%s,%s,%s,,%s,%s,%s,0,0,\n' "$idx" "$rc" "exited" "$wall_ms" "$first_ms" "$peak" "$cpu" "$out_bytes"
+    rm -f "$fifo" "$outf" "$errf" "$timef"
+    return 0
+}
+
 run_series() {
     # name exe args csv
     local name="$1" exe="$2" args="$3" csv="$4"
-    rm -f "$csv"
+    rm -f "$csv" "$csv.warmup.csv" "$csv.stdout"
     if [ "$SAMPLER" = "powershell" ]; then
         "$PS_SHELL" -NoProfile -ExecutionPolicy Bypass -File "$(win_path "$OUT_ABS/_sampler.ps1")" \
             -Exe "$(win_path "$exe")" -Arguments "$args" -N "$N_PER_SERIES" -Csv "$(win_path "$csv")" \
-            -WorkDir "$(win_path "$REPO_ROOT")" >/dev/null 2>"$csv.stderr"
-        return $?
+            -WorkDir "$(win_path "$REPO_ROOT")" -Warmup "$WARMUP_PER_SERIES" \
+            -WarmupCsv "$(win_path "$csv.warmup.csv")" >"$csv.stdout" 2>"$csv.stderr"
+        local ps_rc=$?
+        grep -a '^warmup ' "$csv.stdout" || true
+        return $ps_rc
     fi
     # ---- bash 后端：FIFO 阻塞读 + GNU time（可选）----
     printf '%s\n' "$CSV_HEADER" > "$csv"
+    # ---- 预热（W-V8 Phase 2：不计入任何统计、不写主 CSV）----
+    if [ "$WARMUP_PER_SERIES" -gt 0 ]; then
+        printf '%s\n' "$CSV_HEADER" > "$csv.warmup.csv"
+        local w wmin="" wmax="" wrow wfm
+        for w in $(seq 1 "$WARMUP_PER_SERIES"); do
+            wrow="$(sample_one "$name" "w$w" "$exe" "$args")" || return 1
+            printf '%s' "$wrow" >> "$csv.warmup.csv"
+            wfm="$(printf '%s' "$wrow" | awk -F, '{print $5}')"
+            if [ -n "$wfm" ]; then
+                if [ -z "$wmin" ] || awk -v a="$wfm" -v b="$wmin" 'BEGIN { exit !(a+0 < b+0) }'; then wmin="$wfm"; fi
+                if [ -z "$wmax" ] || awk -v a="$wfm" -v b="$wmax" 'BEGIN { exit !(a+0 > b+0) }'; then wmax="$wfm"; fi
+            fi
+        done
+        echo "        warmup k=$WARMUP_PER_SERIES (not counted) first_output range ${wmin:-n/a}~${wmax:-n/a} ms"
+    fi
     local i
     for i in $(seq 1 "$N_PER_SERIES"); do
-        local base="$OUT_ABS/.sample_${name}_$i"
-        local fifo="$base.fifo" outf="$base.out" errf="$base.err" timef="$base.time"
-        rm -f "$fifo" "$outf" "$errf" "$timef"
-        mkfifo "$fifo" || return 1
-        local t0 t1 t2 pid rc
-        t0=$(date +%s%N)
-        if [ "$GNU_TIME_OK" -eq 1 ]; then
-            ( cd "$REPO_ROOT" && exec /usr/bin/time -v -o "$timef" "$exe" $args > "$fifo" 2> "$errf" ) &
-        else
-            ( cd "$REPO_ROOT" && exec "$exe" $args > "$fifo" 2> "$errf" ) &
-        fi
-        pid=$!
-        exec 3< "$fifo"
-        IFS= read -r -t 300 _first_line <&3 || true
-        t1=$(date +%s%N)
-        cat <&3 > "$outf" 2>/dev/null || true
-        exec 3<&-
-        wait "$pid"; rc=$?
-        t2=$(date +%s%N)
-        local wall_ms first_ms peak cpu out_bytes
-        wall_ms=$(awk -v a="$t0" -v b="$t2" 'BEGIN { printf "%.3f", (b-a)/1000000 }')
-        first_ms=$(awk -v a="$t0" -v b="$t1" 'BEGIN { printf "%.3f", (b-a)/1000000 }')
-        out_bytes=$(wc -c < "$outf" 2>/dev/null | tr -d ' ')
-        peak=0
-        cpu=""
-        if [ "$GNU_TIME_OK" -eq 1 ] && [ -f "$timef" ]; then
-            local maxrss
-            maxrss=$(grep 'Maximum resident set size' "$timef" | awk '{print $NF}' | tail -n1)
-            if [ -n "$maxrss" ]; then peak=$(( maxrss * 1024 )); fi
-            local usr sys
-            usr=$(grep 'User time (seconds)' "$timef" | awk '{print $NF}' | tail -n1)
-            sys=$(grep 'System time (seconds)' "$timef" | awk '{print $NF}' | tail -n1)
-            if [ -n "$usr" ] && [ -n "$sys" ]; then cpu=$(awk -v u="$usr" -v s="$sys" 'BEGIN { printf "%.6f", u+s }'); fi
-        fi
-        printf '%s,%s,%s,%s,%s,,%s,%s,%s,0,0,\n' "$i" "$rc" "exited" "$wall_ms" "$first_ms" "$peak" "$cpu" "$out_bytes" >> "$csv"
-        rm -f "$fifo" "$outf" "$errf" "$timef"
+        sample_one "$name" "$i" "$exe" "$args" >> "$csv" || return 1
     done
     return 0
 }
@@ -518,6 +636,80 @@ else
         run_cargo "build_full" "$OUT_ABS/build/build_full.log" "$CARGO_BIN" build --workspace --jobs 2
     fi
 fi
+
+# ---- 2b. 被测二进制确定性构建（W-V8 Phase 2）-------------------------------
+log_step "2b. 被测二进制确定性构建"
+mkdir -p "$OUT_ABS/build"
+BIN_JSON_LOG="$OUT_ABS/build/cli_binary_build.stdout.json"
+BIN_ERR_LOG="$OUT_ABS/build/cli_binary_build.stderr.log"
+BIN_RECORD_PATH="$OUT_ABS/build/cli_binary_build.json"
+
+if [ "$SKIP_BUILD" -eq 1 ]; then
+    echo "[SKIP] --skip-build：跳过被测二进制确定性构建（复用既有产物，二进制身份仍记录）"
+else
+    # 构建前删除被测路径：dev / test 两个 profile 共用 target/debug 输出目录，被测二进制
+    # 取决于「上一次跑过什么」；删除后 cargo 即使 unit fresh 也会重新 uplift（已实测），
+    # 从而保证被测二进制一定是本次确定性构建的产物。
+    if [ "$CLI_BIN_IS_DEFAULT" -eq 1 ] && [ -f "$CLI_BIN" ]; then
+        rm -f "$CLI_BIN" && BIN_PRE_REMOVED=true
+    fi
+    t0=$(date +%s)
+    "$CARGO_BIN" build -p "$CLI_BUILD_PACKAGE" --bin "$CLI_BUILD_BIN" --profile "$CLI_BUILD_PROFILE" \
+        --jobs 2 --message-format=json > "$BIN_JSON_LOG" 2> "$BIN_ERR_LOG"
+    BIN_BUILD_RC=$?
+    BIN_BUILD_WALL=$(( $(date +%s) - t0 ))
+    BIN_ARTIFACT_LINE="$(grep -a '"reason":"compiler-artifact"' "$BIN_JSON_LOG" 2>/dev/null | grep -a "\"name\":\"$CLI_BUILD_BIN\"" | tail -n 1)"
+    if [ -n "$BIN_ARTIFACT_LINE" ]; then
+        BIN_ARTIFACT_EXE="$(printf '%s' "$BIN_ARTIFACT_LINE" | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p')"
+        BIN_ARTIFACT_FRESH="$(printf '%s' "$BIN_ARTIFACT_LINE" | sed -n 's/.*"fresh":\(true\|false\).*/\1/p')"
+    fi
+    if [ "$BIN_BUILD_RC" -ne 0 ] || [ ! -f "$CLI_BIN" ]; then
+        BIN_GUARD_REASON="零执行：被测二进制确定性构建失败（command=$CLI_BUILD_CMD exit=$BIN_BUILD_RC）"
+    fi
+    record_step "build-cli-binary" "$([ -z "$BIN_GUARD_REASON" ] && echo true || echo false)" "$BIN_BUILD_WALL" "${BIN_GUARD_REASON:-}"
+    echo "[ $([ -z "$BIN_GUARD_REASON" ] && echo ' OK ' || echo 'FAIL') ] build-cli-binary profile=$CLI_BUILD_PROFILE wall=${BIN_BUILD_WALL}s fresh=${BIN_ARTIFACT_FRESH:-n/a}"
+fi
+
+# 构建后重新读取被测二进制身份，重发 metadata.json 并落 build/cli_binary_build.json
+BIN_EXISTS=false
+BIN_MTIME=""
+BIN_SHA=""
+BIN_BYTES=""
+if [ -f "$CLI_BIN" ]; then
+    BIN_EXISTS=true
+    BIN_MTIME="$(date -Iseconds -r "$CLI_BIN" 2>/dev/null || echo '')"
+    BIN_BYTES="$(wc -c < "$CLI_BIN" | tr -d ' ')"
+    BIN_SHA="$(sha256sum "$CLI_BIN" 2>/dev/null | awk '{print $1}')"
+fi
+if [ -n "$BIN_GUARD_REASON" ]; then BIN_EXISTS=false; fi
+emit_metadata
+{
+    echo "{"
+    echo "  \"command\": \"$(json_escape "$CLI_BUILD_CMD")\","
+    echo "  \"profile\": \"$CLI_BUILD_PROFILE\","
+    echo "  \"package\": \"$CLI_BUILD_PACKAGE\","
+    echo "  \"bin\": \"$CLI_BUILD_BIN\","
+    echo "  \"skipped_by_flag\": $([ "$SKIP_BUILD" -eq 1 ] && echo true || echo false),"
+    echo "  \"pre_removed_bin\": $BIN_PRE_REMOVED,"
+    echo "  \"exit_code\": $([ -n "$BIN_BUILD_RC" ] && echo "$BIN_BUILD_RC" || echo null),"
+    echo "  \"wall_s\": $([ -n "$BIN_BUILD_WALL" ] && echo "$BIN_BUILD_WALL" || echo null),"
+    echo "  \"artifact_executable\": \"$(json_escape "$BIN_ARTIFACT_EXE")\","
+    echo "  \"artifact_fresh\": $([ -n "$BIN_ARTIFACT_FRESH" ] && echo "$BIN_ARTIFACT_FRESH" || echo null),"
+    echo "  \"measured_bin\": \"$(json_escape "$CLI_BIN")\","
+    echo "  \"measured_bin_is_default\": $([ "$CLI_BIN_IS_DEFAULT" -eq 1 ] && echo true || echo false),"
+    echo "  \"measured_bin_exists\": $BIN_EXISTS,"
+    echo "  \"measured_bin_bytes\": \"$BIN_BYTES\","
+    echo "  \"measured_bin_sha256\": \"$BIN_SHA\","
+    echo "  \"measured_bin_mtime\": \"$BIN_MTIME\","
+    echo "  \"stdout_log\": \"$(json_escape "$BIN_JSON_LOG")\","
+    echo "  \"stderr_log\": \"$(json_escape "$BIN_ERR_LOG")\","
+    echo "  \"guard_reason\": \"$(json_escape "$BIN_GUARD_REASON")\","
+    echo "  \"note\": \"本构建不计入 build_time 统计（build_time 口径保持不变）\""
+    echo "}"
+} > "$BIN_RECORD_PATH"
+echo "被测二进制：$CLI_BIN（profile=$CLI_BUILD_PROFILE）bytes=$BIN_BYTES mtime=$BIN_MTIME"
+echo "被测二进制 SHA256：$BIN_SHA"
+if [ -n "$BIN_GUARD_REASON" ]; then echo "[FAIL] $BIN_GUARD_REASON"; fi
 
 # ---- 3. 启动延迟 ------------------------------------------------------------
 log_step "3. 启动延迟"
@@ -737,15 +929,21 @@ if series_file.exists():
         total_calls += len(rows)
         failed_calls += nfail
         all_fail_flags.extend(fails)
+        warm_rows = read_csv(pathlib.Path(csvp + ".warmup.csv")) if csvp else []
         series.append({"name": name, "arguments": args, "primary": primary == "true",
                        "requested_n": len(rows), "failures": nfail, "no_output_samples": no_output,
-                       "first_output_ms": st_first, "wall_ms": st_wall, "raw_csv": csvp})
+                       "first_output_ms": st_first, "wall_ms": st_wall, "raw_csv": csvp,
+                       "warmup": {"n": len(warm_rows), "counted_in_stats": False,
+                                  "first_output_ms": stats([f(r, "first_output_ms") for r in warm_rows], 3),
+                                  "wall_ms": stats([f(r, "wall_ms") for r in warm_rows], 3),
+                                  "raw_csv": (csvp + ".warmup.csv") if csvp else None}})
         if primary == "true":
             primary_stats = st_first
 if primary_stats and primary_stats["n"] > 0:
     apply(m_start, primary_stats)
 elif metadata.get("cli_bin_exists") is False:
-    m_start["failure_reason"] = "零执行：被测二进制不存在 %s" % metadata.get("cli_bin")
+    _guard = (metadata.get("cli_bin_build") or {}).get("guard_reason")
+    m_start["failure_reason"] = _guard or ("零执行：被测二进制不存在 %s" % metadata.get("cli_bin"))
 else:
     m_start["failure_reason"] = "零执行：主系列（config show）未采到任何首字节样本"
 m_start["primary_series"] = "config_show"
@@ -777,10 +975,16 @@ st_tool = stats(tool_wall, 3)
 if st_tool["n"] > 0:
     apply(m_tool, st_tool)
 elif metadata.get("cli_bin_exists") is False:
-    m_tool["failure_reason"] = "零执行：被测二进制不存在 %s" % metadata.get("cli_bin")
+    _guard_t = (metadata.get("cli_bin_build") or {}).get("guard_reason")
+    m_tool["failure_reason"] = _guard_t or ("零执行：被测二进制不存在 %s" % metadata.get("cli_bin"))
 else:
     m_tool["failure_reason"] = "零执行：未采到任何工具调用 wall time"
 m_tool["command"] = tool_args
+_tool_warm = read_csv(out / "toolcall" / "tool_call.raw.csv.warmup.csv")
+m_tool["warmup"] = {"n": len(_tool_warm), "counted_in_stats": False,
+                    "first_output_ms": stats([f(r, "first_output_ms") for r in _tool_warm], 3),
+                    "wall_ms": stats([f(r, "wall_ms") for r in _tool_warm], 3),
+                    "raw_csv": str(out / "toolcall" / "tool_call.raw.csv.warmup.csv")}
 m_tool["raw_csv"] = str(out / "toolcall" / "tool_call.raw.csv")
 metrics["tool_call_latency"] = m_tool
 (out / "toolcall" / "tool_call_latency.json").write_text(json.dumps(m_tool, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -972,7 +1176,14 @@ lines.append("- commit `%s` / branch `%s` / dirty files %s / run_count %s" %
              (metadata.get("commit"), metadata.get("branch"), metadata.get("dirty_files"), metadata.get("run_count")))
 lines.append("- rustc `%s` / cargo `%s`" % (metadata.get("rustc"), metadata.get("cargo")))
 lines.append("- 磁盘可用 %s GiB（预检阈值 %s GiB）" % (metadata.get("disk_free_gib"), metadata.get("min_free_gib")))
-lines.append("- 被测二进制：`%s`（mtime=%s）" % (metadata.get("cli_bin"), metadata.get("cli_bin_mtime")))
+lines.append("- 被测二进制：`%s`（mtime=%s，bytes=%s）" % (metadata.get("cli_bin"), metadata.get("cli_bin_mtime"), metadata.get("cli_bin_bytes")))
+lines.append("- 被测二进制 SHA256：`%s`" % metadata.get("cli_bin_sha256"))
+_bbuild = metadata.get("cli_bin_build") or {}
+lines.append("- 被测二进制构建命令：`%s`（profile=%s，rc=%s，wall=%ss，fresh=%s；不计入 build_time 统计）" %
+             (_bbuild.get("command"), _bbuild.get("profile"), _bbuild.get("exit_code"),
+              _bbuild.get("wall_s"), _bbuild.get("artifact_fresh")))
+lines.append("- 采样前预热：每系列 k=%s 次，**不计入任何统计**（warmup 原始样本见 `<series>.warmup.csv`）" %
+             metadata.get("warmup_per_series"))
 lines.append("- 模式：quick=%s skip_build=%s n_per_series=%s sampler=%s" % (quick, skip_build, n_per_series, sampler))
 lines.append("- **整体结果：%s**" % ("PASS" if overall_ok else "FAIL"))
 lines.append("")
