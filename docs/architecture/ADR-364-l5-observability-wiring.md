@@ -124,3 +124,27 @@ L5 波次（ADR-340~363）收口后，`repo-wiki` 的**指标面在类型上完�
 4. 稳态负载下 `wiki_workflow_audit_dropped_total` 持续增长（单次运行丢弃数 > 0 且随运行数线性增长）—— 审计通道背压，观测面开始丢事实。
 5. `cargo clippy -p repo-wiki --all-targets --jobs 2 -- -D warnings` 退出码 ≠ 0（新增 ≥1 条 warning）。
 6. `py scripts/check_lint_ratchet.py`（G-82）退出码由 0 变 1。
+
+## 附：代码证据锚点漂移注（W-V8 H11，2026-12-13）
+
+> **追加口径**：本小节由 W-V8 波次「`driver.rs` 行号锚点漂移处置」于 2026-12-13 **在文件末尾追加**；本 ADR 的**任何既有段落、表格、决策键与验证记录均未修改、未删除、未重排**。本节只登记正文所引 `crates/repo-wiki/src/workflow/driver.rs` 行号锚点的现势位置与漂移来源，**不改写正文里的锚点文字**。
+>
+> **取证口径**：现势 = 实读工作树 `crates/repo-wiki/src/workflow/driver.rs`（2026-12-13 现取：1,331 行 / 57,709 B / LF）；「拆分前」= `tmp/wv8_h11_driver_BEFORE.rs`（H11 拆分前工作树快照，1,178 行）；另参照 `git show HEAD:crates/repo-wiki/src/workflow/driver.rs`（`cd95734d`，1,132 行）。
+>
+> **漂移来源判定**：**H11 拆分** = 该锚点在 H11 之前逐字指向所声明内容、位移由 H11 拆分造成；**拆分前已陈旧** = 该锚点在 H11 之前的快照里已不指向所声明内容，且所指内容在 H11 前后行号未变；**两者兼有** = 拆分前已陈旧，且所指内容亦被 H11 位移。
+
+| 原锚点 | 原指向内容 | 现势行号 | 漂移来源 | 现势证据片段 |
+|---|---|---|---|---|
+| `driver.rs:193` | `wiki_workflow_node` span | `:507`（`node_span` 内） | 两者兼有（拆分前 `:586`） | `507` = `"wiki_workflow_node",` |
+| `driver.rs:198` | `attempt` 声明为 `Empty` | `:512` | 两者兼有（拆分前 `:591`） | `512` = `attempt = tracing::field::Empty,` |
+| `driver.rs:199` | `permit_wait_ms` 声明为 `Empty` | `:513` | 两者兼有（拆分前 `:592`） | `513` = `permit_wait_ms = tracing::field::Empty,` |
+| `driver.rs:218` | `record("permit_wait_ms", wait.total_wait_ms)` | `:575`（`record_queue_wait` 内） | 两者兼有（拆分前 `:654`） | `575` = `span.record("permit_wait_ms", wait.total_wait_ms);` |
+| `driver.rs:240` | `record("attempt", attempt)` | `:1220`（`run_attempt` 内） | 两者兼有（拆分前 `:225`） | `1220` = `span_inner.record("attempt", attempt);` |
+| `driver.rs:377` | `wiki_workflow_commit` span | `:248`（`commit` 内） | 两者兼有（拆分前 `:327`） | `248` = `"wiki_workflow_commit",` |
+| `driver.rs:384` | `span.enter()` | `:255` | 两者兼有（拆分前 `:334`） | `255` = `let _span_guard = span.enter();` |
+
+**补充说明**：
+
+- 本 ADR 全部 7 个 `driver.rs` 锚点在 H11 之前的快照里**已不指向所声明内容**（span 构造与排队等待记账已先一步抽取为 `node_span` / `record_queue_wait`，`record("attempt", …)` 当时位于 `:225`），H11 拆分又进一步移动了其中 6 个 ⇒ 记为「两者兼有」。
+- 同名锚点亦镜像于 `docs/architecture/adr_index.md` 的 ADR-364 行；索引文件本次**未改**（处置口径见 `docs/reports/l5-followup-progress.md` 的 `## W-V8：P9 代码证据锚点漂移处置` 节）。
+- 本节**不改变**本 ADR 任何决策（DEC-L5-59/60）与其验证记录；锚点现势仅供读者回读代码。

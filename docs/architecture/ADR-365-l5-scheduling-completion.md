@@ -174,3 +174,44 @@ L5 波次（ADR-340~364）收口后，`repo-wiki` 的工作流面在**类型与�
 4. 默认配置（`breaker = None`）下指标 `wiki_workflow_breaker_rejections_total` 出现 > 0 样本（熔断器在未启用时被误触发）。
 5. 默认配置（`max_retry_budget = 0` = 不限）下审计表 `workflow_node_audit.error` 列出现 `retry budget exhausted` 文案行（预算路径在上限为 0 时未短路）。
 6. 默认配置（`cpu_chunk_size = 0`）下出现 `CHUNKED_HANDLER_MISSING_PREFIX` 前缀的 `Permanent` 失败（分块分派在未启用时被误走）。
+
+## 附：代码证据锚点漂移注（W-V8 H11，2026-12-13）
+
+> **追加口径**：本小节由 W-V8 波次「`driver.rs` 行号锚点漂移处置」于 2026-12-13 **在文件末尾追加**；本 ADR 的**任何既有段落、表格、决策键与验证记录均未修改、未删除、未重排**。本节只登记正文所引 `crates/repo-wiki/src/workflow/driver.rs` 行号锚点的现势位置与漂移来源，**不改写正文里的锚点文字**。
+>
+> **取证口径**：现势 = 实读工作树 `crates/repo-wiki/src/workflow/driver.rs`（2026-12-13 现取：1,331 行 / 57,709 B / LF）；「拆分前」= `tmp/wv8_h11_driver_BEFORE.rs`（H11 拆分前工作树快照，1,178 行）；另参照 `git show HEAD:crates/repo-wiki/src/workflow/driver.rs`（`cd95734d`，1,132 行）。
+>
+> **漂移来源判定**：**H11 拆分** = 该锚点在 H11 之前逐字指向所声明内容、位移由 H11 拆分造成；**拆分前已陈旧** = 该锚点在 H11 之前的快照里已不指向所声明内容，且所指内容在 H11 前后行号未变；**两者兼有** = 拆分前已陈旧，且所指内容亦被 H11 位移。
+
+| 原锚点 | 原指向内容 | 现势行号 | 漂移来源 | 现势证据片段 |
+|---|---|---|---|---|
+| `driver.rs:218`（§5.2） | span `record` | `:575`（`record_queue_wait` 内） | 两者兼有（拆分前 `:654`） | `575` = `span.record("permit_wait_ms", wait.total_wait_ms);` |
+| `driver.rs:219`（§5.2） | `record_permit_wait` | `:576` | 两者兼有（拆分前 `:655`） | `576` = `telemetry.record_permit_wait(&resource_wire(spec.resource), wait.total_wait_ms);` |
+| `driver.rs:224` / `:225`（§5.2） | 短临界区写回 track | `:578`-`:581` | 两者兼有（拆分前 `:657`-`:660`） | `578` = `let mut data = snapshot.lock().unwrap_or_else(\|e\| e.into_inner());`；`580` = `track.permit_wait_ms = Some(wait.permit_wait_ms);` |
+| `driver.rs:114`（§5.3） | `retry_budget_limit` 字段 | `:116` | 拆分前已陈旧（拆分前亦为 `:116`；HEAD `:114`） | `116` = `pub(super) retry_budget_limit: u32,` |
+| `driver.rs:303`-`:308`（§5.3） | 判定先于记账 + 短路 | `:1302`-`:1316`（判定 `:1306`、耗尽出口 `:1307`-`:1315`） | 两者兼有（拆分前 `:265`-`:283`） | `1306` = `if retryable && !exhausted && retry_budget_limit > 0 && !consume_retry_budget(retry_budget) {` |
+| `driver.rs:498`（§5.3） | `RETRY_BUDGET_EXHAUSTED` 常量 | `:369` | 两者兼有（拆分前 `:448`） | `369` = `const RETRY_BUDGET_EXHAUSTED: &str = "retry budget exhausted";` |
+| `driver.rs:547`（§5.3） | `consume_retry_budget` | `:463` | 两者兼有（拆分前 `:542`） | `463` = `fn consume_retry_budget(budget: &AtomicU32) -> bool {` |
+| `driver.rs:206`（§5.4） | 前置判定先于资源门（`breaker_precheck` 调用点） | `:200` | 拆分前已陈旧（拆分前亦为 `:200`；HEAD `:198`） | `200` = `if let Err(error) = breaker_precheck(breaker.as_ref(), &spec, &telemetry, &sink) {` |
+| `driver.rs:512`（§5.4） | `breaker_precheck` | `:383` | 两者兼有（拆分前 `:462`） | `383` = `fn breaker_precheck(` |
+| `driver.rs:632`（§5.5） | `run_one_attempt` 分派规则 | `:725`（fn 定义）/ `:741`-`:755`（分派规则） | 两者兼有（拆分前 `:804` / `:821`-`:833`） | `742` = `if cpu_chunk_size > 0 {`；`743` = `dispatch_chunked(`；`754` = `run_cpu_via_bridge(cpu_task_kind, handler, input, context).await` |
+| `driver.rs:688`（§5.5） | `dispatch_chunked` | `:781` | 两者兼有（拆分前 `:860`） | `781` = `async fn dispatch_chunked(` |
+| `driver.rs:719`（§5.5） | `ChunkStep` | `:812` | 两者兼有（拆分前 `:891`） | `812` = `enum ChunkStep {` |
+| `driver.rs:745`（§5.5） | `run_cpu_chunked` | `:838` | 两者兼有（拆分前 `:917`） | `838` = `async fn run_cpu_chunked(` |
+| `driver.rs:795`（§5.5） | `run_chunk_via_bridge` | `:888` | 两者兼有（拆分前 `:967`） | `888` = `async fn run_chunk_via_bridge(` |
+| `driver.rs:565`（§5.6） | `record_node_observation` | `:481` | 两者兼有（拆分前 `:560`） | `481` = `fn record_node_observation(` |
+| `driver.rs:602`（§5.7） | `cancel_exit` | `:695` | 两者兼有（拆分前 `:774`） | `695` = `fn cancel_exit(` |
+| `driver.rs:214`（§5.7） | limiter 取消出口 | `:208` | 拆分前已陈旧（拆分前亦为 `:208`；HEAD `:206`） | `208` = `Err(WorkflowError::Cancelled) => return cancel_exit(&sink, &spec, 0),` |
+| `driver.rs:237`（§5.7） | 重试环顶部早退出口 | `:1215`-`:1218` | 两者兼有（拆分前 `:220`-`:222`） | `1217` = `return AttemptOutcome::Terminal(cancel_exit(sink, spec, attempt - 1));` |
+| `driver.rs:289`（§5.7） | 重试环 Err 分支出口 | `:1297`-`:1299` | 两者兼有（拆分前 `:259`-`:260`） | `1298` = `return AttemptOutcome::Terminal(cancel_exit(sink, spec, attempt));` |
+| `driver.rs:395`（§5.7） | `commit` 归一 | `:266` | 两者兼有（拆分前 `:345`） | `266` = `Termination::Completed(Err(WorkflowError::Cancelled)) => ("cancelled", None),` |
+| `driver.rs:411`（§5.7） | 快照 `track.state = Cancelled` | `:282` | 两者兼有（拆分前 `:361`） | `282` = `"cancelled" => track.state = WorkflowNodeState::Cancelled,` |
+| `driver.rs:420`（§5.7） | `Commit::Halt` 且不补行 | `:291` | 两者兼有（拆分前 `:370`） | `291` = `Termination::Completed(Err(WorkflowError::Cancelled)) => Commit::Halt,` |
+| `driver.rs:262`（§5.7 / §8 遗留项） | 遗留的内联 `breaker.record(class, false)` 调用点 | 调用点 `:1237`（已改为 `record_breaker_outcome`）；`breaker.record` 实现体 `:447` / `:452` | 拆分前已陈旧（该内联点已由 ADR-371 DEC-L5-90 抽取；拆分前 `:262` 实为 `last_error = error.clone();`） | `1237` = `record_breaker_outcome(breaker.as_ref(), spec.resource, &result);`；`447` = `Ok(_) => breaker.record(resource, true),` |
+
+**补充说明**：
+
+- 「拆分前已陈旧」的 3 条（`:114` / `:206` / `:214`）所指内容在 H11 前后行号**未变**（`:116` / `:200` / `:208`），即 H11 未位移它们；其陈旧来自更早的批次（文件头部 +2 行与 `execute` 内联抽取）。
+- `driver.rs:262` 的原指向内容（内联 `breaker.record`）已**不存在**：ADR-371 DEC-L5-90 已把该调用点抽取为 `record_breaker_outcome`，本表按「调用点现势 `:1237` + 实现体 `:447` / `:452`」如实登记，不臆造「同一语句仍在 `:262`」。
+- 同名锚点亦镜像于 `docs/architecture/adr_index.md` 的 ADR-365 行；索引文件本次**未改**（处置口径见 `docs/reports/l5-followup-progress.md` 的 `## W-V8：P9 代码证据锚点漂移处置` 节）。
+- 本节**不改变**本 ADR 任何决策（DEC-L5-62~68）与其验证记录；锚点现势仅供读者回读代码。

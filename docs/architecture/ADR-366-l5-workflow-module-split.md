@@ -121,3 +121,48 @@ L5 波次（ADR-340~365）收口后，`repo-wiki` 的工作流面在 `workflow/m
 4. `cargo clippy -p repo-wiki --all-targets --jobs 2 -- -D warnings` 退出码 ≠ 0（拆分后出现 ≥1 条新 warning）。
 5. `py scripts/check_lint_ratchet.py`（G-82）退出码由 0 变 1。
 6. `cargo check -p chimera-cli --all-targets` 退出码 ≠ 0 且红因落在 `repo_wiki::workflow::` 公开路径（`repo_wiki::workflow::*` 公开路径不再保持不变）。
+
+## 附：代码证据锚点漂移注（W-V8 H11，2026-12-13）
+
+> **追加口径**：本小节由 W-V8 波次「`driver.rs` 行号锚点漂移处置」于 2026-12-13 **在文件末尾追加**；本 ADR 的**任何既有段落、表格、决策键与验证记录均未修改、未删除、未重排**。本节只登记正文所引 `crates/repo-wiki/src/workflow/driver.rs` 行号锚点的现势位置与漂移来源，**不改写正文里的锚点文字**。
+>
+> **取证口径**：现势 = 实读工作树 `crates/repo-wiki/src/workflow/driver.rs`（2026-12-13 现取：1,331 行 / 57,709 B / LF）；「拆分前」= `tmp/wv8_h11_driver_BEFORE.rs`（H11 拆分前工作树快照，1,178 行）；另参照 `git show HEAD:crates/repo-wiki/src/workflow/driver.rs`（`cd95734d`，1,132 行）。
+>
+> **漂移来源判定**：**H11 拆分** = 该锚点在 H11 之前逐字指向所声明内容、位移由 H11 拆分造成；**拆分前已陈旧** = 该锚点在 H11 之前的快照里已不指向所声明内容，且所指内容在 H11 前后行号未变；**两者兼有** = 拆分前已陈旧，且所指内容亦被 H11 位移。
+
+| 原锚点 | 原指向内容 | 现势行号 | 漂移来源 | 现势证据片段 |
+|---|---|---|---|---|
+| `driver.rs:69`（DEC-L5-69 代码证据） | `NodeCtx` | `:71` | 拆分前已陈旧（拆分前亦为 `:71`；HEAD `:69`） | `71` = `pub(super) struct NodeCtx {` |
+| `driver.rs:80`（DEC-L5-69） | `WikiShared` | `:82` | 拆分前已陈旧（拆分前亦为 `:82`；HEAD `:80`） | `82` = `pub(super) struct WikiShared {` |
+| `driver.rs:130`（DEC-L5-69） | `WikiState` | `:132` | 拆分前已陈旧（拆分前亦为 `:132`；HEAD `:130`） | `132` = `pub(super) struct WikiState {` |
+| `driver.rs:135`（DEC-L5-69） | `type DagNodes` | `:137` | 拆分前已陈旧（拆分前亦为 `:137`；HEAD `:135`） | `137` = `pub(super) type DagNodes = Vec<DagNode<NodeId, NodeCtx>>;` |
+| `driver.rs:138`（DEC-L5-69） | `WikiDriver` | `:140` | 拆分前已陈旧（拆分前亦为 `:140`；HEAD `:138`） | `140` = `pub(super) struct WikiDriver;` |
+| `driver.rs:897`（DEC-L5-69） | `AuditSink` | `:990` | 两者兼有（拆分前 `:1069`；HEAD `:1023`） | `990` = `pub(super) struct AuditSink {` |
+| `driver.rs:910`（DEC-L5-69） | `record_node` | `:1003` | 两者兼有（拆分前 `:1082`；HEAD `:1036`） | `1003` = `pub(super) fn record_node(` |
+| `driver.rs:943`（DEC-L5-69） | `impl WikiShared` | `:1036` | 两者兼有（拆分前 `:1115`；HEAD `:1069`） | `1036` = `impl WikiShared {` |
+| `driver.rs:24`（DEC-L5-70 `pub(super)` 项） | `priority_rank` | `:26` | 拆分前已陈旧（拆分前亦为 `:26`；HEAD `:24`） | `26` = `pub(super) fn priority_rank(priority: TaskPriority) -> u8 {` |
+| `driver.rs:41`（DEC-L5-70） | `current_cpu_task_kind` | `:43` | 拆分前已陈旧（拆分前亦为 `:43`；HEAD `:41`） | `43` = `pub(super) fn current_cpu_task_kind() -> TaskKind {` |
+| `driver.rs:61`（DEC-L5-70） | `record_error_code` | `:63` | 拆分前已陈旧（拆分前亦为 `:63`；HEAD `:61`） | `63` = `pub(super) fn record_error_code(code: &'static str) {` |
+| `driver.rs:960`（DEC-L5-70） | `pub(super)` 项，**原文未点名**；按本行锚点序列与 HEAD 逐项 −126 偏移对位 = `kind_wire` | `:1053` | 两者兼有（拆分前 `:1132`；HEAD `:1086`） | `1053` = `pub(super) fn kind_wire(kind: WorkflowKind) -> String {` |
+| `driver.rs:970`（DEC-L5-70） | 同上对位 = `resource_wire` | `:1063` | 两者兼有（拆分前 `:1142`；HEAD `:1096`） | `1063` = `pub(super) fn resource_wire(class: ResourceClass) -> String {` |
+| `driver.rs:976`（DEC-L5-70） | 同上对位 = `run_state_wire` | `:1069` | 两者兼有（拆分前 `:1148`；HEAD `:1102`） | `1069` = `pub(super) fn run_state_wire(state: WorkflowRunState) -> &'static str {` |
+| `driver.rs:988`（DEC-L5-70） | 同上对位 = `derive_run_state` | `:1081` | 两者兼有（拆分前 `:1160`；HEAD `:1114`） | `1081` = `pub(super) fn derive_run_state(` |
+| `driver.rs:498`（DEC-L5-70 保持私有项） | `RETRY_BUDGET_EXHAUSTED`（与 ADR-365 `:498` 同名同义） | `:369` | 两者兼有（拆分前 `:448`；HEAD `:447`） | `369` = `const RETRY_BUDGET_EXHAUSTED: &str = "retry budget exhausted";` |
+| `driver.rs:512`（DEC-L5-70） | `breaker_precheck` | `:383` | 两者兼有（拆分前 `:462`；HEAD `:461`） | `383` = `fn breaker_precheck(` |
+| `driver.rs:547`（DEC-L5-70） | `consume_retry_budget` | `:463` | 两者兼有（拆分前 `:542`；HEAD `:496`） | `463` = `fn consume_retry_budget(budget: &AtomicU32) -> bool {` |
+| `driver.rs:565`（DEC-L5-70） | `record_node_observation` | `:481` | 两者兼有（拆分前 `:560`；HEAD `:514`） | `481` = `fn record_node_observation(` |
+| `driver.rs:602`（DEC-L5-70） | `cancel_exit` | `:695` | 两者兼有（拆分前 `:774`；HEAD `:728`） | `695` = `fn cancel_exit(` |
+| `driver.rs:632`（DEC-L5-70） | `run_one_attempt` | `:725` | 两者兼有（拆分前 `:804`；HEAD `:758`） | `725` = `async fn run_one_attempt(` |
+| `driver.rs:688`（DEC-L5-70） | `dispatch_chunked` | `:781` | 两者兼有（拆分前 `:860`；HEAD `:814`） | `781` = `async fn dispatch_chunked(` |
+| `driver.rs:719`（DEC-L5-70） | `ChunkStep` | `:812` | 两者兼有（拆分前 `:891`；HEAD `:845`） | `812` = `enum ChunkStep {` |
+| `driver.rs:745`（DEC-L5-70） | `run_cpu_chunked` | `:838` | 两者兼有（拆分前 `:917`；HEAD `:871`） | `838` = `async fn run_cpu_chunked(` |
+| `driver.rs:795`（DEC-L5-70） | `run_chunk_via_bridge` | `:888` | 两者兼有（拆分前 `:967`；HEAD `:921`） | `888` = `async fn run_chunk_via_bridge(` |
+| `driver.rs:854`（DEC-L5-70） | 保持私有项，**原文未点名**；按 DEC-L5-70 清单余项与文件序对位 = `run_cpu_via_bridge` | `:947` | 两者兼有（拆分前 `:1026`；HEAD `:980`） | `947` = `async fn run_cpu_via_bridge(` |
+| `workflow/driver.rs` **46,797 B**（DEC-L5-69 文件尺寸行，**非行号锚点**） | 拆分当时的 `driver.rs` 字节数 | 现势 **57,709 B**（1,331 行 / LF）；HEAD blob **50,227 B** | 文件尺寸声明与两处实测均不符（如实登记，未改写正文） | 现势 `crates/repo-wiki/src/workflow/driver.rs` = 57,709 B；`git cat-file -s HEAD:crates/repo-wiki/src/workflow/driver.rs` = 50,227 B |
+
+**补充说明**：
+
+- **原文未点名的 5 条**（`:960` / `:970` / `:976` / `:988` / `:854`）按**可核验的对位规则**定位、非猜测：① `:897` / `:910` / `:943` 三个**原文已点名**的锚点与 HEAD 恰为 **−126** 偏移（HEAD `1023` / `1036` / `1069`），同偏移下 `kind_wire` / `resource_wire` / `run_state_wire` / `derive_run_state` 的 HEAD 行 `1086` / `1096` / `1102` / `1114` 减 126 恰为 `960` / `970` / `976` / `988`；② 保持私有项的 11 个锚点中 10 个由 ADR-365 逐条点名，余项按 DEC-L5-70 清单与文件序唯一落为 `run_cpu_via_bridge`（`:854`）。
+- 「拆分前已陈旧」的 8 条（`:24` / `:41` / `:61` / `:69` / `:80` / `:130` / `:135` / `:138`）所指内容在 H11 前后行号**未变**，其陈旧来自文件头部相对 HEAD 的 +2 行位移（HEAD 与 H11 前工作树之间）。
+- 同名锚点亦镜像于 `docs/architecture/adr_index.md` 的 ADR-366 行；索引文件本次**未改**（处置口径见 `docs/reports/l5-followup-progress.md` 的 `## W-V8：P9 代码证据锚点漂移处置` 节）。
+- 本节**不改变**本 ADR 任何决策（DEC-L5-69~71）与其验证记录；锚点现势仅供读者回读代码。
