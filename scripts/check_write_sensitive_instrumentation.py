@@ -40,7 +40,7 @@ ROOT = os.path.dirname(SCRIPTS)
 REQUIRED_INSTRUMENTED = [
     "crates/mlc-engine/src/l3_procedural.rs",       # L3 程序记忆落库
     "crates/session-store/src/segment.rs",         # 会话段 JSONL 追加
-    "crates/repo-wiki/src/store.rs",               # 知识条目 insert
+    "crates/repo-wiki/src/store/validate.rs",      # 知识条目 insert(validate_entry_for_write 落点)
     "crates/quest-engine/src/checkpoint.rs",       # 核心 Checkpoint 落盘(R3-1 补入)
     "crates/event-bus/src/critical_sink.rs",       # Critical WAL 审计落盘
     "crates/mcp-mesh/src/quantum/wal.rs",           # 2PC 事务 WAL JSONL
@@ -115,28 +115,36 @@ ENTRY_EXEMPT = [
                   "扫描在委托目标 append_batch 里(命中即 rollback_batch + 报错);同一条 JSONL"
                   "行不会被写两次,故本入口不重复插桩。委托关系由本门机械核验。",
     },
-    {
-        "rel": "crates/repo-wiki/src/store.rs",
-        "fn": "delete",
-        "category": "STRUCTURAL-WRITE",
-        "reason": "DELETE FROM entries WHERE entry_id=?1 —— 只传 Uuid,写语句不携带原文;"
-                  "被删行的 content/title 早于其 insert 入口的 scan 就已落盘。",
-    },
-    {
-        "rel": "crates/repo-wiki/src/store.rs",
-        "fn": "create_anchor",
-        "category": "STRUCTURAL-WRITE",
-        "reason": "写线程 writer_create_anchor(store.rs:1632 起)的 INSERT 列清单只有 "
-                  "anchor_id/layer/crate_name/entity_id/created_at/updated_at/is_dangling"
-                  " —— 全为标识符与元数据,无用户或模型可控文本面。",
-    },
-    {
-        "rel": "crates/repo-wiki/src/store.rs",
-        "fn": "resolve_anchor",
-        "category": "STRUCTURAL-WRITE",
-        "reason": "以 anchor_id(Uuid) 取回**已落盘**条目;懒清理分支只把该锚点行的 "
-                  "is_dangling 置真,不新增任何自由文本行。",
-    },
+    # === W-V8 8.2(2026-12-13)删除的 3 条失效豁免行:ENTRY_EXEMPT 6→3(只减不增)===
+    # 原行 1: rel=crates/repo-wiki/src/store.rs :: fn=delete / category=STRUCTURAL-WRITE
+    #   原始理由与证据(SQL 逐字未变):"DELETE FROM entries WHERE entry_id=?1 —— 只传
+    #   Uuid,写语句不携带原文;被删行的 content/title 早于其 insert 入口的 scan 就已落盘。"
+    #   现址: crates/repo-wiki/src/store/writes.rs:203
+    #         端口转发: crates/repo-wiki/src/store/ports_impl.rs:54
+    #         写线程落点: crates/repo-wiki/src/store/writer/ops.rs:333
+    # 原行 2: rel=crates/repo-wiki/src/store.rs :: fn=create_anchor / category=STRUCTURAL-WRITE
+    #   原始理由与证据:"写线程 writer_create_anchor(store.rs:1632 起)的 INSERT 列清单只有
+    #   anchor_id/layer/crate_name/entity_id/created_at/updated_at/is_dangling —— 全为标识符
+    #   与元数据,无用户或模型可控文本面。"
+    #   现址: crates/repo-wiki/src/store/writes.rs:241
+    #         端口转发: crates/repo-wiki/src/store/ports_impl.rs:66
+    #         写线程落点: crates/repo-wiki/src/store/writer/ops.rs:486
+    # 原行 3: rel=crates/repo-wiki/src/store.rs :: fn=resolve_anchor / category=STRUCTURAL-WRITE
+    #   原始理由与证据:"以 anchor_id(Uuid) 取回**已落盘**条目;懒清理分支只把该锚点行的
+    #   is_dangling 置真,不新增任何自由文本行。"
+    #   现址: crates/repo-wiki/src/store/writes.rs:266
+    #         端口转发: crates/repo-wiki/src/store/ports_impl.rs:75
+    #         写线程落点: crates/repo-wiki/src/store/writer/ops.rs:505
+    # 删除原因(裁决 = 删除并转为注释保留裁决记录):check() 只在 REQUIRED_INSTRUMENTED 的
+    #   10 个文件上迭代,豁免行的「被使用」标记 used 只能在该扫描面产生;P7 已把第 3 项由
+    #   crates/repo-wiki/src/store.rs 改为 crates/repo-wiki/src/store/validate.rs
+    #   (MARKER 随 validate_entry_for_write 迁址)⇒ 这 3 行的 rel 已退出扫描面,恒判 [STALE]。
+    #   探针实测:把 rel 改成 store/writes.rs 或 store/validate.rs,统计逐字不变、失效豁免仍 3
+    #   (修正 rel 机械无效);删除 3 行 ⇒ rc=0、失效豁免 3→0、未覆盖保持 0。
+    # 治理缺口(不在本文件修复,需治理裁决):P7 之后 repo-wiki 的写敏感入口已不在 [E] 扫描面内
+    #   (store.rs 退出、store/writes.rs 从未进入)⇒ repo-wiki 写敏感覆盖归零。根因是本门把
+    #   [F]「文件必须含 MARKER」与 [E]「该文件贡献 pub 写入口」耦合在同一文件列表上,拆分后
+    #   两者分属不同文件。候选:重构 [F]/[E] 解耦,或把 store/writes.rs 纳入并补 sensitive::scan。
     {
         "rel": "crates/mca-gateway/src/session.rs",
         "fn": "open",
