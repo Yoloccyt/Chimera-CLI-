@@ -241,7 +241,7 @@ pub struct ParadoxRiskAlert {
 
 /// 悖论风险总结报告
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ParadoxRiskReport {
+pub struct ParadoxDashboardReport {
     /// 当前风险等级
     pub current_risk_level: RiskLevel,
     /// 当前 ratio
@@ -255,6 +255,10 @@ pub struct ParadoxRiskReport {
     /// 报告生成时间戳
     pub timestamp: u64,
 }
+
+/// 已废弃别名 — 旧名 `ParadoxRiskReport` 指向 [`ParadoxDashboardReport`]（下一 major 移除）
+#[deprecated(note = "renamed to ParadoxDashboardReport; old alias removed in next major")]
+pub type ParadoxRiskReport = ParadoxDashboardReport;
 
 // ============================================================
 // 仪表盘
@@ -427,8 +431,8 @@ impl ParadoxRiskDashboard {
     ///
     /// 包含当前风险等级、三信号值、最近预警数及时间戳,
     /// 供外部(Dashboard 展示/监控)快照消费。
-    pub fn generate_report(&self) -> ParadoxRiskReport {
-        ParadoxRiskReport {
+    pub fn generate_report(&self) -> ParadoxDashboardReport {
+        ParadoxDashboardReport {
             current_risk_level: self.risk_level,
             current_ratio: self.ratio,
             current_veto_anomaly_rate: self.veto_anomaly_rate,
@@ -613,6 +617,25 @@ fn current_timestamp_ms() -> u64 {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[allow(deprecated)]
+    fn deprecated_alias_dashboard_report_resolves_to_new_type() {
+        let report = ParadoxDashboardReport {
+            current_risk_level: RiskLevel::Green,
+            current_ratio: 0.0,
+            current_veto_anomaly_rate: 0.0,
+            current_health_score: 100,
+            recent_alert_count: 0,
+            timestamp: 0,
+        };
+        let legacy: ParadoxRiskReport = report.clone();
+        assert_eq!(legacy.current_risk_level, RiskLevel::Green);
+        assert_eq!(
+            std::mem::size_of::<ParadoxRiskReport>(),
+            std::mem::size_of::<ParadoxDashboardReport>()
+        );
+    }
 
     // === 风险等级计算测试 ===
 

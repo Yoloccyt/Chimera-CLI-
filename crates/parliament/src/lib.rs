@@ -178,8 +178,10 @@ pub use cross_vendor::{
     CrossVendorFallback,
 };
 // ImmuneSystem facade（ADR-046）：关键类型重导出,简化外部导入
-// WHY 不重导出 `ProbeType` / `Severity`：前者与 `ahirt::ProbeType` 冲突,
-// 后者与 `veto::Severity` 冲突,需通过 `parliament::immune_system::types::` 全路径访问。
+// R3-T4 消歧：免疫侧类型改名为 `ImmuneProbeType` / `ParadoxSeverity`，旧名
+// `ProbeType` / `Severity` 仅作为 `immune_system::types` 内的 deprecated 类型别名保留；
+// 根导出 `parliament::ProbeType` 仍为 `ahirt::ProbeType`，`parliament::Severity` 仍为
+// `veto::Severity`（不新增根重导出）。
 // WHY 从子模块路径 re-export：immune_system.rs 私有 `use` 已将同名符号引入作用域,
 // 若在 immune_system.rs 内 `pub use` 会触发 E0252,故 lib.rs 直接从子模块路径导入。
 pub use immune_system::evolution_hack::EvolutionHackProbe;
@@ -202,8 +204,10 @@ pub use adaptive_strategy::{AdaptiveStrategyConfig, AdaptiveStrategySelector, Sy
 // ADR-064:质量趋势分析器公开 API
 pub use quality_trend::{QualityReport, QualityTrendAnalyzer};
 // 悖论风险实时监控仪表盘公开 API
-// WHY 不重导出 ParadoxRiskReport:与 immune_system::types::ParadoxRiskReport 冲突(E0252),
-// 外部需通过 `parliament::paradox_dashboard::ParadoxRiskReport` 全路径访问。
+// R3-T4 消歧：仪表盘报告改名为 `ParadoxDashboardReport`（旧名 `ParadoxRiskReport` 仅作
+// paradox_dashboard 模块内的 deprecated 类型别名保留）；根导出 `parliament::ParadoxRiskReport`
+// 仍是 immune_system::types 的免疫风险报告，未改。外部经
+// `parliament::paradox_dashboard::ParadoxDashboardReport` 全路径访问。
 pub use paradox_dashboard::{
     AlertSeverity, ParadoxRiskAlert, ParadoxRiskDashboard, ParadoxSignalKind, ParadoxSignals,
     RiskLevel,

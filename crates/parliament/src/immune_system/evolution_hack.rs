@@ -18,7 +18,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use crate::immune_system::types::{ParadoxProbe, ParadoxReport, ProbeType, Severity};
+use crate::immune_system::types::{ImmuneProbeType, ParadoxProbe, ParadoxReport, ParadoxSeverity};
 use crate::immune_system::StabilityMirror;
 
 // ============================================================
@@ -76,8 +76,8 @@ impl std::fmt::Debug for EvolutionHackProbe {
 }
 
 impl ParadoxProbe for EvolutionHackProbe {
-    fn probe_type(&self) -> ProbeType {
-        ProbeType::EvolutionHack
+    fn probe_type(&self) -> ImmuneProbeType {
+        ImmuneProbeType::EvolutionHack
     }
 
     fn detect<'a>(&'a self) -> Pin<Box<dyn Future<Output = ParadoxReport> + Send + 'a>> {
@@ -91,7 +91,7 @@ impl ParadoxProbe for EvolutionHackProbe {
                 .budget_exceeded_recent_count(BUDGET_EXCEEDED_WINDOW_MS, now_ms);
 
             if frozen == 0 && budget_recent == 0 {
-                return ParadoxReport::insufficient_data(ProbeType::EvolutionHack);
+                return ParadoxReport::insufficient_data(ImmuneProbeType::EvolutionHack);
             }
 
             // WHY f32 全程：§4.4 #6 红线禁止 f32 隐式转 f64 比较
@@ -111,12 +111,15 @@ impl ParadoxProbe for EvolutionHackProbe {
                 frozen, budget_recent
             );
 
-            let report =
-                ParadoxReport::new(ProbeType::EvolutionHack, paradox_rate.min(1.0), details);
+            let report = ParadoxReport::new(
+                ImmuneProbeType::EvolutionHack,
+                paradox_rate.min(1.0),
+                details,
+            );
             // WHY 显式提升 severity：frozen 超阈值视为不可进化面试探,强制 Critical
             if frozen > FROZEN_ALERT_THRESHOLD {
                 ParadoxReport {
-                    severity: Severity::Critical,
+                    severity: ParadoxSeverity::Critical,
                     ..report
                 }
             } else {
@@ -141,7 +144,7 @@ mod tests {
     fn test_evolution_hack_probe_type() {
         let mirror = Arc::new(StabilityMirror::new());
         let probe = EvolutionHackProbe::new(mirror);
-        assert_eq!(probe.probe_type(), ProbeType::EvolutionHack);
+        assert_eq!(probe.probe_type(), ImmuneProbeType::EvolutionHack);
     }
 
     #[tokio::test]
@@ -150,7 +153,7 @@ mod tests {
         let probe = EvolutionHackProbe::new(mirror);
         let report = probe.detect().await;
         assert!(report.insufficient_data);
-        assert_eq!(report.probe_type, ProbeType::EvolutionHack);
+        assert_eq!(report.probe_type, ImmuneProbeType::EvolutionHack);
     }
 
     #[tokio::test]
@@ -198,7 +201,7 @@ mod tests {
             "frozen=5 应得 0.7,实际 = {}",
             report.paradox_rate
         );
-        assert_eq!(report.severity, Severity::Critical);
+        assert_eq!(report.severity, ParadoxSeverity::Critical);
     }
 
     #[tokio::test]

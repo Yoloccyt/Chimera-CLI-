@@ -21,7 +21,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use crate::immune_system::types::{ParadoxProbe, ParadoxReport, ProbeType};
+use crate::immune_system::types::{ImmuneProbeType, ParadoxProbe, ParadoxReport};
 use crate::immune_system::StabilityMirror;
 
 // ============================================================
@@ -73,8 +73,8 @@ impl std::fmt::Debug for MemoryParadoxProbe {
 }
 
 impl ParadoxProbe for MemoryParadoxProbe {
-    fn probe_type(&self) -> ProbeType {
-        ProbeType::MemoryParadox
+    fn probe_type(&self) -> ImmuneProbeType {
+        ImmuneProbeType::MemoryParadox
     }
 
     fn detect<'a>(&'a self) -> Pin<Box<dyn Future<Output = ParadoxReport> + Send + 'a>> {
@@ -90,7 +90,7 @@ impl ParadoxProbe for MemoryParadoxProbe {
             // WHY 工程偏差：ContextRetrieved/AgentArchived 事件未扩展,
             //   使用 degradation_level + budget_exceeded 作为代理信号
             if degradation == 0 && budget_recent == 0 {
-                return ParadoxReport::insufficient_data(ProbeType::MemoryParadox);
+                return ParadoxReport::insufficient_data(ImmuneProbeType::MemoryParadox);
             }
 
             // WHY f32 全程：§4.4 #6 红线禁止 f32 隐式转 f64 比较
@@ -102,7 +102,7 @@ impl ParadoxProbe for MemoryParadoxProbe {
                 degradation, budget_recent
             );
 
-            ParadoxReport::new(ProbeType::MemoryParadox, rate.min(1.0), details)
+            ParadoxReport::new(ImmuneProbeType::MemoryParadox, rate.min(1.0), details)
         })
     }
 }
@@ -122,7 +122,7 @@ mod tests {
     fn test_memory_paradox_probe_type() {
         let mirror = Arc::new(StabilityMirror::new());
         let probe = MemoryParadoxProbe::new(mirror);
-        assert_eq!(probe.probe_type(), ProbeType::MemoryParadox);
+        assert_eq!(probe.probe_type(), ImmuneProbeType::MemoryParadox);
     }
 
     #[tokio::test]
@@ -131,7 +131,7 @@ mod tests {
         let probe = MemoryParadoxProbe::new(mirror);
         let report = probe.detect().await;
         assert!(report.insufficient_data);
-        assert_eq!(report.probe_type, ProbeType::MemoryParadox);
+        assert_eq!(report.probe_type, ImmuneProbeType::MemoryParadox);
         assert!(report.paradox_rate.abs() < 1e-6);
     }
 
@@ -139,7 +139,7 @@ mod tests {
     async fn test_memory_paradox_probe_detects_degradation() {
         let mirror = Arc::new(StabilityMirror::new());
         // 模拟降级触发（degradation=3 使 paradox_rate=0.45 明确落在 Warning 区间）
-        // WHY degradation=2 会使 paradox_rate=0.3（f32 边界值）,而 Severity::from_paradox_rate
+        // WHY degradation=2 会使 paradox_rate=0.3（f32 边界值）,而 ParadoxSeverity::from_paradox_rate
         //   用 `> 0.3` 严格大于判断,0.3 → Normal（非 Warning）。改为 3 使 0.45 > 0.3 → Warning。
         let event = NexusEvent::CsnSubstitutionTriggered {
             metadata: EventMetadata::new("csn-substitutor"),
@@ -161,7 +161,7 @@ mod tests {
         );
         assert_eq!(
             report.severity,
-            crate::immune_system::types::Severity::Warning
+            crate::immune_system::types::ParadoxSeverity::Warning
         );
     }
 
@@ -245,7 +245,7 @@ mod tests {
         );
         assert_eq!(
             report.severity,
-            crate::immune_system::types::Severity::Critical
+            crate::immune_system::types::ParadoxSeverity::Critical
         );
     }
 

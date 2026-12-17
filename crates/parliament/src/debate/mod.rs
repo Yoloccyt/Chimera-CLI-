@@ -32,7 +32,7 @@ use crate::error::ParliamentError;
 // ADR-064:质量趋势分析器 — 滑动窗口跟踪共识质量趋势
 use crate::quality_trend::QualityTrendAnalyzer;
 // 悖论风险实时监控仪表盘 — 三信号融合风险监控
-use crate::paradox_dashboard::{ParadoxRiskDashboard, ParadoxRiskReport, ParadoxSignals};
+use crate::paradox_dashboard::{ParadoxDashboardReport, ParadoxRiskDashboard, ParadoxSignals};
 use crate::reasoning::{DeliberationTrace, ReasoningEvent};
 // P4-W14.3 S5 接缝:ParliamentLearnerHolder 承载 omega-learner 异步下发的策略
 use crate::learner_holder::ParliamentLearnerHolder;
@@ -285,7 +285,7 @@ impl Parliament {
     }
 
     /// 获取悖论风险仪表盘当前报告（真实协调比率、滑窗否决率、共识健康分与预警计数）
-    pub fn paradox_report(&self) -> ParadoxRiskReport {
+    pub fn paradox_report(&self) -> ParadoxDashboardReport {
         let dashboard = self
             .paradox_dashboard
             .lock()
