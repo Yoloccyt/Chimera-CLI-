@@ -1230,6 +1230,11 @@ pub struct AppContext {
     /// 任何未来 `tokio::spawn(dispatch)` 都会编译失败。函数指针是 Send+Sync 的零尺寸占位。
     #[cfg(not(feature = "r2_unfreeze"))]
     pub _evolution_orchestrator_placeholder: std::marker::PhantomData<fn() -> ()>,
+    /// L8 策略封顶共享守卫：`enable_strategy_cap=true` 时由组合根创建并订阅，
+    /// 供 `chimera parliament` 经 `with_strategy_cap` 注入（默认 None 零行为变化）。
+    pub strategy_cap: Option<Arc<parliament::StrategyCapGuard>>,
+    /// 组合根后台任务句柄（策略封顶订阅器等；与既有 handles 同生命周期语义）。
+    pub background_tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
 // 编译期断言：AppContext 必须可跨任务共享（防止未来 spawn 才暴露 !Send/!Sync）。
@@ -1317,6 +1322,26 @@ pub fn tool_exec_policy(config: &ChimeraConfig) -> Arc<seccore::execpolicy::Exec
         policy = policy.add_rule(rule);
     }
     Arc::new(policy)
+}
+
+/// 构建 L8 策略封顶共享守卫与订阅任务（W2 A-09）
+///
+/// 仅 `config.enable_strategy_cap=true` 时创建并挂载；默认 off 返回 `(None, vec![])`，
+/// 行为与引入前一致。
+fn build_strategy_cap_guard(
+    config: &ChimeraConfig,
+    bus: &EventBus,
+) -> (
+    Option<Arc<parliament::StrategyCapGuard>>,
+    Vec<tokio::task::JoinHandle<()>>,
+) {
+    if config.enable_strategy_cap {
+        let guard = Arc::new(parliament::StrategyCapGuard::default());
+        let handle = parliament::spawn_strategy_cap_subscriber(Arc::clone(&guard), bus.clone());
+        (Some(guard), vec![handle])
+    } else {
+        (None, Vec::new())
+    }
 }
 
 /// 装配 AppContext（唯一组合根入口，C12）
@@ -1589,7 +1614,7 @@ pub fn build_with_sharding(
     // WHY 传组合根这唯一 bus 实例（clone 共享同一 broadcast 通道）：wiki 写线程
     // 据此真实投递 `WikiUpdated`，auditor 的经验沉淀率分子才有真值
     // （ADR-357 DEC-L5-17）。禁止在此新建第二个 bus。
-    let workflow_bus = bus.clone();
+    let workflow_bus = bus.clone(); let (strategy_cap, background_tasks) = build_strategy_cap_guard(config, &bus);
     Ok(AppContext {
         bus,
         engine,
@@ -1614,6 +1639,7 @@ pub fn build_with_sharding(
         evolution_orchestrator,
         #[cfg(not(feature = "r2_unfreeze"))]
         _evolution_orchestrator_placeholder: std::marker::PhantomData,
+        strategy_cap, background_tasks,
     })
 }
 
@@ -2242,6 +2268,24 @@ mod tests {
             ctx.cross_vendor_providers.is_none(),
             "默认 off → 不应激活跨厂商"
         );
+    }
+
+    /// A-09：默认 enable_strategy_cap=false → 不创建共享守卫/订阅任务（零行为变化）。
+    #[tokio::test]
+    async fn composition_strategy_cap_default_off_is_none() {
+        let ctx = build(&ChimeraConfig::default()).expect("装配应成功");
+        assert!(ctx.strategy_cap.is_none());
+        assert!(ctx.background_tasks.is_empty());
+    }
+
+    /// A-09：enable_strategy_cap=true → 组合根创建共享守卫并收容订阅任务句柄。
+    #[tokio::test]
+    async fn composition_strategy_cap_enabled_creates_shared_guard() {
+        let mut cfg = ChimeraConfig::default();
+        cfg.enable_strategy_cap = true;
+        let ctx = build(&cfg).expect("装配应成功");
+        assert!(ctx.strategy_cap.is_some());
+        assert_eq!(ctx.background_tasks.len(), 1);
     }
 
     /// WI-D1 验收：启用且默认 5 provider（去重 >=2）→ Some(去重名列表)。
