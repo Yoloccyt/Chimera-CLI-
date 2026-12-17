@@ -65,19 +65,28 @@ fn tier_priority(tier: BudgetTier) -> u8 {
 ///
 /// - `degrade_crossed`:已跨越 `overflow_degrade_ratio`(首次跨越发送 `BudgetExceeded`)
 /// - `degraded_rejected`:Degraded 模式下已拒绝过记账(首次拒绝边沿补发 `BudgetExceeded`)
+/// - `overflow_degraded`:当前低档位由溢出降级触发(在 `tier_state` 锁内读写;
+///   仅置位时后台监控才允许在消耗回落后自动恢复 `HighTier`)
 ///
-/// 两者均在消耗回落至 `overflow_degrade_ratio` 以下或 `reset_budget` 时复位。
+/// 前两者在消耗回落至 `overflow_degrade_ratio` 以下时复位;三者均在 `reset_budget` 时复位。
 #[derive(Debug, Default)]
 struct OverflowLatch {
     degrade_crossed: AtomicBool,
     degraded_rejected: AtomicBool,
+    overflow_degraded: AtomicBool,
 }
 
 impl OverflowLatch {
-    /// 复位边沿锁存,重新武装下一次跨越/拒绝告警
-    fn reset(&self) {
+    /// 复位告警边沿锁存,保留 `overflow_degraded` 供后台监控完成溢出恢复
+    fn reset_event_edges(&self) {
         self.degrade_crossed.store(false, Ordering::Relaxed);
         self.degraded_rejected.store(false, Ordering::Relaxed);
+    }
+
+    /// 预算重置时复位全部锁存状态
+    fn reset_all(&self) {
+        self.reset_event_edges();
+        self.overflow_degraded.store(false, Ordering::Relaxed);
     }
 }
 
@@ -87,6 +96,21 @@ fn utilization_ratio(total_consumption: f64, total_budget_limit: f64) -> f64 {
         (total_consumption / total_budget_limit).max(0.0)
     } else {
         1.0
+    }
+}
+
+/// 以锁内最新消耗复核溢出建议:实时溢出严重度高于请求档位时取更高严重度档位,
+/// 防止并发旧快照(如 85% 时刻的 `LowTier`)覆盖已提交的 `Degraded` 或误触发恢复。
+/// 返回 `(resolved_target, overflow_active)`。
+fn resolve_overflow_target(
+    requested: BudgetTier,
+    current_total: f64,
+    detector: &OverflowDetector,
+) -> (BudgetTier, bool) {
+    match detector.check_overflow(current_total) {
+        Some(suggested) if tier_priority(suggested) < tier_priority(requested) => (suggested, true),
+        Some(_) => (requested, true),
+        None => (requested, false),
     }
 }
 
@@ -160,97 +184,6 @@ fn publish_tier_transition(
         if let Err(e) = event_bus.publish_blocking(recovered) {
             warn!(error = %e, "发布 ResourceRecovered 事件失败");
         }
-    }
-}
-
-/// 在 `tier_state` 锁内原子完成同档短路、临界豁免/冷却判定与档位更新
-///
-/// 返回 `Some((old_tier, new_tier))` 表示已提交切换;锁随函数返回即刻释放,
-/// 调用方在锁外发布事件。与 `switch_tier` 共用同一组判定纯函数。
-fn commit_tier_transition(
-    tier_state: &Mutex<TierState>,
-    target: BudgetTier,
-    utilization: f64,
-    config: &DecbConfig,
-    now: DateTime<Utc>,
-) -> Option<(BudgetTier, BudgetTier)> {
-    let mut state = match tier_state.lock() {
-        Ok(state) => state,
-        Err(e) => {
-            error!("tier_state lock poisoned: {e}");
-            return None;
-        }
-    };
-    if state.current_tier == target {
-        return None;
-    }
-    let critical_escalation = DecbGovernor::is_critical_escalation(
-        state.current_tier,
-        target,
-        utilization,
-        config.overflow_critical_ratio,
-    );
-    if !is_tier_switch_allowed(
-        state.last_switch_time,
-        config.tier_switch_lag_ms,
-        critical_escalation,
-        now,
-    ) {
-        return None;
-    }
-    let old_tier = state.current_tier;
-    state.current_tier = target;
-    state.last_switch_time = Some(now);
-    Some((old_tier, target))
-}
-
-/// 后台溢出监控单步检查 — 复用边沿锁存、冷却判定与档位切换事件出口
-///
-/// 全程不持锁发布事件:所有 `MutexGuard` 均在 `commit_tier_transition` /
-/// 语句结束时释放后才调用 `publish_*`。
-fn monitor_overflow_tick(
-    tier_state: &Mutex<TierState>,
-    total_consumption: &Mutex<f64>,
-    current_coefficient: &Mutex<f32>,
-    overflow_latch: &OverflowLatch,
-    overflow_detector: &OverflowDetector,
-    event_bus: &EventBus,
-    config: &DecbConfig,
-) {
-    let current_total = match total_consumption.lock() {
-        Ok(total) => *total,
-        Err(e) => {
-            error!("total_consumption lock poisoned: {e}");
-            return;
-        }
-    };
-    let utilization = utilization_ratio(current_total, config.total_budget_limit);
-    let now = Utc::now();
-
-    let (target, reason) = match overflow_detector.check_overflow(current_total) {
-        Some(suggested_tier) => {
-            if !overflow_latch.degrade_crossed.swap(true, Ordering::Relaxed) {
-                error!(
-                    budget_type = "total_cost",
-                    current = current_total,
-                    limit = config.total_budget_limit,
-                    "Budget exceeded, triggering degradation"
-                );
-                publish_budget_exceeded(event_bus, current_total, config.total_budget_limit);
-            }
-            (suggested_tier, "overflow detected, auto degrade")
-        }
-        None => {
-            // 回落至降级阈值以下:复位边沿锁存;若此前因溢出降级,冷却期后恢复 HighTier
-            overflow_latch.reset();
-            (BudgetTier::HighTier, "overflow recovered, auto restore")
-        }
-    };
-
-    if let Some((old_tier, new_tier)) =
-        commit_tier_transition(tier_state, target, utilization, config, now)
-    {
-        publish_tier_transition(event_bus, current_coefficient, old_tier, new_tier, reason);
     }
 }
 
@@ -484,18 +417,18 @@ impl DecbGovernor {
             && utilization >= critical_ratio
     }
 
-    /// 读取当前预算利用率(供临界豁免判定;读锁即刻释放,不与 `tier_state` 嵌套)
-    fn current_utilization(&self) -> Result<f64, DecbError> {
+    /// 读取当前累计消耗(供锁内溢出复核;固定 `tier_state` → `total_consumption` 锁序)
+    fn current_consumption(&self) -> Result<f64, DecbError> {
         let total = self
             .total_consumption
             .lock()
             .map_err(|e| DecbError::ConfigError {
                 detail: format!("total_consumption lock poisoned: {e}"),
             })?;
-        Ok(utilization_ratio(*total, self.config.total_budget_limit))
+        Ok(*total)
     }
 
-    /// 切换档位(带滞后机制)
+    /// 切换档位(带滞后机制,同步与后台监控唯一状态迁移入口)
     ///
     /// # 滞后机制
     /// 档位变化后 `tier_switch_lag_ms` 内不再次切换,防止频繁切换(抖动)。
@@ -503,27 +436,43 @@ impl DecbGovernor {
     /// 例外:达到 `overflow_critical_ratio` 的临界降级(`is_critical_escalation`)
     /// 豁免冷却立即执行;恢复升档(`tier_priority` 增大)仍受冷却约束。
     ///
+    /// # 并发旧快照防护
+    /// 持 `tier_state` 锁期间读取最新消耗并重跑 `check_overflow`:若实时溢出
+    /// 严重度高于请求档位,自动取更高严重度档位,避免旧快照覆盖 `Degraded`。
+    ///
     /// # 错误
     /// - `ConfigError`:tier_state / total_consumption 锁中毒
     ///
     /// 已集成 event-bus:档位切换成功后发布 `BudgetAdjusted` 事件(Ω-Event 定律),
     /// 恢复升档时配对发布 `ResourceRecovered` 事件。
     pub fn switch_tier(&self, new_tier: BudgetTier) -> Result<(), DecbError> {
-        // 先读利用率再锁 tier_state,保持单锁临界区、无嵌套锁顺序问题
-        let utilization = self.current_utilization()?;
         let mut state = self.tier_state.lock().map_err(|e| DecbError::ConfigError {
             detail: format!("tier_state lock poisoned: {e}"),
         })?;
+        let current_total = self.current_consumption()?;
+        let utilization = utilization_ratio(current_total, self.config.total_budget_limit);
+        let (target, overflow_active) =
+            resolve_overflow_target(new_tier, current_total, &self.overflow_detector);
+        if overflow_active && target != BudgetTier::HighTier {
+            self.overflow_latch
+                .overflow_degraded
+                .store(true, Ordering::Relaxed);
+        }
 
-        // 如果档位相同,无需切换
-        if state.current_tier == new_tier {
+        // 如果档位相同,无需切换(已是 HighTier 时顺便收敛溢出恢复标记)
+        if state.current_tier == target {
+            if target == BudgetTier::HighTier {
+                self.overflow_latch
+                    .overflow_degraded
+                    .store(false, Ordering::Relaxed);
+            }
             return Ok(());
         }
 
         let now = Utc::now();
         let critical_escalation = Self::is_critical_escalation(
             state.current_tier,
-            new_tier,
+            target,
             utilization,
             self.config.overflow_critical_ratio,
         );
@@ -536,24 +485,40 @@ impl DecbGovernor {
             // 滞后期内,静默忽略(非错误,是预期行为)
             tracing::debug!(
                 old_tier = %state.current_tier,
-                new_tier = %new_tier,
+                new_tier = %target,
                 "Tier switch skipped due to lag"
             );
             return Ok(());
         }
 
+        let was_overflow_degraded = self
+            .overflow_latch
+            .overflow_degraded
+            .load(Ordering::Relaxed);
         let old_tier = state.current_tier;
-        state.current_tier = new_tier;
+        state.current_tier = target;
         state.last_switch_time = Some(now);
+        if target == BudgetTier::HighTier {
+            self.overflow_latch
+                .overflow_degraded
+                .store(false, Ordering::Relaxed);
+        }
         // check-then-act 已完成,提前释放 tier_state 锁,避免持锁发布事件
         drop(state);
 
+        let reason = if overflow_active {
+            "overflow detected, auto degrade"
+        } else if was_overflow_degraded && tier_priority(target) > tier_priority(old_tier) {
+            "overflow recovered, auto restore"
+        } else {
+            "manual tier switch"
+        };
         publish_tier_transition(
             &self.event_bus,
             &self.current_coefficient,
             old_tier,
-            new_tier,
-            "manual tier switch",
+            target,
+            reason,
         );
 
         Ok(())
@@ -655,8 +620,8 @@ impl DecbGovernor {
     /// 步骤 4+5:溢出治理 — 边沿触发 `BudgetExceeded`、Degraded 拒绝与自动降档
     fn enforce_overflow(&self, current_total: f64) -> Result<(), DecbError> {
         let Some(suggested_tier) = self.overflow_detector.check_overflow(current_total) else {
-            // 回落至降级阈值以下:复位边沿锁存,允许下一周期重新告警
-            self.overflow_latch.reset();
+            // 回落至降级阈值以下:复位告警边沿锁存,允许下一周期重新告警
+            self.overflow_latch.reset_event_edges();
             return Ok(());
         };
 
@@ -764,8 +729,9 @@ impl DecbGovernor {
             let mut state = self.tier_state.lock().unwrap_or_else(|e| e.into_inner());
             state.current_tier = BudgetTier::HighTier;
             state.last_switch_time = None;
+            // 在 tier_state 锁内复位 latch,避免与 switch_tier 的溢出标记写点交错
+            self.overflow_latch.reset_all();
         }
-        self.overflow_latch.reset();
         info!("Budget reset to initial state");
     }
 
@@ -773,42 +739,86 @@ impl DecbGovernor {
     ///
     /// 每 `overflow_check_interval_ms` 毫秒检查一次总消耗:
     /// - 溢出时边沿触发 `BudgetExceeded` 并降级(临界降级豁免冷却)
-    /// - 回落至降级阈值以下且冷却期结束后恢复 `HighTier` 并发布 `ResourceRecovered`
+    /// - 仅当此前发生过溢出降级、且消耗回落至降级阈值以下并度过冷却期后,
+    ///   才恢复 `HighTier` 并发布 `ResourceRecovered`(不覆盖非溢出手动降档)
     ///
     /// 返回 `JoinHandle`,调用方可用于取消监控。
     ///
     /// # 线程安全
-    /// 后台任务持有 `tier_state`、`total_consumption`、`current_coefficient`、
-    /// `overflow_latch` 的 Arc 副本与 `event_bus` 的 Clone,与主线程通过 Mutex/原子
-    /// 同步;`monitor_overflow_tick` 内所有锁均在发布事件前释放,无持锁跨 `.await`。
-    ///
-    /// 已集成 event-bus:与同步路径共用 `publish_tier_transition` 发布携带真实系数的
-    /// `BudgetAdjusted` / `ResourceRecovered`,共用 `publish_budget_exceeded` 发 Critical 事件
+    /// 后台任务持有共享全部状态 `Arc` 的轻量句柄,与主线程通过 Mutex/原子同步;
+    /// 循环内 `monitor_overflow_tick` 为纯同步调用,所有锁均在返回前释放,无持锁跨 `.await`。
     pub fn spawn_overflow_monitor(&self) -> tokio::task::JoinHandle<()> {
-        let tier_state = Arc::clone(&self.tier_state);
-        let total_consumption = Arc::clone(&self.total_consumption);
-        let current_coefficient = Arc::clone(&self.current_coefficient);
-        let overflow_latch = Arc::clone(&self.overflow_latch);
-        let overflow_detector = self.overflow_detector.clone();
-        let event_bus = self.event_bus.clone();
-        let config = self.config.clone();
+        // 共享同一组 Arc 状态的监控句柄;consumption_count 仅服务 record_consumption,监控不使用
+        let monitor = Self {
+            config: self.config.clone(),
+            tier_state: Arc::clone(&self.tier_state),
+            total_consumption: Arc::clone(&self.total_consumption),
+            consumption_count: AtomicU64::new(0),
+            current_coefficient: Arc::clone(&self.current_coefficient),
+            overflow_latch: Arc::clone(&self.overflow_latch),
+            overflow_detector: self.overflow_detector.clone(),
+            event_bus: self.event_bus.clone(),
+        };
+        let interval_ms = monitor.config.overflow_check_interval_ms;
 
         tokio::spawn(async move {
-            let mut interval =
-                tokio::time::interval(Duration::from_millis(config.overflow_check_interval_ms));
+            let mut interval = tokio::time::interval(Duration::from_millis(interval_ms));
             loop {
                 interval.tick().await;
-                monitor_overflow_tick(
-                    &tier_state,
-                    &total_consumption,
-                    &current_coefficient,
-                    &overflow_latch,
-                    &overflow_detector,
-                    &event_bus,
-                    &config,
-                );
+                monitor.monitor_overflow_tick();
             }
         })
+    }
+
+    /// 后台溢出监控单步检查 — 复用 `switch_tier` 唯一状态迁移入口
+    ///
+    /// 未溢出时仅复位告警边沿;只有 `overflow_degraded` 置位(此前确由溢出降级)
+    /// 才以 `HighTier` 为目标调用 `switch_tier`,由其在锁内完成冷却判定与恢复事件发布。
+    fn monitor_overflow_tick(&self) {
+        let current_total = match self.current_consumption() {
+            Ok(total) => total,
+            Err(e) => {
+                error!("{e}");
+                return;
+            }
+        };
+        let target = match self.overflow_detector.check_overflow(current_total) {
+            Some(suggested_tier) => {
+                if !self
+                    .overflow_latch
+                    .degrade_crossed
+                    .swap(true, Ordering::Relaxed)
+                {
+                    error!(
+                        budget_type = "total_cost",
+                        current = current_total,
+                        limit = self.config.total_budget_limit,
+                        "Budget exceeded, triggering degradation"
+                    );
+                    publish_budget_exceeded(
+                        &self.event_bus,
+                        current_total,
+                        self.config.total_budget_limit,
+                    );
+                }
+                suggested_tier
+            }
+            None => {
+                self.overflow_latch.reset_event_edges();
+                if !self
+                    .overflow_latch
+                    .overflow_degraded
+                    .load(Ordering::Relaxed)
+                {
+                    return;
+                }
+                BudgetTier::HighTier
+            }
+        };
+
+        if let Err(e) = self.switch_tier(target) {
+            error!(error = %e, "overflow monitor switch_tier failed");
+        }
     }
 
     /// 返回配置引用(测试与监控用)
@@ -1600,6 +1610,126 @@ mod tests {
             count_exceeded(&mut rx),
             1,
             "reset_budget 后再次跨越 80% 应重新发送 BudgetExceeded"
+        );
+    }
+
+    // ============================================================
+    // R2-T1 Fix Round 1: 监控仅恢复溢出降级 & 锁内旧快照防护
+    // ============================================================
+
+    #[test]
+    fn monitor_does_not_override_non_overflow_low_tier() {
+        let bus = EventBus::new();
+        let mut rx = bus.subscribe();
+        let governor = DecbGovernor::with_event_bus(
+            DecbConfig {
+                tier_switch_lag_ms: 0,
+                total_budget_limit: 1_000.0,
+                ..DecbConfig::default()
+            },
+            bus,
+        )
+        .unwrap();
+
+        let tick = |gov: &DecbGovernor| gov.monitor_overflow_tick();
+        let drain_recovered = |rx: &mut event_bus::EventReceiver| {
+            let mut n = 0;
+            while let Ok(Some(event)) = rx.try_recv() {
+                if matches!(event, NexusEvent::ResourceRecovered { .. }) {
+                    n += 1;
+                }
+            }
+            n
+        };
+
+        // 非溢出场景:利用率 30% 时调用方按 Quest 决策手动降入 LowTier
+        {
+            let mut total = governor.total_consumption.lock().unwrap();
+            *total = 300.0;
+        }
+        governor.switch_tier(BudgetTier::LowTier).unwrap();
+        assert_eq!(drain_recovered(&mut rx), 0);
+
+        // 监控 tick 不得覆盖非溢出 LowTier,也不得误发 ResourceRecovered
+        tick(&governor);
+        assert_eq!(
+            governor.current_tier(),
+            BudgetTier::LowTier,
+            "非溢出导致的 LowTier 不应被监控强制升回 HighTier"
+        );
+        assert_eq!(
+            drain_recovered(&mut rx),
+            0,
+            "无前置溢出降级时不得发布 ResourceRecovered"
+        );
+
+        // 同步记账真实溢出至 105%(Degraded)后回落至 30%:监控才恢复 HighTier 并发一次 ResourceRecovered
+        governor
+            .record_consumption(&BudgetConsumption {
+                total_cost: 750.0,
+                ..BudgetConsumption::zero()
+            })
+            .unwrap();
+        assert_eq!(governor.current_tier(), BudgetTier::Degraded);
+        drain_recovered(&mut rx);
+        {
+            let mut total = governor.total_consumption.lock().unwrap();
+            *total = 300.0;
+        }
+        tick(&governor);
+        assert_eq!(governor.current_tier(), BudgetTier::HighTier);
+        assert_eq!(
+            drain_recovered(&mut rx),
+            1,
+            "溢出降级恢复后应恰好发布一次 ResourceRecovered"
+        );
+
+        // 后续 tick 幂等,不重复发布 ResourceRecovered
+        tick(&governor);
+        assert_eq!(drain_recovered(&mut rx), 0);
+    }
+
+    #[test]
+    fn stale_low_tier_snapshot_does_not_downgrade_degraded() {
+        let bus = EventBus::new();
+        let mut rx = bus.subscribe();
+        let governor = DecbGovernor::with_event_bus(
+            DecbConfig {
+                tier_switch_lag_ms: 0,
+                total_budget_limit: 1_000.0,
+                ..DecbConfig::default()
+            },
+            bus,
+        )
+        .unwrap();
+
+        // 线程 B 已记账至 105% 并提交 Degraded
+        governor
+            .record_consumption(&BudgetConsumption {
+                total_cost: 1_050.0,
+                ..BudgetConsumption::zero()
+            })
+            .unwrap();
+        assert_eq!(governor.current_tier(), BudgetTier::Degraded);
+        while let Ok(Some(_)) = rx.try_recv() {}
+
+        // 线程 A 恢复执行,携带 85% 时刻的旧快照建议 LowTier
+        governor.switch_tier(BudgetTier::LowTier).unwrap();
+
+        assert_eq!(
+            governor.current_tier(),
+            BudgetTier::Degraded,
+            "旧快照 LowTier 不得覆盖锁内最新 105% 消耗对应的 Degraded"
+        );
+        let mut recovered_count = 0;
+        while let Ok(Some(event)) = rx.try_recv() {
+            if matches!(event, NexusEvent::ResourceRecovered { .. }) {
+                recovered_count += 1;
+            }
+        }
+        assert_eq!(
+            recovered_count, 0,
+            "陈旧降级快照不得将 Degraded 升回 LowTier 并误发 ResourceRecovered"
         );
     }
 }
