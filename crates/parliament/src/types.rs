@@ -168,6 +168,7 @@ impl Proposal {
 ///
 /// `position` ∈ {0.0(反对), 0.5(弃权), 1.0(赞成)},
 /// 用 f32 而非 enum 便于加权计算(Σ 权重 × 立场)。
+/// 非规范值（如 0.25/0.75）在质量指标中按 0.5 分侧计入分歧度熵桶。
 /// `confidence` ∈ [0.0, 1.0] 表示角色对自身判断的置信度,
 /// 当前占位实现未使用,Week 6 NMC 接入真实模型后用于置信度加权。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

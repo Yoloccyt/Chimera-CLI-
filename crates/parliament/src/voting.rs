@@ -41,8 +41,9 @@ pub struct ConsensusQualityMetrics {
     pub abstention_rate: f32,
     /// 意见分歧度 [0.0, 1.0](熵基归一化)
     ///
-    /// 对经 `is_reject()`/`is_approve()` 容差分类后的反对(0)/赞成(1)两值计算信息熵
-    /// H = -(p0·log₂(p0) + p1·log₂(p1)), 最大值 log₂(2) = 1, 直接归一化到 [0, 1]。
+    /// 对全部非弃权意见按 `position > 0.5` 归入赞成(1) 侧、否则归入反对(0) 侧后
+    /// 计算信息熵 H = -(p0·log₂(p0) + p1·log₂(p1)), 最大值 log₂(2) = 1, 归一化到 [0, 1]。
+    /// 非规范 position（如 0.25/0.75）与加权赞成率同口径完整计入，不再漏出熵桶；
     /// 全体一致 → 0.0; 半赞成半反对(最大分歧)→ 1.0; 全弃权 → 0.0。
     /// WHY 熵基归一化:熵对分布形状更敏感,能更好反映实际分歧度。
     pub divergence: f32,
@@ -243,12 +244,12 @@ impl VoteCounter {
             total_weight += w;
             if o.is_abstain() {
                 abstain_weight += w;
-            }
-            // 与计票/否决共用 is_reject()/is_approve() 容差,避免 0.9999995 等非规范值分类分裂
-            if o.is_reject() {
-                w0 += w;
-            } else if o.is_approve() {
+            } else if o.position > 0.5 {
+                // 非弃权意见按 0.5 分侧入熵桶：非规范 position（如 0.25/0.75）也纳入，
+                // 与加权赞成率同口径；canonical {0,0.5,1} 结果不变；NaN 走 else → w0 fail-closed
                 w1 += w;
+            } else {
+                w0 += w;
             }
             // 弃权票(is_abstain)不计入分歧度
             if o.role == Role::Skeptic {
@@ -262,7 +263,7 @@ impl VoteCounter {
             0.0
         };
 
-        // 熵基归一化:对 position ∈ {0, 1} 两个非弃权离散值计算信息熵
+        // 熵基归一化:对全部非弃权意见按 position > 0.5 分入 {赞成,反对} 两桶计算信息熵
         // H = -(p0·log₂(p0) + p1·log₂(p1)), 最大值 log₂(2) = 1, 直接归一化到 [0, 1]。
         // 全体一致 → 0.0; 半赞成半反对 → 1.0; 全弃权 → 0.0。
         let divergence = if total_weight > 0.0 {
@@ -892,6 +893,58 @@ mod tests {
             (result.quality.divergence - 0.8113).abs() < 1e-3,
             "近似赞成与反对并存时分歧度应 ≈ 0.8113, 实际 {}",
             result.quality.divergence
+        );
+    }
+
+    #[test]
+    fn non_canonical_position_buckets_into_divergence() {
+        // 0.25/0.75 不再是熵桶盲区：非弃权意见按 position > 0.5 分侧。
+        let counter = make_counter();
+        let proposal = make_proposal();
+
+        // 0.25(反对侧, 权重 0.25) vs 0.75(赞成侧, 权重 0.20) → 熵接近 1
+        let mixed = vec![
+            Opinion::new(Role::Architect, 0.25, 0.9, "偏反对"),
+            Opinion::new(Role::Optimizer, 0.75, 0.9, "偏赞成"),
+            Opinion::new(Role::Skeptic, 0.5, 0.5, "弃权"),
+            Opinion::new(Role::Librarian, 0.5, 0.5, "弃权"),
+            Opinion::new(Role::Bard, 0.5, 0.5, "弃权"),
+        ];
+        let mixed_result = counter.count_votes(&mixed, 5, &proposal);
+        assert!(
+            mixed_result.quality.divergence > 0.9,
+            "0.25 与 0.75 应分别计入反对/赞成桶（divergence={}）",
+            mixed_result.quality.divergence
+        );
+
+        // 0.25 + 0.0 同侧（反对）→ 分歧度 0
+        let reject_side = vec![
+            Opinion::new(Role::Architect, 0.25, 0.9, "偏反对"),
+            Opinion::new(Role::Optimizer, 0.0, 0.9, "反对"),
+            Opinion::new(Role::Skeptic, 0.5, 0.5, "弃权"),
+            Opinion::new(Role::Librarian, 0.5, 0.5, "弃权"),
+            Opinion::new(Role::Bard, 0.5, 0.5, "弃权"),
+        ];
+        let reject_result = counter.count_votes(&reject_side, 5, &proposal);
+        assert!(
+            reject_result.quality.divergence < 1e-6,
+            "0.25 与 0.0 同属反对侧（divergence={}）",
+            reject_result.quality.divergence
+        );
+
+        // 0.5000004 落在 is_abstain 容差内（|p-0.5|<1e-6）→ 仍弃权，不入熵桶
+        let near_half = vec![
+            Opinion::new(Role::Architect, 0.5000004, 0.9, "近似弃权"),
+            Opinion::new(Role::Optimizer, 0.0, 0.9, "反对"),
+            Opinion::new(Role::Skeptic, 0.5, 0.5, "弃权"),
+            Opinion::new(Role::Librarian, 0.5, 0.5, "弃权"),
+            Opinion::new(Role::Bard, 0.5, 0.5, "弃权"),
+        ];
+        let near_half_result = counter.count_votes(&near_half, 5, &proposal);
+        assert!(
+            near_half_result.quality.divergence < 1e-6,
+            "0.5000004 仍应计为弃权而不入熵桶（divergence={}）",
+            near_half_result.quality.divergence
         );
     }
 
