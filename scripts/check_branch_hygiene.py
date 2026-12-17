@@ -138,6 +138,10 @@ def judge(facts, allow, ceiling):
     for row in facts["rows"]:
         if row["ahead"] > 0 and not row["has_remote"]:
             if row["name"] in allow:
+                if not allow[row["name"]]:
+                    findings.append(("J1-EXEMPT", row["name"],
+                                     "豁免登记缺理由：无理由的豁免按失真处理"
+                                     "（登记册必须写清为何本地是唯一副本）"))
                 continue
             if row["remote_sha"]:
                 why = "远端副本落后于本地：有 %d 个提交未推送" % row["ahead"]
@@ -205,6 +209,12 @@ def selftest():
     registered = judge(facts, {"feat/unpushed": "夹具豁免"}, 1)
     case("登记入豁免清单后 J1 不再判红（豁免是唯一出口）",
          not any(code == "J1" for code, _n, _m in registered))
+
+    # WHY 必须有这一条：豁免是本门唯一的逃逸口，无理由的豁免行就是「静默放行」
+    # 的入口——文档写「无理由按失真处理」而实现不查，等于自己写一条假绿通道。
+    unreasoned = judge(facts, {"feat/unpushed": ""}, 1)
+    case("豁免行缺理由 ⇒ 判 J1-EXEMPT（不得静默放行）",
+         any(code == "J1-EXEMPT" for code, _n, _m in unreasoned))
 
     # 牙齿检验：把 ahead 判定变异成恒 0 ⇒ 未推送分支必须**不再**被发现。
     # 若变异后仍然发现，说明 J1 并不依赖提交差，本检查是摆设。

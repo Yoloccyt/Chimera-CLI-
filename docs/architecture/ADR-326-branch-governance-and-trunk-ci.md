@@ -28,6 +28,12 @@ G-160 修好后，在干净 `main` worktree 上跑全量清单（`--ci --no-fail
 **此前这份台账不可得**：清单默认 fail-fast，第一道红就中止其余（实测 cancelled=100），
 且 G-160 的崩溃更是在第 30 道门之前就整批中止。
 
+**普查口径边界（照实写）**：普查在 §origin/main§ 的干净 worktree 上执行，
+但树内含 PR #10 的三处**脚本**修复（崩门修复 + 两处 tmp/ 目录自建）；
+crates/** 未被改动，故上表的红门集合仍归属 main。
+§env-fail§ 是本机（Windows）口径下的分类，同一道门在 Linux CI 上可能判 ok 或另一类。
+普查门数 138 = 165 总门 − 27 道 ci_exempt；G-169 自身标 ci_exempt，故不计入。
+
 ## 2. Decision
 
 ### 2.1 五维治理模型
