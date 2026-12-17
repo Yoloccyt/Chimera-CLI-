@@ -172,6 +172,35 @@ def exit_code(attempts, skipped, total):
     return 0
 
 
+def resource_wait_total(snap):
+    """resource_wait_s —— exclusive + group 资源等待总墙钟秒（A-30 加性观测）。"""
+    return round(
+        sum(snap["exclusive_wait_s"].values())
+        + sum(g["wait_s"] for g in snap["group_stats"].values()),
+        3,
+    )
+
+
+def per_gate_pareto(attempts):
+    """per_gate_pareto —— 按耗时降序的门级 Pareto 表（A-30 加性观测）。"""
+    rows = sorted(
+        (a for a in attempts if getattr(a, "duration_s", 0) > 0),
+        key=lambda a: a.duration_s,
+        reverse=True,
+    )
+    serial = sum(a.duration_s for a in attempts) or 1.0
+    out = []
+    cum = 0.0
+    for a in rows:
+        cum += a.duration_s
+        out.append({
+            "task_id": a.task_id,
+            "duration_s": round(a.duration_s, 3),
+            "cum_share": round(cum / serial, 3),
+        })
+    return out
+
+
 def to_json(meta, attempts, skipped, telemetry=None):
     doc = {"run": dataclasses.asdict(meta),
            "attempts": [a.to_dict() for a in attempts],
@@ -191,6 +220,9 @@ def to_json(meta, attempts, skipped, telemetry=None):
         doc["queue_wait_s"] = snap["queue_wait_s"]
         doc["queue_wait_max_s"] = snap["queue_wait_max_s"]
         doc["cancel_cleanup"] = snap["cancel_cleanup"]
+        # A-30：additive 观测两键（不改既有键形状；旧消费方忽略即可）。
+        doc["resource_wait_s"] = resource_wait_total(snap)
+        doc["per_gate_pareto"] = per_gate_pareto(attempts)
     return json.dumps(doc, indent=2, sort_keys=True, ensure_ascii=False)
 
 

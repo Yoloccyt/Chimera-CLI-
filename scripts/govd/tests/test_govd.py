@@ -45,7 +45,8 @@ POLICY = ROOT / "scripts" / "govd" / "policy.toml"
 # ADR-328 W-G G-6 校正 2026-11-21——加门批未同批更新钉点致 G-147 红）。
 # L8 重构批（2026-12-17）：工作树在途 L6/L7 批次新增 1 条 light 门 ⇒ 现测
 # gate_manifest.toml = 170 total = 163 light + 7 heavy（check_manifest_schema 自报）。
-CENSUS_TOTAL, CENSUS_LIGHT, CENSUS_HEAVY = 170, 163, 7
+# L8 A-28 批（2026-12-17）新增 G-174（发布门序守卫）1 条 light 门 ⇒ 171 = 164 light + 7 heavy。
+CENSUS_TOTAL, CENSUS_LIGHT, CENSUS_HEAVY = 171, 164, 7
 PR_SUM_LINE = f"selected={CENSUS_LIGHT} total={CENSUS_TOTAL} skipped={CENSUS_HEAVY}"
 
 def make_task(**kw):
@@ -380,6 +381,29 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(root.get("tests"), "3")
         self.assertEqual(root.get("failures"), "1")
         self.assertEqual(root.get("skipped"), "1")
+
+    def test_report_adds_resource_wait_and_pareto_additively(self):
+        meta = RunMeta("r2", "pr", "2026-10-29T00:00:00Z", "abc1234", 0,
+                       "ci", "host", sys.version.split()[0], "d" * 64)
+        tel = report.Telemetry()
+        tel.gate_entered()
+        tel.gate_left()
+        tel.resource_wait_tick("exclusive", "cargo", 1.5)
+        tel.resource_wait_tick("group", "rust-build", 0.5)
+        tel.stop()
+        doc = json.loads(report.to_json(meta, self.attempts(), [], telemetry=tel))
+        self.assertEqual(doc["resource_wait_s"], 2.0)
+        self.assertIsInstance(doc["per_gate_pareto"], list)
+        self.assertTrue(doc["per_gate_pareto"])
+        first = doc["per_gate_pareto"][0]
+        self.assertEqual(first["task_id"], "T-2")  # 0.2s > 0.1s
+        self.assertEqual(first["duration_s"], 0.2)
+        self.assertIn("cum_share", first)
+        # 既有键形状不变（加性契约）
+        self.assertIn("summary", doc)
+        self.assertIn("exclusive_wait_s", doc)
+        self.assertIn("group_stats", doc)
+        self.assertIn("cancel_cleanup", doc)
 
     def test_json_and_step_summary(self):
         meta = RunMeta("r1", "pr", "2026-10-29T00:00:00Z", "abc1234", 0,
