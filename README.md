@@ -58,7 +58,7 @@ cargo clippy --workspace --all-targets --jobs 2 -- -D warnings   # --jobs 2 规�
 
 ## 许可证
 
-本项目采用 **Apache-2.0**：许可证正文见仓库根 [`LICENSE`](LICENSE)，manifest 口径见 [`Cargo.toml`](Cargo.toml) 的 `workspace.package.license`（各 crate 经 `license.workspace = true` 继承），镜像标签由 [`Dockerfile`](Dockerfile) 的 OCI `licenses` 字段派生。口径统一依据见 [ADR-325](docs/architecture/ADR-325-license-apache-2.0-unification.md)。
+本项目采用 **Apache-2.0**：许可证正文见仓库根 [`LICENSE`](LICENSE)，manifest 口径见 [`Cargo.toml`](Cargo.toml) 的 `workspace.package.license`（各 crate 经 `license.workspace = true` 继承），镜像标签由 [`Dockerfile`](Dockerfile) 的 OCI `licenses` 字段派生。口径统一依据见 [ADR-394](docs/architecture/ADR-394-license-apache-2.0-unification.md)。
 
 ## 贡献
 
