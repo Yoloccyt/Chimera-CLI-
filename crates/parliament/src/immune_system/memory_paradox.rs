@@ -80,14 +80,9 @@ impl ParadoxProbe for MemoryParadoxProbe {
     fn detect<'a>(&'a self) -> Pin<Box<dyn Future<Output = ParadoxReport> + Send + 'a>> {
         Box::pin(async move {
             let degradation = self.mirror.degradation_level();
-            // WHY 使用 mirror.last_update_ts() 而非 SystemTime::now()：
-            //   探针需与事件时间戳保持同一时间坐标系。若用 SystemTime::now()（约 1.7e12 ms）
-            //   会导致测试注入的事件时间戳（如 1000ms）远小于当前时间,使滑动窗口
-            //   budget_exceeded_recent_count 始终返回 0（事件全部落在窗口外）。
-            //   镜像无事件时 last_update_ts() = 0,触发 insufficient_data 分支。
-            //   生产环境事件由 event-bus 后台任务推入镜像,时间戳取自事件接收时刻,
-            //   与 last_update_ts() 同源,无时间漂移问题。
-            let now_ms = self.mirror.last_update_ts();
+            // now_ms() 与事件到达时间戳同源：生产取单调 elapsed（无新事件时窗口仍推进过期），
+            // 独立单测取最后到达时间戳（合成时间戳无需真实等待）。
+            let now_ms = self.mirror.now_ms();
             let budget_recent = self
                 .mirror
                 .budget_exceeded_recent_count(BUDGET_EXCEEDED_WINDOW_MS, now_ms);
@@ -261,5 +256,33 @@ mod tests {
         let probe2 = probe1.clone();
         // 共享同一 Arc
         assert!(Arc::ptr_eq(probe1.mirror(), probe2.mirror()));
+    }
+
+    #[tokio::test]
+    async fn test_memory_paradox_probe_monotonic_window_expires_without_new_events() {
+        let Some(origin) =
+            std::time::Instant::now().checked_sub(std::time::Duration::from_secs(120))
+        else {
+            // 主机启动不足 120s 时无法构造过去单调原点，跳过而非误报。
+            return;
+        };
+        let mirror = Arc::new(StabilityMirror::with_monotonic_origin(origin));
+        mirror.update_from_event(
+            &NexusEvent::BudgetExceeded {
+                metadata: EventMetadata::new("decb-governor"),
+                budget_type: "token".into(),
+                current: 1000,
+                limit: 1000,
+            },
+            0,
+        );
+        assert_eq!(mirror.last_update_ts(), 0, "最后到达时间停留在 120s 前");
+
+        let probe = MemoryParadoxProbe::new(mirror);
+        let report = probe.detect().await;
+        assert!(
+            report.insufficient_data,
+            "单调时钟下 120s 前的超支事件必须滑出 60s 窗口，实际 = {report:?}"
+        );
     }
 }
