@@ -74,6 +74,8 @@ class Task:
     profiles: tuple[str, ...] = ()
     owner: str = ""
     disk_gb: float = 0.0
+    # 估算内存预算（GiB；0=未声明，不参与内存账本准入）
+    memory_gb: float = 0.0
     source: str = "gate"
     # ADR-315 W-T0/W-T1: the domainization fields. `group` is the concurrency
     # scope, `resource` the host-resource class, `exclusive` the mutual-exclusion
@@ -137,7 +139,8 @@ class Task:
             "timeout_s": self.timeout_s, "retry": self.retry,
             "mutating": self.mutating,
             "profiles": list(self.profiles), "owner": self.owner,
-            "disk_gb": self.disk_gb, "source": self.source,
+            "disk_gb": self.disk_gb, "memory_gb": self.memory_gb,
+            "source": self.source,
             "group": self.group, "concurrency": self.concurrency,
             "resource": self.resource, "exclusive": self.exclusive,
             "needs": list(self.needs), "priority": self.priority.value,

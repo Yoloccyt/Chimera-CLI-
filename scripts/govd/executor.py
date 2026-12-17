@@ -323,20 +323,17 @@ def run_attempt(task, log_path, timeout_s, bash_path=None, root=None):
     # GOVD_CARGO_INDIRECT_PROBE=1 时才静态扫描这类 argv 并追加登记，供评估
     # 互斥面缺口规模。默认关（热路径上只多一次 env 查找，零其他开销）；
     # 任何探测故障全吞：它不改 rc、不强制互斥，绝不让观测面反噬门判决。
-    if os.environ.get("GOVD_CARGO_INDIRECT_PROBE") == "1":
-        try:
-            _indirect = detect_indirect_cargo(args)
-            if _indirect:
-                register_indirect_cargo(task.id, args, _indirect)
-        except Exception:
-            pass
-    # ADR-319 TL-W3c：cargo 门的进程级互斥。获取超时取本门预算的 1/10 ——
-    # 排队是互斥的预期形态，但等待必须有上限：一次 permit 泄漏（未来某次改动的
-    # bug）会让此后所有 cargo 门无限挂起、整个 CI job 被静默吊死，那才是最难
-    # 诊断的失败模式。超时按三态纪律记 UNKNOWN（rc=2，不可判定≠红），绝不用
-    # 死等把调度问题伪装成绿或红。
+    indirect_cargo = None
+    try:
+        indirect_cargo = detect_indirect_cargo(args)
+        if os.environ.get("GOVD_CARGO_INDIRECT_PROBE") == "1" and indirect_cargo:
+            register_indirect_cargo(task.id, args, indirect_cargo)
+    except Exception:
+        indirect_cargo = None
+    # ADR-319 TL-W3c + A-25：cargo 门的进程级互斥（直接 cargo 与包装 cargo 均纳入）。
+    # 获取超时取本门预算的 1/10 —— 排队是互斥的预期形态，但等待必须有上限。
     sem_held = False
-    if cargo_semaphore_enabled() and is_cargo_argv(args):
+    if cargo_semaphore_enabled() and (is_cargo_argv(args) or indirect_cargo is not None):
         sem_held = _CARGO_SEMAPHORE.acquire(timeout=timeout_s / 10.0)
         if not sem_held:
             duration = time.monotonic() - started

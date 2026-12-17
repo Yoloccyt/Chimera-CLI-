@@ -43,7 +43,9 @@ POLICY = ROOT / "scripts" / "govd" / "policy.toml"
 # L2 Round-2 W7（2026-11-19/20，ADR-325/326/327）新增 G-169/G-170/G-171/G-172
 # 四条 light 门 ⇒ 165 → 169（实测量尺 = 169 = 162 light + 7 heavy；
 # ADR-328 W-G G-6 校正 2026-11-21——加门批未同批更新钉点致 G-147 红）。
-CENSUS_TOTAL, CENSUS_LIGHT, CENSUS_HEAVY = 169, 162, 7
+# L8 重构批（2026-12-17）：工作树在途 L6/L7 批次新增 1 条 light 门 ⇒ 现测
+# gate_manifest.toml = 170 total = 163 light + 7 heavy（check_manifest_schema 自报）。
+CENSUS_TOTAL, CENSUS_LIGHT, CENSUS_HEAVY = 170, 163, 7
 PR_SUM_LINE = f"selected={CENSUS_LIGHT} total={CENSUS_TOTAL} skipped={CENSUS_HEAVY}"
 
 def make_task(**kw):

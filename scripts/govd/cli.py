@@ -31,11 +31,12 @@ POLICY = ROOT / "scripts" / "govd" / "policy.toml"
 TASKS = ROOT / "scripts" / "govd" / "tasks.toml"
 
 
-def resolve_jobs(explicit_jobs, profile, root=None):
+def resolve_jobs(explicit_jobs, profile, root=None, tasks=None):
     """并发度决策：返回 (jobs, 说明)。
 
     显式 `--jobs` 压倒一切（用户明确要 8 就给 8，不做资源压制）；缺省时取
-    profile 声明值，并让本机资源上限**向下**压制它（见 policy.derive_jobs）。
+    profile 声明值，并让本机资源上限**向下**压制它（见 policy.derive_jobs /
+    derive_jobs_for_tasks：纯 light/io 面可用满逻辑核，heavy/cargo 面保守）。
 
     WHY 显式值不压制：资源探测是"替我决定"的兜底，不是"否决我的指令"的闸门。
     显式值一旦被压制，`--jobs` 就成了装饰旗标 —— 与 policy.toml 的
@@ -44,7 +45,11 @@ def resolve_jobs(explicit_jobs, profile, root=None):
     if explicit_jobs and explicit_jobs > 0:
         return int(explicit_jobs), "explicit"
     res = pol.probe_resources(root if root is not None else ROOT)
-    jobs = pol.derive_jobs(profile.jobs, res.cores, res.mem_gb, res.disk_free_gb)
+    if tasks is not None:
+        jobs = pol.derive_jobs_for_tasks(profile.jobs, tasks, res.cores,
+                                         res.mem_gb, res.disk_free_gb)
+    else:
+        jobs = pol.derive_jobs(profile.jobs, res.cores, res.mem_gb, res.disk_free_gb)
     note = "profile=%d" % profile.jobs
     if jobs != profile.jobs:
         note += (" capped by host resources (cores=%d mem=%.1fGiB disk_free=%.1fGiB)"
@@ -333,7 +338,8 @@ class _Scheduler:
     被杀任务改记 Cancelled——taskkill/killpg 的 rc 不代表门真红，不能入台账。
     """
 
-    def __init__(self, tasks, jobs, dispatch, stop, tel, carried=None):
+    def __init__(self, tasks, jobs, dispatch, stop, tel, carried=None,
+                 resource_limits=None, mem_limit_gb=0.0):
         self._tasks = list(tasks)              # 已拓扑序（planner.plan 产出）
         self._by_id = {t.id: t for t in tasks}
         self._index_of = {t.id: i for i, t in enumerate(tasks)}
@@ -341,6 +347,11 @@ class _Scheduler:
         self._dispatch = dispatch
         self._stop = stop
         self._tel = tel
+        # A-25：资源类全局配额（cpu/io/net/cargo）与内存账本（0=不启用）
+        self._resource_limits = dict(resource_limits or {})
+        self._res_active = {}
+        self._mem_limit_gb = float(mem_limit_gb or 0.0)
+        self._mem_active = 0.0
         self._queue = planner.ReadyQueue()
         # 依赖计数只算指向**本计划内**的边：指向被 profile 跳过/集合外的
         # needs 不被本计划调度，等待没有意义（toposort 同口径）。
@@ -382,6 +393,16 @@ class _Scheduler:
         cap = self._caps.get(task.group)
         if cap is not None and self._group_active.get(task.group, 0) >= cap:
             return False
+        # A-25：资源类全局配额（cpu/io/net/...）
+        res = getattr(task, "resource", "")
+        if res and res in self._resource_limits:
+            if self._res_active.get(res, 0) >= self._resource_limits[res]:
+                return False
+        # A-25：可选内存账本（Task.memory_gb > 0 且设了上限时）
+        mem = float(getattr(task, "memory_gb", 0.0) or 0.0)
+        if self._mem_limit_gb > 0.0 and mem > 0.0:
+            if self._mem_active + mem > self._mem_limit_gb:
+                return False
         return True
 
     def _blocker(self, task):
@@ -391,6 +412,14 @@ class _Scheduler:
         cap = self._caps.get(task.group)
         if cap is not None and self._group_active.get(task.group, 0) >= cap:
             return ("group", task.group)
+        res = getattr(task, "resource", "")
+        if res and res in self._resource_limits:
+            if self._res_active.get(res, 0) >= self._resource_limits[res]:
+                return ("resource", res)
+        mem = float(getattr(task, "memory_gb", 0.0) or 0.0)
+        if self._mem_limit_gb > 0.0 and mem > 0.0:
+            if self._mem_active + mem > self._mem_limit_gb:
+                return ("memory", "")
         return ("queue", "")
 
     # -- 主循环 ----------------------------------------------------------
@@ -446,6 +475,12 @@ class _Scheduler:
             if task.group:
                 self._group_active[task.group] = self._group_active.get(task.group, 0) + 1
                 self._tel.group_gate_entered(task.group)
+            res = getattr(task, "resource", "")
+            if res and res in self._resource_limits:
+                self._res_active[res] = self._res_active.get(res, 0) + 1
+            mem = float(getattr(task, "memory_gb", 0.0) or 0.0)
+            if self._mem_limit_gb > 0.0 and mem > 0.0:
+                self._mem_active += mem
             driver.submit(task)
         return "ok", None
 
@@ -455,6 +490,12 @@ class _Scheduler:
         if task.group:
             self._group_active[task.group] -= 1
             self._tel.group_gate_left(task.group)
+        res = getattr(task, "resource", "")
+        if res and res in self._resource_limits:
+            self._res_active[res] = max(0, self._res_active.get(res, 0) - 1)
+        mem = float(getattr(task, "memory_gb", 0.0) or 0.0)
+        if self._mem_limit_gb > 0.0 and mem > 0.0:
+            self._mem_active = max(0.0, self._mem_active - mem)
         self._attempts[task.id] = att
         record(att)
         if att.verdict is Verdict.OK:      # 含 reused-ok：依赖它的下游可以点火
@@ -688,7 +729,7 @@ def cmd_run(args):
                                     "resumed from journal", cmd_digest=task.cmd_digest()))
             print("  " + task.id + " " + prior[task.id] + " (resumed, not re-run)")
     # 并发度决策：显式 `--jobs` > profile 声明值经资源压制（见 resolve_jobs）。
-    jobs, jobs_note = resolve_jobs(args.jobs, profile)
+    jobs, jobs_note = resolve_jobs(args.jobs, profile, tasks=ordered)
     print("[JOBS] profile=" + args.profile + " jobs=" + str(jobs) + " (" + jobs_note + ")")
     # 真红即停（fail-fast）：第一个 mismatch 出现后，尚未开始的门不再启动。
     # WHY threading.Event 而不是共享变量：并发下多线程需要原子可见性；Event 是 stdlib
@@ -711,7 +752,10 @@ def cmd_run(args):
     # resume 路径形态）；上游已 OK 的依赖天然满足。
     carried = {t.id: Verdict(prior[t.id]) for t in ordered
                if t.id in done and t.id in prior}
-    scheduler = _Scheduler(pending, jobs, _dispatch, stop, tel, carried=carried)
+    res_now = pol.probe_resources(ROOT)
+    scheduler = _Scheduler(pending, jobs, _dispatch, stop, tel, carried=carried,
+                           resource_limits=getattr(policy, "resource_limits", {}),
+                           mem_limit_gb=(res_now.mem_gb * 0.8))
     scheduler.run(record)
     cancelled = scheduler.interrupted
     if cancelled:
