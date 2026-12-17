@@ -32,6 +32,8 @@
 use nexus_contracts::experience_card::{AtomicOperator, ThreeFactorScore};
 use nexus_contracts::VariantId;
 
+use crate::variant_pool::VariantAdmissionTicket;
+
 /// 议会投票 — 三态语义（规范 §13.1 Vote）
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Vote {
@@ -73,7 +75,7 @@ pub struct VariantPerformance {
 }
 
 /// 烟雾测试结果（规范 §13.1 SmokeResults）
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct SmokeResults {
     /// 通过测试数
     pub tests_passed: u32,
@@ -83,6 +85,8 @@ pub struct SmokeResults {
     pub has_regression: bool,
     /// 回归详情列表
     pub regression_details: Vec<String>,
+    /// 安全关切列表（非空即触发 Security 一票否决，与 `VariantReview` 语义对齐）
+    pub security_concerns: Vec<String>,
 }
 
 /// 裁决结果（规范 §13.1 AdjudicationResult）
@@ -129,8 +133,8 @@ impl ThreeFactorAdjudicator {
 
     /// 裁决变体 — 三因子计算 + 三角色投票 + 决策（铁律4 纯函数）
     ///
-    /// 决策优先级：Security Reject（回归一票否决）→ reject≥2 →
-    /// approve≥2 → RequestMoreData（证据不足）
+    /// 决策优先级：Security Reject（安全关切 / 非有限分数 / 回归一票否决）→
+    /// reject≥2 → approve≥2 → RequestMoreData（证据不足）
     pub fn adjudicate_variant(
         &self,
         variant: &VariantPerformance,
@@ -154,13 +158,28 @@ impl ThreeFactorAdjudicator {
         } else {
             Vote::Reject
         };
-        // 角色 2: Security — 回归一票否决（优先级最高）
-        let security_vote = if smoke_results.has_regression {
-            Vote::Reject
-        } else if variant.avg_score >= baseline.avg_score * (1.0 - self.regression_tolerance) {
-            Vote::Approve
+        // 角色 2: Security — 安全关切 / 非有限分数 / 回归一票否决（优先级最高）。
+        // WHY 非有限分数单列：+inf 在数值比较下会同时通过 Skeptic/Security/Execution，
+        // NaN 则会落入误导性的 "Insufficient support"，二者均须显式 fail-closed。
+        let scores_finite = variant.avg_score.is_finite() && baseline.avg_score.is_finite();
+        let security_veto_reason = if !smoke_results.security_concerns.is_empty() {
+            Some(format!(
+                "Security: security concerns detected ({})",
+                smoke_results.security_concerns.join("; ")
+            ))
+        } else if !scores_finite {
+            Some("Security: non-finite avg_score detected".to_string())
+        } else if smoke_results.has_regression
+            || variant.avg_score < baseline.avg_score * (1.0 - self.regression_tolerance)
+        {
+            Some("Security: regression detected".to_string())
         } else {
+            None
+        };
+        let security_vote = if security_veto_reason.is_some() {
             Vote::Reject
+        } else {
+            Vote::Approve
         };
         // 角色 3: Execution — 质量门控（含 0.8× 弃权带）
         let execution_vote = if three_factor.quality > self.execution_threshold {
@@ -178,8 +197,8 @@ impl ThreeFactorAdjudicator {
         ];
 
         // 决策合成（规范优先级）
-        let decision = if security_vote == Vote::Reject {
-            ParliamentDecision::Reject("Security: regression detected".to_string())
+        let decision = if let Some(reason) = security_veto_reason {
+            ParliamentDecision::Reject(reason)
         } else {
             let approve_count = votes.iter().filter(|(_, v)| *v == Vote::Approve).count();
             let reject_count = votes.iter().filter(|(_, v)| *v == Vote::Reject).count();
@@ -207,6 +226,24 @@ impl ThreeFactorAdjudicator {
             decision,
             reasoning,
         }
+    }
+
+    /// 裁决变体并在 `Approve` 时签发入池凭证（与 [`crate::variant_review::VariantReview::review_with_ticket`] 对称）
+    ///
+    /// 凭证绑定 `variant.variant_id`；`Reject` / `RequestMoreData` 均不签发凭证。
+    pub fn adjudicate_variant_with_ticket(
+        &self,
+        variant: &VariantPerformance,
+        baseline: &VariantPerformance,
+        smoke_results: &SmokeResults,
+    ) -> (AdjudicationResult, Option<VariantAdmissionTicket>) {
+        let result = self.adjudicate_variant(variant, baseline, smoke_results);
+        let ticket = if matches!(result.decision, ParliamentDecision::Approve) {
+            Some(VariantAdmissionTicket::issue(variant.variant_id.clone()))
+        } else {
+            None
+        };
+        (result, ticket)
     }
 
     /// 停止策略裁决 — RSIBench 四分支（规范 §13.1 adjudicate_stop）
@@ -370,6 +407,7 @@ mod tests {
             } else {
                 Vec::new()
             },
+            security_concerns: Vec::new(),
         }
     }
 

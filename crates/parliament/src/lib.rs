@@ -213,7 +213,7 @@ pub use types::{
     RoleProfile,
 };
 // polish-v2.7 P3:变体池与审议公开 API 重导出(ADR-051)
-pub use variant_pool::VariantPool;
+pub use variant_pool::{VariantAdmissionTicket, VariantPool};
 pub use variant_review::{ReviewDecision, VariantReview};
 pub use veto::{
     IntentRule, MaliciousIntentRuleBook, MaliciousIntentType, RuleAction, Severity, Skeptic,

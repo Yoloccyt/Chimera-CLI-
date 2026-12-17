@@ -432,6 +432,7 @@ async fn adjudicate_terminal_and_publish(
         tests_failed: 0,
         has_regression: false,
         regression_details: Vec::new(),
+        security_concerns: Vec::new(),
     };
     let adj_result = adjudicator.adjudicate_variant(&variant_perf, &baseline_perf, &smoke);
     if matches!(adj_result.decision, parliament::ParliamentDecision::Approve) {

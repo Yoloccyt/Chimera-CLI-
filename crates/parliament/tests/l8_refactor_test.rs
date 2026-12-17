@@ -10,12 +10,14 @@ use std::time::Duration;
 
 use event_bus::{EventBus, EventReceiver};
 use nexus_contracts::{
-    ActivationStrategy, ParliamentPolicy, Quest, Task, TaskStatus, ThinkingMode,
+    ActivationStrategy, ParliamentPolicy, Quest, Task, TaskStatus, ThinkingMode, VariantContract,
+    VariantId,
 };
 use nexus_events::NexusEvent;
 use parliament::{
     AdaptiveStrategyConfig, AdaptiveStrategySelector, Consensus, Parliament, ParliamentConfig,
-    ParliamentErrorKind, Proposal, StrategyCapGuard, VetoOverrideTicket,
+    ParliamentError, ParliamentErrorKind, Proposal, ReviewDecision, SmokeResults, StrategyCapGuard,
+    ThreeFactorAdjudicator, VariantPerformance, VariantPool, VariantReview, VetoOverrideTicket,
 };
 
 fn make_quest(quest_id: &str) -> Quest {
@@ -348,4 +350,192 @@ async fn with_adaptive_selector_applies_custom_thresholds() {
         5,
         "with_adaptive_selector 注入的自定义阈值应生效"
     );
+}
+
+fn variant_contract(name: &str, version: u32, task_types: &[&str], perf: f32) -> VariantContract {
+    VariantContract::new(
+        VariantId::new(name, version),
+        task_types.iter().map(|s| (*s).to_string()).collect(),
+        perf,
+        0.1,
+    )
+}
+
+fn approve_and_register(
+    review: &VariantReview,
+    pool: &mut VariantPool,
+    contract: &VariantContract,
+) -> Result<(), ParliamentError> {
+    let (decision, ticket) = review.review_with_ticket(contract, pool, &[]);
+    assert_eq!(decision, ReviewDecision::Approve);
+    let ticket = ticket.expect("审议通过应签发入池凭证");
+    pool.register_reviewed(contract.clone(), ticket)
+}
+
+#[test]
+fn register_reviewed_enforces_capacity_on_same_id_update() {
+    let review = VariantReview::new();
+    let mut pool = VariantPool::new();
+    for (i, perf) in [0.9f32, 0.8, 0.7, 0.6].iter().enumerate() {
+        approve_and_register(
+            &review,
+            &mut pool,
+            &variant_contract(&format!("bucket-b-{i}"), 1, &["task_b"], *perf),
+        )
+        .unwrap();
+    }
+    approve_and_register(
+        &review,
+        &mut pool,
+        &variant_contract("mover", 1, &["task_a"], 0.85),
+    )
+    .unwrap();
+    let total_before = pool.len();
+
+    // 同 ID 更新改挂到已满的 task_b 且性能最高 → 淘汰桶内最低者 b-3(0.6)，
+    // task_b 保持 4 个（b-0/b-1/b-2 + mover），全池由 5 降为 4
+    approve_and_register(
+        &review,
+        &mut pool,
+        &variant_contract("mover", 1, &["task_b"], 0.95),
+    )
+    .unwrap();
+    assert_eq!(
+        pool.len(),
+        total_before - 1,
+        "迁入满桶并淘汰 1 个后全池应为 4"
+    );
+    assert_eq!(pool.isolated("bucket-b").len(), 3);
+    assert!(pool.get(&VariantId::new("bucket-b-3", 1)).is_none());
+    assert!(pool.get(&VariantId::new("mover", 1)).is_some());
+    assert_eq!(
+        pool.route("task_b").map(|c| &c.variant_id),
+        Some(&VariantId::new("mover", 1))
+    );
+    assert!(
+        pool.route("task_a").is_none(),
+        "mover 迁出后 task_a 应无精确匹配"
+    );
+
+    // 原地同 ID 更新为最低性能但桶仍 4 ≤ 4 → 不触发淘汰，mover 保留
+    approve_and_register(
+        &review,
+        &mut pool,
+        &variant_contract("mover", 1, &["task_b"], 0.5),
+    )
+    .unwrap();
+    assert_eq!(pool.len(), 4);
+    assert!(pool.get(&VariantId::new("mover", 1)).is_some());
+
+    // mover 迁往 task_c、补回 b-3 使 task_b 满员后，再由 task_c 以最低性能迁入 task_b
+    // → mover 自身出局，不得挤掉 task_b 内更高性能现役
+    approve_and_register(
+        &review,
+        &mut pool,
+        &variant_contract("mover", 1, &["task_c"], 0.95),
+    )
+    .unwrap();
+    approve_and_register(
+        &review,
+        &mut pool,
+        &variant_contract("bucket-b-3", 1, &["task_b"], 0.6),
+    )
+    .unwrap();
+    approve_and_register(
+        &review,
+        &mut pool,
+        &variant_contract("mover", 1, &["task_b"], 0.5),
+    )
+    .unwrap();
+    assert_eq!(pool.len(), 4);
+    assert!(pool.get(&VariantId::new("mover", 1)).is_none());
+    for i in 0..4 {
+        assert!(pool
+            .get(&VariantId::new(format!("bucket-b-{i}"), 1))
+            .is_some());
+    }
+}
+
+#[test]
+fn register_reviewed_rejects_mismatched_ticket_and_non_finite() {
+    let review = VariantReview::new();
+    let mut pool = VariantPool::new();
+    let contract_a = variant_contract("spec-a", 1, &["code_fix"], 0.8);
+    let (_, ticket) = review.review_with_ticket(&contract_a, &pool, &[]);
+    let ticket_a = ticket.expect("合规契约应签发凭证");
+
+    // 凭证与契约 variant_id 不一致 → InvalidInput，且池不变
+    let contract_b = variant_contract("spec-b", 1, &["code_fix"], 0.8);
+    let err = pool
+        .register_reviewed(contract_b, ticket_a.clone())
+        .expect_err("错配凭证必须拒绝");
+    assert!(matches!(
+        err,
+        ParliamentError::InvalidInput {
+            field: "variant_id",
+            ..
+        }
+    ));
+    assert!(pool.is_empty());
+
+    // 非有限 expected_performance → InvalidInput，且池不变
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let nan_contract = VariantContract {
+            variant_id: contract_a.variant_id.clone(),
+            task_types: vec!["code_fix".into()],
+            expected_performance: bad,
+            max_regression: 0.1,
+        };
+        let err = pool
+            .register_reviewed(nan_contract, ticket_a.clone())
+            .expect_err("非有限性能必须拒绝");
+        assert!(matches!(
+            err,
+            ParliamentError::InvalidInput {
+                field: "expected_performance",
+                ..
+            }
+        ));
+        assert!(pool.is_empty(), "非法输入不得污染池状态");
+    }
+
+    // 合法凭证 + 一致契约 → 成功入池
+    pool.register_reviewed(contract_a, ticket_a).unwrap();
+    assert_eq!(pool.len(), 1);
+}
+
+#[test]
+fn review_with_ticket_denies_security_concerns_and_non_finite_register() {
+    let review = VariantReview::new();
+    let mut pool = VariantPool::new();
+    let contract = variant_contract("spec-sec", 1, &["code_fix"], 0.99);
+    let (decision, ticket) =
+        review.review_with_ticket(&contract, &pool, &["privilege_escalation".to_string()]);
+    assert!(matches!(decision, ReviewDecision::Reject(_)));
+    assert!(ticket.is_none(), "安全否决不得签发入池凭证");
+
+    // 兼容入口 register 对非有限性能做 fail-closed 守卫（不插入、不触发误淘汰）
+    pool.register(VariantContract {
+        variant_id: contract.variant_id.clone(),
+        task_types: vec!["code_fix".into()],
+        expected_performance: f32::NAN,
+        max_regression: 0.1,
+    });
+    assert!(pool.is_empty(), "兼容 register 亦不得接纳 NaN 契约");
+
+    // 三因子裁决路径：RequestMoreData / Reject 均不发凭证
+    let adj = ThreeFactorAdjudicator::new(0.5, 0.6, 0.9, 0.1);
+    let perf = |score: f32| VariantPerformance {
+        variant_id: contract.variant_id.clone(),
+        avg_score: score,
+        history_scores: vec![score],
+        config_hash: 1,
+        process_score: None,
+    };
+    let smoke = SmokeResults {
+        security_concerns: vec!["privilege_escalation".into()],
+        ..Default::default()
+    };
+    let (_, ticket) = adj.adjudicate_variant_with_ticket(&perf(0.95), &perf(0.5), &smoke);
+    assert!(ticket.is_none());
 }

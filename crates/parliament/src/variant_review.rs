@@ -24,7 +24,7 @@
 use nexus_contracts::VariantContract;
 use tracing::info;
 
-use crate::variant_pool::VariantPool;
+use crate::variant_pool::{VariantAdmissionTicket, VariantPool};
 
 /// Execution 角色的回归容忍上限(ADR-051 决策 3)
 ///
@@ -110,6 +110,26 @@ impl VariantReview {
                 contract.expected_performance, contract.max_regression
             ))
         }
+    }
+
+    /// 审议变体契约，并在 `Approve` 时一并签发入池凭证 [`VariantAdmissionTicket`]
+    ///
+    /// 与 [`Self::review`] 共用同一裁决逻辑；`Reject` 时凭证为 `None`。
+    /// 生产入池路径应使用本方法获取凭证后调用
+    /// [`VariantPool::register_reviewed`]，替代免凭证的兼容入口 [`VariantPool::register`]。
+    pub fn review_with_ticket(
+        &self,
+        contract: &VariantContract,
+        pool: &VariantPool,
+        security_concerns: &[String],
+    ) -> (ReviewDecision, Option<VariantAdmissionTicket>) {
+        let decision = self.review(contract, pool, security_concerns);
+        let ticket = if decision.is_approved() {
+            Some(VariantAdmissionTicket::issue(contract.variant_id.clone()))
+        } else {
+            None
+        };
+        (decision, ticket)
     }
 }
 
