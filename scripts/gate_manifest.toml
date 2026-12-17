@@ -182,6 +182,8 @@ group = "rust-build"
 concurrency = 1
 resource = "cpu"
 exclusive = "cargo"
+priority = "High"
+timeout_s = 1800
 note = "全量类型检查（发布前门第 3 项）"
 disk_gb = 20
 
@@ -196,6 +198,9 @@ group = "rust-build"
 concurrency = 1
 resource = "cpu"
 exclusive = "cargo"
+needs = ["G-12"]
+priority = "High"
+timeout_s = 1800
 note = "lint 门；Cargo.lock 变更后必须重跑（本波曾漏，靠 §5 复扫发现）"
 disk_gb = 20
 
@@ -210,6 +215,9 @@ group = "rust-build"
 concurrency = 1
 resource = "cpu"
 exclusive = "cargo"
+needs = ["G-13"]
+priority = "High"
+timeout_s = 1800
 note = "全量回归（≥485 段、failed=0；统计须 -CaseSensitive 口径）"
 disk_gb = 20
 
@@ -224,6 +232,9 @@ group = "rust-build"
 concurrency = 1
 resource = "cpu"
 exclusive = "cargo"
+needs = ["G-14"]
+priority = "Low"
+timeout_s = 1800
 note = "ignored 全集（本机已实测资源不可行，正确通道是 CI slo.yml + bench_check.yml）"
 disk_gb = 25
 
