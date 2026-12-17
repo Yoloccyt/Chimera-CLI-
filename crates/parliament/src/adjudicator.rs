@@ -107,7 +107,8 @@ pub struct AdjudicationResult {
 pub struct ThreeFactorAdjudicator {
     /// Skeptic 进步阈值（progress > 阈值 → Approve）
     pub skeptic_threshold: f32,
-    /// Security 回归容忍外的质量阈值（⚠ 当前无读取方，仅保留配置对称；Security 票由 has_regression 一票否决 + regression_tolerance 判定）
+    /// Security 回归容忍外的质量阈值（⚠ 当前无读取方，仅保留配置对称；Security 票由 `smoke_results.security_concerns` 非空、
+    /// `avg_score`/`quality_delta` 非有限（NaN/±∞）或 `has_regression`（`regression_tolerance`）任一命中即一票否决）
     pub security_threshold: f32,
     /// Execution 质量阈值（quality > 阈值 → Approve；> 0.8×阈值 → Abstain）
     pub execution_threshold: f32,

@@ -218,7 +218,9 @@ def check_c2(root):
     if undecidable:
         return 2, findings
 
-    types_code, _ = _read_prod(root, TYPES_RS)
+    types_code, err = _read_prod(root, TYPES_RS)
+    if err:
+        return 2, ["[C2] " + err]
     impl_m = re.search(r"\bimpl\s+BudgetConsumption\b[^{]*\{", types_code)
     if not impl_m:
         return 2, ["[C2] UNDECIDABLE: %s 未找到 impl BudgetConsumption 块" % TYPES_RS]
@@ -242,7 +244,11 @@ def check_c2(root):
             )
 
     for rel in (COST_CALLBACK_RS, COST_SUBSCRIBER_RS):
-        cb_code, _ = _read_prod(root, rel)
+        cb_code, err = _read_prod(root, rel)
+        if err:
+            findings.append("[C2] " + err)
+            undecidable = True
+            continue
         if not re.search(r"\bBudgetConsumption::from_session_micro\s*\(", cb_code):
             findings.append(
                 "[C2] %s 未调用 BudgetConsumption::from_session_micro（成本回算双路径未共用同一换算入口）"
@@ -357,9 +363,18 @@ def check_c3(root):
             "[C3] %s:%d 投票期 Consensus::Vetoed 分支未调用 publish_skeptic_veto_event"
             % (PIPELINE_RS, _line_of(pipeline_code, span[1] + branches[0][0]))
         ]
-    if not _VETO_PUBLISH_RE.search(mod_code):
+    mod_calls = mod_code
+    helper_span = _extract_fn(mod_code, "publish_skeptic_veto_event")
+    if helper_span is not None:
+        h_start, _h_open, h_close = helper_span
+        mod_calls = (
+            mod_code[:h_start]
+            + " " * (h_close + 1 - h_start)
+            + mod_code[h_close + 1:]
+        )
+    if not _VETO_PUBLISH_RE.search(mod_calls):
         return 1, [
-            "[C3] %s 未调用 publish_skeptic_veto_event（辩论前 Skeptic 否决事件发布被移除）"
+            "[C3] %s 未调用 publish_skeptic_veto_event（辩论前 Skeptic 否决事件发布被移除，仅余函数定义不算调用）"
             % DEBATE_MOD_RS
         ]
     return 0, []
@@ -732,7 +747,10 @@ def _write_fixture(root, overrides=None):
     for rel, content in files.items():
         p = root / rel
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(content, encoding="utf-8")
+        if isinstance(content, bytes):
+            p.write_bytes(content)
+        else:
+            p.write_text(content, encoding="utf-8")
 
 
 def selftest():
@@ -794,6 +812,10 @@ def selftest():
              ).replace("context_load_count: 0,", "context_load_count: ttft_ms,")}, "[C2]")
     run_case("C2 不可判定: cost_subscriber.rs 缺失 → rc=2",
              2, {COST_SUBSCRIBER_RS: None}, "UNDECIDABLE")
+    run_case("C2 不可判定: types.rs 非 UTF-8 字节 → rc=2 显式返回而非 TypeError",
+             2, {TYPES_RS: b"\xff\xfe\x80"}, "UNDECIDABLE")
+    run_case("C2 不可判定: cost_callback.rs 非 UTF-8 字节 → rc=2 显式返回而非 TypeError",
+             2, {COST_CALLBACK_RS: b"\xff\xfe\x80"}, "UNDECIDABLE")
 
     # 3) C3 负例与 match 臂变体
     run_case("C3 负例: pipeline.rs 无投票否决分支 → rc=1",
@@ -815,6 +837,10 @@ def selftest():
              1, {DEBATE_MOD_RS: _MOD_FIXED.replace(
                  "self.publish_skeptic_veto_event(&self.event_bus, &quest.quest_id, &reason, &caps).await;", ""
              )}, "[C3]")
+    run_case("C3 负例: debate/mod.rs 仅剩 publish_skeptic_veto_event 定义而无调用点 → rc=1",
+             1, {DEBATE_MOD_RS: _MOD_FIXED.replace(
+                 "self.publish_skeptic_veto_event(&self.event_bus, &quest.quest_id, &reason, &caps).await;", ""
+             ) + "\nasync fn publish_skeptic_veto_event(bus: &EventBus, quest_id: &str) {\n    bus.publish(()).await;\n}\n"}, "[C3]")
     run_case("C3 正例变体: match Consensus::Vetoed 臂发布 SkepticVeto → rc=0",
              0, {PIPELINE_RS: _PIPELINE_FIXED.replace(
                  "if let Consensus::Vetoed { veto_reason, frozen_capabilities } = &consensus {",

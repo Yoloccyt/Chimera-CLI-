@@ -260,29 +260,55 @@ mod tests {
 
     #[tokio::test]
     async fn test_memory_paradox_probe_monotonic_window_expires_without_new_events() {
-        let Some(origin) =
-            std::time::Instant::now().checked_sub(std::time::Duration::from_secs(120))
-        else {
-            // 主机启动不足 120s 时无法构造过去单调原点，跳过而非误报。
-            return;
+        // 固定原点 + 前向偏移：不依赖主机已运行时长，fresh-boot（<120s）同样真实执行断言。
+        let origin = std::time::Instant::now();
+        let event_offset_ms = (origin + std::time::Duration::from_secs(120))
+            .duration_since(origin)
+            .as_millis() as u64;
+        let query_offset_ms = (origin + std::time::Duration::from_secs(300))
+            .duration_since(origin)
+            .as_millis() as u64;
+        let exceeded = NexusEvent::BudgetExceeded {
+            metadata: EventMetadata::new("decb-governor"),
+            budget_type: "token".into(),
+            current: 1000,
+            limit: 1000,
         };
-        let mirror = Arc::new(StabilityMirror::with_monotonic_origin(origin));
-        mirror.update_from_event(
-            &NexusEvent::BudgetExceeded {
-                metadata: EventMetadata::new("decb-governor"),
-                budget_type: "token".into(),
-                current: 1000,
-                limit: 1000,
-            },
-            0,
-        );
-        assert_eq!(mirror.last_update_ts(), 0, "最后到达时间停留在 120s 前");
 
-        let probe = MemoryParadoxProbe::new(mirror);
+        // 生产单调原点路径：origin+120s 在 60s 窗口内，origin+300s 已滑出窗口。
+        let monotonic = Arc::new(StabilityMirror::with_monotonic_origin(origin));
+        monotonic.update_from_event(&exceeded, event_offset_ms);
+        assert_eq!(
+            monotonic.budget_exceeded_recent_count(BUDGET_EXCEEDED_WINDOW_MS, event_offset_ms),
+            1
+        );
+        assert_eq!(
+            monotonic.budget_exceeded_recent_count(BUDGET_EXCEEDED_WINDOW_MS, query_offset_ms),
+            0,
+            "origin+300s 时 origin+120s 的超支事件必须滑出 60s 窗口"
+        );
+
+        // 探针 detect() 路径：以非超支事件推进评估时钟至 query_offset_ms（期间无新超支事件）。
+        let mirror = Arc::new(StabilityMirror::new());
+        mirror.update_from_event(&exceeded, event_offset_ms);
+        let probe = MemoryParadoxProbe::new(Arc::clone(&mirror));
+        assert!(!probe.detect().await.insufficient_data);
+
+        mirror.update_from_event(
+            &NexusEvent::AgentTaskCompleted {
+                metadata: EventMetadata::new("test"),
+                from: "agent-1".into(),
+                to: "agent-0".into(),
+                task_id: "t-1".into(),
+                result_summary: "done".into(),
+            },
+            query_offset_ms,
+        );
+        assert_eq!(mirror.last_update_ts(), query_offset_ms);
         let report = probe.detect().await;
         assert!(
             report.insufficient_data,
-            "单调时钟下 120s 前的超支事件必须滑出 60s 窗口，实际 = {report:?}"
+            "无新超支事件推进至 origin+300s 后，旧超支必须滑出 60s 窗口，实际 = {report:?}"
         );
     }
 }

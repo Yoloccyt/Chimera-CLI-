@@ -73,6 +73,13 @@ use pipeline::{DeliberationPath, DeliberationPlan};
 /// 否决率滑动窗口容量（与 `QualityTrendAnalyzer` 默认窗口一致，覆盖约一个 Quest 的审议周期）
 const VETO_WINDOW_CAPACITY: usize = 20;
 
+/// `deliberate_with_override` 前置否决载荷（栈上聚合，避免 helper 参数膨胀与额外堆分配）
+struct OverrideVeto {
+    reason: crate::veto::VetoReason,
+    reason_str: String,
+    frozen_capabilities: Vec<String>,
+}
+
 // ============================================================
 // 审议投票度量载体(内部)
 // ============================================================
@@ -505,46 +512,17 @@ impl Parliament {
         // ============================================================
         // 步骤 0.2:审议结果缓存查询（Skeptic 之后，命中不得绕过红队否决）
         // ============================================================
-        {
-            let mut cache = self
-                .deliberation_cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some(cached) = cache.get_with_digest(&cache_key, &cache_digest) {
-                let cloned = cached.clone();
-                drop(cache);
-                self.observability.inc_cache_hit();
-                return Ok(cloned);
-            }
-            self.observability.inc_cache_miss();
+        // 缓存命中是幂等短路：Layer-0 否决已通过，直接返回既有共识，不再走
+        // DebateStarted → Voting → Reset；本地 `trace` 停留于 `VetoCheck` 并随
+        // 函数返回丢弃（每次调用新建，不跨审议复用），无需为此增设 `CacheHit` 转移边。
+        if let Some(cached) = self.lookup_cached_consensus(&cache_key, &cache_digest) {
+            return Ok(cached);
         }
 
         // ============================================================
         // 步骤 0.5:跨厂商辩论准备(MCA P2-1)
         // ============================================================
-        // 如果启用了跨厂商辩论，在辩论前确定每个角色的厂商分配
-        // 确保 Skeptic 与 Producer 使用不同厂商通道
-        let cross_vendor_assignment = if let Some(ref cvd) = self.cross_vendor_debate {
-            match cvd.prepare_debate(quest, proposal) {
-                Ok(assignment) => {
-                    info!(
-                        quest_id = %quest.quest_id,
-                        producer = ?assignment.producer_provider,
-                        skeptic = ?assignment.skeptic_provider,
-                        enforced = assignment.cross_vendor_enforced,
-                        "跨厂商辩论:角色分配完成"
-                    );
-                    Some(assignment)
-                }
-                Err(e) => {
-                    self.observability.inc_cross_vendor_fallback();
-                    warn!(error = %e, "跨厂商辩论准备失败，使用默认通道");
-                    None
-                }
-            }
-        } else {
-            None
-        };
+        let cross_vendor_assignment = self.prepare_cross_vendor_assignment(quest, proposal);
 
         // ============================================================
         // 步骤 1:按策略分派(三路径互斥)
@@ -554,11 +532,7 @@ impl Parliament {
         // MCA P2-1:传递 cross_vendor_assignment 确保 Skeptic 角色解析
         // 使用 AffinityRouter 的跨厂商分配(异厂商通道影响 Skeptic 置信度)。
         self.observability.inc_path(effective_strategy);
-        let path = match effective_strategy {
-            ActivationStrategy::FastPath => DeliberationPath::FastPath,
-            ActivationStrategy::Simplified => DeliberationPath::Simplified,
-            ActivationStrategy::Full => DeliberationPath::Full,
-        };
+        let path = DeliberationPath::from(effective_strategy);
         let product = self
             .run_deliberation(
                 DeliberationPlan {
@@ -588,6 +562,52 @@ impl Parliament {
         trace.step(ReasoningEvent::Reset)?;
 
         Ok(product.consensus)
+    }
+
+    /// 查询审议结果缓存；命中时先释放锁再计数并返回克隆结果
+    fn lookup_cached_consensus(
+        &self,
+        cache_key: &ProposalKey,
+        cache_digest: &[u8; 32],
+    ) -> Option<Consensus> {
+        let mut cache = self
+            .deliberation_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = cache.get_with_digest(cache_key, cache_digest) {
+            let cloned = cached.clone();
+            drop(cache);
+            self.observability.inc_cache_hit();
+            return Some(cloned);
+        }
+        self.observability.inc_cache_miss();
+        None
+    }
+
+    /// 跨厂商辩论准备：确保 Skeptic 与 Producer 使用不同厂商通道，失败回退默认通道
+    fn prepare_cross_vendor_assignment(
+        &self,
+        quest: &Quest,
+        proposal: &Proposal,
+    ) -> Option<crate::cross_vendor::CrossVendorAssignment> {
+        let cvd = self.cross_vendor_debate.as_ref()?;
+        match cvd.prepare_debate(quest, proposal) {
+            Ok(assignment) => {
+                info!(
+                    quest_id = %quest.quest_id,
+                    producer = ?assignment.producer_provider,
+                    skeptic = ?assignment.skeptic_provider,
+                    enforced = assignment.cross_vendor_enforced,
+                    "跨厂商辩论:角色分配完成"
+                );
+                Some(assignment)
+            }
+            Err(e) => {
+                self.observability.inc_cross_vendor_fallback();
+                warn!(error = %e, "跨厂商辩论准备失败，使用默认通道");
+                None
+            }
+        }
     }
 
     /// Layer-0 Skeptic 前置否决短路：命中时完成状态守卫、事件发布与仪表盘收尾并返回 `Some(Vetoed)`
@@ -835,10 +855,9 @@ impl Parliament {
         self.observability.inc_deliberation();
         self.observability.inc_override();
 
-        // 覆盖标志:记录本次审议是否触发了否决覆盖
-        // WHY 独立标志:覆议路径需使用 override_consensus_threshold(0.667),
-        // 而常规路径使用 consensus_threshold(0.6)。此标志决定计票时选用哪个阈值。
-        let mut override_active = false;
+        // 常规路径使用 consensus_threshold(0.6);仅当否决被有效票据覆盖时,
+        // 切换为更高的 override_consensus_threshold(0.667),防止轻率绕过红队防线。
+        let mut threshold = self.config.consensus_threshold;
         let mut trace = DeliberationTrace::new();
         trace.step(ReasoningEvent::ProposalSubmitted)?;
 
@@ -847,121 +866,35 @@ impl Parliament {
             self.skeptic.exercise_veto(&quest.quest_id, proposal)
         {
             trace.step(ReasoningEvent::VetoTriggered)?;
-            let veto_reason_str = format!(
-                "Skeptic 否决:{:?} 检测到恶意模式 '{}'({:?})— {}",
-                veto_reason.intent_type,
-                veto_reason.matched_pattern,
-                veto_reason.severity,
-                veto_reason.detail
-            );
+            let veto = OverrideVeto {
+                reason_str: format!(
+                    "Skeptic 否决:{:?} 检测到恶意模式 '{}'({:?})— {}",
+                    veto_reason.intent_type,
+                    veto_reason.matched_pattern,
+                    veto_reason.severity,
+                    veto_reason.detail
+                ),
+                reason: veto_reason,
+                frozen_capabilities,
+            };
 
             // 检查是否有有效的覆盖票据(if-let 避免 unwrap,符合项目约定)
             let override_ticket_valid =
                 override_ticket.filter(|t| t.validate(&proposal.proposal_id));
 
             if let Some(ticket) = override_ticket_valid {
-                // 标记覆盖已激活:后续计票使用 override_consensus_threshold
-                override_active = true;
-                // === 覆盖路径:发布否决 + 覆盖事件,继续辩论 ===
-                info!(
-                    quest_id = %quest.quest_id,
-                    proposal_id = %proposal.proposal_id,
-                    intent_type = %veto_reason.intent_type,
-                    override_by = %ticket.override_by,
-                    override_reason = %ticket.override_reason,
-                    "Skeptic 否决被覆盖 — 提案继续进入辩论"
-                );
-
-                // 仍发布 SkepticVeto 事件(保留完整否决记录)
-                self.publish_skeptic_veto_event(
-                    &self.event_bus,
-                    &quest.quest_id,
-                    &veto_reason_str,
-                    &frozen_capabilities,
-                )
-                .await;
-
-                // 发布 VetoOverridden 事件 [Critical](覆盖审计)
-                self.publish_veto_overridden_event(
-                    &self.event_bus,
-                    &quest.quest_id,
-                    &proposal.proposal_id,
-                    &veto_reason_str,
-                    &ticket.override_reason,
-                    &ticket.override_by,
-                )
-                .await;
-
-                // 注意:不发布 CapabilityFrozen 事件 — 覆盖意味着能力不应被冻结
-                // 状态守卫经 Reset 回到 Idle 后重新提交，进入正常辩论流程
-                trace.step(ReasoningEvent::Reset)?;
-                trace.step(ReasoningEvent::ProposalSubmitted)?;
+                threshold = self.config.override_consensus_threshold;
+                self.publish_override_accepted(quest, proposal, &veto, ticket, &mut trace)
+                    .await?;
             } else {
-                // === 否决路径(无覆盖或票据无效):与 deliberate() 相同 ===
-                self.observability.inc_veto();
-                error!(
-                    quest_id = %quest.quest_id,
-                    proposal_id = %proposal.proposal_id,
-                    intent_type = %veto_reason.intent_type,
-                    matched_pattern = %veto_reason.matched_pattern,
-                    severity = ?veto_reason.severity,
-                    "Skeptic 否决 (SkepticVeto) — 检测到恶意意图"
-                );
-
-                self.publish_skeptic_veto_event(
-                    &self.event_bus,
-                    &quest.quest_id,
-                    &veto_reason_str,
-                    &frozen_capabilities,
-                )
-                .await;
-
-                for cap in &frozen_capabilities {
-                    warn!(
-                        capability_id = %cap,
-                        quest_id = %quest.quest_id,
-                        reason = %veto_reason.detail,
-                        "能力冻结 (CapabilityFrozen)"
-                    );
-                    self.publish_capability_frozen_event(&self.event_bus, cap, &veto_reason.detail)
-                        .await;
-                }
-
-                // M1-T1.1:否决短路(无有效票据)也上报审议延迟(无投票,vote_rates 与 quality 均为 None)
-                self.publish_debate_completed_event(
-                    &self.event_bus,
-                    &quest.quest_id,
-                    &proposal.proposal_id,
-                    debate_start.elapsed().as_secs_f64() * 1000.0,
-                    "full-override",
-                    None,
-                    None,
-                    "Vetoed",
-                )
-                .await;
-
-                let veto_consensus = Consensus::Vetoed {
-                    veto_reason: veto_reason_str,
-                    frozen_capabilities,
-                };
-                // 未获覆盖的前置否决计入否决滑窗并刷新仪表盘（override 不写缓存）
-                self.apply_quality_and_dashboard(None, &veto_consensus);
-                trace.step(ReasoningEvent::Reset)?;
-
-                return Ok(veto_consensus);
+                return self
+                    .finalize_override_veto(quest, proposal, veto, debate_start, &mut trace)
+                    .await;
             }
         }
 
         // === 统一内核执行（Override 路径：5 角色、覆议阈值；不写缓存）===
         let path = DeliberationPath::Override;
-        let threshold = if override_active {
-            // WHY 阈值选择:覆议路径(override_active=true)使用更高的
-            // override_consensus_threshold(0.667),防止轻率绕过红队安全防线;
-            // 常规路径使用 consensus_threshold(0.6)
-            self.config.override_consensus_threshold
-        } else {
-            self.config.consensus_threshold
-        };
         let product = self
             .run_deliberation(
                 DeliberationPlan {
@@ -988,6 +921,113 @@ impl Parliament {
         trace.step(ReasoningEvent::Reset)?;
 
         Ok(product.consensus)
+    }
+
+    /// 覆盖票据有效：发布 SkepticVeto + VetoOverridden 审计事件，重置 trace 后重新提交
+    async fn publish_override_accepted(
+        &self,
+        quest: &Quest,
+        proposal: &Proposal,
+        veto: &OverrideVeto,
+        ticket: &VetoOverrideTicket,
+        trace: &mut DeliberationTrace,
+    ) -> Result<(), ParliamentError> {
+        info!(
+            quest_id = %quest.quest_id,
+            proposal_id = %proposal.proposal_id,
+            intent_type = %veto.reason.intent_type,
+            override_by = %ticket.override_by,
+            override_reason = %ticket.override_reason,
+            "Skeptic 否决被覆盖 — 提案继续进入辩论"
+        );
+
+        // 仍发布 SkepticVeto 事件(保留完整否决记录)
+        self.publish_skeptic_veto_event(
+            &self.event_bus,
+            &quest.quest_id,
+            &veto.reason_str,
+            &veto.frozen_capabilities,
+        )
+        .await;
+
+        // 发布 VetoOverridden 事件 [Critical](覆盖审计)
+        self.publish_veto_overridden_event(
+            &self.event_bus,
+            &quest.quest_id,
+            &proposal.proposal_id,
+            &veto.reason_str,
+            &ticket.override_reason,
+            &ticket.override_by,
+        )
+        .await;
+
+        // 注意:不发布 CapabilityFrozen 事件 — 覆盖意味着能力不应被冻结
+        // 状态守卫经 Reset 回到 Idle 后重新提交，进入正常辩论流程
+        trace.step(ReasoningEvent::Reset)?;
+        trace.step(ReasoningEvent::ProposalSubmitted)?;
+        Ok(())
+    }
+
+    /// 无有效覆盖票据：发布否决与能力冻结事件、上报延迟并刷新仪表盘后返回 `Vetoed`
+    async fn finalize_override_veto(
+        &self,
+        quest: &Quest,
+        proposal: &Proposal,
+        veto: OverrideVeto,
+        debate_start: Instant,
+        trace: &mut DeliberationTrace,
+    ) -> Result<Consensus, ParliamentError> {
+        self.observability.inc_veto();
+        error!(
+            quest_id = %quest.quest_id,
+            proposal_id = %proposal.proposal_id,
+            intent_type = %veto.reason.intent_type,
+            matched_pattern = %veto.reason.matched_pattern,
+            severity = ?veto.reason.severity,
+            "Skeptic 否决 (SkepticVeto) — 检测到恶意意图"
+        );
+
+        self.publish_skeptic_veto_event(
+            &self.event_bus,
+            &quest.quest_id,
+            &veto.reason_str,
+            &veto.frozen_capabilities,
+        )
+        .await;
+
+        for cap in &veto.frozen_capabilities {
+            warn!(
+                capability_id = %cap,
+                quest_id = %quest.quest_id,
+                reason = %veto.reason.detail,
+                "能力冻结 (CapabilityFrozen)"
+            );
+            self.publish_capability_frozen_event(&self.event_bus, cap, &veto.reason.detail)
+                .await;
+        }
+
+        // M1-T1.1:否决短路(无有效票据)也上报审议延迟(无投票,vote_rates 与 quality 均为 None)
+        self.publish_debate_completed_event(
+            &self.event_bus,
+            &quest.quest_id,
+            &proposal.proposal_id,
+            debate_start.elapsed().as_secs_f64() * 1000.0,
+            "full-override",
+            None,
+            None,
+            "Vetoed",
+        )
+        .await;
+
+        let veto_consensus = Consensus::Vetoed {
+            veto_reason: veto.reason_str,
+            frozen_capabilities: veto.frozen_capabilities,
+        };
+        // 未获覆盖的前置否决计入否决滑窗并刷新仪表盘（override 不写缓存）
+        self.apply_quality_and_dashboard(None, &veto_consensus);
+        trace.step(ReasoningEvent::Reset)?;
+
+        Ok(veto_consensus)
     }
 
     /// 重新开启被 Skeptic 否决的提案(覆议)

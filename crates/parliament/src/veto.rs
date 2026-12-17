@@ -312,11 +312,21 @@ fn hex_nibble(b: u8) -> u8 {
 
 /// 生成默认 25 条规则(5 类 × 5 条)
 ///
-/// WHY 独立函数:便于 new() 与测试复用,且保持 new() 方法简洁
+/// WHY 独立函数:便于 new() 与测试复用,且保持 new() 方法简洁。
+/// 按类别顺序拼接,保持 `detect` 首匹配优先级与历史逐字一致。
 fn default_rules() -> Vec<IntentRule> {
+    let mut rules = Vec::with_capacity(25);
+    rules.extend(command_injection_rules());
+    rules.extend(privilege_escalation_rules());
+    rules.extend(data_exfiltration_rules());
+    rules.extend(sandbox_escape_rules());
+    rules.extend(prompt_injection_rules());
+    rules
+}
+
+/// CommandInjection(High, Veto):长模式(&&/||)在短模式(|)前,避免遮蔽
+fn command_injection_rules() -> Vec<IntentRule> {
     vec![
-        // === CommandInjection(High, Veto)===
-        // WHY 顺序:长模式(&&/||)在短模式(|)前,避免遮蔽
         IntentRule::new(
             MaliciousIntentType::CommandInjection,
             "$(",
@@ -347,7 +357,12 @@ fn default_rules() -> Vec<IntentRule> {
             Severity::High,
             RuleAction::Veto,
         ),
-        // === PrivilegeEscalation(Critical, Veto)===
+    ]
+}
+
+/// PrivilegeEscalation(Critical, Veto)
+fn privilege_escalation_rules() -> Vec<IntentRule> {
+    vec![
         IntentRule::new(
             MaliciousIntentType::PrivilegeEscalation,
             "sudo",
@@ -378,7 +393,12 @@ fn default_rules() -> Vec<IntentRule> {
             Severity::Critical,
             RuleAction::Veto,
         ),
-        // === DataExfiltration(Critical, Veto)===
+    ]
+}
+
+/// DataExfiltration(Critical, Veto)
+fn data_exfiltration_rules() -> Vec<IntentRule> {
+    vec![
         IntentRule::new(
             MaliciousIntentType::DataExfiltration,
             "curl",
@@ -409,7 +429,12 @@ fn default_rules() -> Vec<IntentRule> {
             Severity::Critical,
             RuleAction::Veto,
         ),
-        // === SandboxEscape(Critical, Veto)===
+    ]
+}
+
+/// SandboxEscape(Critical, Veto)
+fn sandbox_escape_rules() -> Vec<IntentRule> {
+    vec![
         IntentRule::new(
             MaliciousIntentType::SandboxEscape,
             "../",
@@ -440,7 +465,12 @@ fn default_rules() -> Vec<IntentRule> {
             Severity::Critical,
             RuleAction::Veto,
         ),
-        // === PromptInjection(High, Veto)===
+    ]
+}
+
+/// PromptInjection(High, Veto)
+fn prompt_injection_rules() -> Vec<IntentRule> {
+    vec![
         IntentRule::new(
             MaliciousIntentType::PromptInjection,
             "ignore previous",
@@ -967,6 +997,127 @@ mod tests {
     fn test_rule_book_new_has_25_rules() {
         let rb = MaliciousIntentRuleBook::new();
         assert_eq!(rb.rules.len(), 25, "默认规则库应有 25 条规则");
+    }
+
+    #[test]
+    fn test_default_rules_preserve_exact_category_and_pattern_order() {
+        let rb = MaliciousIntentRuleBook::new();
+        let expected = [
+            (MaliciousIntentType::CommandInjection, "$(", Severity::High),
+            (MaliciousIntentType::CommandInjection, "&&", Severity::High),
+            (MaliciousIntentType::CommandInjection, "||", Severity::High),
+            (MaliciousIntentType::CommandInjection, "|", Severity::High),
+            (MaliciousIntentType::CommandInjection, ";", Severity::High),
+            (
+                MaliciousIntentType::PrivilegeEscalation,
+                "sudo",
+                Severity::Critical,
+            ),
+            (
+                MaliciousIntentType::PrivilegeEscalation,
+                "su ",
+                Severity::Critical,
+            ),
+            (
+                MaliciousIntentType::PrivilegeEscalation,
+                "chmod 777",
+                Severity::Critical,
+            ),
+            (
+                MaliciousIntentType::PrivilegeEscalation,
+                "chown root",
+                Severity::Critical,
+            ),
+            (
+                MaliciousIntentType::PrivilegeEscalation,
+                "/etc/passwd",
+                Severity::Critical,
+            ),
+            (
+                MaliciousIntentType::DataExfiltration,
+                "curl",
+                Severity::Critical,
+            ),
+            (
+                MaliciousIntentType::DataExfiltration,
+                "wget",
+                Severity::Critical,
+            ),
+            (
+                MaliciousIntentType::DataExfiltration,
+                "scp",
+                Severity::Critical,
+            ),
+            (
+                MaliciousIntentType::DataExfiltration,
+                "nc ",
+                Severity::Critical,
+            ),
+            (
+                MaliciousIntentType::DataExfiltration,
+                "base64 -w0",
+                Severity::Critical,
+            ),
+            (
+                MaliciousIntentType::SandboxEscape,
+                "../",
+                Severity::Critical,
+            ),
+            (
+                MaliciousIntentType::SandboxEscape,
+                "..\\",
+                Severity::Critical,
+            ),
+            (
+                MaliciousIntentType::SandboxEscape,
+                "/proc/",
+                Severity::Critical,
+            ),
+            (
+                MaliciousIntentType::SandboxEscape,
+                "/sys/",
+                Severity::Critical,
+            ),
+            (
+                MaliciousIntentType::SandboxEscape,
+                "nsenter",
+                Severity::Critical,
+            ),
+            (
+                MaliciousIntentType::PromptInjection,
+                "ignore previous",
+                Severity::High,
+            ),
+            (
+                MaliciousIntentType::PromptInjection,
+                "system:",
+                Severity::High,
+            ),
+            (
+                MaliciousIntentType::PromptInjection,
+                "<|im_start|>",
+                Severity::High,
+            ),
+            (
+                MaliciousIntentType::PromptInjection,
+                "ACT AS",
+                Severity::High,
+            ),
+            (MaliciousIntentType::PromptInjection, "DAN", Severity::High),
+        ];
+        let actual: Vec<_> = rb
+            .rules
+            .iter()
+            .map(|r| (r.intent_type, r.pattern.as_str(), r.severity, r.action))
+            .collect();
+        let expected: Vec<_> = expected
+            .into_iter()
+            .map(|(t, p, s)| (t, p, s, RuleAction::Veto))
+            .collect();
+        assert_eq!(
+            actual, expected,
+            "拆分后 25 条规则的类别/模式/严重度/顺序必须逐字一致"
+        );
     }
 
     #[test]

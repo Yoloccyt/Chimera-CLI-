@@ -14,38 +14,49 @@
 //!       Idle ──────────────────────────► VetoCheck
 //!        ▲                                 │
 //!        │                                 ├── VetoTriggered ──► Vetoed (终态)
-//!        │                                 │
-//!        │                            DebateStarted
-//!        │                                 │
-//!        │                                 ▼
-//!        │                              Debating
-//!        │                                 │
-//!        │                    ┌────────────┴────────────┐
-//!        │                    │                         │
-//!        │             FastPathResolved         OpinionsCollected
-//!        │             (0 参与者直接决议)               │
-//!        │                    │                         ▼
-//!        │                    │                       Voting
-//!        │                    │                         │
-//!        │                    │            ┌────────────┼────────────┐
-//!        │                    │            │            │            │
-//!        │                    │     ConsensusReached   │      VetoTriggered
-//!        │                    │            │            │            │
-//!        │                    ▼            ▼            ▼            ▼
-//!        │                Accepted (终态)  │        Rejected (终态)  │
-//!        │                    │            └────────────┴────────────┘
-//!        │                    │                         │
-//!        └──────────Reset─────┴─────────────────────────┘
+//!        │                                 │                       ▲
+//!        │                            DebateStarted                │
+//!        │                                 │                       │
+//!        │                                 ▼                       │
+//!        │                              Debating                   │
+//!        │                                 │                       │
+//!        │                    ┌────────────┴────────────┐          │
+//!        │                    │                         │          │
+//!        │             FastPathResolved         OpinionsCollected  │
+//!        │             (0 参与者直接决议)               │          │
+//!        │                    │                         ▼          │
+//!        │                    │                       Voting ──────┘
+//!        │                    │                         │  VetoTriggered
+//!        │                    │            ┌────────────┴────────────┐
+//!        │                    │            │                         │
+//!        │                    │     ConsensusReached          ConsensusFailed
+//!        │                    │            │                         │
+//!        │                    ▼            ▼                         ▼
+//!        │                Accepted (终态)                        Rejected (终态)
+//!        │                    │                                       │
+//!        └──────────Reset─────┴───────────────────────────────────────┘
+//!          (Accepted / Rejected / Vetoed 三个终态均仅经 Reset 回到 Idle)
 //! ```
+//!
+//! 合法转移边（与 [`transition`] 逐条对应）：
+//! - `Idle --ProposalSubmitted--> VetoCheck`
+//! - `VetoCheck --VetoTriggered--> Vetoed`（Layer-0 Skeptic 前置否决）
+//! - `VetoCheck --DebateStarted--> Debating`（含 FastPath 0 参与者）
+//! - `Debating --FastPathResolved--> Accepted`（FastPath 无 Opinion 直接决议）
+//! - `Debating --OpinionsCollected--> Voting`
+//! - `Voting --VetoTriggered--> Vetoed`（Layer-1 Skeptic 投票期否决）
+//! - `Voting --ConsensusReached--> Accepted`
+//! - `Voting --ConsensusFailed--> Rejected`
+//! - `Accepted / Rejected / Vetoed --Reset--> Idle`（终态唯一出口）
 //!
 //! # 状态语义
 //! - **Idle**: 无活跃审议,等待新提案
 //! - **VetoCheck**: Skeptic 恶意意图检测(辩论前,红队防线)
-//! - **Debating**: 5 角色并行提供 Opinion(Architect/Skeptic/Optimizer/Librarian/Bard)
+//! - **Debating**: 0(FastPath)/3(Simplified)/5(Full/Override) 角色提供 Opinion
 //! - **Voting**: 投票计数(VoteCounter::count_votes)
-//! - **Accepted**: 共识达成(终态,赞成率 ≥ 阈值且无否决)
+//! - **Accepted**: 共识达成或 FastPath 直接决议(终态)
 //! - **Rejected**: 赞成率不足(终态,approval < threshold)
-//! - **Vetoed**: Skeptic 否决(终态,安全机制,与 Rejected 区分以触发能力冻结)
+//! - **Vetoed**: Layer-0 前置或 Layer-1 投票期 Skeptic 否决(终态,触发能力冻结)
 //!
 //! # 纯函数设计(WHY)
 //! `transition()` 是纯函数(无副作用,无状态),输入 `(state, event)` 输出 `Option<state>`。
@@ -69,7 +80,7 @@ use crate::error::ParliamentError;
 /// ReasoningState 七态状态机 — 跟踪 Parliament 审议流程的完整生命周期
 ///
 /// 对应 `debate::Parliament::deliberate` 的 7 个阶段:
-/// Idle → VetoCheck → (Vetoed | Debating → Voting → (Accepted | Rejected)) → Idle
+/// Idle → VetoCheck → (Vetoed | Debating → (Accepted | Voting → (Accepted | Rejected | Vetoed))) → Idle
 ///
 /// # 设计决策(WHY)
 /// - Vetoed 独立于 Rejected:否决是安全机制(红队防线),需触发能力冻结,
@@ -308,6 +319,13 @@ pub fn transition(state: ReasoningState, event: ReasoningEvent) -> Option<Reason
 /// WHY: 让 `deliberate_with_policy` / `run_deliberation` / Layer-0 前置否决与
 /// 本转移表共享同一真值源，避免执行链阶段顺序与状态机定义各自漂移。
 /// 乱序或跨阶段跳跃立即返回 `ParliamentError::InvalidInput`，不修改当前状态。
+///
+/// # 错误退出时的非终态语义
+/// 本守卫为调用方栈上的一次性局部值，不实现 `Drop` 自动复位。当审议以
+/// `Err` 中止（如 `run_deliberation` 在 0 路 Opinion 完成时返回
+/// `ParliamentError::DebateTimeout`）时，`trace` 停留在出错前的非终态
+/// （如 `Debating`）并随栈帧直接丢弃，**不会**补做 `Reset` 回到 `Idle`。
+/// 调用方不得在 `Err` 后复用该 `trace`，也不得假设 `Err` 时 `state() == Idle`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeliberationTrace {
     state: ReasoningState,

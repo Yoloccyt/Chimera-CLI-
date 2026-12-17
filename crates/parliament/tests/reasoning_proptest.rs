@@ -42,17 +42,9 @@ fn any_state() -> impl Strategy<Value = ReasoningState> {
     ]
 }
 
-/// 生成任意 ReasoningEvent 的策略
+/// 生成任意 ReasoningEvent 的策略（直接采样 `ReasoningEvent::all()`，新增事件如 FastPathResolved 自动纳入全部 proptest）
 fn any_event() -> impl Strategy<Value = ReasoningEvent> {
-    prop_oneof![
-        Just(ReasoningEvent::ProposalSubmitted),
-        Just(ReasoningEvent::VetoTriggered),
-        Just(ReasoningEvent::DebateStarted),
-        Just(ReasoningEvent::OpinionsCollected),
-        Just(ReasoningEvent::ConsensusReached),
-        Just(ReasoningEvent::ConsensusFailed),
-        Just(ReasoningEvent::Reset),
-    ]
+    prop::sample::select(ReasoningEvent::all().to_vec())
 }
 
 /// 生成事件序列的策略(长度 1-100)
