@@ -6,6 +6,11 @@
 #      默认 audit-level=high:高危问题阻塞合入,中低危仅告警。
 name: Zizmor (workflow security)
 
+# A-29：同 ref 仅保留最新一次 workflow 安全扫描
+concurrency:
+  group: zizmor-${{ github.ref }}
+  cancel-in-progress: true
+
 on:
   schedule:
     # 每日 UTC 06:00 执行(北京时间 14:00,在 deny.yml 05:00 之后)

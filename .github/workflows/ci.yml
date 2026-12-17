@@ -160,7 +160,9 @@ jobs:
           python3 scripts/check_l3_producer_presence.py --selftest
           # --ci = 只跑 CI 面（跳过清单声明 ci_exempt 的门）；缺少该旗标会把
           # Windows 权威执行体（.ps1）与收口审计项一起拖进阻塞面并被读成红。
-          python3 scripts/run_gate_manifest.py --ci --jobs 4
+          # A-27：省略 --jobs，由 govd 按任务资源构成 + 主机资源推导（纯 light/io 面用满逻辑核，
+          # heavy/cargo 面保守压制；不再显式 --jobs 4 绕过主机压制）。
+          python3 scripts/run_gate_manifest.py --ci
 
 
       # WHY: ubuntu-latest 预装 stable 工具链;显式补齐 rustfmt/clippy 组件以防缺失。

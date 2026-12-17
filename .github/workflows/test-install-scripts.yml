@@ -1,5 +1,10 @@
 name: Test Install Scripts
 
+# A-29：安装脚本测试按 ref 串行，避免 schedule 与 release.published 重叠排队（不取消已启动任务）
+concurrency:
+  group: test-install-scripts-${{ github.ref }}
+  cancel-in-progress: false
+
 # ============================================================
 # 安装脚本端到端测试 CI
 #

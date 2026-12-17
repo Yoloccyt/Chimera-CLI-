@@ -3,6 +3,11 @@
 # 防止引入含 CVE 的依赖。对应审计 F-012 修复。
 name: Security Audit
 
+# A-29：同 ref 仅保留最新一次审计任务（避免重复排队占资源）
+concurrency:
+  group: security-audit-${{ github.ref }}
+  cancel-in-progress: true
+
 on:
   schedule:
     # 每日 UTC 02:00 执行(北京时间 10:00)
