@@ -165,14 +165,14 @@ impl VariantPool {
 ///
 /// WHY 独立函数而非闭包:返回引用需显式生命周期标注('a 绑定输入切片),
 /// 闭包推断会将引用限制在闭包局部作用域导致编译错误。
-fn best_by_perf(mut candidates: Vec<&VariantContract>) -> Option<&VariantContract> {
-    candidates.sort_by(|a, b| {
-        b.expected_performance
-            .partial_cmp(&a.expected_performance)
+fn best_by_perf(candidates: Vec<&VariantContract>) -> Option<&VariantContract> {
+    // 线性 Top-1（避免 sort_by O(n log n) 与中间排序开销；性能降序→spec_version 降序）
+    candidates.into_iter().max_by(|a, b| {
+        a.expected_performance
+            .partial_cmp(&b.expected_performance)
             .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| b.variant_id.spec_version.cmp(&a.variant_id.spec_version))
-    });
-    candidates.into_iter().next()
+            .then_with(|| a.variant_id.spec_version.cmp(&b.variant_id.spec_version))
+    })
 }
 
 #[cfg(test)]

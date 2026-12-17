@@ -24,7 +24,6 @@
 ssra-fusion/templates.rs:166        lru_evict              DEFER   全排序 take(to_remove) 选最旧;现依赖 sort 稳定性做同时间戳淘汰选择,迁移前需先加 id tie-break(否则淘汰对象改变=行为变更),ISLAND 降级处理
 
 # --- top-1 / 小 k 语义(k 恒定小或建议改 max_by,非 select 收益面) ---
-parliament/variant_pool.rs:169      best_by_perf           GRAY    sort 后 next() 取 top-1,正解是 iterator.max_by O(n),不属 #8 的 top-k 族;留待 C14 微清扫
 mlc-engine/on_demand_synthesizer.rs:183 ancestors take(3)  GRAY    祖先链规模小(层级结构,k=3);k 与 n 同数量级时退化全排,xts 无收益
 mlc-engine/on_demand_synthesizer.rs:237 siblings take(2)   GRAY    同上,k=2 小列表
 gsoe-evolution/four_operators.rs:334 crossover_parents     GRAY    候选集 <=10(query top10 上游已限),k>=n 等价全排(xts 文档口径)

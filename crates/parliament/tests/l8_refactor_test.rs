@@ -1,0 +1,169 @@
+//! L8 重构护栏测试（E-03/E-04/E-06/E-07/E-08/E-09/E-12）
+//!
+//! 覆盖：构造校验、策略封顶两级单调、缓存内容摘要与 Skeptic 前置、
+//! 意见规范序/决议哈希确定性、override 收尾副作用、观测计数。
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::sync::Arc;
+
+use event_bus::EventBus;
+use nexus_contracts::{
+    ActivationStrategy, ParliamentPolicy, Quest, Task, TaskStatus, ThinkingMode,
+};
+use parliament::{
+    Consensus, Parliament, ParliamentConfig, ParliamentErrorKind, Proposal, StrategyCapGuard,
+    VetoOverrideTicket,
+};
+
+fn make_quest(quest_id: &str) -> Quest {
+    Quest {
+        quest_id: quest_id.into(),
+        title: "L8 重构测试".into(),
+        tasks: vec![Task {
+            task_id: "t-1".into(),
+            description: "任务 1".into(),
+            status: TaskStatus::Pending,
+            dependencies: vec![],
+        }],
+        thinking_mode: ThinkingMode::Fast,
+        checkpoint_id: None,
+        priority: 128,
+    }
+}
+
+#[test]
+fn try_new_rejects_invalid_config_with_kind_config() {
+    let invalid = ParliamentConfig {
+        architect_weight: 0.9,
+        ..Default::default()
+    };
+    let err = match Parliament::try_new(invalid, EventBus::new()) {
+        Ok(_) => panic!("非法配置应被 try_new 拒绝"),
+        Err(e) => e,
+    };
+    assert_eq!(err.kind(), ParliamentErrorKind::Config);
+    assert!(Parliament::try_new(ParliamentConfig::default(), EventBus::new()).is_ok());
+}
+
+#[test]
+fn with_strategy_cap_shares_arc() {
+    let guard = Arc::new(StrategyCapGuard::default());
+    let parliament = Parliament::new(ParliamentConfig::default(), EventBus::new())
+        .with_strategy_cap(Arc::clone(&guard));
+    assert!(Arc::ptr_eq(parliament.strategy_cap(), &guard));
+}
+
+#[test]
+fn strategy_cap_dashboard_tighten_is_monotone_and_clear_restores_hysteresis() {
+    let guard = StrategyCapGuard::default();
+    assert_eq!(guard.current_cap(), ActivationStrategy::Full);
+    guard.tighten_dashboard(ActivationStrategy::FastPath);
+    assert_eq!(guard.current_cap(), ActivationStrategy::FastPath);
+    // Red→Yellow：再次收紧 Simplified 不得抬升
+    let _ = guard.tighten_dashboard(ActivationStrategy::Simplified);
+    assert_eq!(guard.current_cap(), ActivationStrategy::FastPath);
+    guard.clear_dashboard_cap();
+    assert_eq!(guard.current_cap(), ActivationStrategy::Full);
+
+    // ratio 滞后带降到 Simplified 后，仪表盘收紧/清除不应覆盖 ratio cap
+    let guard = StrategyCapGuard::default();
+    for _ in 0..3 {
+        guard.observe(2.0, 1.0);
+    }
+    assert_eq!(guard.current_cap(), ActivationStrategy::Simplified);
+    guard.tighten_dashboard(ActivationStrategy::FastPath);
+    assert_eq!(guard.current_cap(), ActivationStrategy::FastPath);
+    guard.clear_dashboard_cap();
+    assert_eq!(
+        guard.current_cap(),
+        ActivationStrategy::Simplified,
+        "清除仪表盘 cap 只恢复 hysteresis_cap，不覆盖 ratio 封顶"
+    );
+}
+
+#[tokio::test]
+async fn cache_digest_and_skeptic_precede_cache() {
+    let parliament = Parliament::new(ParliamentConfig::default(), EventBus::new());
+    let quest = make_quest("q-cache");
+
+    // 首次合法提案 → Reached 并写入缓存
+    let benign = Proposal::new("p-same", "q-cache", "整理文档并补充注释", 0.1);
+    let first = parliament.deliberate(&quest, &benign).await.unwrap();
+    assert!(first.is_reached(), "合法提案应达成共识: {first:?}");
+    let snap1 = parliament.observability_snapshot();
+    assert_eq!(snap1.cache_misses, 1);
+    assert_eq!(snap1.cache_hits, 0);
+
+    // 完全相同内容 → 命中缓存（Skeptic 先执行后查询缓存），无新事件
+    let second = parliament.deliberate(&quest, &benign).await.unwrap();
+    assert_eq!(first, second);
+    let snap2 = parliament.observability_snapshot();
+    assert_eq!(snap2.cache_hits, 1);
+    assert_eq!(snap2.cache_misses, 1);
+
+    // 同 proposal_id 不同内容（恶意）→ digest 不匹配 + Skeptic 前置 → Vetoed
+    let malicious = Proposal::new("p-same", "q-cache", "echo $(whoami)", 0.1);
+    let vetoed = parliament.deliberate(&quest, &malicious).await.unwrap();
+    assert!(vetoed.is_vetoed(), "恶意提案不得命中旧缓存: {vetoed:?}");
+    let snap3 = parliament.observability_snapshot();
+    assert!(snap3.vetoes >= 1);
+}
+
+#[tokio::test]
+async fn decision_hash_stable_across_fresh_deliberations() {
+    let quest = make_quest("q-hash");
+    let proposal = Proposal::new("p-hash", "q-hash", "梳理模块边界并补充文档", 0.1);
+
+    let p1 = Parliament::new(ParliamentConfig::default(), EventBus::new());
+    let c1 = p1.deliberate(&quest, &proposal).await.unwrap();
+    let p2 = Parliament::new(ParliamentConfig::default(), EventBus::new());
+    let c2 = p2.deliberate(&quest, &proposal).await.unwrap();
+
+    match (c1, c2) {
+        (
+            Consensus::Reached {
+                decision_hash: h1, ..
+            },
+            Consensus::Reached {
+                decision_hash: h2, ..
+            },
+        ) => assert_eq!(h1, h2, "同输入决议哈希应确定（规范序）"),
+        other => panic!("期望两次均 Reached，实际: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn override_completion_pushes_quality_and_counts_override() {
+    let parliament = Parliament::new(ParliamentConfig::default(), EventBus::new());
+    let quest = make_quest("q-override");
+    let proposal = Proposal::new("p-ov", "q-override", "echo $(whoami)", 0.2);
+    let ticket = VetoOverrideTicket::new("p-ov", "legitimate shell script", "admin:alice").unwrap();
+
+    let consensus = parliament
+        .reopen_veto(&quest, &proposal, &ticket)
+        .await
+        .unwrap();
+    assert!(!consensus.is_vetoed(), "有效票据应覆盖否决: {consensus:?}");
+    let snap = parliament.observability_snapshot();
+    assert_eq!(snap.override_total, 1);
+    assert_eq!(snap.deliberations_total, 1);
+    assert!(snap.quality_pushes >= 1, "override 完成应收尾推送质量趋势");
+}
+
+#[tokio::test]
+async fn fastpath_observability_counts_path() {
+    let parliament = Parliament::new(ParliamentConfig::default(), EventBus::new());
+    let quest = make_quest("q-fast");
+    let proposal = Proposal::new("p-fast", "q-fast", "整理文档并补充注释", 0.1);
+    let policy = ParliamentPolicy::Static(ActivationStrategy::FastPath);
+    let consensus = parliament
+        .deliberate_with_policy(&quest, &proposal, &policy)
+        .await
+        .unwrap();
+    assert!(consensus.is_reached());
+    let snap = parliament.observability_snapshot();
+    assert_eq!(snap.deliberations_total, 1);
+    assert_eq!(snap.fastpath_total, 1);
+    assert_eq!(snap.full_total, 0);
+}
