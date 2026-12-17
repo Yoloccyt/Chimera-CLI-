@@ -2058,3 +2058,15 @@ exclusive = ""
 note = "夹具证明 E1/E2 双向：use anyhow 必红且点名行号 / 缺 #[non_exhaustive] 必红且给出豁免键 / 带属性必绿 / pub struct *Error 同样受检 / 豁免台账命中必绿而其他类型仍红 / 登记项已消失必红 / 无理由的豁免行退 2 / 注释里的 anyhow 与 E3 痕迹不误报 / 仅 E3 命中退 0 且打印 WARN / #[cfg(test)] mod X; 外部测试文件不在扫描面 / 扫面低于地板与 crate 目录缺失退 2。夹具走生产同一 judge，不是另写一套。"
 ci_exempt = "纯静态只读门（零编译、零 cargo）；本次波次未接 CI workflow，收口时由 run_gate_manifest.py 承载（run_gate_manifest 覆盖本清单全部门）"
 
+[[gate]]
+id = "G-169"
+spec_ref = "ADR-326 `2（分支治理：可恢复性 / 可持续性两条判据）"
+cmd = "{python} scripts/check_branch_hygiene.py"
+expect = 0
+kind = "light"
+test_kind = "cross_crate"
+group = "governance"
+concurrency = 1
+resource = "io"
+note = "分支治理门（只读本地 git 事实，零网络零编译）：J1 有独立提交却无同 SHA 远端副本 ⇒ 红（豁免逐条登记在 scripts/branch_hygiene_freeze.txt 的 [no-remote-copy]，必须给理由）；J2 僵尸分支（已并入 trunk 却仍留在本地）数量超上限 ⇒ 红（上限在 [merged-zombie-ceiling]，只减不增）；J3 拿不到分支列表 / 找不到 trunk 引用 / 缺登记册 ⇒ 退 2 不判绿"
+ci_exempt = "维护者侧门：判据读本机 git 分支列表，而 CI 检出为 detached HEAD 且无本地分支 ⇒ 扫描面必然塌（退 2），故不进 CI 阻塞面；由维护者在合入前本地跑（与 G-160 同为独立执行通道）"
