@@ -7,7 +7,7 @@ Why this gate exists
 `nexus-contracts::spec::harness_spec::ImmutableSurface` enumerates the event
 variants whose channel/severity semantics may never evolve. ADR-212 section 7.1
 raised its Critical coverage 6 -> 17: the 16 mpsc-bypass variants pinned by
-`event-bus/src/bus.rs::CRITICAL_MPSC_VARIANTS`, plus broadcast-only
+`event-bus/src/bus/mod.rs::CRITICAL_MPSC_VARIANTS`, plus broadcast-only
 `CheckpointSaved`. The bus side already carries FIVE locks (D-8 dual list,
 count const, lane list, perf-redline prose lock...), but ALL of them live INSIDE
 event-bus. Measured 2026-10-15: adding a new mpsc-Critical variant turns those
@@ -55,7 +55,14 @@ ROOT = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
 import check_l0_purity as purity  # noqa: E402  (same blanking lexer as the gate family)
 
-BUS_FILE = os.path.join(ROOT, "crates", "event-bus", "src", "bus.rs")
+# WHY bus/mod.rs and not bus.rs: event-bus was split into the bus/ submodules
+# (commit ad6d7a62); is_critical_mpsc_event and CRITICAL_MPSC_VARIANTS moved
+# into bus/mod.rs with it. An anchor left on the deleted bus.rs makes this gate
+# find no input, exit 2 ("undecidable"), and STOP REVIEWING -- an env verdict is
+# not a red one. Keeping the anchor on the live file is a hard precondition.
+# NOTE this file must stay ASCII (project convention: CJK literals break the
+# Windows cp936 parse class of failures) -- use \uXXXX escapes instead.
+BUS_FILE = os.path.join(ROOT, "crates", "event-bus", "src", "bus", "mod.rs")
 SURFACE_FILE = os.path.join(ROOT, "crates", "nexus-contracts", "src", "spec",
                             "harness_spec.rs")
 

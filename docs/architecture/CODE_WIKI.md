@@ -119,7 +119,9 @@ L1   Core ─────── nexus-core · event-bus · nexus-events · nexus
 > 一律记 **L10 Interface**；而机器权威
 > `scripts/check_dependency_rules.sh:86`（`.ps1:93` 同步）把它记成 **L7 Execution**，
 > 且 `crates/csn-substitutor/src/lib.rs:2` 的自述头 `//! LAYER: L7` **与门一致**（2026-09-24 实测校正：本句旧版误记为"`:3` 自述头一律记 L10"——`:3` 是 `ROLE:` 行，头实际在 `:2` 且写 L7）。
-> 该分歧早在 `docs/architecture/_blueprints/three-ring-reorg/Phase0_评估报告_v2.20.md:109` 就以
+> 该分歧早在 `docs/architecture/ADR-189-csn-substitutor-layer-L10.md:13` 就以
+> （当年登记于本地蓝图文档 `docs/architecture/_blueprints/three-ring-reorg/Phase0_评估报告_v2.20.md`——
+> 按仓库 `*.md` 策略该类文档只在本地保留、不入远程仓库，仓内权威落点是上面那份 ADR）就以
 > 「按根 Cargo.toml 归 L7；与 §2.1 冲突」登记过，但没有裁决记录 ⇒ 后果是**门按 L7 放行、文档按 L10 约束**，
 > csn 若新增指向 L8/L9 的向上依赖边，`check_dependency_rules.sh` 不会报警。修法二选一待治理裁决
 > （2026-09-24 代价结构校正：**自述头不是可独立改的一处**——`scripts/crate_contract.py`(G-58/G-59) 的 LAYER 字段就是按 `layer_of()` **派生**再比对，

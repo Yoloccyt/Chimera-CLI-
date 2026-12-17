@@ -123,6 +123,14 @@ NEGATION = (
     #     into the ratchet -- those lines are reworded at the source instead.
     u"\u5df2\u5e9f\u6b62",                           # "narrative has been retired"
     u"\u523b\u610f\u4e0d\u5b9e\u73b0",               # "deliberately not implemented"
+    # 2026-12-17 (G-53 false positive): a refutation whose shape the
+    # vocabulary lacked -- crates/gqep-executor/src/tool_plane/scheduler.rs:114
+    # says the NOT-IMPL state no longer exists (ADR-234 D4 flipped the paired
+    # control test). Scoring that line charged a retired state as live WIP debt.
+    # WHY the shape is safe to recognise: unlike the third-person form
+    # ("Rust did not implement X for Y", which stays OUT on purpose because it
+    # needs real syntax), this is a self-contained refutation of a named state.
+    u"\u4e0d\u590d\u5b58\u5728",                        # "no longer exists"
 )
 
 
@@ -363,6 +371,10 @@ def selftest():
         "// \u63a8\u7406\u4fa7\u76ee\u524d\u4e3a\u6a21\u62df\u5b9e\u73b0": "SIMULATED-CN",            # cue "目前"
         "// \u4e09\u6a21\u6001\u6052\u964d\u7ea7\uff08\u65e0\u6743\u91cd\uff09": "DEGRADE-CN",
         "// \u4e8b\u4ef6\u9762\u5c1a\u672a\u5b9e\u73b0": "NOT-IMPL-CN",
+        # G-53 false positive (2026-12-17): verbatim shape from
+        # crates/gqep-executor/src/tool_plane/scheduler.rs:114 -- a refutation
+        # of the NOT-IMPL state, which the NEGATION vocabulary lacked.
+        "// \u5bf9\u7167\u6d4b\u8bd5\u540c\u6279\u7ffb\u8f6c\uff08\u300c\u672a\u5b9e\u73b0\u300d\u72b6\u6001\u4e0d\u590d\u5b58\u5728\uff09": None,
         # refutations must NOT count:
         "// MOCK-ONLY \u5df2\u79fb\u9664\uff0c\u73b0\u5728\u662f\u771f\u5b9e\u73b0": None,
         "// \u65e7\u540d PlaceholderEmbedding \u5df2\u5220\u9664": None,
