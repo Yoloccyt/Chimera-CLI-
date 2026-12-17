@@ -56,9 +56,9 @@ cargo clippy --workspace --all-targets --jobs 2 -- -D warnings   # --jobs 2 规�
 
 发布前的完整门禁清单（含 `cargo audit` 的 ignore 清单——条数以 `.github/workflows/audit.yml` 的 `Run security audit` 步骤现取，不在本文件登记；fuzz 委托 Linux CI、Docker 三级降级验证）以 `.claude/CLAUDE.md` §2 与 §「发布前检查清单」为准；红线与 async 反模式清单见 `agents.md` §4.4 / §6.2。
 
-## 已知待决事项
+## 许可证
 
-- **许可证口径不一致（需治理裁决）**：仓库根 `LICENSE` 文件正文是 **Apache-2.0**，而 `Cargo.toml` 的 `workspace.package.license = "MIT"`。两处矛盾，本文件不擅自择一；在统一之前，任何对外发布/合规声明都应先修正此冲突。
+本项目采用 **Apache-2.0**：许可证正文见仓库根 [`LICENSE`](LICENSE)，manifest 口径见 [`Cargo.toml`](Cargo.toml) 的 `workspace.package.license`（各 crate 经 `license.workspace = true` 继承），镜像标签由 [`Dockerfile`](Dockerfile) 的 OCI `licenses` 字段派生。口径统一依据见 [ADR-394](docs/architecture/ADR-394-license-apache-2.0-unification.md)。
 
 ## 贡献
 

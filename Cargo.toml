@@ -99,7 +99,7 @@ edition = "2021"
 # 2024 迁移（RPIT 捕获/unsafe 属性/set_var 语义）为独立后续项目，不入性能工单。
 rust-version = "1.97"
 authors = ["Aether CLI Team <team@aether.dev>"]
-license = "MIT"
+license = "Apache-2.0"
 
 # ============================================================
 # E-5(四维深审 Phase 3)：lint 统一治理——本块对未 opt-in 的 crate 完全惰性
