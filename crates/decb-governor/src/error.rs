@@ -8,6 +8,22 @@
 
 use thiserror::Error;
 
+/// DECB 错误归因分类（供上层统一映射/告警）
+///
+/// 加性类型：不改变既有 `DecbError` 变体与 Display 文案。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum DecbErrorKind {
+    /// 预算超限
+    BudgetExceeded,
+    /// 预算系数非法
+    InvalidCoefficient,
+    /// Degraded 模式下拒绝
+    DegradedRejected,
+    /// 配置非法（含锁中毒映射的 ConfigError）
+    Config,
+}
+
 /// DECB 治理器错误类型
 ///
 /// WHY:DECB 作为预算治理器,需要在预算超限、系数非法、降级拒绝等场景
@@ -62,6 +78,18 @@ pub enum DecbError {
     },
 }
 
+impl DecbError {
+    /// 稳定错误归因
+    pub fn kind(&self) -> DecbErrorKind {
+        match self {
+            Self::BudgetExceeded { .. } => DecbErrorKind::BudgetExceeded,
+            Self::InvalidCoefficient { .. } => DecbErrorKind::InvalidCoefficient,
+            Self::DegradedModeRejected { .. } => DecbErrorKind::DegradedRejected,
+            Self::ConfigError { .. } => DecbErrorKind::Config,
+        }
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)] // test-module unwrap is the Rust idiom; E-5 targets production code
 mod tests {
@@ -105,5 +133,40 @@ mod tests {
             detail: "threshold inverted".into(),
         };
         assert!(err.to_string().contains("threshold inverted"));
+    }
+
+    #[test]
+    fn error_kind_maps_all_decb_variants() {
+        let cases = [
+            (
+                DecbError::BudgetExceeded {
+                    budget_type: "t".into(),
+                    current: 2,
+                    limit: 1,
+                },
+                DecbErrorKind::BudgetExceeded,
+            ),
+            (
+                DecbError::InvalidCoefficient {
+                    value: 2.0,
+                    reason: "x".into(),
+                },
+                DecbErrorKind::InvalidCoefficient,
+            ),
+            (
+                DecbError::DegradedModeRejected {
+                    quest_id: "q".into(),
+                    reason: "x".into(),
+                },
+                DecbErrorKind::DegradedRejected,
+            ),
+            (
+                DecbError::ConfigError { detail: "x".into() },
+                DecbErrorKind::Config,
+            ),
+        ];
+        for (err, expected) in cases {
+            assert_eq!(err.kind(), expected);
+        }
     }
 }

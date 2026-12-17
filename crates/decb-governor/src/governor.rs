@@ -153,10 +153,12 @@ impl DecbGovernor {
 
         let clamped = coefficient.clamp(0.0, 1.0);
 
-        // 更新当前系数(用于统计快照)
-        if let Ok(mut coef) = self.current_coefficient.lock() {
-            *coef = clamped;
-        }
+        // 更新当前系数(用于统计快照)；毒锁自愈（状态仅单值，残留仅一次偏差）
+        let mut coef = self
+            .current_coefficient
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *coef = clamped;
 
         clamped
     }
@@ -524,14 +526,23 @@ impl DecbGovernor {
     ///
     /// 清零累计消耗、计数器,档位恢复到 HighTier。
     pub fn reset_budget(&self) {
-        if let Ok(mut total) = self.total_consumption.lock() {
+        {
+            let mut total = self
+                .total_consumption
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             *total = 0.0;
         }
         self.consumption_count.store(0, Ordering::Relaxed);
-        if let Ok(mut coef) = self.current_coefficient.lock() {
+        {
+            let mut coef = self
+                .current_coefficient
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             *coef = 1.0;
         }
-        if let Ok(mut state) = self.tier_state.lock() {
+        {
+            let mut state = self.tier_state.lock().unwrap_or_else(|e| e.into_inner());
             state.current_tier = BudgetTier::HighTier;
             state.last_switch_time = None;
         }
