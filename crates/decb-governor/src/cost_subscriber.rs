@@ -31,20 +31,13 @@ pub fn spawn_cost_subscriber(
         loop {
             match rx.recv().await {
                 Ok(NexusEvent::StreamSessionCompleted {
-                    cost_actual_micro,
-                    ttft_ms,
-                    ..
+                    cost_actual_micro, ..
                 }) => {
                     if cost_actual_micro == 0 {
                         // 语义缓存命中/零成本：不记账，避免零成本空转
                         continue;
                     }
-                    let consumption = BudgetConsumption {
-                        token_count: 0,
-                        tool_call_count: 0,
-                        context_load_count: ttft_ms,
-                        total_cost: cost_actual_micro as f64 / MICRO_PER_CENT,
-                    };
+                    let consumption = BudgetConsumption::from_session_micro(cost_actual_micro);
                     if let Err(e) = governor.record_consumption(&consumption) {
                         tracing::warn!(error = %e, cost_actual_micro, "DECB 成本记账失败");
                     }
@@ -94,6 +87,13 @@ mod tests {
         // 10_000 微元 = 1 美分；1_000_000 微元 = 100 美分
         assert!((10_000f64 / MICRO_PER_CENT - 1.0).abs() < f64::EPSILON);
         assert!((1_000_000f64 / MICRO_PER_CENT - 100.0).abs() < f64::EPSILON);
+        assert!(
+            (BudgetConsumption::from_session_micro(10_000).total_cost - 1.0).abs() < f64::EPSILON
+        );
+        assert!(
+            (BudgetConsumption::from_session_micro(1_000_000).total_cost - 100.0).abs()
+                < f64::EPSILON
+        );
     }
 
     #[tokio::test]

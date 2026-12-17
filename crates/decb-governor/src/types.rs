@@ -15,6 +15,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::cost_subscriber::MICRO_PER_CENT;
 use crate::error::DecbError;
 
 // ============================================================
@@ -128,6 +129,19 @@ impl BudgetConsumption {
             tool_call_count,
             context_load_count,
             total_cost: 0.0,
+        }
+    }
+
+    /// 从会话微元成本构造消耗记录（callback 与 subscriber 共用的唯一换算入口）
+    ///
+    /// 按 `MICRO_PER_CENT`（1 美分 = 10,000 微元）折算为美分；
+    /// 首 Token 延迟属于时延指标而非上下文加载，不计入 `context_load_count`。
+    pub fn from_session_micro(cost_micro: u64) -> Self {
+        Self {
+            token_count: 0,
+            tool_call_count: 0,
+            context_load_count: 0,
+            total_cost: cost_micro as f64 / MICRO_PER_CENT,
         }
     }
 }
@@ -358,6 +372,29 @@ mod tests {
         assert_eq!(c.tool_call_count, 5);
         assert_eq!(c.context_load_count, 3);
         assert!((c.total_cost - 0.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_consumption_from_session_micro() {
+        let c = BudgetConsumption::from_session_micro(5_000);
+        assert_eq!(c.token_count, 0);
+        assert_eq!(c.tool_call_count, 0);
+        assert_eq!(c.context_load_count, 0);
+        assert!((c.total_cost - 0.5).abs() < 1e-9);
+
+        let one_cent = BudgetConsumption::from_session_micro(10_000);
+        assert!((one_cent.total_cost - 1.0).abs() < f64::EPSILON);
+
+        let hundred_cents = BudgetConsumption::from_session_micro(1_000_000);
+        assert!((hundred_cents.total_cost - 100.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn test_consumption_from_session_micro_zero() {
+        assert_eq!(
+            BudgetConsumption::from_session_micro(0),
+            BudgetConsumption::zero()
+        );
     }
 
     #[test]

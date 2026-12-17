@@ -38,26 +38,22 @@ impl DecbCostCallback {
 
     /// 记录实际成本
     ///
-    /// 将实际成本构造为 `BudgetConsumption` 后调用 `DecbGovernor::record_consumption`。
-    /// `ttft_ms` 作为上下文加载次数记录（近似，用于统计），
-    /// `route_key` 仅用于日志追踪，不参与预算核算。
+    /// 将实际成本（微元）经 [`BudgetConsumption::from_session_micro`] 统一换算为美分后，
+    /// 调用 `DecbGovernor::record_consumption`。
+    /// `route_key` 仅用于日志追踪，不参与预算核算；首 Token 延迟属于时延指标，
+    /// 不参与预算核算，也不计入上下文加载次数。
     ///
     /// # 参数
     /// - `route_key`: 路由通道标识（仅日志）
-    /// - `cost_micro`: 实际成本(微元)
-    /// - `ttft_ms`: 首 Token 延迟(毫秒，作为上下文加载次数的近似)
+    /// - `cost_micro`: 实际成本(微元，1 美分 = 10,000 微元)
+    /// - `_ttft_ms`: 首 Token 延迟(毫秒，保留参数以兼容既有调用签名)
     ///
     /// # 错误处理
     /// 锁中毒或 `record_consumption` 返回错误时仅记 warning，不 panic。
-    pub fn record_cost(&self, route_key: &str, cost_micro: u64, ttft_ms: u32) {
+    pub fn record_cost(&self, route_key: &str, cost_micro: u64, _ttft_ms: u32) {
+        let consumption = BudgetConsumption::from_session_micro(cost_micro);
         match self.governor.lock() {
             Ok(gov) => {
-                let consumption = BudgetConsumption {
-                    token_count: 0,
-                    tool_call_count: 0,
-                    context_load_count: ttft_ms as u64,
-                    total_cost: cost_micro as f64,
-                };
                 if let Err(e) = gov.record_consumption(&consumption) {
                     tracing::warn!(error = %e, route_key, cost_micro, "DECB 成本回算失败");
                 }
@@ -87,15 +83,15 @@ mod tests {
     fn test_record_cost_updates_consumption() {
         let (callback, governor) = make_callback();
 
-        // 记录实际成本 5000 微元
+        // 记录实际成本 5000 微元 = 0.5 美分
         callback.record_cost("zhipu/glm-5.2", 5000, 200);
 
         // 验证消耗已更新
         let gov = governor.lock().unwrap();
         let stats = gov.get_stats();
         assert!(
-            (stats.total_consumption - 5000.0).abs() < 1e-6,
-            "total_consumption should be 5000, got {}",
+            (stats.total_consumption - 0.5).abs() < 1e-9,
+            "total_consumption should be 0.5, got {}",
             stats.total_consumption
         );
     }
@@ -110,8 +106,8 @@ mod tests {
         let gov = governor.lock().unwrap();
         let stats = gov.get_stats();
         assert!(
-            (stats.total_consumption - 3000.0).abs() < 1e-6,
-            "total_consumption should be 3000, got {}",
+            (stats.total_consumption - 0.3).abs() < 1e-9,
+            "total_consumption should be 0.3, got {}",
             stats.total_consumption
         );
     }
@@ -133,25 +129,34 @@ mod tests {
 
     #[test]
     fn test_record_cost_handles_lock_error_gracefully() {
-        // 验证锁操作异常时不会 panic
-        // 使用 `drop()` 模式持锁后立即释放，验证锁机制正常
         let governor = Arc::new(Mutex::new(
             DecbGovernor::new(DecbConfig::default()).unwrap(),
         ));
-        let callback = DecbCostCallback::new(governor.clone());
+        let callback = DecbCostCallback::new(Arc::clone(&governor));
 
-        // 正常持锁与释放
-        drop(Arc::clone(&governor).lock().unwrap());
+        // 工作线程持锁后 panic，使外层 Arc<Mutex<DecbGovernor>> 真实中毒
+        let poisoner = {
+            let governor = Arc::clone(&governor);
+            std::thread::spawn(move || {
+                let _guard = governor.lock().unwrap();
+                panic!("poison governor mutex for test");
+            })
+        };
+        assert!(
+            poisoner.join().is_err(),
+            "持锁线程应 panic 以使外层互斥锁中毒"
+        );
+        assert!(governor.is_poisoned(), "外层互斥锁应处于中毒状态");
 
-        // 锁释放后的正常操作不应 panic
+        // 锁中毒时 record_cost 仅记 warning 不 panic，且不修改消耗
         callback.record_cost("x/y", 1000, 100);
 
-        // 验证消耗已更新
-        let gov = governor.lock().unwrap();
+        let gov = governor.lock().unwrap_or_else(|e| e.into_inner());
         let stats = gov.get_stats();
         assert!(
-            (stats.total_consumption - 1000.0).abs() < 1e-6,
-            "正常操作应更新消耗"
+            (stats.total_consumption - 0.0).abs() < 1e-9,
+            "锁中毒时消耗应保持不变，实际 {}",
+            stats.total_consumption
         );
     }
 }
