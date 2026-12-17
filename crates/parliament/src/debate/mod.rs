@@ -33,6 +33,7 @@ use crate::error::ParliamentError;
 use crate::quality_trend::QualityTrendAnalyzer;
 // 悖论风险实时监控仪表盘 — 三信号融合风险监控
 use crate::paradox_dashboard::{ParadoxRiskDashboard, ParadoxRiskReport, ParadoxSignals};
+use crate::reasoning::{DeliberationTrace, ReasoningEvent};
 // P4-W14.3 S5 接缝:ParliamentLearnerHolder 承载 omega-learner 异步下发的策略
 use crate::learner_holder::ParliamentLearnerHolder;
 use crate::observability::{ParliamentObservability, ParliamentObservabilitySnapshot};
@@ -271,9 +272,9 @@ impl Parliament {
         self
     }
 
-    /// 读取实例级观测快照（弱一致：各字段独立 Relaxed 读）
+    /// 读取实例级观测快照（弱一致：各字段独立 Relaxed 读，含 EventBus Critical 健康计数）
     pub fn observability_snapshot(&self) -> ParliamentObservabilitySnapshot {
-        self.observability.snapshot()
+        self.observability.snapshot_with_bus(&self.event_bus)
     }
 
     /// 获取悖论风险仪表盘当前报告（真实协调比率、滑窗否决率、共识健康分与预警计数）
@@ -474,93 +475,32 @@ impl Parliament {
         // 仅做上界不改写学习器输出;Skeptic 检测(下方步骤 0)不受封顶影响。
         let effective_strategy = self.select_effective_strategy(proposal, policy);
 
+        let mut trace = DeliberationTrace::new();
+        trace.step(ReasoningEvent::ProposalSubmitted)?;
+
+        // 步骤 0:Skeptic 前置否决(先于缓存查询,命中不得绕过红队否决)
+        if let Some(vetoed) = self
+            .check_layer0_veto(
+                quest,
+                proposal,
+                effective_strategy,
+                debate_start,
+                &mut trace,
+            )
+            .await?
+        {
+            return Ok(vetoed);
+        }
+
         // 缓存键 + 内容摘要（摘要用于防止同 proposal_id 内容变化命中陈旧结果）
-        // 查询时序：放在 Skeptic 检测之后（缓存命中不得绕过红队否决，I-06）
+        // 查询时序：放在 Skeptic 检测之后（缓存命中不得绕过红队否决，I-06；
+        // 前置否决已短路返回且不写缓存，此处无需为否决提案计算摘要）
         let cache_key = ProposalKey {
             proposal_id: proposal.proposal_id.clone(),
             strategy: effective_strategy.short_name().to_string(),
             risk_level_bucket: (proposal.risk_level * 20.0) as u32,
         };
         let cache_digest = content_digest(proposal);
-
-        // ============================================================
-        // 步骤 0:Skeptic 恶意意图检测(三策略共同前置,红队防线)
-        // ============================================================
-        // WHY 始终执行:恶意意图检测是安全机制,即使 FastPath 也不能绕过。
-        // 若检测到恶意模式,立即返回 Vetoed 并发布 SkepticVeto/CapabilityFrozen
-        // 事件,跳过后续所有审议流程(无论策略如何)。
-        if let Some((veto_reason, frozen_capabilities)) =
-            self.skeptic.exercise_veto(&quest.quest_id, proposal)
-        {
-            self.observability.inc_veto();
-            let veto_reason_str = format!(
-                "Skeptic 否决:{:?} 检测到恶意模式 '{}'({:?})— {}",
-                veto_reason.intent_type,
-                veto_reason.matched_pattern,
-                veto_reason.severity,
-                veto_reason.detail
-            );
-
-            error!(
-                quest_id = %quest.quest_id,
-                proposal_id = %proposal.proposal_id,
-                intent_type = %veto_reason.intent_type,
-                matched_pattern = %veto_reason.matched_pattern,
-                severity = ?veto_reason.severity,
-                "Skeptic 否决 (SkepticVeto) — 检测到恶意意图"
-            );
-
-            // 发布 SkepticVeto 事件 [Critical]
-            self.publish_skeptic_veto_event(
-                &self.event_bus,
-                &quest.quest_id,
-                &veto_reason_str,
-                &frozen_capabilities,
-            )
-            .await;
-
-            // 发布 CapabilityFrozen 事件(每个冻结能力一条)
-            for cap in &frozen_capabilities {
-                warn!(
-                    capability_id = %cap,
-                    quest_id = %quest.quest_id,
-                    reason = %veto_reason.detail,
-                    "能力冻结 (CapabilityFrozen)"
-                );
-                self.publish_capability_frozen_event(&self.event_bus, cap, &veto_reason.detail)
-                    .await;
-            }
-
-            // 否决短路路径也上报审议延迟(无投票,vote_rates 与 quality 均为 None)
-            self.publish_debate_completed_event(
-                &self.event_bus,
-                &quest.quest_id,
-                &proposal.proposal_id,
-                debate_start.elapsed().as_secs_f64() * 1000.0,
-                effective_strategy.short_name(),
-                None,
-                None,
-                "Vetoed",
-            )
-            .await;
-
-            let veto_consensus = Consensus::Vetoed {
-                veto_reason: veto_reason_str,
-                frozen_capabilities,
-            };
-            // Layer-0 前置否决同样计入否决滑窗并刷新仪表盘（无投票质量样本）
-            self.apply_quality_and_dashboard(None, &veto_consensus);
-
-            // 缓存否决结果（带内容摘要），避免相同提案再次走完整审议
-            {
-                let mut cache = self
-                    .deliberation_cache
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                cache.insert_with_digest(cache_key, cache_digest, veto_consensus.clone());
-            }
-            return Ok(veto_consensus);
-        }
 
         // ============================================================
         // 步骤 0.2:审议结果缓存查询（Skeptic 之后，命中不得绕过红队否决）
@@ -597,6 +537,7 @@ impl Parliament {
                     Some(assignment)
                 }
                 Err(e) => {
+                    self.observability.inc_cross_vendor_fallback();
                     warn!(error = %e, "跨厂商辩论准备失败，使用默认通道");
                     None
                 }
@@ -619,13 +560,16 @@ impl Parliament {
             ActivationStrategy::Full => DeliberationPath::Full,
         };
         let product = self
-            .run_deliberation(DeliberationPlan {
-                quest,
-                proposal,
-                path,
-                threshold: self.config.consensus_threshold,
-                cross_vendor: cross_vendor_assignment.as_ref(),
-            })
+            .run_deliberation(
+                DeliberationPlan {
+                    quest,
+                    proposal,
+                    path,
+                    threshold: self.config.consensus_threshold,
+                    cross_vendor: cross_vendor_assignment.as_ref(),
+                },
+                &mut trace,
+            )
             .await?;
 
         // ============================================================
@@ -641,8 +585,89 @@ impl Parliament {
             Some((cache_key, cache_digest)),
         )
         .await;
+        trace.step(ReasoningEvent::Reset)?;
 
         Ok(product.consensus)
+    }
+
+    /// Layer-0 Skeptic 前置否决短路：命中时完成状态守卫、事件发布与仪表盘收尾并返回 `Some(Vetoed)`
+    ///
+    /// 不写入缓存：Layer-0 否决每次必先于缓存查询执行，缓存中的否决条目永不可达。
+    async fn check_layer0_veto(
+        &self,
+        quest: &Quest,
+        proposal: &Proposal,
+        effective_strategy: ActivationStrategy,
+        debate_start: Instant,
+        trace: &mut DeliberationTrace,
+    ) -> Result<Option<Consensus>, ParliamentError> {
+        let Some((veto_reason, frozen_capabilities)) =
+            self.skeptic.exercise_veto(&quest.quest_id, proposal)
+        else {
+            return Ok(None);
+        };
+
+        trace.step(ReasoningEvent::VetoTriggered)?;
+        self.observability.inc_veto();
+        let veto_reason_str = format!(
+            "Skeptic 否决:{:?} 检测到恶意模式 '{}'({:?})— {}",
+            veto_reason.intent_type,
+            veto_reason.matched_pattern,
+            veto_reason.severity,
+            veto_reason.detail
+        );
+
+        error!(
+            quest_id = %quest.quest_id,
+            proposal_id = %proposal.proposal_id,
+            intent_type = %veto_reason.intent_type,
+            matched_pattern = %veto_reason.matched_pattern,
+            severity = ?veto_reason.severity,
+            "Skeptic 否决 (SkepticVeto) — 检测到恶意意图"
+        );
+
+        // 发布 SkepticVeto 事件 [Critical]
+        self.publish_skeptic_veto_event(
+            &self.event_bus,
+            &quest.quest_id,
+            &veto_reason_str,
+            &frozen_capabilities,
+        )
+        .await;
+
+        // 发布 CapabilityFrozen 事件(每个冻结能力一条)
+        for cap in &frozen_capabilities {
+            warn!(
+                capability_id = %cap,
+                quest_id = %quest.quest_id,
+                reason = %veto_reason.detail,
+                "能力冻结 (CapabilityFrozen)"
+            );
+            self.publish_capability_frozen_event(&self.event_bus, cap, &veto_reason.detail)
+                .await;
+        }
+
+        // 否决短路路径也上报审议延迟(无投票,vote_rates 与 quality 均为 None)
+        self.publish_debate_completed_event(
+            &self.event_bus,
+            &quest.quest_id,
+            &proposal.proposal_id,
+            debate_start.elapsed().as_secs_f64() * 1000.0,
+            effective_strategy.short_name(),
+            None,
+            None,
+            "Vetoed",
+        )
+        .await;
+
+        let veto_consensus = Consensus::Vetoed {
+            veto_reason: veto_reason_str,
+            frozen_capabilities,
+        };
+        // Layer-0 前置否决同样计入否决滑窗并刷新仪表盘（无投票质量样本）
+        self.apply_quality_and_dashboard(None, &veto_consensus);
+        trace.step(ReasoningEvent::Reset)?;
+        Ok(Some(veto_consensus))
     }
 
     /// 审议收尾副作用:发布 DebateCompleted + 质量趋势 + 否决滑窗/仪表盘 + 缓存
@@ -814,11 +839,14 @@ impl Parliament {
         // WHY 独立标志:覆议路径需使用 override_consensus_threshold(0.667),
         // 而常规路径使用 consensus_threshold(0.6)。此标志决定计票时选用哪个阈值。
         let mut override_active = false;
+        let mut trace = DeliberationTrace::new();
+        trace.step(ReasoningEvent::ProposalSubmitted)?;
 
         // 步骤 0:Skeptic 恶意意图检测(始终执行,覆盖不跳过检测)
         if let Some((veto_reason, frozen_capabilities)) =
             self.skeptic.exercise_veto(&quest.quest_id, proposal)
         {
+            trace.step(ReasoningEvent::VetoTriggered)?;
             let veto_reason_str = format!(
                 "Skeptic 否决:{:?} 检测到恶意模式 '{}'({:?})— {}",
                 veto_reason.intent_type,
@@ -865,7 +893,9 @@ impl Parliament {
                 .await;
 
                 // 注意:不发布 CapabilityFrozen 事件 — 覆盖意味着能力不应被冻结
-                // 提案继续进入正常辩论流程
+                // 状态守卫经 Reset 回到 Idle 后重新提交，进入正常辩论流程
+                trace.step(ReasoningEvent::Reset)?;
+                trace.step(ReasoningEvent::ProposalSubmitted)?;
             } else {
                 // === 否决路径(无覆盖或票据无效):与 deliberate() 相同 ===
                 self.observability.inc_veto();
@@ -916,6 +946,7 @@ impl Parliament {
                 };
                 // 未获覆盖的前置否决计入否决滑窗并刷新仪表盘（override 不写缓存）
                 self.apply_quality_and_dashboard(None, &veto_consensus);
+                trace.step(ReasoningEvent::Reset)?;
 
                 return Ok(veto_consensus);
             }
@@ -932,13 +963,16 @@ impl Parliament {
             self.config.consensus_threshold
         };
         let product = self
-            .run_deliberation(DeliberationPlan {
-                quest,
-                proposal,
-                path,
-                threshold,
-                cross_vendor: None,
-            })
+            .run_deliberation(
+                DeliberationPlan {
+                    quest,
+                    proposal,
+                    path,
+                    threshold,
+                    cross_vendor: None,
+                },
+                &mut trace,
+            )
             .await?;
         // override 统一收尾：DebateCompleted(strategy="full-override") + 趋势 + 仪表盘；cache=None
         self.finalize_deliberation(
@@ -951,6 +985,7 @@ impl Parliament {
             None,
         )
         .await;
+        trace.step(ReasoningEvent::Reset)?;
 
         Ok(product.consensus)
     }
@@ -1022,7 +1057,7 @@ impl Parliament {
     /// 此方法支持传入任意角色子集,复用 `FuturesUnordered` 并发收集逻辑。
     ///
     /// # 流程
-    /// 1. 为每个角色构建 Opinion 生成 future(clone quest/proposal)
+    /// 1. 为每个角色构建 Opinion 生成 future（直接借用 `&Quest`/`&Proposal`，零深拷贝）
     /// 2. `FuturesUnordered` 并发执行,带超时(`debate_timeout_ms`)
     /// 3. 超时后已收集的 Opinion 保留,未完成角色视为弃权
     ///
@@ -1044,19 +1079,13 @@ impl Parliament {
         let timeout = Duration::from_millis(self.config.debate_timeout_ms);
         let expected = roles.len();
 
-        // M1-T1.2:Arc 共享 quest/proposal,消除每角色深拷贝(O(R×T) → 仅一次 O(T))。
-        let quest_arc = std::sync::Arc::new(quest.clone());
-        let proposal_arc = std::sync::Arc::new(proposal.clone());
-        let cross_vendor_arc = cross_vendor.cloned().map(std::sync::Arc::new);
-
+        // `collect_n` 在当前调用帧内轮询完成（不 spawn 'static 任务），future 可直接借用入参，
+        // 消除每角色 `quest.clone()`/`proposal.clone()` 及 Arc 分配。
         // 槽位扇出：下标=角色序（Role::all()/SIMPLIFIED_ROLES 规范序），
         // 完成顺序不再影响输出顺序（修复 decision_hash 非确定，D-12）。
         let outcome = fanout::collect_n(expected, Some(timeout), |idx| {
             let role = roles[idx];
-            let quest = std::sync::Arc::clone(&quest_arc);
-            let proposal = std::sync::Arc::clone(&proposal_arc);
-            let cross_vendor = cross_vendor_arc.as_ref().map(std::sync::Arc::clone);
-            async move { generate_opinion(role, &quest, &proposal, cross_vendor.as_deref()).await }
+            async move { generate_opinion(role, quest, proposal, cross_vendor).await }
         })
         .await;
 

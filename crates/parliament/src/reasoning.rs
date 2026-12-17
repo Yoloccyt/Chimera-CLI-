@@ -20,19 +20,22 @@
 //!        │                                 ▼
 //!        │                              Debating
 //!        │                                 │
-//!        │                          OpinionsCollected
-//!        │                                 │
-//!        │                                 ▼
-//!        │                                Voting
-//!        │                                 │
-//!        │                      ┌──────────┴──────────┐
-//!        │                      │                     │
-//!        │               ConsensusReached      ConsensusFailed
-//!        │                      │                     │
-//!        │                      ▼                     ▼
-//!        │                  Accepted (终态)      Rejected (终态)
-//!        │                      │                     │
-//!        └──────────Reset───────┴─────────────────────┘
+//!        │                    ┌────────────┴────────────┐
+//!        │                    │                         │
+//!        │             FastPathResolved         OpinionsCollected
+//!        │             (0 参与者直接决议)               │
+//!        │                    │                         ▼
+//!        │                    │                       Voting
+//!        │                    │                         │
+//!        │                    │            ┌────────────┼────────────┐
+//!        │                    │            │            │            │
+//!        │                    │     ConsensusReached   │      VetoTriggered
+//!        │                    │            │            │            │
+//!        │                    ▼            ▼            ▼            ▼
+//!        │                Accepted (终态)  │        Rejected (终态)  │
+//!        │                    │            └────────────┴────────────┘
+//!        │                    │                         │
+//!        └──────────Reset─────┴─────────────────────────┘
 //! ```
 //!
 //! # 状态语义
@@ -56,6 +59,8 @@
 //! 3. **无意外循环**(No Unexpected Cycles): 唯一允许的循环是终态 → Idle → (下一轮审议)
 
 use serde::{Deserialize, Serialize};
+
+use crate::error::ParliamentError;
 
 // ============================================================
 // ReasoningState — 七态枚举
@@ -143,9 +148,10 @@ impl std::fmt::Display for ReasoningState {
 ///
 /// 每个事件对应 `debate::Parliament::deliberate` 流程中的一个步骤触发点:
 /// - ProposalSubmitted: 提案提交(步骤 0 之前,Idle → VetoCheck)
-/// - VetoTriggered: Skeptic 检测到恶意意图(步骤 0,VetoCheck → Vetoed)
+/// - VetoTriggered: Skeptic 检测到恶意意图(步骤 0 VetoCheck → Vetoed,或投票期 Voting → Vetoed)
 /// - DebateStarted: 辩论开始(步骤 1,VetoCheck → Debating)
-/// - OpinionsCollected: 5 角色 Opinion 收集完成(步骤 2-3,Debating → Voting)
+/// - OpinionsCollected: 角色 Opinion 收集完成(步骤 2-3,Debating → Voting)
+/// - FastPathResolved: FastPath 无意见直接决议(Debating → Accepted)
 /// - ConsensusReached: 共识达成(步骤 5,Voting → Accepted)
 /// - ConsensusFailed: 共识未达成(步骤 5,Voting → Rejected)
 /// - Reset: 审议结束,重置回 Idle(终态 → Idle)
@@ -153,12 +159,14 @@ impl std::fmt::Display for ReasoningState {
 pub enum ReasoningEvent {
     /// 提案提交(Idle → VetoCheck)
     ProposalSubmitted,
-    /// Skeptic 检测到恶意意图(VetoCheck → Vetoed)
+    /// Skeptic 检测到恶意意图或投票期行使否决权(VetoCheck/Voting → Vetoed)
     VetoTriggered,
     /// 辩论开始(VetoCheck → Debating)
     DebateStarted,
-    /// 5 角色 Opinion 收集完成(Debating → Voting)
+    /// 角色 Opinion 收集完成(Debating → Voting)
     OpinionsCollected,
+    /// FastPath 直接决议(Debating → Accepted)
+    FastPathResolved,
     /// 共识达成(Voting → Accepted)
     ConsensusReached,
     /// 共识未达成(Voting → Rejected)
@@ -169,12 +177,13 @@ pub enum ReasoningEvent {
 
 impl ReasoningEvent {
     /// 返回所有事件(固定顺序,用于遍历与 proptest 策略生成)
-    pub fn all() -> [Self; 7] {
+    pub fn all() -> [Self; 8] {
         [
             Self::ProposalSubmitted,
             Self::VetoTriggered,
             Self::DebateStarted,
             Self::OpinionsCollected,
+            Self::FastPathResolved,
             Self::ConsensusReached,
             Self::ConsensusFailed,
             Self::Reset,
@@ -188,6 +197,7 @@ impl ReasoningEvent {
             Self::VetoTriggered => "veto_triggered",
             Self::DebateStarted => "debate_started",
             Self::OpinionsCollected => "opinions_collected",
+            Self::FastPathResolved => "fast_path_resolved",
             Self::ConsensusReached => "consensus_reached",
             Self::ConsensusFailed => "consensus_failed",
             Self::Reset => "reset",
@@ -216,9 +226,11 @@ impl std::fmt::Display for ReasoningEvent {
 /// | 当前状态 | 事件 | 下一状态 | 说明 |
 /// |----------|------|----------|------|
 /// | Idle | ProposalSubmitted | VetoCheck | 提案提交,进入否决检查 |
-/// | VetoCheck | VetoTriggered | Vetoed | Skeptic 否决触发(终态) |
-/// | VetoCheck | DebateStarted | Debating | 无否决,进入辩论 |
+/// | VetoCheck | VetoTriggered | Vetoed | Layer-0 Skeptic 前置否决(终态) |
+/// | VetoCheck | DebateStarted | Debating | 无前置否决,进入辩论(含 FastPath 0 参与者) |
+/// | Debating | FastPathResolved | Accepted | FastPath 无 Opinion 直接达成决议(终态) |
 /// | Debating | OpinionsCollected | Voting | Opinion 收集完成,进入投票 |
+/// | Voting | VetoTriggered | Vetoed | Layer-1 Skeptic 投票期否决(终态) |
 /// | Voting | ConsensusReached | Accepted | 共识达成(终态) |
 /// | Voting | ConsensusFailed | Rejected | 共识未达成(终态) |
 /// | Accepted | Reset | Idle | 重置回初始态 |
@@ -252,18 +264,24 @@ pub fn transition(state: ReasoningState, event: ReasoningEvent) -> Option<Reason
             Some(ReasoningState::VetoCheck)
         }
 
-        // VetoCheck → Vetoed(Skeptic 否决,终态)
+        // VetoCheck → Vetoed(Layer-0 Skeptic 前置否决,终态)
         (ReasoningState::VetoCheck, ReasoningEvent::VetoTriggered) => Some(ReasoningState::Vetoed),
-        // VetoCheck → Debating(无否决,进入辩论)
+        // VetoCheck → Debating(无前置否决,进入辩论)
         (ReasoningState::VetoCheck, ReasoningEvent::DebateStarted) => {
             Some(ReasoningState::Debating)
         }
 
+        // Debating → Accepted(FastPath 无 Opinion 直接决议,终态)
+        (ReasoningState::Debating, ReasoningEvent::FastPathResolved) => {
+            Some(ReasoningState::Accepted)
+        }
         // Debating → Voting(Opinion 收集完成)
         (ReasoningState::Debating, ReasoningEvent::OpinionsCollected) => {
             Some(ReasoningState::Voting)
         }
 
+        // Voting → Vetoed(Layer-1 Skeptic 投票期否决,终态)
+        (ReasoningState::Voting, ReasoningEvent::VetoTriggered) => Some(ReasoningState::Vetoed),
         // Voting → Accepted(共识达成,终态)
         (ReasoningState::Voting, ReasoningEvent::ConsensusReached) => {
             Some(ReasoningState::Accepted)
@@ -278,6 +296,50 @@ pub fn transition(state: ReasoningState, event: ReasoningEvent) -> Option<Reason
 
         // 其余 (state, event) 组合均为非法转移
         _ => None,
+    }
+}
+
+// ============================================================
+// DeliberationTrace — 轻量审议状态守卫
+// ============================================================
+
+/// 轻量审议状态守卫 — 驱动单次审议沿 [`transition`] 合法路径前进
+///
+/// WHY: 让 `deliberate_with_policy` / `run_deliberation` / Layer-0 前置否决与
+/// 本转移表共享同一真值源，避免执行链阶段顺序与状态机定义各自漂移。
+/// 乱序或跨阶段跳跃立即返回 `ParliamentError::InvalidInput`，不修改当前状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeliberationTrace {
+    state: ReasoningState,
+}
+
+impl Default for DeliberationTrace {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DeliberationTrace {
+    /// 创建处于 [`ReasoningState::Idle`] 的新审议轨迹
+    pub const fn new() -> Self {
+        Self {
+            state: ReasoningState::Idle,
+        }
+    }
+
+    /// 返回当前状态
+    pub const fn state(&self) -> ReasoningState {
+        self.state
+    }
+
+    /// 按事件推进一步；非法转移返回 `InvalidInput { field: "reasoning_transition", .. }`
+    pub fn step(&mut self, event: ReasoningEvent) -> Result<ReasoningState, ParliamentError> {
+        let next = transition(self.state, event).ok_or_else(|| ParliamentError::InvalidInput {
+            field: "reasoning_transition",
+            detail: format!("illegal reasoning transition: {} + {}", self.state, event),
+        })?;
+        self.state = next;
+        Ok(next)
     }
 }
 
@@ -504,9 +566,9 @@ mod tests {
     // === 事件枚举测试 ===
 
     #[test]
-    fn test_reasoning_event_all_returns_seven() {
+    fn test_reasoning_event_all_returns_eight() {
         let all = ReasoningEvent::all();
-        assert_eq!(all.len(), 7, "ReasoningEvent 应有 7 个变体");
+        assert_eq!(all.len(), 8, "ReasoningEvent 应有 8 个变体");
     }
 
     #[test]
@@ -520,6 +582,10 @@ mod tests {
         assert_eq!(
             ReasoningEvent::OpinionsCollected.as_str(),
             "opinions_collected"
+        );
+        assert_eq!(
+            ReasoningEvent::FastPathResolved.as_str(),
+            "fast_path_resolved"
         );
         assert_eq!(
             ReasoningEvent::ConsensusReached.as_str(),
@@ -734,6 +800,155 @@ mod tests {
     fn test_invariant_no_unexpected_cycles() {
         let result = invariant_no_unexpected_cycles();
         assert!(result.is_ok(), "不应存在意外循环: {:?}", result.err());
+    }
+
+    // === DeliberationTrace 状态守卫测试 ===
+
+    #[test]
+    fn deliberation_trace_covers_fastpath_simplified_full_and_veto() {
+        let cases: &[(&str, &[ReasoningEvent], &[ReasoningState], ReasoningState)] = &[
+            (
+                "fastpath",
+                &[
+                    ReasoningEvent::ProposalSubmitted,
+                    ReasoningEvent::DebateStarted,
+                    ReasoningEvent::FastPathResolved,
+                    ReasoningEvent::Reset,
+                ],
+                &[
+                    ReasoningState::VetoCheck,
+                    ReasoningState::Debating,
+                    ReasoningState::Accepted,
+                    ReasoningState::Idle,
+                ],
+                ReasoningState::Accepted,
+            ),
+            (
+                "simplified",
+                &[
+                    ReasoningEvent::ProposalSubmitted,
+                    ReasoningEvent::DebateStarted,
+                    ReasoningEvent::OpinionsCollected,
+                    ReasoningEvent::ConsensusReached,
+                    ReasoningEvent::Reset,
+                ],
+                &[
+                    ReasoningState::VetoCheck,
+                    ReasoningState::Debating,
+                    ReasoningState::Voting,
+                    ReasoningState::Accepted,
+                    ReasoningState::Idle,
+                ],
+                ReasoningState::Accepted,
+            ),
+            (
+                "full_rejected",
+                &[
+                    ReasoningEvent::ProposalSubmitted,
+                    ReasoningEvent::DebateStarted,
+                    ReasoningEvent::OpinionsCollected,
+                    ReasoningEvent::ConsensusFailed,
+                    ReasoningEvent::Reset,
+                ],
+                &[
+                    ReasoningState::VetoCheck,
+                    ReasoningState::Debating,
+                    ReasoningState::Voting,
+                    ReasoningState::Rejected,
+                    ReasoningState::Idle,
+                ],
+                ReasoningState::Rejected,
+            ),
+            (
+                "layer0_veto",
+                &[
+                    ReasoningEvent::ProposalSubmitted,
+                    ReasoningEvent::VetoTriggered,
+                    ReasoningEvent::Reset,
+                ],
+                &[
+                    ReasoningState::VetoCheck,
+                    ReasoningState::Vetoed,
+                    ReasoningState::Idle,
+                ],
+                ReasoningState::Vetoed,
+            ),
+            (
+                "voting_veto",
+                &[
+                    ReasoningEvent::ProposalSubmitted,
+                    ReasoningEvent::DebateStarted,
+                    ReasoningEvent::OpinionsCollected,
+                    ReasoningEvent::VetoTriggered,
+                    ReasoningEvent::Reset,
+                ],
+                &[
+                    ReasoningState::VetoCheck,
+                    ReasoningState::Debating,
+                    ReasoningState::Voting,
+                    ReasoningState::Vetoed,
+                    ReasoningState::Idle,
+                ],
+                ReasoningState::Vetoed,
+            ),
+        ];
+
+        for (name, events, expected_states, terminal_before_reset) in cases {
+            let mut trace = DeliberationTrace::new();
+            assert_eq!(trace.state(), ReasoningState::Idle, "{name} 初始态");
+            for (idx, (&event, &expected)) in events.iter().zip(expected_states.iter()).enumerate()
+            {
+                let next = trace.step(event).unwrap_or_else(|e| {
+                    panic!("{name} 第 {idx} 步 {event} 应合法到达 {expected}, 实际报错: {e}")
+                });
+                assert_eq!(next, expected, "{name} 第 {idx} 步返回态");
+                assert_eq!(trace.state(), expected, "{name} 第 {idx} 步当前态");
+            }
+            let mut terminal_trace = DeliberationTrace::new();
+            for &event in &events[..events.len() - 1] {
+                terminal_trace.step(event).unwrap();
+            }
+            assert_eq!(terminal_trace.state(), *terminal_before_reset);
+            assert!(terminal_trace.state().is_terminal(), "{name} 必须到达终态");
+        }
+    }
+
+    #[test]
+    fn deliberation_trace_rejects_out_of_order_step_without_mutating_state() {
+        let mut trace = DeliberationTrace::new();
+        for bad in [
+            ReasoningEvent::DebateStarted,
+            ReasoningEvent::FastPathResolved,
+            ReasoningEvent::OpinionsCollected,
+            ReasoningEvent::ConsensusReached,
+            ReasoningEvent::Reset,
+        ] {
+            let err = trace.step(bad).expect_err("乱序事件必须被拒绝");
+            assert!(
+                matches!(
+                    err,
+                    crate::error::ParliamentError::InvalidInput {
+                        field: "reasoning_transition",
+                        ..
+                    }
+                ),
+                "非法转移应返回 InvalidInput(reasoning_transition), 实际: {err:?}"
+            );
+            assert_eq!(trace.state(), ReasoningState::Idle, "失败步不得改变状态");
+        }
+
+        trace.step(ReasoningEvent::ProposalSubmitted).unwrap();
+        let err = trace
+            .step(ReasoningEvent::FastPathResolved)
+            .expect_err("VetoCheck 不得直接 FastPathResolved 跳过 DebateStarted");
+        assert!(matches!(
+            err,
+            crate::error::ParliamentError::InvalidInput {
+                field: "reasoning_transition",
+                ..
+            }
+        ));
+        assert_eq!(trace.state(), ReasoningState::VetoCheck);
     }
 
     // === 序列化往返测试 ===

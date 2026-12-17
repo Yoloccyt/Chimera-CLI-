@@ -172,6 +172,63 @@ async fn fastpath_observability_counts_path() {
     assert_eq!(snap.full_total, 0);
 }
 
+#[tokio::test]
+async fn observability_exposes_event_bus_health_and_cross_vendor_fallbacks() {
+    let quest = make_quest("q-obs-health");
+    let malicious = Proposal::new("p-obs-veto", "q-obs-health", "echo $(whoami)", 0.1);
+
+    // 1. Critical mpsc 已订阅但满载 → critical_dropped 透传到 Parliament 快照
+    let bus_full = EventBus::new();
+    let _crit_rx = bus_full.subscribe_critical_events();
+    for i in 0..event_bus::bus::CRITICAL_CHANNEL_CAPACITY {
+        bus_full
+            .publish(NexusEvent::BudgetExceeded {
+                metadata: nexus_events::EventMetadata::new("l8-test"),
+                budget_type: format!("fill-{i}"),
+                current: 1,
+                limit: 0,
+            })
+            .await
+            .unwrap();
+    }
+    let p_full = Parliament::new(ParliamentConfig::default(), bus_full);
+    let before = p_full.observability_snapshot();
+    assert_eq!(before.critical_dropped, 0);
+    assert_eq!(before.critical_no_subscriber, 0);
+    assert_eq!(before.cross_vendor_fallbacks, 0);
+
+    p_full.deliberate(&quest, &malicious).await.unwrap();
+    let after_full = p_full.observability_snapshot();
+    assert!(
+        after_full.critical_dropped >= 1,
+        "SkepticVeto 在 Critical 通道满载时应计入 critical_dropped: {after_full:?}"
+    );
+    assert_eq!(after_full.critical_no_subscriber, 0);
+
+    // 2. 未接线 Critical 订阅者 → critical_no_subscriber 透传到 Parliament 快照
+    let p_no_sub = Parliament::new(ParliamentConfig::default(), EventBus::new());
+    p_no_sub.deliberate(&quest, &malicious).await.unwrap();
+    let after_no_sub = p_no_sub.observability_snapshot();
+    assert!(
+        after_no_sub.critical_no_subscriber >= 1,
+        "无 Critical 订阅者时应计入 critical_no_subscriber: {after_no_sub:?}"
+    );
+    assert_eq!(after_no_sub.critical_dropped, 0);
+
+    // 3. 跨厂商正常分配 → 不触发回退计数
+    let bus_cv = EventBus::new();
+    let cvd = parliament::CrossVendorDebate::from_provider_names(
+        &["chan-a".to_string(), "chan-b".to_string()],
+        parliament::CrossVendorFallback::FallbackToSame,
+        bus_cv.clone(),
+    )
+    .expect("2 互异 provider 应激活");
+    let p_cv = Parliament::new(ParliamentConfig::default(), bus_cv).with_cross_vendor(cvd);
+    let benign = Proposal::new("p-obs-cv", "q-obs-health", "整理模块文档", 0.1);
+    p_cv.deliberate(&quest, &benign).await.unwrap();
+    assert_eq!(p_cv.observability_snapshot().cross_vendor_fallbacks, 0);
+}
+
 async fn recv_debate_started_count(rx: &mut EventReceiver) -> u8 {
     for _ in 0..30 {
         match tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {

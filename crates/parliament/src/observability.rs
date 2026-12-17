@@ -8,6 +8,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use event_bus::EventBus;
 use nexus_contracts::ActivationStrategy;
 
 /// Parliament 实例级观测计数（内部由 `Parliament` 写入，外部只读快照）
@@ -26,9 +27,14 @@ pub struct ParliamentObservability {
     event_publish_failures: AtomicU64,
     quality_pushes: AtomicU64,
     dashboard_level_changes: AtomicU64,
+    cross_vendor_fallbacks: AtomicU64,
 }
 
 /// 只读快照（Copy；供 CLI/TUI/测试断言）
+///
+/// 经 [`crate::Parliament::observability_snapshot`] 读取时，`critical_dropped` 与
+/// `critical_no_subscriber` 取自 `EventBus` 实时计数；直接调用
+/// [`ParliamentObservability::snapshot`] 时这两项为 0（内部计数器不持有 EventBus）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ParliamentObservabilitySnapshot {
     /// 审议入口调用总数（含缓存命中与 override）
@@ -57,6 +63,12 @@ pub struct ParliamentObservabilitySnapshot {
     pub quality_pushes: u64,
     /// 悖论仪表盘风险等级变化次数
     pub dashboard_level_changes: u64,
+    /// Critical 旁路通道满被采样丢弃的累计事件数（来自 `EventBus::critical_dropped_count`）
+    pub critical_dropped: u64,
+    /// Critical 事件无订阅者转投保底 sink 的累计次数（来自 `EventBus::critical_no_subscriber_total`）
+    pub critical_no_subscriber: u64,
+    /// 跨厂商辩论准备失败回退默认通道的次数
+    pub cross_vendor_fallbacks: u64,
 }
 
 impl ParliamentObservability {
@@ -125,7 +137,12 @@ impl ParliamentObservability {
         self.dashboard_level_changes.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// 生成只读快照（弱一致：各字段独立 Relaxed 读）
+    /// 跨厂商辩论准备失败回退 +1
+    pub(crate) fn inc_cross_vendor_fallback(&self) {
+        self.cross_vendor_fallbacks.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// 生成只读快照（弱一致：各字段独立 Relaxed 读；EventBus 健康字段为 0）
     pub fn snapshot(&self) -> ParliamentObservabilitySnapshot {
         ParliamentObservabilitySnapshot {
             deliberations_total: self.deliberations_total.load(Ordering::Relaxed),
@@ -141,6 +158,21 @@ impl ParliamentObservability {
             event_publish_failures: self.event_publish_failures.load(Ordering::Relaxed),
             quality_pushes: self.quality_pushes.load(Ordering::Relaxed),
             dashboard_level_changes: self.dashboard_level_changes.load(Ordering::Relaxed),
+            cross_vendor_fallbacks: self.cross_vendor_fallbacks.load(Ordering::Relaxed),
+            critical_dropped: 0,
+            critical_no_subscriber: 0,
+        }
+    }
+
+    /// 生成附带 `EventBus` Critical 通道健康计数的只读快照
+    pub(crate) fn snapshot_with_bus(
+        &self,
+        event_bus: &EventBus,
+    ) -> ParliamentObservabilitySnapshot {
+        ParliamentObservabilitySnapshot {
+            critical_dropped: event_bus.critical_dropped_count(),
+            critical_no_subscriber: event_bus.critical_no_subscriber_total(),
+            ..self.snapshot()
         }
     }
 }
@@ -173,8 +205,12 @@ mod tests {
         obs.inc_event_publish_failure();
         obs.inc_quality_push();
         obs.inc_dashboard_level_change();
+        obs.inc_cross_vendor_fallback();
 
         let snap = obs.snapshot();
+        assert_eq!(snap.cross_vendor_fallbacks, 1);
+        assert_eq!(snap.critical_dropped, 0);
+        assert_eq!(snap.critical_no_subscriber, 0);
         assert_eq!(snap.deliberations_total, 1);
         assert_eq!(snap.cache_hits, 1);
         assert_eq!(snap.cache_misses, 1);

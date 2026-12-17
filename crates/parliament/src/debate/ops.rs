@@ -52,7 +52,7 @@ pub(super) async fn generate_opinion(
     // MCA P2-1:判断 Skeptic 是否使用异厂商通道（跨厂商辩论启用且强制去相关）
     let skeptic_cross_vendor = cross_vendor
         .filter(|cv| cv.cross_vendor_enforced)
-        .map(|cv| cv.skeptic_provider.as_str().to_string());
+        .map(|cv| cv.skeptic_provider.as_str());
 
     match role {
         Role::Architect => {
@@ -83,7 +83,7 @@ pub(super) async fn generate_opinion(
             };
 
             // 在 rationale 中注明跨厂商状态（如果启用）
-            let cross_vendor_note = match &skeptic_cross_vendor {
+            let cross_vendor_note = match skeptic_cross_vendor {
                 Some(provider) => format!("[跨厂商:Skeptic 来自 {provider},与 Producer 异厂商] "),
                 None => String::new(),
             };

@@ -33,8 +33,6 @@ uuid = { workspace = true }
 sha2 = { workspace = true }
 # hex 编码(将 SHA-256 字节转为 hex 字符串)
 hex = { workspace = true }
-# Phase 8 §13.2: ModelJudge async trait(冲突仲裁判断注入点,v4.0 模型接线预留)
-async-trait = { workspace = true }
 
 [dev-dependencies]
 # ADR-054 决策 3(P9-T4):AHIRT 测试注入 SecCoreCommandValidator(验证注入路径),

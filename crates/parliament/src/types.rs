@@ -11,6 +11,8 @@
 //! - `Proposal.risk_level` 为 f32 ∈ [0.0, 1.0]:与 UserIntent.risk_level(0-100)不同,
 //!   议会内部归一化为 [0.0, 1.0] 便于阈值比较
 
+use std::collections::VecDeque;
+
 use serde::{Deserialize, Serialize};
 
 use crate::error::ParliamentError;
@@ -377,18 +379,21 @@ struct CacheEntry {
 
 /// 审议结果 LRU 缓存 — 最多 10 条
 ///
-/// 使用 `Vec<CacheEntry>` 实现简单 LRU,
-/// 最近访问的条目在末尾,淘汰时移除头部。
+/// 使用 `VecDeque<CacheEntry>` 实现 LRU：最近访问的条目在尾部，
+/// 超限时 `pop_front()` O(1) 淘汰最久未使用条目。
+///
+/// 插入（`insert` / `insert_with_digest`）先按 `(proposal_id, strategy)` 驱逐旧条目：
+/// 同一提案修改内容或风险桶重试时只保留最新结果，不会重复占槽挤掉其他提案。
 ///
 /// 新增 `get_with_digest`/`insert_with_digest`：同 `ProposalKey` 且内容摘要一致才命中，
 /// 防止同 proposal_id 内容变化时返回陈旧结果；旧 `get`/`insert` 保持兼容语义。
 ///
-/// WHY 手写 LRU 而非 `lru` crate:避免引入新依赖(Vec 手写足够
-/// 处理 10 条规模,符合 §4.1 零新依赖铁律)。
+/// WHY 手写 LRU 而非 `lru` crate:避免引入新依赖(10 条规模 `VecDeque` 足够,
+/// 符合 §4.1 零新依赖铁律)。
 #[derive(Debug)]
 pub struct DeliberationCache {
-    /// 缓存条目(最近使用在末尾)
-    entries: Vec<CacheEntry>,
+    /// 缓存条目(最近使用在尾部)
+    entries: VecDeque<CacheEntry>,
     /// 最大条目数
     max_entries: usize,
 }
@@ -400,16 +405,16 @@ impl DeliberationCache {
     /// - `max_entries`:最大条目数,`None` 时默认为 10
     pub fn new(max_entries: Option<usize>) -> Self {
         Self {
-            entries: Vec::new(),
+            entries: VecDeque::new(),
             max_entries: max_entries.unwrap_or(10),
         }
     }
 
     fn touch_and_get(&mut self, pos: usize) -> Option<&Consensus> {
-        let entry = self.entries.remove(pos);
-        self.entries.push(entry);
-        // push 后 last() 必命中(LRU 保序不变量);漂移态视作未命中返 None(保守,无 panic 面)
-        self.entries.last().map(|entry| &entry.consensus)
+        let entry = self.entries.remove(pos)?;
+        self.entries.push_back(entry);
+        // push_back 后 back() 必命中(LRU 保序不变量);漂移态视作未命中返 None(保守,无 panic 面)
+        self.entries.back().map(|entry| &entry.consensus)
     }
 
     /// 查找缓存条目,并将命中条目移动到末尾(LRU 保序)——兼容语义（忽略 digest）
@@ -431,39 +436,33 @@ impl DeliberationCache {
         self.touch_and_get(pos)
     }
 
-    /// 插入或覆盖缓存条目（兼容语义：digest=None，覆盖同 key 条目）
+    /// 插入或覆盖缓存条目（兼容语义：digest=None）
     ///
-    /// 若键已存在,更新值并移动到末尾;超限时淘汰头部(最久未使用)。
+    /// 先驱逐同 `(proposal_id, strategy)` 的旧条目再追加到尾部;超限时 `pop_front()` 淘汰最旧条目。
     pub fn insert(&mut self, key: ProposalKey, consensus: Consensus) {
-        if let Some(pos) = self.entries.iter().position(|entry| entry.key == key) {
-            self.entries.remove(pos);
-        }
-        self.entries.push(CacheEntry {
+        self.insert_entry(CacheEntry {
             key,
             digest: None,
             consensus,
         });
-        while self.entries.len() > self.max_entries {
-            self.entries.remove(0);
-        }
     }
 
-    /// 插入或覆盖缓存条目：带内容摘要（只覆盖同 key 且同摘要的条目）
+    /// 插入或覆盖缓存条目：带内容摘要（先驱逐同 `(proposal_id, strategy)` 的旧条目）
     pub fn insert_with_digest(&mut self, key: ProposalKey, digest: [u8; 32], consensus: Consensus) {
-        if let Some(pos) = self
-            .entries
-            .iter()
-            .position(|entry| entry.key == key && entry.digest == Some(digest))
-        {
-            self.entries.remove(pos);
-        }
-        self.entries.push(CacheEntry {
+        self.insert_entry(CacheEntry {
             key,
             digest: Some(digest),
             consensus,
         });
+    }
+
+    fn insert_entry(&mut self, entry: CacheEntry) {
+        self.entries.retain(|old| {
+            old.key.proposal_id != entry.key.proposal_id || old.key.strategy != entry.key.strategy
+        });
+        self.entries.push_back(entry);
         while self.entries.len() > self.max_entries {
-            self.entries.remove(0);
+            self.entries.pop_front();
         }
     }
 
@@ -846,6 +845,57 @@ mod tests {
         assert!(cache.get(&keys[0]).is_some(), "被访问的 p-0 应保留");
         assert!(cache.get(&keys[1]).is_none(), "未访问的 p-1 应被淘汰");
         assert!(cache.get(&keys[2]).is_some(), "p-2 应保留");
+    }
+
+    #[test]
+    fn cache_replaces_same_proposal_without_evicting_others() {
+        let mut cache = DeliberationCache::new(None);
+        let reached = |tag: &str| Consensus::Reached {
+            decision_hash: tag.to_string(),
+            dpo_pair_id: None,
+        };
+        let key_of = |id: &str, bucket: u32| ProposalKey {
+            proposal_id: id.to_string(),
+            strategy: "full".to_string(),
+            risk_level_bucket: bucket,
+        };
+        let digest_of = |seed: u8| [seed; 32];
+
+        for i in 0..9u8 {
+            let id = format!("p-other-{i}");
+            cache.insert_with_digest(key_of(&id, 4), digest_of(i), reached(&id));
+        }
+        cache.insert_with_digest(key_of("p-target", 4), digest_of(100), reached("v0"));
+        assert_eq!(cache.len(), 10);
+
+        for retry in 0..10u8 {
+            cache.insert_with_digest(
+                key_of("p-target", 4 + u32::from(retry % 2)),
+                digest_of(101 + retry),
+                reached(&format!("v{}", retry + 1)),
+            );
+        }
+
+        assert_eq!(cache.len(), 10, "同提案重试不得挤占其他提案的缓存槽位");
+        for i in 0..9u8 {
+            let id = format!("p-other-{i}");
+            assert_eq!(
+                cache.get_with_digest(&key_of(&id, 4), &digest_of(i)),
+                Some(&reached(&id)),
+                "{id} 应仍然命中"
+            );
+        }
+        assert_eq!(
+            cache.get_with_digest(&key_of("p-target", 5), &digest_of(110)),
+            Some(&reached("v10")),
+            "目标提案应命中最新一次结果"
+        );
+        assert!(
+            cache
+                .get_with_digest(&key_of("p-target", 4), &digest_of(100))
+                .is_none(),
+            "旧风险桶/旧摘要的陈旧条目必须被替换"
+        );
     }
 
     #[test]
