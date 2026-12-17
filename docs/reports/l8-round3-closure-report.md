@@ -3,7 +3,7 @@
 - **日期**：2026-12-17
 - **分支**：`refactor/l8-parliament-round1`
 - **基线 HEAD**：`1379328d`（Round 2 A-24 完成态）
-- **提交链**：`3da9e259`（R3-T1）→ `de1197de`（R3-T3）→ `3fc088a7`（R3-T2/T4）→ `af587102`（R3-T5 ADR-398）→ 本文档提交（R3-T6/T7）
+- **提交链**：`3da9e259`（R3-T1）→ `de1197de`（R3-T3）→ `3fc088a7`（R3-T2/T4）→ `af587102`（R3-T5 ADR-398）→ 8495d2f3（R3-T6/T7）
 - **变更 ID**：`deep-refactor-l8-parliament-round3`
 - **工具链**：`rustc 1.97.1 (8bab26f4f 2026-07-14)` / `cargo 1.97.1`（`stable-x86_64-pc-windows-gnu`）；全部 cargo 命令 `--jobs 2`、`CARGO_INCREMENTAL=0`、`RUST_MIN_STACK=33554432`
 
@@ -34,8 +34,8 @@ Round 3 按「T1 删死 API / T3 熵桶一致化 / T2+T4 双通道去重与类�
 | **F-R3-03** | `parliament/src/voting.rs` `compute_quality` 非弃权按 `position > 0.5` 分侧；rustdoc `ConsensusQualityMetrics.divergence` / `Opinion.position` | R3-T3：非规范 position 入熵桶（canonical 结果不变；NaN→w0 fail-closed） | `de1197de` | `non_canonical_position_buckets_into_divergence`；既有 `non_canonical_position_consistent_between_tally_and_quality` / proptest | 通过；voting 子集与全量 lib 642 绿 | ADR-399 D3 | `git revert de1197de` |
 | **F-R3-04** | `immune_system/types.rs` `ImmuneProbeType` / `ParadoxSeverity` + deprecated alias；`paradox_dashboard.rs` `ParadoxDashboardReport` + alias；`debate/mod.rs`、`lib.rs` 注释同步 | R3-T4：三组同名类型消歧（新名 + deprecated 别名；根导出/变体集不变） | `3fc088a7` | 3 条 `deprecated_alias_*` 解析测试；`chimera-mas` facade 7/7；clippy `-D warnings` 0 | 通过；crate 内零 deprecated 警告 | ADR-399 D4 + ADR-398 D9 | `git revert 3fc088a7`（与 T2 同提交） |
 | **F-R3-05** | `ADR-398-l8-boundary-responsibility-and-open-questions.md`；`adr_index.md` Round 3 登记段 | R3-T5：L8 边界契约 + Q-R2-1/2/3 + T-15 研究面 + 事件契约 + auditor 注释残留裁决（跨层本轮不改） | `af587102` | `adr_index_sync.py` rc=0；`check_doc_consistency.ps1` rc=0 | 通过 | ADR-398 | `git revert af587102` |
-| **F-R3-06** | `tmp/l8-r3-baseline-2026-12-17/{bench-pre.log,bench-post.log,bench-compare.txt}`；`perf_thresholds.toml` 未改 | R3-T6：单轮 pre/post 校准（`l8-r3-pre` → `l8-r3-post`）；不升格 `budget_compute`/`variant_route`（Q-R3-1） | 本文档提交 | 4 组 bench rc=0；`check_perf_redlines --static-only` rc=0 | 见 §3；超 ±5% 项标 `[待校准]`；`debate` CI 门 27.704 µs < 100 µs | ADR-399 D6 | 文档 revert（无生产改动） |
-| **F-R3-07** | `ADR-399-*.md`；`CODE_WIKI.md` §3.8 Round 3 小节；`gate_manifest.toml` G-175 note/spec_ref；`checklist.md` 状态指针；`CHANGELOG.md`（本地） | R3-T7：ADR-399 + 收口报告 + 台账/索引/code wiki 同步 | 本文档提交 | `adr_index_sync.py` / `check_manifest_schema.py` / `check_doc_consistency.ps1` rc=0 | 通过 | ADR-399 D5/D7 | 文档 revert |
+| **F-R3-06** | `tmp/l8-r3-baseline-2026-12-17/{bench-pre.log,bench-post.log,bench-compare.txt}`；`perf_thresholds.toml` 未改 | R3-T6：单轮 pre/post 校准（`l8-r3-pre` → `l8-r3-post`）；不升格 `budget_compute`/`variant_route`（Q-R3-1） | 8495d2f3 | 4 组 bench rc=0；`check_perf_redlines --static-only` rc=0 | 见 §3；超 ±5% 项标 `[待校准]`；`debate` CI 门 27.704 µs < 100 µs | ADR-399 D6 | 文档 revert（无生产改动） |
+| **F-R3-07** | `ADR-399-*.md`；`CODE_WIKI.md` §3.8 Round 3 小节；`gate_manifest.toml` G-175 note/spec_ref；`checklist.md` 状态指针；`CHANGELOG.md`（本地） | R3-T7：ADR-399 + 收口报告 + 台账/索引/code wiki 同步 | 8495d2f3 | `adr_index_sync.py` / `check_manifest_schema.py` / `check_doc_consistency.ps1` rc=0 | 通过 | ADR-399 D5/D7 | 文档 revert |
 
 ---
 
@@ -100,7 +100,7 @@ Round 3 按「T1 删死 API / T3 熵桶一致化 / T2+T4 双通道去重与类�
 | 文件 | 未提交内容 | 处置 |
 |---|---|---|
 | `docs/architecture/CODE_WIKI.md` | L6/L7 在途 hunk + 本批 `decb-governor` 行（`3da9e259` 时未入库）与 Round 3 小节 | 本批仅按 hunk 暂存 L8 内容（`decb-governor` 行 + Round 3 小节）；L6/L7 hunk 留工作树 |
-| `docs/architecture/adr_index.md` | L6 在途 hunk（ADR-376~384） | 已按 hunk 暂存 ADR-398 行（`af587102`）与 ADR-399 行（本文档提交）；L6 hunk 留工作树 |
+| `docs/architecture/adr_index.md` | L6 在途 hunk（ADR-376~384） | 已按 hunk 暂存 ADR-398 行（`af587102`）与 ADR-399 行（8495d2f3）；L6 hunk 留工作树 |
 | `scripts/gate_manifest.toml` | L7 G-173 块 + G-175 块（原 R2 遗留 NOW 带 R3 C2 note/spec_ref） | 本批按 hunk 暂存 G-175 块（含 R2 遗留与 R3 修订）；G-173/L7 顶 hunk 留工作树 |
 | `scripts/impl_maturity_baseline.txt` | L7 在途 hunk（`mtpe-executor` / `ssra-fusion`） | 未触碰（L8 计数不变） |
 | `CHANGELOG.md` | 本批 Round 3 条（本地单一事实源） | 按仓规不入库、不暂存 |
