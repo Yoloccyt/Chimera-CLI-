@@ -44,7 +44,11 @@ MUTATION_TO = "if False:"
 
 
 def main() -> int:
-    tmp = pathlib.Path(tempfile.mkdtemp(prefix="govd-negctl-", dir=str(ROOT / "tmp")))
+    # WHY 先建目录再 mkdtemp：`tmp/` 是 gitignore 的本地暂存区，干净克隆里不存在，
+    # 直接指定 dir= 会 FileNotFoundError，门在给出判决前就崩（CI 读到 UNDECIDABLE 假红）。
+    base = ROOT / "tmp"
+    base.mkdir(parents=True, exist_ok=True)
+    tmp = pathlib.Path(tempfile.mkdtemp(prefix="govd-negctl-", dir=str(base)))
     try:
         sp = tmp / "scripts"
         shutil.copytree(ROOT / "scripts" / "govd", sp / "govd",

@@ -484,6 +484,8 @@ class SelectionTests(unittest.TestCase):
     def test_completed_reads_attempt_events_only(self):
         import tempfile as tf
         base = ROOT / "tmp"
+        # WHY 本类未继承 TempDirTest，setUp 不会建 ROOT/tmp；干净克隆里它不存在。
+        base.mkdir(parents=True, exist_ok=True)
         run = Path(tf.mkdtemp(prefix="govd-test-", dir=str(base)))
         try:
             j = store.Journal(run, "r9")

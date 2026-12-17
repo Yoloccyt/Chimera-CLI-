@@ -82,6 +82,8 @@ def main() -> int:
         (pure_fmt if formatted == work else semantic).append(path)
 
     # 落盘两份名单，供 R1-T2 提交批次直接引用（不在人嘴里重复一遍分类结果）。
+    # WHY ROOT/tmp 是 gitignore 的本地暂存区，干净克隆里不存在；先建再写。
+    (ROOT / "tmp").mkdir(parents=True, exist_ok=True)
     (ROOT / "tmp" / "batch_fmt_only.txt").write_text(
         "\n".join(sorted(pure_fmt)) + "\n", encoding="utf-8")
     (ROOT / "tmp" / "batch_semantic_rs.txt").write_text(
