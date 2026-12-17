@@ -2060,7 +2060,7 @@ ci_exempt = "纯静态只读门（零编译、零 cargo）；本次波次未接 
 
 [[gate]]
 id = "G-176"
-spec_ref = "ADR-326 §2（分支治理：可恢复性 / 可持续性两条判据）"
+spec_ref = "ADR-395 §2（分支治理：可恢复性 / 可持续性两条判据）"
 cmd = "{python} scripts/check_branch_hygiene.py"
 expect = 0
 kind = "light"
