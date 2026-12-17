@@ -24,6 +24,7 @@ use nexus_contracts::Quest;
 use nexus_events::{EventMetadata, NexusEvent};
 use tracing::{error, info, warn};
 
+use crate::adaptive_strategy::AdaptiveStrategySelector;
 use crate::config::ParliamentConfig;
 // MCA P2-1:跨厂商辩论策略 — Skeptic 与 Producer 异厂商通道
 use crate::cross_vendor::CrossVendorDebate;
@@ -36,7 +37,7 @@ use crate::paradox_dashboard::ParadoxRiskDashboard;
 use crate::learner_holder::ParliamentLearnerHolder;
 use crate::observability::{ParliamentObservability, ParliamentObservabilitySnapshot};
 use crate::roles::RoleRegistry;
-use crate::strategy_cap::{min_strategy, StrategyCapGuard};
+use crate::strategy_cap::{max_strategy, min_strategy, StrategyCapGuard};
 use crate::types::{Consensus, DeliberationCache, Opinion, Proposal, ProposalKey, Role};
 use crate::veto::{Skeptic, VetoOverrideTicket};
 use crate::voting::{
@@ -143,6 +144,8 @@ pub struct Parliament {
     /// Arc::clone 后启动后台订阅任务。与 LinUCB 互补:封顶仅做 min 上界,
     /// 学习器输出不被改写。
     strategy_cap: std::sync::Arc<StrategyCapGuard>,
+    /// 自适应策略选择器（风险/健康升档下限；默认 `new(None)`，可经 builder 注入）
+    adaptive_selector: AdaptiveStrategySelector,
     /// 悖论风险实时监控仪表盘(Mutex 保护,不跨 .await 持锁)
     ///
     /// 监测三信号(ratio/否决异常率/共识健康分)融合,
@@ -208,6 +211,7 @@ impl Parliament {
             dpo_generator: DpoPairGenerator::new(),
             learner_holder: ParliamentLearnerHolder::new(),
             strategy_cap,
+            adaptive_selector: AdaptiveStrategySelector::new(None),
             paradox_dashboard: std::sync::Mutex::new(ParadoxRiskDashboard::new(
                 Some(paradox_bus),
                 Some(paradox_cap),
@@ -247,6 +251,12 @@ impl Parliament {
     /// 注入学习器策略持有器（测试/上层编排器可注入已学习策略）
     pub fn with_learner_holder(mut self, holder: ParliamentLearnerHolder) -> Self {
         self.learner_holder = holder;
+        self
+    }
+
+    /// 注入自适应策略选择器（自定义风险/健康阈值；默认 `AdaptiveStrategySelector::new(None)`）
+    pub fn with_adaptive_selector(mut self, selector: AdaptiveStrategySelector) -> Self {
+        self.adaptive_selector = selector;
         self
     }
 
@@ -439,7 +449,7 @@ impl Parliament {
         // 审议结束时随 DebateCompleted 事件上报(parliament_debate_latency_ms 数据源)。
         let debate_start = Instant::now();
         self.observability.inc_deliberation();
-        // 推理悖论红线风控:策略与封顶取 min(FastPath < Simplified < Full)。
+        // 推理悖论红线风控:请求策略与风险/健康升档下限取 max,再与封顶取 min(FastPath < Simplified < Full)。
         // 封顶由 StrategyCapGuard 消费 CoordinationRatioReported 反馈维护,
         // 仅做上界不改写学习器输出;Skeptic 检测(下方步骤 0)不受封顶影响。
         let effective_strategy = self.select_effective_strategy(proposal, policy);
@@ -658,31 +668,26 @@ impl Parliament {
         }
     }
 
-    /// 计算实际生效策略：学习/静态策略 → 封顶 → 自适应真实信号（ratio/health/load）
+    /// 计算实际生效策略：请求策略与风险/健康升档下限取 max，再受封顶约束
     ///
-    /// - ratio 未知（未 observe 过）→ 规则 3 跳过
-    /// - 系统负载无真实指标（try_probe 返回 None）→ 规则 2 跳过，不伪造 0.5
-    /// - health_score 来自 QualityTrendAnalyzer（锁作用域内取值后立即释放）
+    /// 合成顺序（ADR-063）：`min(max(policy.strategy(), floor), current_cap())`。
+    /// 先取 max 保证高风险(>0.7)/中风险(>0.3)/低健康(<40)能向上抬升审议深度，
+    /// 再取 min 保证任何升档都不突破 `StrategyCapGuard` 的协调成本封顶。
+    /// health_score 来自 QualityTrendAnalyzer（锁作用域内取值后立即释放）。
     fn select_effective_strategy(
         &self,
         proposal: &Proposal,
         policy: &ParliamentPolicy,
     ) -> ActivationStrategy {
-        let base = self.strategy_cap.apply(policy.strategy());
         let health_score = {
             let trend = self.quality_trend.lock().unwrap_or_else(|e| e.into_inner());
             trend.consensus_health_score()
         };
-        let selector = crate::adaptive_strategy::AdaptiveStrategySelector::new(None);
-        let system_load = crate::adaptive_strategy::SystemLoadProbe::try_probe();
-        let suggested = selector.select_with_signals(
-            proposal.risk_level,
-            self.strategy_cap.last_ratio(),
-            system_load,
-            Some(health_score),
-            base,
-        );
-        min_strategy(suggested, base)
+        let floor = self
+            .adaptive_selector
+            .escalation_floor(proposal.risk_level, f32::from(health_score));
+        let requested = max_strategy(policy.strategy(), floor);
+        min_strategy(requested, self.strategy_cap.current_cap())
     }
 
     /// 统一收尾副作用：质量趋势推送 + 悖论仪表盘更新（normal 与 override 共用）

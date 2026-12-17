@@ -13,13 +13,14 @@
 //! - FastPath 不生成意见、不发布 VoteCast、`metrics = None`
 
 use nexus_contracts::Quest;
-use tracing::info;
+use tracing::{error, info, warn};
 
 use super::DebateVoteMetrics;
 use super::Parliament;
 use crate::cross_vendor::CrossVendorAssignment;
 use crate::error::ParliamentError;
 use crate::types::{Consensus, Role};
+use crate::veto::VetoReason;
 use crate::voting::compute_decision_hash;
 
 /// 审议路径 — 仅描述路径差异，不重复公共流程
@@ -156,6 +157,39 @@ impl Parliament {
         let metrics = DebateVoteMetrics::from_result(&result);
 
         let mut consensus = result.consensus;
+        if let Consensus::Vetoed { veto_reason, .. } = &consensus {
+            // Layer 1 投票期否决:与 Layer 0 前置否决一致,补发 Critical SkepticVeto
+            // 及 CapabilityFrozen 事件,避免计票否决静默返回导致高风险操作继续执行。
+            // 不改写 VoteCounter 返回的 consensus.frozen_capabilities(既有返回值契约)。
+            self.observability.inc_veto();
+            let vote_veto = VetoReason::skeptic_vote_reject();
+            let frozen_capabilities = vote_veto.intent_type.frozen_capabilities();
+            error!(
+                quest_id = %quest.quest_id,
+                proposal_id = %proposal.proposal_id,
+                intent_type = %vote_veto.intent_type,
+                severity = ?vote_veto.severity,
+                "Skeptic 投票否决 (SkepticVeto) — 投票阶段行使否决权"
+            );
+            self.publish_skeptic_veto_event(
+                &self.event_bus,
+                &quest.quest_id,
+                veto_reason,
+                &frozen_capabilities,
+            )
+            .await;
+            for cap in &frozen_capabilities {
+                warn!(
+                    capability_id = %cap,
+                    quest_id = %quest.quest_id,
+                    reason = %vote_veto.detail,
+                    "能力冻结 (CapabilityFrozen)"
+                );
+                self.publish_capability_frozen_event(&self.event_bus, cap, &vote_veto.detail)
+                    .await;
+            }
+        }
+
         if let Consensus::Reached { decision_hash, .. } = &consensus {
             let dpo_pair_id = self
                 .dpo_generator

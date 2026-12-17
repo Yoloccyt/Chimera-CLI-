@@ -406,6 +406,19 @@ pub(crate) fn min_strategy(a: ActivationStrategy, b: ActivationStrategy) -> Acti
     }
 }
 
+/// 取两策略中审议深度更深者(max)
+///
+/// 与 [`min_strategy`] 对称,依赖同一 repr(u8) 判别值序:
+/// FastPath=1 < Simplified=2 < Full=3。用于将风险/健康升档下限与请求策略合成,
+/// 区别于私有 [`higher_strategy`](仅将封顶单步升一档)。
+pub(crate) fn max_strategy(a: ActivationStrategy, b: ActivationStrategy) -> ActivationStrategy {
+    if (a as u8) >= (b as u8) {
+        a
+    } else {
+        b
+    }
+}
+
 /// 封顶降一档(Full→Simplified→FastPath),已在最低档返回 None
 fn lower_strategy(cap: ActivationStrategy) -> Option<ActivationStrategy> {
     match cap {
@@ -697,6 +710,23 @@ mod tests {
             guard.observe(f64::INFINITY, 1.0);
         }
         assert_eq!(guard.current_cap(), ActivationStrategy::Simplified);
+    }
+
+    #[test]
+    fn test_max_strategy_symmetric_with_min() {
+        let all = [
+            ActivationStrategy::FastPath,
+            ActivationStrategy::Simplified,
+            ActivationStrategy::Full,
+        ];
+        for &a in &all {
+            for &b in &all {
+                let expected_max = if (a as u8) >= (b as u8) { a } else { b };
+                let expected_min = if (a as u8) <= (b as u8) { a } else { b };
+                assert_eq!(max_strategy(a, b), expected_max);
+                assert_eq!(min_strategy(a, b), expected_min);
+            }
+        }
     }
 
     // === 订阅器集成测试 ===

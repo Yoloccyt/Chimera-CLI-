@@ -119,6 +119,26 @@ impl AdaptiveStrategySelector {
         &self.config
     }
 
+    /// 风险/健康升档下限（纯函数，不读取封顶）
+    ///
+    /// - `risk_level > high_risk_threshold`(默认 0.7) 或 `health_score < health_threshold`(默认 40) → `Full`
+    /// - `risk_level > low_risk_threshold`(默认 0.3) → 至少 `Simplified`（禁止中风险走 FastPath 跳过 Skeptic 投票）
+    /// - 其余 → `FastPath`
+    ///
+    /// WHY 独立纯函数:下限须先与请求策略取 `max`，再统一受 `StrategyCapGuard` 封顶约束；
+    /// 若先封顶再取 `min`，高风险/低健康升档会被双重 `min` 压回浅层策略。
+    pub fn escalation_floor(&self, risk_level: f32, health_score: f32) -> ActivationStrategy {
+        if risk_level > self.config.high_risk_threshold
+            || health_score < f32::from(self.config.health_threshold)
+        {
+            ActivationStrategy::Full
+        } else if risk_level > self.config.low_risk_threshold {
+            ActivationStrategy::Simplified
+        } else {
+            ActivationStrategy::FastPath
+        }
+    }
+
     /// 选择策略
     ///
     /// # 参数
@@ -403,5 +423,34 @@ mod tests {
         // 高负载 + 高风险 → 规则 1 优先:Full
         let result = selector.select(0.8, 0.0, 0.8, 50, ActivationStrategy::FastPath);
         assert_eq!(result, ActivationStrategy::Full);
+    }
+
+    #[test]
+    fn test_escalation_floor_risk_and_health_boundaries() {
+        let selector = make_selector();
+        assert_eq!(
+            selector.escalation_floor(0.3, 80.0),
+            ActivationStrategy::FastPath
+        );
+        assert_eq!(
+            selector.escalation_floor(0.3001, 80.0),
+            ActivationStrategy::Simplified
+        );
+        assert_eq!(
+            selector.escalation_floor(0.7, 80.0),
+            ActivationStrategy::Simplified
+        );
+        assert_eq!(
+            selector.escalation_floor(0.7001, 80.0),
+            ActivationStrategy::Full
+        );
+        assert_eq!(
+            selector.escalation_floor(0.1, 40.0),
+            ActivationStrategy::FastPath
+        );
+        assert_eq!(
+            selector.escalation_floor(0.1, 39.9),
+            ActivationStrategy::Full
+        );
     }
 }

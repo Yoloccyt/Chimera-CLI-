@@ -11,8 +11,8 @@ use event_bus::{EventBus, EventReceiver};
 use nexus_contracts::{
     ActivationStrategy, ParliamentPolicy, Quest, Task, TaskStatus, ThinkingMode,
 };
-use nexus_events::NexusEvent;
-use parliament::{Consensus, Parliament, ParliamentConfig, Proposal};
+use nexus_events::{EventSeverity, NexusEvent};
+use parliament::{Consensus, MaliciousIntentType, Parliament, ParliamentConfig, Proposal};
 
 fn make_quest(quest_id: &str) -> Quest {
     Quest {
@@ -220,6 +220,84 @@ async fn veto_short_circuit_event_sequence() {
             assert_eq!(outcome, "Vetoed");
             assert!(weighted_approval_rate.is_none());
             assert!(participation_rate.is_none());
+        }
+        other => panic!("期望 DebateCompleted，实为 {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn voting_phase_veto_emits_skeptic_veto_and_capability_frozen() {
+    let bus = EventBus::new();
+    let mut rx = bus.subscribe();
+    let parliament = Parliament::new(ParliamentConfig::default(), bus);
+    let quest = make_quest("q-voting-veto");
+    // 不含 Layer-0 关键词，risk_level=0.8 使 Skeptic 在投票阶段投 Reject
+    let proposal = Proposal::new("p-voting-veto", "q-voting-veto", "执行高风险架构调整", 0.8);
+    let policy = ParliamentPolicy::static_policy(ActivationStrategy::Full);
+
+    let consensus = parliament
+        .deliberate_with_policy(&quest, &proposal, &policy)
+        .await
+        .unwrap();
+    assert!(
+        consensus.is_vetoed(),
+        "Skeptic 投票 Reject 应触发否决: {consensus:?}"
+    );
+    assert_eq!(parliament.observability_snapshot().vetoes, 1);
+
+    let events = drain_until(&mut rx, "DebateCompleted").await;
+    let names: Vec<&str> = events.iter().map(|e| e.type_name()).collect();
+    let expected_caps = MaliciousIntentType::PrivilegeEscalation.frozen_capabilities();
+    let mut expected_names = vec!["DebateStarted"];
+    expected_names.extend(["VoteCast"; 5]);
+    expected_names.push("SkepticVeto");
+    expected_names.resize(
+        expected_names.len() + expected_caps.len(),
+        "CapabilityFrozen",
+    );
+    expected_names.push("DebateCompleted");
+    assert_eq!(names, expected_names, "投票期否决事件序列必须闭环");
+    assert!(
+        !names.contains(&"ConsensusReached"),
+        "投票期否决不得发布 ConsensusReached"
+    );
+
+    match &events[6] {
+        NexusEvent::SkepticVeto {
+            quest_id,
+            veto_reason,
+            frozen_capabilities,
+            ..
+        } => {
+            assert_eq!(events[6].severity(), EventSeverity::Critical);
+            assert_eq!(quest_id, "q-voting-veto");
+            assert!(veto_reason.contains("Skeptic"));
+            assert_eq!(frozen_capabilities, &expected_caps);
+        }
+        other => panic!("期望 SkepticVeto，实为 {:?}", other.type_name()),
+    }
+
+    let frozen_ids: Vec<&str> = events[7..7 + expected_caps.len()]
+        .iter()
+        .map(|e| match e {
+            NexusEvent::CapabilityFrozen { capability_id, .. } => capability_id.as_str(),
+            other => panic!("期望 CapabilityFrozen，实为 {:?}", other.type_name()),
+        })
+        .collect();
+    assert_eq!(frozen_ids, vec!["sudo", "chmod", "chown"]);
+
+    match events.last() {
+        Some(NexusEvent::DebateCompleted {
+            strategy,
+            outcome,
+            weighted_approval_rate,
+            participation_rate,
+            ..
+        }) => {
+            assert_eq!(strategy, "full");
+            assert_eq!(outcome, "Vetoed");
+            assert_eq!(*weighted_approval_rate, Some(0.0));
+            assert_eq!(*participation_rate, Some(1.0));
         }
         other => panic!("期望 DebateCompleted，实为 {other:?}"),
     }
