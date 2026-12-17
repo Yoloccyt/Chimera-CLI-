@@ -37,7 +37,9 @@ POLICY = ROOT / "scripts" / "govd" / "policy.toml"
 # L1-F 波次（2026-11-18）新增 G-165/G-166（L1 公开面棘轮）与 G-167/G-168
 # （L1 错误模型）四条 light 门 ⇒ 159 → 163；同时把 G-163/G-164 漏登的 +2 补齐
 # （实测量尺 = 165 = 158 light + 7 heavy）。
-CENSUS_TOTAL, CENSUS_LIGHT, CENSUS_HEAVY = 165, 158, 7
+CENSUS_TOTAL, CENSUS_LIGHT, CENSUS_HEAVY = 166, 159, 7
+# (2026-12-17) 新增 G-176 分支治理门（light / pr 档选中）⇒ 总数 165→166、
+#  pr 档选中 158→159；heavy 档不变。计数只随门清单变化，勿手改其它处。
 PR_SUM_LINE = f"selected={CENSUS_LIGHT} total={CENSUS_TOTAL} skipped={CENSUS_HEAVY}"
 
 def make_task(**kw):
