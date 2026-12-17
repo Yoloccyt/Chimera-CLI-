@@ -204,7 +204,10 @@ pub use quality_trend::{QualityReport, QualityTrendAnalyzer};
 // 悖论风险实时监控仪表盘公开 API
 // WHY 不重导出 ParadoxRiskReport:与 immune_system::types::ParadoxRiskReport 冲突(E0252),
 // 外部需通过 `parliament::paradox_dashboard::ParadoxRiskReport` 全路径访问。
-pub use paradox_dashboard::{AlertSeverity, ParadoxRiskAlert, ParadoxRiskDashboard, RiskLevel};
+pub use paradox_dashboard::{
+    AlertSeverity, ParadoxRiskAlert, ParadoxRiskDashboard, ParadoxSignalKind, ParadoxSignals,
+    RiskLevel,
+};
 pub use types::{
     Consensus, DebateResult, DeliberationCache, Opinion, Proposal, ProposalKey, Role, RoleId,
     RoleProfile,

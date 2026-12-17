@@ -46,10 +46,12 @@ const NORMAL_RECOVERY_COUNT: usize = 5;
 /// 预警历史最大保留条数
 const DEFAULT_MAX_HISTORY: usize = 100;
 
-/// 三信号阈值(与 struct 文档一致)
-const RATIO_THRESHOLD: f64 = 1.5;
-const VETO_ANOMALY_RATE_THRESHOLD: f32 = 0.3;
-const HEALTH_SCORE_THRESHOLD: u8 = 40;
+/// 协调成本/推理增益比值阈值
+pub const RATIO_THRESHOLD: f64 = 1.5;
+/// 否决异常率阈值
+pub const VETO_ANOMALY_RATE_THRESHOLD: f32 = 0.3;
+/// 共识健康分阈值（低于此值视为退化）
+pub const HEALTH_SCORE_THRESHOLD: u8 = 40;
 
 /// 告警事件 `rule_id`（集中常量，避免散落硬编码）
 pub const PARADOX_ALERT_RULE_ID: &str = "paradox_risk_dashboard";
@@ -71,8 +73,136 @@ pub enum RiskLevel {
     Green,
     /// 警告:单信号超标
     Yellow,
-    /// 危险:两信号超标
+    /// 危险:两信号及以上超标
     Red,
+}
+
+/// 悖论监测信号类别 — 标识具体越阈的信号源
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ParadoxSignalKind {
+    /// 协调成本/推理增益比值（来自 `CoordinationRatioReported`）
+    CoordinationRatio,
+    /// 否决异常率（最近 20 次审议的否决占比）
+    VetoAnomalyRate,
+    /// 共识健康分（来自 `QualityTrendAnalyzer`）
+    HealthScore,
+}
+
+impl ParadoxSignalKind {
+    /// 信号的稳定字符串标识（用于日志与指标标签）
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CoordinationRatio => "coordination_ratio",
+            Self::VetoAnomalyRate => "veto_anomaly_rate",
+            Self::HealthScore => "health_score",
+        }
+    }
+
+    /// 信号对应的告警阈值
+    pub const fn threshold(self) -> f64 {
+        match self {
+            Self::CoordinationRatio => RATIO_THRESHOLD,
+            Self::VetoAnomalyRate => VETO_ANOMALY_RATE_THRESHOLD as f64,
+            Self::HealthScore => HEALTH_SCORE_THRESHOLD as f64,
+        }
+    }
+}
+
+/// 悖论风险三信号输入快照
+///
+/// `coordination_ratio` 为 `None` 表示尚未收到 `CoordinationRatioReported`，
+/// 此时不按越阈处理（严禁用审议墙钟耗时冒充协调比率）。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ParadoxSignals {
+    /// 协调成本/推理增益比值（`None` = 尚无真实 ratio 报告）
+    pub coordination_ratio: Option<f64>,
+    /// 否决异常率 [0.0, 1.0]
+    pub veto_anomaly_rate: f32,
+    /// 共识健康分 [0, 100]
+    pub health_score: u8,
+}
+
+impl Default for ParadoxSignals {
+    fn default() -> Self {
+        Self {
+            coordination_ratio: None,
+            veto_anomaly_rate: 0.0,
+            health_score: 100,
+        }
+    }
+}
+
+impl ParadoxSignals {
+    /// 钳位到合法定义域；ratio 保留 `INFINITY`（零推理增益属越阈），剔除 NaN 与负值
+    fn sanitized(self) -> Self {
+        Self {
+            coordination_ratio: self.coordination_ratio.filter(|r| !r.is_nan() && *r >= 0.0),
+            veto_anomaly_rate: if self.veto_anomaly_rate.is_finite() {
+                self.veto_anomaly_rate.clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
+            health_score: self.health_score.min(100),
+        }
+    }
+
+    /// 指定信号是否越阈
+    fn is_breaching(&self, kind: ParadoxSignalKind) -> bool {
+        match kind {
+            ParadoxSignalKind::CoordinationRatio => {
+                self.coordination_ratio.is_some_and(|r| r > RATIO_THRESHOLD)
+            }
+            ParadoxSignalKind::VetoAnomalyRate => {
+                self.veto_anomaly_rate > VETO_ANOMALY_RATE_THRESHOLD
+            }
+            ParadoxSignalKind::HealthScore => self.health_score < HEALTH_SCORE_THRESHOLD,
+        }
+    }
+
+    /// 越阈信号的实际读数（未越阈返回 `None`）
+    fn triggered_value(&self, kind: ParadoxSignalKind) -> Option<f64> {
+        if !self.is_breaching(kind) {
+            return None;
+        }
+        match kind {
+            ParadoxSignalKind::CoordinationRatio => self.coordination_ratio,
+            ParadoxSignalKind::VetoAnomalyRate => Some(f64::from(self.veto_anomaly_rate)),
+            ParadoxSignalKind::HealthScore => Some(f64::from(self.health_score)),
+        }
+    }
+
+    /// 越阈信号的实际读数与相对阈值的归一化越阈深度（>1.0 为越阈，越大偏离越严重）
+    ///
+    /// 健康分为反向指标（越低越差），以 `threshold / max(value, 1)` 归一化，
+    /// 与正向指标 `value / threshold` 处在同一量纲，可直接比较主触发信号。
+    fn normalized_breach(&self, kind: ParadoxSignalKind) -> Option<(f64, f64)> {
+        let value = self.triggered_value(kind)?;
+        let severity = match kind {
+            ParadoxSignalKind::CoordinationRatio | ParadoxSignalKind::VetoAnomalyRate => {
+                value / kind.threshold()
+            }
+            ParadoxSignalKind::HealthScore => kind.threshold() / value.max(1.0),
+        };
+        Some((value, severity))
+    }
+
+    /// 选取归一化越阈最深的主触发信号；并列时按 ratio → veto → health 顺序取先者
+    fn primary_breach(&self) -> Option<(ParadoxSignalKind, f64)> {
+        const ORDER: [ParadoxSignalKind; 3] = [
+            ParadoxSignalKind::CoordinationRatio,
+            ParadoxSignalKind::VetoAnomalyRate,
+            ParadoxSignalKind::HealthScore,
+        ];
+        let mut best: Option<(ParadoxSignalKind, f64, f64)> = None;
+        for kind in ORDER {
+            if let Some((value, severity)) = self.normalized_breach(kind) {
+                if best.as_ref().is_none_or(|(_, _, s)| severity > *s) {
+                    best = Some((kind, value, severity));
+                }
+            }
+        }
+        best.map(|(kind, value, _)| (kind, value))
+    }
 }
 
 /// 预警严重级别
@@ -87,7 +217,7 @@ pub enum AlertSeverity {
 }
 
 /// 悖论风险预警事件 — 仅经 Event Bus 发布（复用 `EfficiencyAlertTriggered`，非独立 NexusEvent 变体，Q-09）
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ParadoxRiskAlert {
     /// 预警严重级别
     pub severity: AlertSeverity,
@@ -97,6 +227,12 @@ pub struct ParadoxRiskAlert {
     pub timestamp: u64,
     /// 当前风险等级
     pub risk_level: RiskLevel,
+    /// 主触发信号类别（Clear 等无越阈信号时为 `None`）
+    pub signal_kind: Option<ParadoxSignalKind>,
+    /// 主触发信号的实际触发值
+    pub triggered_value: f64,
+    /// 主触发信号对应的阈值
+    pub threshold: f64,
 }
 
 /// 悖论风险总结报告
@@ -138,12 +274,14 @@ pub struct ParadoxRiskReport {
 /// 绕过滞后带快速降档/熔断;StrategyCapGuard 的滞后带状态机
 /// 继续处理常规 ratio 反馈,两者互补不冲突。
 pub struct ParadoxRiskDashboard {
-    /// 当前协调成本/推理增益比值
+    /// 当前协调成本/推理增益比值（无真实报告时为 0.0）
     ratio: f64,
     /// 否决异常率 [0.0, 1.0]
     veto_anomaly_rate: f32,
     /// 共识健康分 [0, 100],来自 ConsensusQualityMetrics
     health_score: u8,
+    /// 最近一次更新的三信号快照（保留 `coordination_ratio: Option` 语义供告警判定）
+    last_signals: ParadoxSignals,
     /// 当前风险等级
     risk_level: RiskLevel,
     /// 连续正常计数(用于恢复正常状态检测)
@@ -175,6 +313,11 @@ impl ParadoxRiskDashboard {
             ratio: 0.0,
             veto_anomaly_rate: 0.0,
             health_score: 50,
+            last_signals: ParadoxSignals {
+                coordination_ratio: None,
+                veto_anomaly_rate: 0.0,
+                health_score: 50,
+            },
             risk_level: RiskLevel::Green,
             consecutive_normal: 0,
             event_bus,
@@ -184,29 +327,38 @@ impl ParadoxRiskDashboard {
         }
     }
 
-    /// 更新三信号状态,重新计算风险等级,触发预警行为
+    /// 兼容入口：以显式 ratio 更新三信号状态（委托 [`Self::update_signals`]）
     ///
     /// # 参数
     /// - `ratio`:协调成本/推理增益比值
     /// - `veto_anomaly_rate`:否决异常率 [0.0, 1.0]
     /// - `health_score`:共识健康分 [0, 100]
+    pub fn update(&mut self, ratio: f64, veto_anomaly_rate: f32, health_score: u8) {
+        self.update_signals(ParadoxSignals {
+            coordination_ratio: Some(ratio),
+            veto_anomaly_rate,
+            health_score,
+        });
+    }
+
+    /// 更新三信号状态，重新计算风险等级，触发预警行为并返回当前风险等级
     ///
-    /// # 预警行为
-    /// 参见模块级文档中的"三信号阈值"与 struct 文档中的预警逻辑。
+    /// `signals.coordination_ratio` 为 `None` 时按无 ratio 报告处理（不越阈），
+    /// 避免将墙钟延迟等无关量误判为协调成本超标。
     ///
     /// # 恢复正常检测
     /// 连续 `NORMAL_RECOVERY_COUNT`(5)次更新所有信号正常 → 恢复 Green。
     /// WHY 5 次:单次更新可能是瞬时抖动,连续 5 次(约 5 个审议周期)
     /// 才认定系统已稳定恢复,避免频繁闪烁。
-    pub fn update(&mut self, ratio: f64, veto_anomaly_rate: f32, health_score: u8) {
-        // 更新信号值
-        self.ratio = ratio;
-        self.veto_anomaly_rate = veto_anomaly_rate.clamp(0.0, 1.0);
-        self.health_score = health_score.min(100);
+    pub fn update_signals(&mut self, signals: ParadoxSignals) -> RiskLevel {
+        let signals = signals.sanitized();
+        self.ratio = signals.coordination_ratio.unwrap_or(0.0);
+        self.veto_anomaly_rate = signals.veto_anomaly_rate;
+        self.health_score = signals.health_score;
+        self.last_signals = signals;
 
         let previous_risk_level = self.risk_level;
-        let new_risk_level =
-            Self::compute_risk_level(self.ratio, self.veto_anomaly_rate, self.health_score);
+        let new_risk_level = Self::risk_level_for_signals(&signals);
 
         // 恢复正常检测:连续 N 次全正常才恢复 Green
         if new_risk_level == RiskLevel::Green {
@@ -224,6 +376,7 @@ impl ParadoxRiskDashboard {
         if self.risk_level != previous_risk_level {
             self.trigger_alert(previous_risk_level);
         }
+        self.risk_level
     }
 
     /// 获取当前风险等级
@@ -231,7 +384,7 @@ impl ParadoxRiskDashboard {
         self.risk_level
     }
 
-    /// 静态计算风险等级——单信号超标→Yellow,两信号超标→Red,全正常→Green
+    /// 静态计算风险等级——单信号超标→Yellow,两信号及以上超标→Red,全正常→Green
     ///
     /// # 阈值定义(与模块级文档一致)
     /// - ratio > 1.5: 协调成本显著超过推理增益
@@ -241,22 +394,28 @@ impl ParadoxRiskDashboard {
     /// WHY 静态方法:无需仪表盘实例即可计算风险等级,
     /// 便于测试与外部调用方(Dashboard 展示)独立使用。
     pub fn compute_risk_level(ratio: f64, veto_anomaly_rate: f32, health_score: u8) -> RiskLevel {
-        let mut signal_count = 0u8;
+        Self::risk_level_for_signals(&ParadoxSignals {
+            coordination_ratio: Some(ratio),
+            veto_anomaly_rate,
+            health_score,
+        })
+    }
 
-        if ratio > RATIO_THRESHOLD {
-            signal_count += 1;
-        }
-        if veto_anomaly_rate > VETO_ANOMALY_RATE_THRESHOLD {
-            signal_count += 1;
-        }
-        if health_score < HEALTH_SCORE_THRESHOLD {
-            signal_count += 1;
-        }
+    /// 按三信号越阈计数计算风险等级（与 [`Self::compute_risk_level`] 共用同一判据）
+    fn risk_level_for_signals(signals: &ParadoxSignals) -> RiskLevel {
+        let signal_count = [
+            ParadoxSignalKind::CoordinationRatio,
+            ParadoxSignalKind::VetoAnomalyRate,
+            ParadoxSignalKind::HealthScore,
+        ]
+        .into_iter()
+        .filter(|&kind| signals.is_breaching(kind))
+        .count();
 
         match signal_count {
             0 => RiskLevel::Green,
             1 => RiskLevel::Yellow,
-            _ => RiskLevel::Red, // 2 or 3 signals
+            _ => RiskLevel::Red,
         }
     }
 
@@ -350,19 +509,37 @@ impl ParadoxRiskDashboard {
     /// 收集当前触发预警的信号列表
     fn collect_trigger_signals(&self) -> Vec<String> {
         let mut signals = Vec::new();
-        if self.ratio > RATIO_THRESHOLD {
-            signals.push(format!("ratio={:.2}>1.5", self.ratio));
+        if self
+            .last_signals
+            .is_breaching(ParadoxSignalKind::CoordinationRatio)
+        {
+            signals.push(format!("ratio={:.2}>{RATIO_THRESHOLD}", self.ratio));
         }
-        if self.veto_anomaly_rate > VETO_ANOMALY_RATE_THRESHOLD {
-            signals.push(format!("veto_anomaly={:.2}>0.3", self.veto_anomaly_rate));
+        if self
+            .last_signals
+            .is_breaching(ParadoxSignalKind::VetoAnomalyRate)
+        {
+            signals.push(format!(
+                "veto_anomaly={:.2}>{VETO_ANOMALY_RATE_THRESHOLD}",
+                self.veto_anomaly_rate
+            ));
         }
-        if self.health_score < HEALTH_SCORE_THRESHOLD {
-            signals.push(format!("health_score={}<40", self.health_score));
+        if self
+            .last_signals
+            .is_breaching(ParadoxSignalKind::HealthScore)
+        {
+            signals.push(format!(
+                "health_score={}<{HEALTH_SCORE_THRESHOLD}",
+                self.health_score
+            ));
         }
         signals
     }
 
     /// 通过 Event Bus 或 tracing 发布预警事件
+    ///
+    /// `triggered_value`/`threshold` 取归一化越阈最深的主触发信号；
+    /// 无越阈信号（如恢复 Green 的 Clear 事件）回退为当前 ratio 读数。
     ///
     /// WHY 优先用 Event Bus:符合 §2.2 跨层通信规范,
     /// 订阅者(TUI/监控)可实时消费。无 EventBus 时仅 tracing 记录。
@@ -372,11 +549,18 @@ impl ParadoxRiskDashboard {
         trigger_signals: &[String],
         timestamp: u64,
     ) {
+        let (signal_kind, triggered_value, threshold) = match self.last_signals.primary_breach() {
+            Some((kind, value)) => (Some(kind), value, kind.threshold()),
+            None => (None, self.ratio, RATIO_THRESHOLD),
+        };
         let alert = ParadoxRiskAlert {
             severity,
             trigger_signals: trigger_signals.to_vec(),
             timestamp,
             risk_level: self.risk_level,
+            signal_kind,
+            triggered_value,
+            threshold,
         };
 
         // 记录到历史(上限裁剪)
@@ -396,8 +580,8 @@ impl ParadoxRiskDashboard {
                 metadata: EventMetadata::new("parliament:ParadoxRiskDashboard"),
                 rule_id: PARADOX_ALERT_RULE_ID.to_string(),
                 metric_name: metric_name.to_string(),
-                triggered_value: self.ratio,
-                threshold: RATIO_THRESHOLD,
+                triggered_value,
+                threshold,
             }) {
                 warn!(error = %e, "发布悖论风险告警事件失败");
             }
@@ -811,5 +995,132 @@ mod tests {
             let restored: AlertSeverity = serde_json::from_str(&json).unwrap();
             assert_eq!(*severity, restored);
         }
+    }
+
+    // === 真实信号接入与告警字段测试(R2-T5) ===
+
+    #[tokio::test]
+    async fn alert_reports_actual_breaching_signal() {
+        let bus = EventBus::new();
+        let mut rx = bus.subscribe();
+        let mut dashboard = ParadoxRiskDashboard::new(Some(bus), None);
+
+        let level = dashboard.update_signals(ParadoxSignals {
+            coordination_ratio: Some(0.5),
+            veto_anomaly_rate: 0.8,
+            health_score: 80,
+        });
+        assert_eq!(level, RiskLevel::Yellow, "仅否决率 0.8 > 0.3 应为 Yellow");
+
+        let alert = dashboard.alert_history.last().expect("应记录一条预警");
+        assert_eq!(alert.severity, AlertSeverity::Warning);
+        assert_eq!(alert.signal_kind, Some(ParadoxSignalKind::VetoAnomalyRate));
+        assert!(
+            (alert.triggered_value - f64::from(0.8f32)).abs() < 1e-9,
+            "triggered_value 应为实际否决率 0.8，而非 ratio 0.5，实际: {}",
+            alert.triggered_value
+        );
+        assert!(
+            (alert.threshold - f64::from(VETO_ANOMALY_RATE_THRESHOLD)).abs() < 1e-9,
+            "threshold 应为否决率阈值 0.3，而非 RATIO_THRESHOLD，实际: {}",
+            alert.threshold
+        );
+        assert_eq!(alert.trigger_signals.len(), 1);
+
+        match rx.recv().await.expect("应收到告警事件") {
+            NexusEvent::EfficiencyAlertTriggered {
+                metric_name,
+                triggered_value,
+                threshold,
+                ..
+            } => {
+                assert_eq!(metric_name, PARADOX_METRIC_WARNING);
+                assert!((triggered_value - f64::from(0.8f32)).abs() < 1e-9);
+                assert!((threshold - f64::from(VETO_ANOMALY_RATE_THRESHOLD)).abs() < 1e-9);
+            }
+            other => panic!("期望 EfficiencyAlertTriggered，实际: {}", other.type_name()),
+        }
+    }
+
+    #[tokio::test]
+    async fn red_alert_reports_highest_normalized_breach_and_all_triggers() {
+        let bus = EventBus::new();
+        let mut rx = bus.subscribe();
+        let mut dashboard = ParadoxRiskDashboard::new(Some(bus), None);
+
+        // ratio 1.8/1.5=1.2，veto 0.8/0.3≈2.67，health 10 → 40/10=4.0 归一化越阈最深
+        let level = dashboard.update_signals(ParadoxSignals {
+            coordination_ratio: Some(1.8),
+            veto_anomaly_rate: 0.8,
+            health_score: 10,
+        });
+        assert_eq!(level, RiskLevel::Red);
+
+        let alert = dashboard.alert_history.last().expect("应记录 Red 告警");
+        assert_eq!(alert.severity, AlertSeverity::Critical);
+        assert_eq!(alert.signal_kind, Some(ParadoxSignalKind::HealthScore));
+        assert_eq!(alert.triggered_value, 10.0);
+        assert_eq!(alert.threshold, f64::from(HEALTH_SCORE_THRESHOLD));
+        assert_eq!(
+            alert.trigger_signals.len(),
+            3,
+            "全部超标信号均应列入 trigger_signals"
+        );
+
+        match rx.recv().await.expect("应收到 Critical 告警事件") {
+            NexusEvent::EfficiencyAlertTriggered {
+                metric_name,
+                triggered_value,
+                threshold,
+                ..
+            } => {
+                assert_eq!(metric_name, PARADOX_METRIC_CRITICAL);
+                assert_eq!(triggered_value, 10.0);
+                assert_eq!(threshold, f64::from(HEALTH_SCORE_THRESHOLD));
+            }
+            other => panic!("期望 EfficiencyAlertTriggered，实际: {}", other.type_name()),
+        }
+
+        // 次深越阈场景：veto 归一化 2.67 > ratio 归一化 1.2 → 主信号为 VetoAnomalyRate
+        let mut dashboard2 = ParadoxRiskDashboard::new(None, None);
+        let level2 = dashboard2.update_signals(ParadoxSignals {
+            coordination_ratio: Some(1.8),
+            veto_anomaly_rate: 0.8,
+            health_score: 80,
+        });
+        assert_eq!(level2, RiskLevel::Red);
+        let alert2 = dashboard2.alert_history.last().unwrap();
+        assert_eq!(alert2.signal_kind, Some(ParadoxSignalKind::VetoAnomalyRate));
+        assert_eq!(alert2.trigger_signals.len(), 2);
+    }
+
+    #[test]
+    fn update_signals_without_ratio_report_does_not_fabricate_ratio() {
+        let mut dashboard = ParadoxRiskDashboard::new(None, None);
+        let level = dashboard.update_signals(ParadoxSignals {
+            coordination_ratio: None,
+            veto_anomaly_rate: 0.1,
+            health_score: 90,
+        });
+        assert_eq!(level, RiskLevel::Green);
+        assert_eq!(dashboard.generate_report().current_ratio, 0.0);
+
+        // 无 ratio 报告时单信号超标只应 Yellow，不得叠加虚假 ratio 判 Red
+        let level = dashboard.update_signals(ParadoxSignals {
+            coordination_ratio: None,
+            veto_anomaly_rate: 0.8,
+            health_score: 90,
+        });
+        assert_eq!(level, RiskLevel::Yellow);
+    }
+
+    #[test]
+    fn legacy_update_delegates_to_update_signals() {
+        let mut dashboard = ParadoxRiskDashboard::new(None, None);
+        dashboard.update(2.0, 0.1, 80);
+        let report = dashboard.generate_report();
+        assert_eq!(report.current_risk_level, RiskLevel::Yellow);
+        assert_eq!(report.current_ratio, 2.0);
+        assert_eq!(report.current_health_score, 80);
     }
 }

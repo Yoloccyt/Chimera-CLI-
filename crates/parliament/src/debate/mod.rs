@@ -32,7 +32,7 @@ use crate::error::ParliamentError;
 // ADR-064:质量趋势分析器 — 滑动窗口跟踪共识质量趋势
 use crate::quality_trend::QualityTrendAnalyzer;
 // 悖论风险实时监控仪表盘 — 三信号融合风险监控
-use crate::paradox_dashboard::ParadoxRiskDashboard;
+use crate::paradox_dashboard::{ParadoxRiskDashboard, ParadoxRiskReport, ParadoxSignals};
 // P4-W14.3 S5 接缝:ParliamentLearnerHolder 承载 omega-learner 异步下发的策略
 use crate::learner_holder::ParliamentLearnerHolder;
 use crate::observability::{ParliamentObservability, ParliamentObservabilitySnapshot};
@@ -68,6 +68,9 @@ mod tests;
 pub use dpo::{DpoPair, DpoPairGenerator};
 use ops::{consensus_outcome_label, generate_opinion};
 use pipeline::{DeliberationPath, DeliberationPlan};
+
+/// 否决率滑动窗口容量（与 `QualityTrendAnalyzer` 默认窗口一致，覆盖约一个 Quest 的审议周期）
+const VETO_WINDOW_CAPACITY: usize = 20;
 
 // ============================================================
 // 审议投票度量载体(内部)
@@ -166,6 +169,11 @@ pub struct Parliament {
     /// Mutex 保护：同步访问，不跨 .await 持锁(§4.1 约定)。
     /// 毒锁降级:使用 `unwrap_or_else(|e| e.into_inner())` 恢复。
     quality_trend: std::sync::Mutex<QualityTrendAnalyzer>,
+    /// 最近 `VETO_WINDOW_CAPACITY` 次实际审议的否决结果滑窗（true = 否决）
+    ///
+    /// 同时记录 Layer-0 前置否决与 Layer-1 投票期否决；缓存命中不产生新审议，不 push。
+    /// Mutex 保护：同步短临界区，不跨 `.await` 持锁(§4.4 反模式 #1)。
+    veto_window: std::sync::Mutex<std::collections::VecDeque<bool>>,
     /// MCA P2-1:跨厂商辩论策略 — Skeptic 与 Producer 异厂商通道(ADR-067)
     ///
     /// 当 Some 时，在辩论前通过 `prepare_debate` 确定每个角色的厂商分配，
@@ -218,6 +226,9 @@ impl Parliament {
             )),
             deliberation_cache: std::sync::Mutex::new(DeliberationCache::new(None)),
             quality_trend: std::sync::Mutex::new(QualityTrendAnalyzer::new(None)),
+            veto_window: std::sync::Mutex::new(std::collections::VecDeque::with_capacity(
+                VETO_WINDOW_CAPACITY,
+            )),
             // MCA P2-1:默认禁用跨厂商辩论(向后兼容，既有的 deliberate 行为不受影响)
             cross_vendor_debate: None,
             // P1-4:默认空契约集合(向后兼容，deliberate 不设闸门)
@@ -263,6 +274,15 @@ impl Parliament {
     /// 读取实例级观测快照（弱一致：各字段独立 Relaxed 读）
     pub fn observability_snapshot(&self) -> ParliamentObservabilitySnapshot {
         self.observability.snapshot()
+    }
+
+    /// 获取悖论风险仪表盘当前报告（真实协调比率、滑窗否决率、共识健康分与预警计数）
+    pub fn paradox_report(&self) -> ParadoxRiskReport {
+        let dashboard = self
+            .paradox_dashboard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        dashboard.generate_report()
     }
 
     /// v2.3 §(b.4)(1)：对通过异构对抗审查的非参与者结论签发 Certify。
@@ -528,6 +548,9 @@ impl Parliament {
                 veto_reason: veto_reason_str,
                 frozen_capabilities,
             };
+            // Layer-0 前置否决同样计入否决滑窗并刷新仪表盘（无投票质量样本）
+            self.apply_quality_and_dashboard(None, &veto_consensus);
+
             // 缓存否决结果（带内容摘要），避免相同提案再次走完整审议
             {
                 let mut cache = self
@@ -622,9 +645,9 @@ impl Parliament {
         Ok(product.consensus)
     }
 
-    /// 审议收尾副作用:发布 DebateCompleted + 质量趋势 + 缓存 + 悖论仪表盘
+    /// 审议收尾副作用:发布 DebateCompleted + 质量趋势 + 否决滑窗/仪表盘 + 缓存
     ///
-    /// 顺序不变量:发布 → 趋势(缓存前)→ 缓存 → 仪表盘(缓存后),拆分保持原序。
+    /// 顺序不变量:发布 DebateCompleted → 趋势 + 否决滑窗 + 仪表盘(缓存前) → 缓存。
     /// 锁纪律:全部锁在语句级作用域内释放,不跨 await 持锁(§4.4 反模式 1);
     /// publish_debate_completed_event 的 await 在取锁之前完成。
     #[allow(clippy::too_many_arguments)] // 对齐 voting.rs 既有模式
@@ -653,8 +676,8 @@ impl Parliament {
         )
         .await;
 
-        // 质量趋势 + 悖论仪表盘（统一副作用；override 路径复用同一 helper）
-        self.apply_quality_and_dashboard(debate_start, metrics, consensus);
+        // 质量趋势 + 否决滑窗 + 悖论仪表盘（统一副作用；override 路径复用同一 helper）
+        self.apply_quality_and_dashboard(metrics, consensus);
 
         // ============================================================
         // 步骤 3:缓存审议结果（override 不写缓存，避免 0.667 阈值结果污染常规缓存）
@@ -690,13 +713,17 @@ impl Parliament {
         min_strategy(requested, self.strategy_cap.current_cap())
     }
 
-    /// 统一收尾副作用：质量趋势推送 + 悖论仪表盘更新（normal 与 override 共用）
+    /// 统一收尾副作用：质量趋势推送 + 否决滑窗 + 悖论仪表盘更新
+    /// （normal / override / Layer-0 前置否决短路共用）
     ///
-    /// 顺序：趋势 push（锁作用域内）→ 健康分读取 → dashboard.update（锁内比较等级）
-    /// 锁纪律：全部锁短临界区，不跨 `.await`。
+    /// 三信号均取自真实运行态：
+    /// - `coordination_ratio`：`StrategyCapGuard::last_ratio()`（无 `CoordinationRatioReported` 时为 `None`）
+    /// - `veto_anomaly_rate`：最近 `VETO_WINDOW_CAPACITY` 次实际审议的否决占比
+    /// - `health_score`：`QualityTrendAnalyzer::consensus_health_score()`（`u8`，[0, 100]）
+    ///
+    /// 锁纪律：全部锁短临界区且互不嵌套，不跨 `.await`。
     fn apply_quality_and_dashboard(
         &self,
-        debate_start: Instant,
         metrics: Option<&DebateVoteMetrics>,
         consensus: &Consensus,
     ) {
@@ -707,29 +734,37 @@ impl Parliament {
             self.observability.inc_quality_push();
         }
 
-        // 悖论风险仪表盘:三信号融合更新(ADR-063/064 推理悖论红线监控)
-        let ratio = debate_start.elapsed().as_secs_f64();
-        let veto_anomaly_rate = if matches!(consensus, Consensus::Vetoed { .. }) {
-            1.0f32
-        } else {
-            // skeptic_stance ∈ [0,1],接近 0 = 反对倾向高
-            metrics.map_or(0.0f32, |m| {
-                (1.0f32 - m.quality.skeptic_stance).clamp(0.0, 1.0)
-            })
+        let is_veto = matches!(consensus, Consensus::Vetoed { .. });
+        let veto_anomaly_rate = {
+            let mut window = self.veto_window.lock().unwrap_or_else(|e| e.into_inner());
+            if window.len() >= VETO_WINDOW_CAPACITY {
+                window.pop_front();
+            }
+            window.push_back(is_veto);
+            let veto_count = window.iter().filter(|&&v| v).count();
+            // WHY 固定容量作分母（空槽视为无否决）：冷启动单次否决若按 1/1=100% 计会立即
+            // 触发 Yellow 收紧封顶，固定 20 槽分母使否决率随连续否决渐进上升（>6/20 越阈），
+            // 与 StrategyCapGuard 连续越阈防抖设计一致。
+            (veto_count as f32 / VETO_WINDOW_CAPACITY as f32).clamp(0.0, 1.0)
         };
         let health_score = {
             let trend = self.quality_trend.lock().unwrap_or_else(|e| e.into_inner());
             trend.consensus_health_score()
         };
+        let coordination_ratio = self.strategy_cap.last_ratio();
+
         let mut dashboard = self
             .paradox_dashboard
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let before = dashboard.risk_level();
-        dashboard.update(ratio, veto_anomaly_rate, health_score);
-        let changed = dashboard.risk_level() != before;
+        let after = dashboard.update_signals(ParadoxSignals {
+            coordination_ratio,
+            veto_anomaly_rate,
+            health_score,
+        });
         drop(dashboard);
-        if changed {
+        if after != before {
             self.observability.inc_dashboard_level_change();
         }
     }
@@ -875,10 +910,14 @@ impl Parliament {
                 )
                 .await;
 
-                return Ok(Consensus::Vetoed {
+                let veto_consensus = Consensus::Vetoed {
                     veto_reason: veto_reason_str,
                     frozen_capabilities,
-                });
+                };
+                // 未获覆盖的前置否决计入否决滑窗并刷新仪表盘（override 不写缓存）
+                self.apply_quality_and_dashboard(None, &veto_consensus);
+
+                return Ok(veto_consensus);
             }
         }
 
