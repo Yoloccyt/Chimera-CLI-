@@ -72,9 +72,7 @@ pub mod config;
 /// 确保 Skeptic 与 Producer 使用不同厂商通道，修复同源相关失败(病理 D3)。
 pub mod cross_vendor;
 pub mod debate;
-pub mod delegation;
 pub mod error;
-pub mod event_pipeline;
 /// FormalVerifier L4 骨架 — Parliament 形式化验证模块
 ///
 /// 共识安全性的形式化验证：Security 一票否决不可覆盖 + 2/3 多数阈值正确性。
@@ -91,6 +89,8 @@ pub mod immune_system;
 /// 承载 `omega-learner` 异步下发的 `ParliamentPolicy`,为 `Parliament::deliberate_with_policy`
 /// 提供策略感知能力。所有方法线程安全(`RwLock` 保护),C4 合规三层 fallback。
 pub mod learner_holder;
+/// Parliament 实例级观测快照（无锁原子计数，弱一致）
+pub mod observability;
 /// MCA P7 跨厂商去相关 — Parliament 角色的 provider 绑定侧表(ADR-067)
 ///
 /// Producer/Verifier/Skeptic 三方厂商绑定 + 去相关校验(同源相关失败修复),
@@ -98,7 +98,6 @@ pub mod learner_holder;
 pub mod provider_affinity;
 pub mod reasoning;
 pub mod roles;
-pub mod scheduler;
 /// 策略封顶守卫 — ratio 反馈驱动的审议深度降级封顶(推理悖论红线风控)
 ///
 /// 消费 `CoordinationRatioReported` 事件,滞后带状态机维护审议策略上界
@@ -170,7 +169,8 @@ pub use ahirt::{
 pub use concentration_probe::ProviderConcentrationProbe;
 pub use config::{AhirtConfig, ParliamentConfig};
 pub use debate::{DpoPair, DpoPairGenerator, Parliament};
-pub use error::ParliamentError;
+pub use error::{ParliamentError, ParliamentErrorKind};
+pub use observability::{ParliamentObservability, ParliamentObservabilitySnapshot};
 pub use provider_affinity::{validate_cross_provider, ProviderAffinityRegistry, ProviderBinding};
 // MCA P2-1:跨厂商辩论公开 API
 pub use cross_vendor::{

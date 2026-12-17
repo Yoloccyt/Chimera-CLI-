@@ -164,7 +164,7 @@ impl RoleRegistry {
 
     /// 按 RoleId 查询角色画像
     pub fn get(&self, role_id: &RoleId) -> Option<RoleProfile> {
-        let registry = self.registry.read().ok()?;
+        let registry = self.registry.read().unwrap_or_else(|e| e.into_inner());
         registry.get(role_id).cloned()
     }
 
@@ -173,30 +173,27 @@ impl RoleRegistry {
     /// WHY 遍历而非索引:registry 以 RoleId 为 key,
     /// 按 Role 枚举查询需遍历,5 角色规模下 O(5) 可接受
     pub fn get_by_role(&self, role: Role) -> Option<RoleProfile> {
-        let registry = self.registry.read().ok()?;
+        let registry = self.registry.read().unwrap_or_else(|e| e.into_inner());
         registry.values().find(|p| p.role == role).cloned()
     }
 
     /// 返回所有已注册角色画像列表
     pub fn all_roles(&self) -> Vec<RoleProfile> {
-        let registry = match self.registry.read() {
-            Ok(r) => r,
-            Err(_) => return Vec::new(),
-        };
+        let registry = self.registry.read().unwrap_or_else(|e| e.into_inner());
         registry.values().cloned().collect()
     }
 
     /// 返回已注册角色数量
     pub fn count(&self) -> usize {
-        self.registry.read().map(|r| r.len()).unwrap_or(0)
+        self.registry
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
     }
 
     /// 计算所有角色权重总和(用于校验归一化)
     pub fn weights_sum(&self) -> f32 {
-        let registry = match self.registry.read() {
-            Ok(r) => r,
-            Err(_) => return 0.0,
-        };
+        let registry = self.registry.read().unwrap_or_else(|e| e.into_inner());
         registry.values().map(|p| p.voting_weight).sum()
     }
 }

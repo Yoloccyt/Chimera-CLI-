@@ -5,6 +5,30 @@
 
 use thiserror::Error;
 
+/// Parliament 错误归因分类（供上层统一映射/重试/告警）
+///
+/// 加性类型：不改变既有 `ParliamentError` 变体与 Display 文案。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ParliamentErrorKind {
+    /// 角色不存在/角色注册失败
+    Role,
+    /// 辩论超时
+    Timeout,
+    /// 法定人数不足
+    Quorum,
+    /// 否决相关失败
+    Veto,
+    /// 行为契约违反
+    Contract,
+    /// 配置非法（含角色注册权重非法/锁中毒映射的 ConfigError）
+    Config,
+    /// 事件发布失败（保留）
+    EventPublish,
+    /// 内部状态异常（保留）
+    Internal,
+}
+
 /// Parliament 错误类型
 ///
 /// WHY thiserror:库层错误用自定义 enum(§4.1),应用层才用 anyhow。
@@ -56,6 +80,20 @@ pub enum ParliamentError {
     ContractViolated(String),
 }
 
+impl ParliamentError {
+    /// 稳定错误归因（上层可按 kind 分类/重试/告警，无需匹配具体字段）
+    pub fn kind(&self) -> ParliamentErrorKind {
+        match self {
+            Self::RoleNotFound { .. } => ParliamentErrorKind::Role,
+            Self::DebateTimeout { .. } => ParliamentErrorKind::Timeout,
+            Self::QuorumNotMet { .. } => ParliamentErrorKind::Quorum,
+            Self::VetoFailed { .. } => ParliamentErrorKind::Veto,
+            Self::ConfigError { .. } => ParliamentErrorKind::Config,
+            Self::ContractViolated(_) => ParliamentErrorKind::Contract,
+        }
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -100,5 +138,43 @@ mod tests {
             detail: "weights sum != 1.0".into(),
         };
         assert!(err.to_string().contains("weights sum != 1.0"));
+    }
+
+    #[test]
+    fn error_kind_maps_all_parliament_variants() {
+        let cases = [
+            (
+                ParliamentError::RoleNotFound {
+                    role_id: "r".into(),
+                },
+                ParliamentErrorKind::Role,
+            ),
+            (
+                ParliamentError::DebateTimeout { timeout_ms: 1 },
+                ParliamentErrorKind::Timeout,
+            ),
+            (
+                ParliamentError::QuorumNotMet {
+                    participation: 0.1,
+                    required: 0.6,
+                },
+                ParliamentErrorKind::Quorum,
+            ),
+            (
+                ParliamentError::VetoFailed { reason: "x".into() },
+                ParliamentErrorKind::Veto,
+            ),
+            (
+                ParliamentError::ConfigError { detail: "x".into() },
+                ParliamentErrorKind::Config,
+            ),
+            (
+                ParliamentError::ContractViolated("x".into()),
+                ParliamentErrorKind::Contract,
+            ),
+        ];
+        for (err, expected) in cases {
+            assert_eq!(err.kind(), expected);
+        }
     }
 }

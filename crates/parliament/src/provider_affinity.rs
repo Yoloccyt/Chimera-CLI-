@@ -81,18 +81,15 @@ impl ProviderAffinityRegistry {
         binding: ProviderBinding,
     ) -> Result<(), ParliamentError> {
         validate_cross_provider(&binding)?;
-        if let Ok(mut map) = self.bindings.write() {
-            map.insert(role_id, binding);
-        }
+        let mut map = self.bindings.write().unwrap_or_else(|e| e.into_inner());
+        map.insert(role_id, binding);
         Ok(())
     }
 
     /// 查询角色的 provider 绑定(未绑定返回 None)
     pub fn binding_of(&self, role_id: &RoleId) -> Option<ProviderBinding> {
-        self.bindings
-            .read()
-            .ok()
-            .and_then(|m| m.get(role_id).cloned())
+        let map = self.bindings.read().unwrap_or_else(|e| e.into_inner());
+        map.get(role_id).cloned()
     }
 
     /// 校验某角色的绑定是否满足去相关(审议前调用)
@@ -114,12 +111,10 @@ impl ProviderAffinityRegistry {
     /// `RwLock` 不实现 `Clone`，派生 `Clone` 不可行。此方法手动
     /// 实现读锁 → 克隆数据的逻辑，与 `binding_of` 的读锁模式一致。
     pub fn clone_inner(&self) -> Self {
-        let bindings = self
-            .bindings
-            .read()
-            .ok()
-            .map(|m| m.clone())
-            .unwrap_or_default();
+        let bindings = {
+            let map = self.bindings.read().unwrap_or_else(|e| e.into_inner());
+            map.clone()
+        };
         Self {
             bindings: RwLock::new(bindings),
         }

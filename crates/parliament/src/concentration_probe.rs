@@ -74,7 +74,7 @@ impl ProviderConcentrationProbe {
     /// 返回 (provider, share) 若该厂商占比 EWMA 超阈值(供发布告警)。
     pub fn record(&self, route_key: &str) -> Option<(String, f64)> {
         let provider = route_key.split('/').next().unwrap_or(route_key).to_string();
-        let mut map = self.providers.lock().ok()?;
+        let mut map = self.providers.lock().unwrap_or_else(|e| e.into_inner());
         // 命中厂商计数 EWMA 递增(首样本直取 1.0)
         let entry = map.entry(provider.clone()).or_default();
         entry.count_ewma = if entry.samples == 0 {
@@ -112,7 +112,7 @@ impl ProviderConcentrationProbe {
 
     /// 查询厂商当前占比 EWMA(计数模型)
     pub fn share_of(&self, provider: &str) -> Option<f64> {
-        let map = self.providers.lock().ok()?;
+        let map = self.providers.lock().unwrap_or_else(|e| e.into_inner());
         if !map.contains_key(provider) {
             return None;
         }
@@ -121,9 +121,7 @@ impl ProviderConcentrationProbe {
 
     /// 列出所有超阈值厂商(供周期性检查;含预热阶段判定)
     pub fn concentrated_providers(&self) -> Vec<(String, f64)> {
-        let Ok(map) = self.providers.lock() else {
-            return Vec::new();
-        };
+        let map = self.providers.lock().unwrap_or_else(|e| e.into_inner());
         let total_samples: u64 = map.values().map(|t| t.samples).sum();
         if total_samples < WARMUP_MIN_SAMPLES {
             return Vec::new();
