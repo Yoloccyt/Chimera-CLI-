@@ -714,6 +714,29 @@ mod tests {
         ParliamentConfig::default()
     }
 
+    #[tokio::test]
+    async fn try_publish_all_ok_on_fresh_bus() {
+        let bus = EventBus::new();
+        try_publish_consensus_event(&bus, "q", "hash", None)
+            .await
+            .unwrap();
+        try_publish_debate_started_event(&bus, "q", "p", 3)
+            .await
+            .unwrap();
+        try_publish_skeptic_veto_event(&bus, "q", "reason", &[])
+            .await
+            .unwrap();
+        try_publish_capability_frozen_event(&bus, "cap", "reason")
+            .await
+            .unwrap();
+        try_publish_veto_overridden_event(&bus, "q", "p", "r", "or", "admin")
+            .await
+            .unwrap();
+        try_publish_debate_completed_event(&bus, "q", "p", 1.0, "full", None, None, "Reached")
+            .await
+            .unwrap();
+    }
+
     fn make_counter() -> VoteCounter {
         VoteCounter::new(&make_config())
     }

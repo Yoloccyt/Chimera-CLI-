@@ -857,4 +857,25 @@ mod tests {
         assert_eq!(mirror.degradation_level(), 0);
         // INV-11：膜厚 ∈ [0, 7]（具体验证需 ImmuneSystem 实例）
     }
+
+    fn assert_send_sync<T: Send + Sync>() {}
+
+    #[test]
+    fn immune_system_is_send_sync() {
+        assert_send_sync::<ImmuneSystem>();
+    }
+
+    #[tokio::test]
+    async fn immune_system_drop_aborts_tasks() {
+        let bus = Arc::new(EventBus::new());
+        let immune = ImmuneSystem::new(Arc::clone(&bus)).await.unwrap();
+        assert_eq!(immune.tasks.len(), 2, "Critical+Normal 双订阅任务");
+        let abort_handles: Vec<_> = immune.tasks.iter().map(|h| h.abort_handle()).collect();
+        drop(immune);
+        tokio::task::yield_now().await;
+        assert!(
+            abort_handles.iter().all(|h| h.is_finished()),
+            "Drop 后订阅任务必须中止（不泄漏）"
+        );
+    }
 }
