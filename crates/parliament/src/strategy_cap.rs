@@ -713,19 +713,23 @@ mod tests {
     }
 
     #[test]
-    fn test_max_strategy_symmetric_with_min() {
-        let all = [
-            ActivationStrategy::FastPath,
-            ActivationStrategy::Simplified,
-            ActivationStrategy::Full,
+    fn test_max_strategy_pins_fastpath_simplified_full_order() {
+        use ActivationStrategy::{FastPath as Fp, Full, Simplified as Si};
+        // (a, b, expected_max, expected_min) — 硬编码钉死 FastPath < Simplified < Full
+        let cases = [
+            (Fp, Fp, Fp, Fp),
+            (Fp, Si, Si, Fp),
+            (Fp, Full, Full, Fp),
+            (Si, Fp, Si, Fp),
+            (Si, Si, Si, Si),
+            (Si, Full, Full, Si),
+            (Full, Fp, Full, Fp),
+            (Full, Si, Full, Si),
+            (Full, Full, Full, Full),
         ];
-        for &a in &all {
-            for &b in &all {
-                let expected_max = if (a as u8) >= (b as u8) { a } else { b };
-                let expected_min = if (a as u8) <= (b as u8) { a } else { b };
-                assert_eq!(max_strategy(a, b), expected_max);
-                assert_eq!(min_strategy(a, b), expected_min);
-            }
+        for (a, b, expected_max, expected_min) in cases {
+            assert_eq!(max_strategy(a, b), expected_max, "max({a:?}, {b:?})");
+            assert_eq!(min_strategy(a, b), expected_min, "min({a:?}, {b:?})");
         }
     }
 

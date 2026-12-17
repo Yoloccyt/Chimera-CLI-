@@ -121,6 +121,7 @@ impl AdaptiveStrategySelector {
 
     /// 风险/健康升档下限（纯函数，不读取封顶）
     ///
+    /// - 非有限输入（`NaN`/`±INFINITY`）→ `Full`（fail-closed；`f32::clamp` 对 `NaN` 原样透传）
     /// - `risk_level > high_risk_threshold`(默认 0.7) 或 `health_score < health_threshold`(默认 40) → `Full`
     /// - `risk_level > low_risk_threshold`(默认 0.3) → 至少 `Simplified`（禁止中风险走 FastPath 跳过 Skeptic 投票）
     /// - 其余 → `FastPath`
@@ -128,7 +129,9 @@ impl AdaptiveStrategySelector {
     /// WHY 独立纯函数:下限须先与请求策略取 `max`，再统一受 `StrategyCapGuard` 封顶约束；
     /// 若先封顶再取 `min`，高风险/低健康升档会被双重 `min` 压回浅层策略。
     pub fn escalation_floor(&self, risk_level: f32, health_score: f32) -> ActivationStrategy {
-        if risk_level > self.config.high_risk_threshold
+        if !risk_level.is_finite()
+            || !health_score.is_finite()
+            || risk_level > self.config.high_risk_threshold
             || health_score < f32::from(self.config.health_threshold)
         {
             ActivationStrategy::Full
@@ -452,5 +455,24 @@ mod tests {
             selector.escalation_floor(0.1, 39.9),
             ActivationStrategy::Full
         );
+    }
+
+    #[test]
+    fn test_escalation_floor_non_finite_inputs_fail_closed() {
+        let selector = make_selector();
+        for risk in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(
+                selector.escalation_floor(risk, 100.0),
+                ActivationStrategy::Full,
+                "非有限 risk_level={risk} 必须 fail-closed 升 Full"
+            );
+        }
+        for health in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(
+                selector.escalation_floor(0.1, health),
+                ActivationStrategy::Full,
+                "非有限 health_score={health} 必须 fail-closed 升 Full"
+            );
+        }
     }
 }

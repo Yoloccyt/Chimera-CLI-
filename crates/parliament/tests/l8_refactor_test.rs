@@ -14,8 +14,8 @@ use nexus_contracts::{
 };
 use nexus_events::NexusEvent;
 use parliament::{
-    Consensus, Parliament, ParliamentConfig, ParliamentErrorKind, Proposal, StrategyCapGuard,
-    VetoOverrideTicket,
+    AdaptiveStrategyConfig, AdaptiveStrategySelector, Consensus, Parliament, ParliamentConfig,
+    ParliamentErrorKind, Proposal, StrategyCapGuard, VetoOverrideTicket,
 };
 
 fn make_quest(quest_id: &str) -> Quest {
@@ -282,4 +282,70 @@ async fn veto_rule_normalizes_percent_and_case_encoding() {
             "单层解码/非编码百分号不应误报: {content:?}, 实际: {consensus:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn nan_risk_fails_closed_to_full_not_fastpath() {
+    let bus = EventBus::new();
+    let mut rx = bus.subscribe();
+    let parliament = Parliament::new(ParliamentConfig::default(), bus);
+    let quest = make_quest("q-nan-risk");
+    // Proposal::new 的 f32::clamp 对 NaN 原样透传，必须 fail-closed 升 Full
+    let proposal = Proposal::new("p-nan-risk", "q-nan-risk", "检查非有限风险输入", f32::NAN);
+    assert!(proposal.risk_level.is_nan(), "clamp 对 NaN 原样透传");
+    let policy = ParliamentPolicy::Static(ActivationStrategy::FastPath);
+
+    parliament
+        .deliberate_with_policy(&quest, &proposal, &policy)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        recv_debate_started_count(&mut rx).await,
+        5,
+        "NaN 风险不得走 FastPath 跳过 Skeptic 投票"
+    );
+    let snap = parliament.observability_snapshot();
+    assert_eq!(snap.fastpath_total, 0);
+    assert_eq!(snap.full_total, 1);
+}
+
+#[tokio::test]
+async fn with_adaptive_selector_applies_custom_thresholds() {
+    let quest = make_quest("q-custom-selector");
+    // risk=0.6 在默认阈值(0.7)下升至 Simplified(3 人)，在自定义阈值(0.5)下升至 Full(5 人)
+    let proposal = Proposal::new(
+        "p-custom-selector",
+        "q-custom-selector",
+        "评估模块调整方案",
+        0.6,
+    );
+    let policy = ParliamentPolicy::Static(ActivationStrategy::FastPath);
+
+    let bus_default = EventBus::new();
+    let mut rx_default = bus_default.subscribe();
+    let default_parliament = Parliament::new(ParliamentConfig::default(), bus_default);
+    default_parliament
+        .deliberate_with_policy(&quest, &proposal, &policy)
+        .await
+        .unwrap();
+    assert_eq!(recv_debate_started_count(&mut rx_default).await, 3);
+
+    let bus_custom = EventBus::new();
+    let mut rx_custom = bus_custom.subscribe();
+    let custom_selector = AdaptiveStrategySelector::new(Some(AdaptiveStrategyConfig {
+        high_risk_threshold: 0.5,
+        ..Default::default()
+    }));
+    let custom_parliament = Parliament::new(ParliamentConfig::default(), bus_custom)
+        .with_adaptive_selector(custom_selector);
+    custom_parliament
+        .deliberate_with_policy(&quest, &proposal, &policy)
+        .await
+        .unwrap();
+    assert_eq!(
+        recv_debate_started_count(&mut rx_custom).await,
+        5,
+        "with_adaptive_selector 注入的自定义阈值应生效"
+    );
 }

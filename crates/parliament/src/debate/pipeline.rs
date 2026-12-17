@@ -157,13 +157,16 @@ impl Parliament {
         let metrics = DebateVoteMetrics::from_result(&result);
 
         let mut consensus = result.consensus;
-        if let Consensus::Vetoed { veto_reason, .. } = &consensus {
-            // Layer 1 投票期否决:与 Layer 0 前置否决一致,补发 Critical SkepticVeto
-            // 及 CapabilityFrozen 事件,避免计票否决静默返回导致高风险操作继续执行。
-            // 不改写 VoteCounter 返回的 consensus.frozen_capabilities(既有返回值契约)。
+        if let Consensus::Vetoed {
+            veto_reason,
+            frozen_capabilities,
+        } = &mut consensus
+        {
+            // Layer 1 投票期否决:与 Layer 0 前置否决一致,补齐返回共识与缓存的冻结集,
+            // 并发布 Critical SkepticVeto 及 CapabilityFrozen 事件,保持返回值、缓存与事件载荷一致。
             self.observability.inc_veto();
             let vote_veto = VetoReason::skeptic_vote_reject();
-            let frozen_capabilities = vote_veto.intent_type.frozen_capabilities();
+            *frozen_capabilities = vote_veto.intent_type.frozen_capabilities();
             error!(
                 quest_id = %quest.quest_id,
                 proposal_id = %proposal.proposal_id,
@@ -175,10 +178,10 @@ impl Parliament {
                 &self.event_bus,
                 &quest.quest_id,
                 veto_reason,
-                &frozen_capabilities,
+                frozen_capabilities,
             )
             .await;
-            for cap in &frozen_capabilities {
+            for cap in frozen_capabilities.iter() {
                 warn!(
                     capability_id = %cap,
                     quest_id = %quest.quest_id,

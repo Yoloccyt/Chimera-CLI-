@@ -239,15 +239,22 @@ async fn voting_phase_veto_emits_skeptic_veto_and_capability_frozen() {
         .deliberate_with_policy(&quest, &proposal, &policy)
         .await
         .unwrap();
-    assert!(
-        consensus.is_vetoed(),
-        "Skeptic 投票 Reject 应触发否决: {consensus:?}"
-    );
+    let returned_caps = match &consensus {
+        Consensus::Vetoed {
+            frozen_capabilities,
+            ..
+        } => frozen_capabilities.clone(),
+        other => panic!("期望 Vetoed，实为 {other:?}"),
+    };
     assert_eq!(parliament.observability_snapshot().vetoes, 1);
 
     let events = drain_until(&mut rx, "DebateCompleted").await;
     let names: Vec<&str> = events.iter().map(|e| e.type_name()).collect();
     let expected_caps = MaliciousIntentType::PrivilegeEscalation.frozen_capabilities();
+    assert_eq!(
+        returned_caps, expected_caps,
+        "返回的 Consensus::Vetoed 冻结集必须与事件载荷一致"
+    );
     let mut expected_names = vec!["DebateStarted"];
     expected_names.extend(["VoteCast"; 5]);
     expected_names.push("SkepticVeto");
