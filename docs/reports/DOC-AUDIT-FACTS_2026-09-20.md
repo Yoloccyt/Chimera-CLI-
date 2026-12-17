@@ -720,6 +720,7 @@ grep -rcE '^[[:space:]]*#\[tokio::test\([^\)]*\)\][[:space:]]*$' --include='*.rs
 而 `Cargo.toml:85 workspace.package.license = "MIT"`，各 crate 经 `Cargo.toml:10 license.workspace = true` 继承。
 ⇒ 登记为待裁决项 **#22**（三个选项：改 `LICENSE` 为 MIT / 改 manifest 为 `Apache-2.0` / 双许可并同步两处），
 文档不擅自择一，README 的立场句保持原样。
+⇒ **【2026-12-17 已裁决：ADR-325】** 采纳三选项中的「改 manifest 为 `Apache-2.0`」：`Cargo.toml` `workspace.package.license` 由 `"MIT"` 改为 `"Apache-2.0"`（各 crate 经 `license.workspace = true` 继承），并同步 `Dockerfile` 的 OCI `licenses` 标签与 `README.md` / `docs/release/release_guide.md` 的表述；`LICENSE` 正文（Apache-2.0）不动。本条由「待裁决项 #22」降级为「已闭合」。
 
 ## §29 TUI 命令面与"W7~W11 能力"真值表（波次 P98，2026-09-22 现取）
 

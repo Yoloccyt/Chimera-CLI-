@@ -5,7 +5,7 @@
 > **技术栈**: Rust 2021 edition · Tokio async · Workspace 多 crate（**crate 数以 `Cargo.toml` `workspace.members` 为准**,2026-10-11 = 39；装配面/可达性以 `scripts/check_crate_reachability.sh` 现测为准）
 > **协作流程**: 分支 / 提交 / PR / 标签发布规则的唯一权威源是根目录 [CONTRIBUTING.md](../../CONTRIBUTING.md)（含 GPG 条件签名与 tag 重指流程),本文件只讲安装与发布操作
 > **安全红线**: `#![forbid(unsafe_code)]` 全 crate 覆盖（逐 crate 清单见 `docs/architecture/CODE_WIKI.md`）
-> **许可**: ⚠️ **待决冲突**——本文件原写 Apache-2.0，`LICENSE` 正文为 **Apache-2.0**，而 `Cargo.toml` `workspace.package.license = "MIT"`。三处不一致，发布前须统一（见 `docs/reports/doc-audit-ledger-P0-2026-09-20.md` §9.3）
+> **许可**: **Apache-2.0**——`LICENSE` 正文、`Cargo.toml` `workspace.package.license` 与镜像 OCI `licenses` 标签已统一（ADR-325）；此前登记的「待决冲突」（`docs/reports/DOC-AUDIT-FACTS_2026-09-20.md` 待裁决项 #22）已闭合
 
 > ## ⚠ 2026-09-21 可执行性校正（本指南多处命令/名称与代码不符，以下为实测结论）
 >
