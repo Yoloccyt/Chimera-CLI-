@@ -514,14 +514,14 @@ impl RuntimeAuditor {
     /// 无观测既不给满分也不给零分,与五维同口径)。
     ///
     /// WHY 零消耗也取中性值(C-78/M58):利用率 0 有**两种**成因——「真的没花
-    /// 预算」与「根本没人记账」。实测生产侧 `record_consumption` 的调用数
-    /// **为 0**(`DecbCostCallback::record_cost` 无生产构造点),故生产利用率
-    /// 恒为 0;此时返回 1.0 等于把「无观测」记成「满分」,与五维的证据纪律相反。
-    /// 无观测一律给 NEUTRAL_SCORE;接上写侧(T-19)后本分支自然消失。
+    /// 预算」与「根本没人记账」。A-12 起生产侧由 `decb_governor::spawn_cost_subscriber`
+    /// 订阅 `StreamSessionCompleted` 调 `record_consumption`（CostCallback 仍无生产构造点）；
+    /// 无成本事件时仍为 0；此时返回 1.0 等于把「无观测」记成「满分」,与五维的证据纪律相反。
+    /// 无观测一律给 NEUTRAL_SCORE;写侧接通后仅在确实无成本事件时命中本分支。
     ///
-    /// ADR-276 D5：本维当前是**无载体**状态，不是「已评估且中性」——
+    /// ADR-276 D5（A-12 后状态更新）：写侧已由 cost_subscriber 接线；无成本事件时仍为中性——
     /// DECB 写侧（`DecbCostCallback::record_cost` / `record_consumption`）在生产
-    /// 零构造点，故 `total_consumption` 恒 0。NEUTRAL 在此的含义是「没有证据」，
+    /// 接线（A-12）；`total_consumption` 仅在无 `StreamSessionCompleted` 成本事件时为 0。NEUTRAL 在此的含义是「没有证据」，
     /// 不得被读成「预算纪律合格」。
     fn budget_discipline(&self) -> f32 {
         match self.decb.as_ref() {

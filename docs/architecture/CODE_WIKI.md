@@ -602,7 +602,7 @@ L1   Core ─────── nexus-core · event-bus · nexus-events · nexus
 
 ***
 
-### 3.8 L8 Parliament (3 crates)
+### 3.8 L8 Parliament (2 crates)
 
 #### [parliament](file:///d:/Chimera%20CLI/crates/parliament)
 
@@ -611,11 +611,11 @@ L1   Core ─────── nexus-core · event-bus · nexus-events · nexus
 | **架构层** | L8 Parliament |
 | **核心职责** | 多模型议会，角色注册(Skeptic/Security/Execution)、辩论、投票、否决权、AHIRT红队;v2.10.0+ 协调度量全路径埋点 + StrategyCapGuard 推理悖论风控;v2.11.0+ 多维共识质量(`ConsensusQualityMetrics` 赞成/弃权/分歧/裕度/Skeptic 立场)+ override 度量盲区修复 + Arc 共享优化 |
 | **关键文件** | [lib.rs](file:///d:/Chimera%20CLI/crates/parliament/src/lib.rs) · [debate/mod.rs](file:///d:/Chimera%20CLI/crates/parliament/src/debate/mod.rs) · [debate/dpo.rs](file:///d:/Chimera%20CLI/crates/parliament/src/debate/dpo.rs) · [debate/ops.rs](file:///d:/Chimera%20CLI/crates/parliament/src/debate/ops.rs)(原 `debate.rs` 3,901 行于 2026-09-24 B5 拆分,模块路径 `crate::debate` 不变) · [voting.rs](file:///d:/Chimera%20CLI/crates/parliament/src/voting.rs) · [veto.rs](file:///d:/Chimera%20CLI/crates/parliament/src/veto.rs) · [roles.rs](file:///d:/Chimera%20CLI/crates/parliament/src/roles.rs) · [ahirt.rs](file:///d:/Chimera%20CLI/crates/parliament/src/ahirt.rs) · [strategy\_cap.rs](file:///d:/Chimera%20CLI/crates/parliament/src/strategy_cap.rs)(v2.10.0+) |
-| **关键类型** | `Parliament` · `DebateResult` · `VoteCounter` · `VetoReason` · `RoleRegistry` · `AhirtRedTeam` · `AgentRole` · `VoteValue` · `ConsensusQualityMetrics`(v2.11.0+) · `StrategyCapGuard`(v2.10.0+) |
-| **关键方法** | `Parliament::deliberate()`(`crates/parliament/src/debate/mod.rs:291`,async) · `Parliament::deliberate_with_policy()`(`crates/parliament/src/debate/mod.rs:346`,v2.10.0+ 全路径埋点) · `Parliament::deliberate_with_override()`(`crates/parliament/src/debate/mod.rs:941`,v2.11.0+ 度量盲区修复) · `VoteCounter::count_votes_with_threshold()`(`crates/parliament/src/voting.rs:134`) · `Skeptic::exercise_veto()`(`crates/parliament/src/veto.rs:457`) · `QualityTrendAnalyzer::consensus_health_score()`(`crates/parliament/src/quality_trend.rs:158`,v2.11.0+ 多维质量派生) · `StrategyCapGuard::set_max_strategy()`(配 `update_hysteresis_params()`,v2.10.0+ 滞后带状态机) |
-| **主要依赖** | tokio · serde · dashmap · rand · chrono · uuid · tracing · nexus-core · event-bus · seccore〔仅测试边〕 · nexus-contracts |
+| **关键类型** | `Parliament` · `DebateResult` · `VoteCounter` · `VetoReason` · `RoleRegistry` · `AhirtRedTeam` · `AgentRole` · `Vote`(adjudicator) · `VoteResult`(voting) · `ParliamentObservability`(Round1) · `ParliamentErrorKind`(Round1) · `ConsensusQualityMetrics`(v2.11.0+) · `StrategyCapGuard`(v2.10.0+) |
+| **关键方法** | `Parliament::deliberate()`(`crates/parliament/src/debate/mod.rs:376`,async) · `Parliament::deliberate_with_policy()`(`crates/parliament/src/debate/mod.rs:431`,v2.10.0+ 全路径埋点) · `Parliament::deliberate_with_override()`(`crates/parliament/src/debate/mod.rs:760`,v2.11.0+ 度量盲区修复) · `Parliament::try_new()`(`debate/mod.rs:229`,Round1 校验) · `Parliament::with_strategy_cap()`(`:238`) · `Parliament::observability_snapshot()`(`:254`) · `VoteCounter::count_votes_with_threshold()`(`crates/parliament/src/voting.rs:135`) · `Skeptic::exercise_veto()`(`crates/parliament/src/veto.rs:457`) · `QualityTrendAnalyzer::consensus_health_score()`(`crates/parliament/src/quality_trend.rs:158`,v2.11.0+ 多维质量派生) · `StrategyCapGuard::set_max_strategy()`(配 `update_hysteresis_params()`,v2.10.0+ 滞后带状态机) |
+| **主要依赖** | tokio · serde · thiserror · tracing · futures · uuid · sha2 · hex · async-trait · nexus-core · nexus-contracts · event-bus · nexus-events（dev：seccore · gsoe-evolution · quest-engine · decb-governor · criterion · proptest · serde_json · tracing-test） |
 | **v2.10.0-omega 关键变化** | (1) `deliberate_with_policy` 全路径 wall-clock 埋点(含 Vetoed 短路),`weighted_approval_rate`/`participation_rate` 随 `DebateCompleted` 事件上报;(2) `StrategyCapGuard` 消费 `CoordinationRatioReported`,滞后带(连续 3 次越阈降档 / 5 次回落升档 / 带内双清零),生效策略 = min(学习策略, 封顶) |
-| **v2.11.0-omega 关键变化** | (1) 否决覆盖路径三返回路径全覆盖(`deliberate_with_override`@`debate/mod.rs:941`/`reopen_veto`@`debate/mod.rs:1162`;原 `override.rs` 条目系幽灵引用,该文件从未入仓,覆盖逻辑内嵌于 `debate/mod.rs`);(2) `voting.rs::consensus_quality()` 派生 5 指标(分歧度 = 加权 position 方差 / 0.25 归一化 Popoviciu 上界);(3) `collect_opinions_filtered` Arc 共享消除 O(R×T) clone(50 任务基准归档);(4) `execute_delegation`/`execute_batch_delegation` 去重抽 `run_delegation_batch` 私有内核 |
+| **v2.11.0-omega 关键变化** | (1) 否决覆盖路径三返回路径全覆盖(`deliberate_with_override`@`debate/mod.rs:941`/`reopen_veto`@`debate/mod.rs:1162`;原 `override.rs` 条目系幽灵引用,该文件从未入仓,覆盖逻辑内嵌于 `debate/mod.rs`);(2) `VoteCounter::compute_quality()`(voting.rs:225-294) 派生 5 指标(分歧度 = 熵基 `-Σ p·log2 p` 归一化);(3) `collect_opinions_filtered` Arc 共享消除 O(R×T) clone(50 任务基准归档);(4) 原 delegation 内核已随 A-18 删除（`delegation.rs`/`event_pipeline.rs`/`scheduler.rs` 零消费者退役，2026-12-17） |
 | **关联 ADR** | ADR-046 (ImmuneSystem facade) · ADR-063 (L8 协调度量接线闭环) · ADR-064 (L8 Parliament 深度优化第二轮) |
 
 #### [acb-governor](file:///d:/Chimera%20CLI/crates/acb-governor) — 已退役(ADR-182,M10 2026-09-16)
@@ -637,9 +637,21 @@ L1   Core ─────── nexus-core · event-bus · nexus-events · nexus
 | **关键文件** | [lib.rs](file:///d:/Chimera%20CLI/crates/decb-governor/src/lib.rs) · [governor.rs](file:///d:/Chimera%20CLI/crates/decb-governor/src/governor.rs) · [overflow.rs](file:///d:/Chimera%20CLI/crates/decb-governor/src/overflow.rs) |
 | **关键类型** | `DecbGovernor` · `OverflowDetector` · `DecbCostCallback` |
 | **关键方法** | `DecbGovernor::compute_budget()` · `DecbGovernor::current_tier()` · `DecbGovernor::determine_tier()` |
-| **主要依赖** | tokio · serde · dashmap · chrono · tracing · event-bus · nexus-contracts |
+| **主要依赖** | tokio · serde · serde_json · thiserror · chrono · tracing · event-bus · nexus-contracts · nexus-events |
 
 > **🔴 红线**: `BudgetExceeded` 事件的 `severity()` 必须返回 `EventSeverity::Critical`，强制走mpsc通道确保送达。
+
+#### L8 Parliament Round 1 收口（2026-12-17 · ADR-385~393）
+
+| 项 | 说明 |
+|---|---|
+| **契约/错误/观测** | A-04 `ParliamentErrorKind`(8)+`kind()` / `DecbErrorKind`(4)+`kind()`；A-05 `ParliamentObservability` 13 原子计数 + `observability_snapshot()`；A-06 毒锁 `into_inner` 自愈；A-12 `spawn_cost_subscriber`（订阅 `StreamSessionCompleted`，`÷ MICRO_PER_CENT=10_000` 记美分） |
+| **管线与策略** | A-14 审议单内核 `debate/pipeline.rs` + `debate/fanout.rs::collect_n`（槽位定序/超时取消）；A-15 缓存内容摘要 + Skeptic 先于缓存 + override 不读写缓存；A-17 override 统一 finalize；A-07 `try_new`/`with_strategy_cap`/`with_learner_holder`；A-08 两级 cap（`hysteresis_cap` + `dashboard_cap`）与 `tighten_dashboard`/`clear_dashboard_cap`/`last_ratio`；A-10 `select_with_signals`/`try_probe`；A-11 dashboard 等级变化计数；A-16 `try_publish_*` 6 个 + `event_publish_failures` 计数（公开 `publish_*` 签名不变） |
+| **装配与生命周期** | A-09 `AppContext.{strategy_cap, background_tasks}` + `build_strategy_cap_guard`（`enable_strategy_cap=true` 才创建；默认 None 零行为变化）；A-13 三订阅循环 `SlowConsumerDropped→continue` + `ImmuneSystem` 句柄收容/Drop abort + `assess_paradox_risk` 100ms deadline 槽位 |
+| **死码减法（BREAKING）** | A-18 删除 `delegation.rs`/`event_pipeline.rs`/`scheduler.rs`（零消费者）与 `crossbeam-deque`（ADR-388） |
+| **测试/台账** | A-19 `VariantPool::best_by_perf` 线性 `max_by` + topk 台账行删除 + `impl_maturity_baseline`：`parliament.PLACEHOLDER-CN 11→10`（ROTATE）、`parliament.SIMPLIFIED-CN` 行退役；A-20 `tests/l8_refactor_test.rs`(7) + `tests/pipeline_equivalence.rs`(3) + immune/voting 单测；`cargo test -p parliament` 739 passed / 5 ignored |
+| **工具链（部分落码）** | A-25 govd 资源语义（`[resources]`/内存磁盘准入/wrapper cargo 互斥/`--jobs auto`）；A-26 `G-12~G-15` needs/priority/timeout_s；A-27 ci 去 `--jobs 4`；A-28 `release.yml` 门序；A-29 fuzz/deny 错峰 + concurrency |
+| **未提交（L7 round2 交织）** | `experience_loop.rs` / `commands/tui.rs` 的 L8 hunk 与 L7 同签名交织未暂存（工作树落盘）；`composition.rs`/`gate_manifest.toml` 的 L7 残部保留未暂存 |
 
 ***
 
