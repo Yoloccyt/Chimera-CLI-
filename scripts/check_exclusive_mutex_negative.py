@@ -29,6 +29,7 @@ WHY 需要这个门（ADR-315 W-T1 验收矩阵「负例设计」列）：
 from __future__ import annotations
 
 import pathlib
+import re
 import shutil
 import sys
 import tempfile
@@ -39,8 +40,14 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 # 变异锚点：cli.py 里的互斥分组判定。
 # WHY 改这一行而不是删整个分组逻辑：变异面越小，越能证明"失败是由互斥机制
 # 的消失直接导致"，而不是被别的副作用带崩。
-MUTATION_FROM = "if t.exclusive:"
-MUTATION_TO = "if False:"
+# 变异锚点：互斥分组判定（形状匹配，不写死变量名，且**置空全部命中点**）。
+# WHY 改成形状：写死 `if t.exclusive:` 时，仓内一次变量改名（t -> task）就让锚点漂移——
+# 门会以「锚点未命中」变红（真红但归因错）；更坏的情形是锚点被改得似是而非时变异不生效、
+# 门恒绿（假绿）。形状匹配把这两种失败都变成可判定的显式红灯。
+# WHY 置空全部命中点：本负控要证明的是「互斥**机制**消失时断言必红」，而机制可能分散在
+# 多个判定点（重构新增第二个门即是一例）。只变异其一 ⇒ 机制并未消失 ⇒ 后续「变异后仍为绿」
+# 会被误读成恒真。全部置空才是「机制消失」的正确语义。
+MUTATION_RE = re.compile(r"^([ \t]*)if\s+\w+\.exclusive\s*:\s*$", re.M)
 
 
 def main() -> int:
@@ -59,12 +66,16 @@ def main() -> int:
 
         cli_p = sp / "govd" / "cli.py"
         src = cli_p.read_text(encoding="utf-8")
-        if MUTATION_FROM not in src:
-            print("[FAIL] 变异锚点未命中：cli.py 里找不到 %r" % MUTATION_FROM)
+        sites = MUTATION_RE.findall(src)
+        if not sites:
+            print("[FAIL] 变异锚点未命中：cli.py 里找不到 `if <var>.exclusive:` 形状的互斥判定")
             print("       （锚点漂移会让本门静默失效——变异没发生，测试自然通过）")
             return 1
-        cli_p.write_text(src.replace(MUTATION_FROM, MUTATION_TO, 1), encoding="utf-8")
-        print("[INFO] 变异已注入副本：%s" % cli_p)
+        mutated = MUTATION_RE.sub(lambda m: "%sif False:" % m.group(1), src)
+        assert mutated != src, "变异未生效：正则替换后内容未变"
+        cli_p.write_text(mutated, encoding="utf-8")
+        print("[INFO] 变异已注入副本：%s（变异面 %d 处，全部置空 ⇒ 互斥机制消失）"
+              % (cli_p, len(sites)))
 
         sys.path.insert(0, str(tmp))
         for name in list(sys.modules):
