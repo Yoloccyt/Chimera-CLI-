@@ -71,7 +71,7 @@ jobs:
       # (如 chunks_exact_to_as_chunks 波及 nexus-contracts/repo-wiki 等多 crate)。
       # 钉到全仓本地已验证的 1.97.1(check/clippy/test 全绿)，使 CI==开发工具链；
       # 待代码整体采用新 lint 后再上调。不用 rust-toolchain.toml（会破 GNU/MSVC/Linux 兼容）。
-      - uses: dtolnay/rust-toolchain@1.97.1
+      - uses: ./.github/actions/rust-ci-setup
         with:
           components: rustfmt clippy
 
@@ -321,7 +321,7 @@ jobs:
       # (如 chunks_exact_to_as_chunks 波及 nexus-contracts/repo-wiki 等多 crate)。
       # 钉到全仓本地已验证的 1.97.1(check/clippy/test 全绿)，使 CI==开发工具链；
       # 待代码整体采用新 lint 后再上调。不用 rust-toolchain.toml（会破 GNU/MSVC/Linux 兼容）。
-      - uses: dtolnay/rust-toolchain@1.97.1
+      - uses: ./.github/actions/rust-ci-setup
         with:
           components: rustfmt clippy
 
@@ -389,7 +389,7 @@ jobs:
 
       # WHY 钉定工具链：同 check/e2e，doctest 编译单元的元数据行为必须与其余 job
       # 同版本，避免版本噪声被误读成代码缺陷。
-      - uses: dtolnay/rust-toolchain@1.97.1
+      - uses: ./.github/actions/rust-ci-setup
 
       - name: Cache cargo registry & target
         uses: Swatinem/rust-cache@v2
@@ -429,7 +429,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@1.97.1
+      - uses: ./.github/actions/rust-ci-setup
 
       - name: Cache cargo registry & target
         uses: Swatinem/rust-cache@v2
@@ -472,7 +472,7 @@ jobs:
       # (如 chunks_exact_to_as_chunks 波及 nexus-contracts/repo-wiki 等多 crate)。
       # 钉到全仓本地已验证的 1.97.1(check/clippy/test 全绿)，使 CI==开发工具链；
       # 待代码整体采用新 lint 后再上调。不用 rust-toolchain.toml（会破 GNU/MSVC/Linux 兼容）。
-      - uses: dtolnay/rust-toolchain@1.97.1
+      - uses: ./.github/actions/rust-ci-setup
         with:
           components: rustfmt clippy
 
@@ -530,7 +530,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@1.97.1
+      - uses: ./.github/actions/rust-ci-setup
         with:
           components: rustfmt clippy
       - name: Cache cargo registry & target
@@ -574,7 +574,7 @@ jobs:
       # (如 chunks_exact_to_as_chunks 波及 nexus-contracts/repo-wiki 等多 crate)。
       # 钉到全仓本地已验证的 1.97.1(check/clippy/test 全绿)，使 CI==开发工具链；
       # 待代码整体采用新 lint 后再上调。不用 rust-toolchain.toml（会破 GNU/MSVC/Linux 兼容）。
-      - uses: dtolnay/rust-toolchain@1.97.1
+      - uses: ./.github/actions/rust-ci-setup
         with:
           components: rustfmt clippy
 
