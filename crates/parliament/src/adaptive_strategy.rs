@@ -34,17 +34,20 @@ impl SystemLoadProbe {
     /// 当前实现使用 tokio::runtime::Handle 的 blocking_task 队列长度近似。
     /// 若无法获取运行时句柄，返回 0.5(保守估计)。
     pub fn probe() -> f32 {
-        // 尝试获取当前运行时句柄
+        // 占位兼容：无真实系统负载指标前返回保守值 0.5；新代码请用 `try_probe`
         match tokio::runtime::Handle::try_current() {
-            Ok(_handle) => {
-                // tokio 没有直接暴露任务队列长度的 API，
-                // 使用 spawn_blocking 队列长度近似负载
-                // 当前为简化实现，返回 0.5
-                // 未来可接入 metrics 系统获取真实 CPU 利用率
-                0.5
-            }
-            Err(_) => 0.5, // 无运行时环境，保守估计
+            Ok(_handle) => 0.5,
+            Err(_) => 0.5,
         }
+    }
+
+    /// 探测当前系统负载（无真实观测时返回 None，不伪造 0.5）
+    ///
+    /// WHY: 之前的 `probe()` 恒返回 0.5，导致自适应规则 2 永远无法触发且
+    /// 掩盖"没有指标"的事实；`try_probe` 返回 None 时规则跳过，而非猜测。
+    pub fn try_probe() -> Option<f32> {
+        // 当前尚无真实系统负载数据源（待接入 metrics）；返回 None 表示未知。
+        None
     }
 }
 
@@ -135,26 +138,50 @@ impl AdaptiveStrategySelector {
         health_score: u8,
         current_strategy: ActivationStrategy,
     ) -> ActivationStrategy {
+        self.select_with_signals(
+            risk_level,
+            Some(ratio),
+            Some(system_load),
+            Some(health_score),
+            current_strategy,
+        )
+    }
+
+    /// 选择策略（信号可选；None 的规则跳过，不猜测、不伪造）
+    ///
+    /// # 参数
+    /// - `risk_level`: 提案风险等级 [0.0, 1.0]
+    /// - `ratio`: 协调成本/推理增益比值（`StrategyCapGuard::last_ratio()`）
+    /// - `system_load`: 系统负载（`SystemLoadProbe::try_probe()`）
+    /// - `health_score`: 共识质量健康分 [0, 100]（`QualityTrendAnalyzer::consensus_health_score()`）
+    /// - `current_strategy`: 当前策略（已应用封顶）
+    pub fn select_with_signals(
+        &self,
+        risk_level: f32,
+        ratio: Option<f64>,
+        system_load: Option<f32>,
+        health_score: Option<u8>,
+        current_strategy: ActivationStrategy,
+    ) -> ActivationStrategy {
         // 1. 高风险 → Full
         if risk_level > self.config.high_risk_threshold {
             return ActivationStrategy::Full;
         }
 
-        // 2. 高负载 + 低风险 → Simplified
-        if system_load > self.config.high_load_threshold
+        // 2. 高负载 + 低风险 → Simplified（负载未知时跳过）
+        if system_load.is_some_and(|load| load > self.config.high_load_threshold)
             && risk_level < self.config.low_risk_threshold
         {
-            // 不高于当前策略
             return min_strategy(current_strategy, ActivationStrategy::Simplified);
         }
 
-        // 3. ratio > 阈值 → Simplified
-        if ratio > self.config.ratio_threshold {
+        // 3. ratio > 阈值 → Simplified（ratio 未知时跳过）
+        if ratio.is_some_and(|r| r > self.config.ratio_threshold) {
             return min_strategy(current_strategy, ActivationStrategy::Simplified);
         }
 
-        // 4. 健康分 < 阈值 → Full
-        if health_score < self.config.health_threshold {
+        // 4. 健康分 < 阈值 → Full（健康分未知时跳过）
+        if health_score.is_some_and(|h| h < self.config.health_threshold) {
             return ActivationStrategy::Full;
         }
 

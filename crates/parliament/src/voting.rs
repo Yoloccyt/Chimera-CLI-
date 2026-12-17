@@ -421,6 +421,16 @@ pub(crate) fn compute_decision_hash(proposal: &Proposal, opinions: &[Opinion]) -
     hex::encode(bytes)
 }
 
+/// 提案内容摘要（SHA-256）— 用于审议缓存键匹配，防止同 ID 内容变化命中陈旧结果
+pub(crate) fn content_digest(proposal: &Proposal) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(proposal.proposal_id.as_bytes());
+    hasher.update(proposal.quest_id.as_bytes());
+    hasher.update(proposal.content.as_bytes());
+    hasher.update(proposal.risk_level.to_le_bytes());
+    hasher.finalize().into()
+}
+
 /// 发布共识达成事件(Critical 级)
 ///
 /// WHY Critical:ConsensusReached 事件丢失会导致 GSOE/AutoDPO
@@ -435,16 +445,27 @@ pub async fn publish_consensus_event(
     decision_hash: &str,
     dpo_pair_id: Option<&str>,
 ) {
+    if let Err(e) =
+        try_publish_consensus_event(event_bus, quest_id, decision_hash, dpo_pair_id).await
+    {
+        warn!(error = %e, "发布 ConsensusReached 事件失败");
+    }
+}
+
+/// 发布 `ConsensusReached`（Critical 广播专属），返回发布结果供调用方计数
+pub(crate) async fn try_publish_consensus_event(
+    event_bus: &EventBus,
+    quest_id: &str,
+    decision_hash: &str,
+    dpo_pair_id: Option<&str>,
+) -> Result<(), event_bus::EventBusError> {
     let event = NexusEvent::ConsensusReached {
         metadata: EventMetadata::new("parliament"),
         quest_id: quest_id.to_string(),
         decision_hash: decision_hash.to_string(),
         dpo_pair_id: dpo_pair_id.map(String::from),
     };
-
-    if let Err(e) = event_bus.publish(event).await {
-        warn!(error = %e, "发布 ConsensusReached 事件失败");
-    }
+    event_bus.publish(event).await
 }
 
 /// 发布投票事件(同层通信)
@@ -474,15 +495,27 @@ pub async fn publish_debate_started_event(
     proposal_id: &str,
     participant_count: u8,
 ) {
+    if let Err(e) =
+        try_publish_debate_started_event(bus, quest_id, proposal_id, participant_count).await
+    {
+        warn!(error = %e, "发布 DebateStarted 事件失败");
+    }
+}
+
+/// 发布 `DebateStarted`，返回发布结果供调用方计数
+pub(crate) async fn try_publish_debate_started_event(
+    bus: &EventBus,
+    quest_id: &str,
+    proposal_id: &str,
+    participant_count: u8,
+) -> Result<(), event_bus::EventBusError> {
     let event = NexusEvent::DebateStarted {
         metadata: EventMetadata::new("parliament"),
         quest_id: quest_id.to_string(),
         proposal_id: proposal_id.to_string(),
         participant_count,
     };
-    if let Err(e) = bus.publish(event).await {
-        warn!(error = %e, "发布 DebateStarted 事件失败");
-    }
+    bus.publish(event).await
 }
 
 /// 发布 SkepticVeto 事件 `[Critical]`
@@ -498,15 +531,27 @@ pub async fn publish_skeptic_veto_event(
     veto_reason: &str,
     frozen_capabilities: &[String],
 ) {
+    if let Err(e) =
+        try_publish_skeptic_veto_event(bus, quest_id, veto_reason, frozen_capabilities).await
+    {
+        warn!(error = %e, "发布 SkepticVeto 事件失败");
+    }
+}
+
+/// 发布 `SkepticVeto`（Critical+mpsc），返回发布结果供调用方计数
+pub(crate) async fn try_publish_skeptic_veto_event(
+    bus: &EventBus,
+    quest_id: &str,
+    veto_reason: &str,
+    frozen_capabilities: &[String],
+) -> Result<(), event_bus::EventBusError> {
     let event = NexusEvent::SkepticVeto {
         metadata: EventMetadata::new("parliament"),
         quest_id: quest_id.to_string(),
         veto_reason: veto_reason.to_string(),
         frozen_capabilities: frozen_capabilities.to_vec(),
     };
-    if let Err(e) = bus.publish(event).await {
-        warn!(error = %e, "发布 SkepticVeto 事件失败");
-    }
+    bus.publish(event).await
 }
 
 /// 发布 CapabilityFrozen 事件
@@ -515,14 +560,23 @@ pub async fn publish_skeptic_veto_event(
 /// SecCore 订阅后撤销对应权限。Normal 级别,丢失仅导致单次冻结未生效,
 /// 可由 SkepticVeto 事件(Critical)兜底
 pub async fn publish_capability_frozen_event(bus: &EventBus, capability_id: &str, reason: &str) {
+    if let Err(e) = try_publish_capability_frozen_event(bus, capability_id, reason).await {
+        warn!(error = %e, "发布 CapabilityFrozen 事件失败");
+    }
+}
+
+/// 发布 `CapabilityFrozen`，返回发布结果供调用方计数
+pub(crate) async fn try_publish_capability_frozen_event(
+    bus: &EventBus,
+    capability_id: &str,
+    reason: &str,
+) -> Result<(), event_bus::EventBusError> {
     let event = NexusEvent::CapabilityFrozen {
         metadata: EventMetadata::new("parliament"),
         capability_id: capability_id.to_string(),
         reason: reason.to_string(),
     };
-    if let Err(e) = bus.publish(event).await {
-        warn!(error = %e, "发布 CapabilityFrozen 事件失败");
-    }
+    bus.publish(event).await
 }
 
 /// 发布 VetoOverridden 事件 `[Critical]`
@@ -548,6 +602,29 @@ pub async fn publish_veto_overridden_event(
     override_reason: &str,
     override_by: &str,
 ) {
+    if let Err(e) = try_publish_veto_overridden_event(
+        bus,
+        quest_id,
+        proposal_id,
+        veto_reason,
+        override_reason,
+        override_by,
+    )
+    .await
+    {
+        warn!(error = %e, "发布 VetoOverridden 事件失败");
+    }
+}
+
+/// 发布 `VetoOverridden`（Critical+mpsc），返回发布结果供调用方计数
+pub(crate) async fn try_publish_veto_overridden_event(
+    bus: &EventBus,
+    quest_id: &str,
+    proposal_id: &str,
+    veto_reason: &str,
+    override_reason: &str,
+    override_by: &str,
+) -> Result<(), event_bus::EventBusError> {
     let event = NexusEvent::VetoOverridden {
         metadata: EventMetadata::new("parliament"),
         quest_id: quest_id.to_string(),
@@ -556,9 +633,7 @@ pub async fn publish_veto_overridden_event(
         override_reason: override_reason.to_string(),
         override_by: override_by.to_string(),
     };
-    if let Err(e) = bus.publish(event).await {
-        warn!(error = %e, "发布 VetoOverridden 事件失败");
-    }
+    bus.publish(event).await
 }
 
 /// 发布 DebateCompleted 事件(协调度量接线闭环 + M2 多维质量)
@@ -585,6 +660,34 @@ pub async fn publish_debate_completed_event(
     quality: Option<&ConsensusQualityMetrics>,
     outcome: &str,
 ) {
+    if let Err(e) = try_publish_debate_completed_event(
+        bus,
+        quest_id,
+        proposal_id,
+        debate_latency_ms,
+        strategy,
+        vote_rates,
+        quality,
+        outcome,
+    )
+    .await
+    {
+        warn!(error = %e, "发布 DebateCompleted 事件失败");
+    }
+}
+
+/// 发布 `DebateCompleted`，返回发布结果供调用方计数
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn try_publish_debate_completed_event(
+    bus: &EventBus,
+    quest_id: &str,
+    proposal_id: &str,
+    debate_latency_ms: f64,
+    strategy: &str,
+    vote_rates: Option<(f32, f32)>,
+    quality: Option<&ConsensusQualityMetrics>,
+    outcome: &str,
+) -> Result<(), event_bus::EventBusError> {
     let event = NexusEvent::DebateCompleted {
         metadata: EventMetadata::new("parliament"),
         quest_id: quest_id.to_string(),
@@ -599,9 +702,7 @@ pub async fn publish_debate_completed_event(
         consensus_margin: quality.map(|q| q.consensus_margin),
         outcome: outcome.to_string(),
     };
-    if let Err(e) = bus.publish(event).await {
-        warn!(error = %e, "发布 DebateCompleted 事件失败");
-    }
+    bus.publish(event).await
 }
 
 #[cfg(test)]

@@ -51,6 +51,15 @@ const RATIO_THRESHOLD: f64 = 1.5;
 const VETO_ANOMALY_RATE_THRESHOLD: f32 = 0.3;
 const HEALTH_SCORE_THRESHOLD: u8 = 40;
 
+/// 告警事件 `rule_id`（集中常量，避免散落硬编码）
+pub const PARADOX_ALERT_RULE_ID: &str = "paradox_risk_dashboard";
+/// 告警事件 `metric_name`：风险解除
+pub const PARADOX_METRIC_CLEARED: &str = "paradox_risk_cleared";
+/// 告警事件 `metric_name`：预警
+pub const PARADOX_METRIC_WARNING: &str = "paradox_risk_warning";
+/// 告警事件 `metric_name`：严重
+pub const PARADOX_METRIC_CRITICAL: &str = "paradox_risk_critical";
+
 // ============================================================
 // 核心类型
 // ============================================================
@@ -294,7 +303,8 @@ impl ParadoxRiskDashboard {
 
                 if let Some(ref cap) = self.strategy_cap {
                     use nexus_contracts::ActivationStrategy;
-                    cap.set_max_strategy(ActivationStrategy::Simplified);
+                    // 两级 cap：只收紧不抬升（Red→Yellow 时保持 FastPath）
+                    cap.tighten_dashboard(ActivationStrategy::Simplified);
                 }
 
                 self.publish_alert(AlertSeverity::Warning, &trigger_signals, now);
@@ -312,7 +322,7 @@ impl ParadoxRiskDashboard {
 
                 if let Some(ref cap) = self.strategy_cap {
                     use nexus_contracts::ActivationStrategy;
-                    cap.set_max_strategy(ActivationStrategy::FastPath);
+                    cap.tighten_dashboard(ActivationStrategy::FastPath);
                 }
 
                 self.publish_alert(AlertSeverity::Critical, &trigger_signals, now);
@@ -328,8 +338,8 @@ impl ParadoxRiskDashboard {
                 );
 
                 if let Some(ref cap) = self.strategy_cap {
-                    use nexus_contracts::ActivationStrategy;
-                    cap.set_max_strategy(ActivationStrategy::Full);
+                    // 只清仪表盘自身的收紧，不覆盖 ratio 滞后带/学习器的封顶
+                    cap.clear_dashboard_cap();
                 }
 
                 self.publish_alert(AlertSeverity::Clear, &trigger_signals, now);
@@ -378,17 +388,19 @@ impl ParadoxRiskDashboard {
         // 通过 Event Bus 发布(使用 EfficiencyAlertTriggered 作为通用告警事件)
         if let Some(ref bus) = self.event_bus {
             let metric_name = match severity {
-                AlertSeverity::Clear => "paradox_risk_cleared",
-                AlertSeverity::Warning => "paradox_risk_warning",
-                AlertSeverity::Critical => "paradox_risk_critical",
+                AlertSeverity::Clear => PARADOX_METRIC_CLEARED,
+                AlertSeverity::Warning => PARADOX_METRIC_WARNING,
+                AlertSeverity::Critical => PARADOX_METRIC_CRITICAL,
             };
-            let _ = bus.publish_blocking(NexusEvent::EfficiencyAlertTriggered {
+            if let Err(e) = bus.publish_blocking(NexusEvent::EfficiencyAlertTriggered {
                 metadata: EventMetadata::new("parliament:ParadoxRiskDashboard"),
-                rule_id: "paradox_risk_dashboard".to_string(),
+                rule_id: PARADOX_ALERT_RULE_ID.to_string(),
                 metric_name: metric_name.to_string(),
                 triggered_value: self.ratio,
                 threshold: RATIO_THRESHOLD,
-            });
+            }) {
+                warn!(error = %e, "发布悖论风险告警事件失败");
+            }
         }
     }
 }

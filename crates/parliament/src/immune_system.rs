@@ -76,6 +76,12 @@ pub const BREAKER_STATE_HALF_OPEN: u8 = 2;
 /// 滑动窗口容量（可进化面,决策 9）
 const SLIDING_WINDOW_CAPACITY: usize = 256;
 
+/// KPI-03：三探针并行评估的整体 deadline（毫秒）
+///
+/// 超时槽位以 `ParadoxReport::insufficient_data(probe_type)` 补齐，保证
+/// `assess_paradox_risk` 有硬上界且不 panic（自定义探针阻塞不影响调用方）。
+pub const IMMUNE_PROBE_DEADLINE_MS: u64 = 100;
+
 /// StabilityGuard 事件镜像状态（ADR-046 决策 5 方案 A）
 ///
 /// WHY 镜像而非直接调用：依赖铁律 L8 不能依赖 L9 chimera-mas 的 stability.rs,
@@ -350,9 +356,16 @@ pub struct ImmuneSystem {
     cascade_risk: AtomicU32,
     /// 膜厚度（0-7,INV-11 不可变量）
     membrane_thickness: AtomicU8,
-    /// EventBus 引用（持有以防后台任务通道关闭后重新订阅,目前 new() 内 subscribe 后未直接读取）
-    #[allow(dead_code)]
-    event_bus: Arc<EventBus>,
+    /// 订阅任务句柄（Drop 时 abort，避免实例销毁后任务泄漏）
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for ImmuneSystem {
+    fn drop(&mut self) {
+        for handle in &self.tasks {
+            handle.abort();
+        }
+    }
 }
 
 impl std::fmt::Debug for ImmuneSystem {
@@ -386,8 +399,7 @@ impl ImmuneSystem {
 
         // 启动后台任务消费 Critical 事件（§6.2 红线：4 类 Critical 事件走 mpsc 旁路）
         let mirror_critical = Arc::clone(&mirror);
-        tokio::spawn(async move {
-            // WHY while let：clippy while_let_loop 建议,等价于 loop+match 但更简洁
+        let critical_task = tokio::spawn(async move {
             while let Some(event) = critical_rx.recv().await {
                 let now_ms = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -399,23 +411,36 @@ impl ImmuneSystem {
         });
 
         // 启动后台任务消费 Normal 事件（broadcast）
+        // SlowConsumerDropped = broadcast Lagged，继续消费（不因一次丢帧永久退出）
         let mirror_normal = Arc::clone(&mirror);
-        tokio::spawn(async move {
-            // WHY while let：clippy while_let_loop 建议,等价于 loop+match 但更简洁
-            while let Ok(event) = normal_rx.recv().await {
-                let now_ms = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_millis() as u64)
-                    .unwrap_or(0);
-                mirror_normal.update_from_event(&event, now_ms);
+        let normal_task = tokio::spawn(async move {
+            loop {
+                match normal_rx.recv().await {
+                    Ok(event) => {
+                        let now_ms = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_millis() as u64)
+                            .unwrap_or(0);
+                        mirror_normal.update_from_event(&event, now_ms);
+                    }
+                    Err(event_bus::EventBusError::SlowConsumerDropped { lag, .. }) => {
+                        tracing::warn!(lag, "免疫镜像订阅者滞后丢帧，继续消费");
+                    }
+                    Err(e) => {
+                        tracing::error!(error = %e, "免疫镜像订阅通道关闭，任务退出");
+                        break;
+                    }
+                }
             }
-            // 通道关闭或 Lagged,任务自然退出
         });
 
         // 注册三探针（固定 3 项,INV-10）
         let memory_probe = MemoryParadoxProbe::new(Arc::clone(&mirror));
         let reasoning_probe = ReasoningTrapProbe::new(Arc::clone(&mirror));
         let evolution_probe = EvolutionHackProbe::new(Arc::clone(&mirror));
+
+        // 显式 drop Arc<EventBus> 入参（订阅已建立，任务持有 Receiver 即可）
+        drop(event_bus);
 
         Ok(Self {
             probes: [
@@ -427,7 +452,7 @@ impl ImmuneSystem {
             membrane: MembraneController::new(),
             cascade_risk: AtomicU32::new(0.0f32.to_bits()),
             membrane_thickness: AtomicU8::new(0),
-            event_bus,
+            tasks: vec![critical_task, normal_task],
         })
     }
 
@@ -441,33 +466,48 @@ impl ImmuneSystem {
     pub async fn assess_paradox_risk(&self) -> ParadoxRiskReport {
         use futures::stream::{FuturesUnordered, StreamExt};
 
-        // 并行执行三探针（FuturesUnordered,§4.1 通用约定）
+        // 并行执行三探针（FuturesUnordered）+ 整体 100ms deadline；
+        // 槽位下标 = 探针注册序（MemoryParadox→ReasoningTrap→EvolutionHack）。
         let mut futures = FuturesUnordered::new();
-        for probe in &self.probes {
-            futures.push(probe.detect());
+        for (idx, probe) in self.probes.iter().enumerate() {
+            let probe_type = probe.probe_type();
+            futures.push(async move { (idx, probe_type, probe.detect().await) });
         }
 
-        let mut reports: Vec<ParadoxReport> = Vec::with_capacity(3);
-        while let Some(report) = futures.next().await {
-            reports.push(report);
-        }
+        let mut slots: [Option<ParadoxReport>; 3] = [None, None, None];
+        let probe_types: [ProbeType; 3] = [
+            self.probes[0].probe_type(),
+            self.probes[1].probe_type(),
+            self.probes[2].probe_type(),
+        ];
 
-        // 按 ProbeType 排序确保报告顺序固定（便于测试断言）
-        reports.sort_by_key(|r| match r.probe_type {
-            ProbeType::MemoryParadox => 0,
-            ProbeType::ReasoningTrap => 1,
-            ProbeType::EvolutionHack => 2,
-        });
-
-        // 安全转换：长度必为 3（INV-10）
-        let reports_arr: [ParadoxReport; 3] = match reports.try_into() {
-            Ok(arr) => arr,
-            Err(_) => [
-                ParadoxReport::insufficient_data(ProbeType::MemoryParadox),
-                ParadoxReport::insufficient_data(ProbeType::ReasoningTrap),
-                ParadoxReport::insufficient_data(ProbeType::EvolutionHack),
-            ],
+        let collect = async {
+            while let Some((idx, _probe_type, report)) = futures.next().await {
+                if let Some(slot) = slots.get_mut(idx) {
+                    *slot = Some(report);
+                }
+            }
         };
+        let timed_out = tokio::time::timeout(
+            std::time::Duration::from_millis(IMMUNE_PROBE_DEADLINE_MS),
+            collect,
+        )
+        .await
+        .is_err();
+        if timed_out {
+            tracing::warn!(
+                deadline_ms = IMMUNE_PROBE_DEADLINE_MS,
+                "免疫探针评估超时，超时槽位以 insufficient_data 补齐"
+            );
+        }
+
+        // 槽位按注册序输出；超时未完成槽位用 insufficient_data 补齐（保持 [ParadoxReport;3]）
+        let [s0, s1, s2] = slots;
+        let reports_arr: [ParadoxReport; 3] = [
+            s0.unwrap_or_else(|| ParadoxReport::insufficient_data(probe_types[0])),
+            s1.unwrap_or_else(|| ParadoxReport::insufficient_data(probe_types[1])),
+            s2.unwrap_or_else(|| ParadoxReport::insufficient_data(probe_types[2])),
+        ];
 
         // 计算级联风险
         // WHY 使用 mirror.last_update_ts() 而非 SystemTime::now()：

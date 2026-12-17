@@ -318,17 +318,29 @@ pub struct ProposalKey {
     pub risk_level_bucket: u32,
 }
 
+/// 缓存条目（私有）：键 + 可选内容摘要 + 结果
+#[derive(Debug)]
+struct CacheEntry {
+    key: ProposalKey,
+    /// 内容摘要（SHA-256）；None 表示兼容旧 `insert` 路径（忽略摘要匹配）
+    digest: Option<[u8; 32]>,
+    consensus: Consensus,
+}
+
 /// 审议结果 LRU 缓存 — 最多 10 条
 ///
-/// 使用 `Vec<(ProposalKey, Consensus)>` 实现简单 LRU,
+/// 使用 `Vec<CacheEntry>` 实现简单 LRU,
 /// 最近访问的条目在末尾,淘汰时移除头部。
+///
+/// 新增 `get_with_digest`/`insert_with_digest`：同 `ProposalKey` 且内容摘要一致才命中，
+/// 防止同 proposal_id 内容变化时返回陈旧结果；旧 `get`/`insert` 保持兼容语义。
 ///
 /// WHY 手写 LRU 而非 `lru` crate:避免引入新依赖(Vec 手写足够
 /// 处理 10 条规模,符合 §4.1 零新依赖铁律)。
 #[derive(Debug)]
 pub struct DeliberationCache {
     /// 缓存条目(最近使用在末尾)
-    entries: Vec<(ProposalKey, Consensus)>,
+    entries: Vec<CacheEntry>,
     /// 最大条目数
     max_entries: usize,
 }
@@ -345,30 +357,63 @@ impl DeliberationCache {
         }
     }
 
-    /// 查找缓存条目,并将命中条目移动到末尾(LRU 保序)
+    fn touch_and_get(&mut self, pos: usize) -> Option<&Consensus> {
+        let entry = self.entries.remove(pos);
+        self.entries.push(entry);
+        // push 后 last() 必命中(LRU 保序不变量);漂移态视作未命中返 None(保守,无 panic 面)
+        self.entries.last().map(|entry| &entry.consensus)
+    }
+
+    /// 查找缓存条目,并将命中条目移动到末尾(LRU 保序)——兼容语义（忽略 digest）
     ///
     /// # 返回
     /// - `Some(&Consensus)`:命中,返回缓存结果的引用
     /// - `None`:未命中
     pub fn get(&mut self, key: &ProposalKey) -> Option<&Consensus> {
-        let pos = self.entries.iter().position(|(k, _)| k == key)?;
-        // 将命中条目移到末尾(最近使用)
-        let entry = self.entries.remove(pos);
-        self.entries.push(entry);
-        // push 后 last() 必命中(LRU 保序不变量);漂移态视作未命中返 None(保守,无 panic 面)
-        self.entries.last().map(|(_, consensus)| consensus)
+        let pos = self.entries.iter().position(|entry| entry.key == *key)?;
+        self.touch_and_get(pos)
     }
 
-    /// 插入或覆盖缓存条目
+    /// 查找缓存条目：要求 key 与内容摘要均匹配
+    pub fn get_with_digest(&mut self, key: &ProposalKey, digest: &[u8; 32]) -> Option<&Consensus> {
+        let pos = self
+            .entries
+            .iter()
+            .position(|entry| entry.key == *key && entry.digest.as_ref() == Some(digest))?;
+        self.touch_and_get(pos)
+    }
+
+    /// 插入或覆盖缓存条目（兼容语义：digest=None，覆盖同 key 条目）
     ///
     /// 若键已存在,更新值并移动到末尾;超限时淘汰头部(最久未使用)。
     pub fn insert(&mut self, key: ProposalKey, consensus: Consensus) {
-        // 若已存在,移除旧条目(后续 push 新条目到末尾)
-        if let Some(pos) = self.entries.iter().position(|(k, _)| *k == key) {
+        if let Some(pos) = self.entries.iter().position(|entry| entry.key == key) {
             self.entries.remove(pos);
         }
-        self.entries.push((key, consensus));
-        // 淘汰最久未使用的条目(头部)
+        self.entries.push(CacheEntry {
+            key,
+            digest: None,
+            consensus,
+        });
+        while self.entries.len() > self.max_entries {
+            self.entries.remove(0);
+        }
+    }
+
+    /// 插入或覆盖缓存条目：带内容摘要（只覆盖同 key 且同摘要的条目）
+    pub fn insert_with_digest(&mut self, key: ProposalKey, digest: [u8; 32], consensus: Consensus) {
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .position(|entry| entry.key == key && entry.digest == Some(digest))
+        {
+            self.entries.remove(pos);
+        }
+        self.entries.push(CacheEntry {
+            key,
+            digest: Some(digest),
+            consensus,
+        });
         while self.entries.len() > self.max_entries {
             self.entries.remove(0);
         }

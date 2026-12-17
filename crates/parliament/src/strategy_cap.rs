@@ -121,8 +121,10 @@ pub struct CapChange {
 /// 守卫内部状态(Mutex 保护,方法内不跨 `.await`)
 #[derive(Debug)]
 struct CapState {
-    /// 当前策略封顶(审议深度上限),初始 Full = 不设限
-    cap: ActivationStrategy,
+    /// ratio 滞后带状态机维护的封顶（原 `cap`），初始 Full = 不设限
+    hysteresis_cap: ActivationStrategy,
+    /// 仪表盘专用收紧封顶（None=无额外限制）；最终 cap = min(hysteresis_cap, dashboard_cap)
+    dashboard_cap: Option<ActivationStrategy>,
     /// 连续越阈计数(ratio > threshold)
     consecutive_over: u32,
     /// 连续回落计数(ratio < exit_factor × threshold)
@@ -131,6 +133,8 @@ struct CapState {
     last_transition: Instant,
     /// 守卫配置(运行时热重载支持 via update_config)
     config: StrategyCapConfig,
+    /// 最近一次 observe 的 ratio（未观测过为 None）
+    last_ratio: Option<f64>,
 }
 
 /// 策略封顶守卫 — 消费 ratio 报告,维护审议策略上界
@@ -149,11 +153,13 @@ impl StrategyCapGuard {
     pub fn new(config: StrategyCapConfig) -> Self {
         Self {
             state: Mutex::new(CapState {
-                cap: ActivationStrategy::Full,
+                hysteresis_cap: ActivationStrategy::Full,
+                dashboard_cap: None,
                 consecutive_over: 0,
                 consecutive_under: 0,
                 last_transition: Instant::now(),
                 config,
+                last_ratio: None,
             }),
         }
     }
@@ -163,9 +169,18 @@ impl StrategyCapGuard {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// 当前策略封顶(审议深度上限)
+    /// 当前策略封顶(审议深度上限) = min(hysteresis_cap, dashboard_cap)
     pub fn current_cap(&self) -> ActivationStrategy {
-        self.lock_state().cap
+        let state = self.lock_state();
+        match state.dashboard_cap {
+            Some(dashboard) => min_strategy(state.hysteresis_cap, dashboard),
+            None => state.hysteresis_cap,
+        }
+    }
+
+    /// 最近一次 `observe` 的 ratio（未观测过返回 None）
+    pub fn last_ratio(&self) -> Option<f64> {
+        self.lock_state().last_ratio
     }
 
     /// 获取守卫配置的克隆
@@ -192,10 +207,57 @@ impl StrategyCapGuard {
     /// - 两者互补:仪表盘紧急响应后,`observe` 继续处理常规 ratio 反馈
     pub fn set_max_strategy(&self, cap: ActivationStrategy) {
         let mut state = self.lock_state();
-        state.cap = cap;
+        state.hysteresis_cap = cap;
+        state.dashboard_cap = None;
         state.consecutive_over = 0;
         state.consecutive_under = 0;
         state.last_transition = Instant::now();
+    }
+
+    /// 仪表盘专用：只收紧 cap（取 min），绝不抬升；返回合成 cap 的实际变更
+    ///
+    /// Red→Yellow 时 `dashboard_cap` 从 FastPath 取 min(Simplified) 仍为 FastPath，
+    /// 不会把已熔断的审议深度抬回 Simplified。
+    pub fn tighten_dashboard(&self, cap: ActivationStrategy) -> Option<CapChange> {
+        let mut state = self.lock_state();
+        let before = state.dashboard_cap.map_or(state.hysteresis_cap, |d| {
+            min_strategy(state.hysteresis_cap, d)
+        });
+        let new_dashboard = match state.dashboard_cap {
+            Some(existing) => min_strategy(existing, cap),
+            None => cap,
+        };
+        if state.dashboard_cap == Some(new_dashboard) {
+            return None;
+        }
+        state.dashboard_cap = Some(new_dashboard);
+        let after = min_strategy(state.hysteresis_cap, new_dashboard);
+        if after == before {
+            None
+        } else {
+            Some(CapChange {
+                old_cap: before,
+                new_cap: after,
+            })
+        }
+    }
+
+    /// 仪表盘专用：清除仪表盘收紧，仅恢复 hysteresis_cap 上界（不覆盖 ratio 封顶）
+    pub fn clear_dashboard_cap(&self) -> Option<CapChange> {
+        let mut state = self.lock_state();
+        let previous = state.dashboard_cap.map_or(state.hysteresis_cap, |d| {
+            min_strategy(state.hysteresis_cap, d)
+        });
+        state.dashboard_cap.take()?;
+        let after = state.hysteresis_cap;
+        if after == previous {
+            None
+        } else {
+            Some(CapChange {
+                old_cap: previous,
+                new_cap: after,
+            })
+        }
     }
 
     /// 运行时更新滞后带配置 — 热重载支持(omega-learner 集成路径)
@@ -257,6 +319,7 @@ impl StrategyCapGuard {
     /// - 滞后带内:双清零 —— 中间态不构成任何方向的连续证据
     pub fn observe(&self, ratio: f64, threshold: f64) -> Option<CapChange> {
         let mut state = self.lock_state();
+        state.last_ratio = Some(ratio);
 
         if ratio > threshold {
             // 越阈方向:累计降档证据
@@ -264,12 +327,12 @@ impl StrategyCapGuard {
             state.consecutive_under = 0;
 
             if state.consecutive_over >= state.config.enter_consecutive {
-                if let Some(lower) = lower_strategy(state.cap) {
+                if let Some(lower) = lower_strategy(state.hysteresis_cap) {
                     let change = CapChange {
-                        old_cap: state.cap,
+                        old_cap: state.hysteresis_cap,
                         new_cap: lower,
                     };
-                    state.cap = lower;
+                    state.hysteresis_cap = lower;
                     state.consecutive_over = 0;
                     state.last_transition = Instant::now();
                     warn!(
@@ -292,12 +355,12 @@ impl StrategyCapGuard {
             let dwell_ok = state.last_transition.elapsed().as_millis()
                 >= u128::from(state.config.min_dwell_ms);
             if state.consecutive_under >= state.config.exit_consecutive && dwell_ok {
-                if let Some(higher) = higher_strategy(state.cap) {
+                if let Some(higher) = higher_strategy(state.hysteresis_cap) {
                     let change = CapChange {
-                        old_cap: state.cap,
+                        old_cap: state.hysteresis_cap,
                         new_cap: higher,
                     };
-                    state.cap = higher;
+                    state.hysteresis_cap = higher;
                     state.consecutive_under = 0;
                     state.last_transition = Instant::now();
                     info!(
@@ -398,6 +461,9 @@ pub fn spawn_strategy_cap_subscriber(
                     }
                 }
                 Ok(_) => {} // 其他事件忽略
+                Err(event_bus::EventBusError::SlowConsumerDropped { lag, .. }) => {
+                    warn!(lag, "策略封顶订阅者滞后丢帧，继续消费");
+                }
                 Err(e) => {
                     error!(error = %e, "策略封顶订阅者接收错误,退出");
                     break;
@@ -721,7 +787,7 @@ mod tests {
         assert_eq!(state.consecutive_over, 0);
         assert_eq!(state.consecutive_under, 0);
         // 验证封顶档位不变
-        assert_eq!(state.cap, ActivationStrategy::Full);
+        assert_eq!(state.hysteresis_cap, ActivationStrategy::Full);
         drop(state);
 
         // 验证新配置生效: 只需 2 次越阈即可降档

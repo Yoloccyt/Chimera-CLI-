@@ -20,7 +20,6 @@
 use std::time::{Duration, Instant};
 
 use event_bus::EventBus;
-use futures::stream::{FuturesUnordered, StreamExt};
 use nexus_contracts::Quest;
 use nexus_events::{EventMetadata, NexusEvent};
 use tracing::{error, info, warn};
@@ -35,14 +34,16 @@ use crate::quality_trend::QualityTrendAnalyzer;
 use crate::paradox_dashboard::ParadoxRiskDashboard;
 // P4-W14.3 S5 接缝:ParliamentLearnerHolder 承载 omega-learner 异步下发的策略
 use crate::learner_holder::ParliamentLearnerHolder;
+use crate::observability::{ParliamentObservability, ParliamentObservabilitySnapshot};
 use crate::roles::RoleRegistry;
 use crate::strategy_cap::{min_strategy, StrategyCapGuard};
 use crate::types::{Consensus, DeliberationCache, Opinion, Proposal, ProposalKey, Role};
 use crate::veto::{Skeptic, VetoOverrideTicket};
 use crate::voting::{
-    compute_decision_hash, publish_capability_frozen_event, publish_consensus_event,
-    publish_debate_completed_event, publish_debate_started_event, publish_skeptic_veto_event,
-    publish_veto_overridden_event, ConsensusQualityMetrics, VoteCounter,
+    content_digest, try_publish_capability_frozen_event, try_publish_consensus_event,
+    try_publish_debate_completed_event, try_publish_debate_started_event,
+    try_publish_skeptic_veto_event, try_publish_veto_overridden_event, ConsensusQualityMetrics,
+    VoteCounter,
 };
 // P4-W14.3 S5 接缝:Parliament 激活策略类型(L0 契约,跨层共享)
 // WHY L8 → L0 ✓(§2.2 依赖铁律):parliament 仅依赖 L0 类型,不直接依赖 L6 omega-learner
@@ -57,12 +58,15 @@ use nexus_contracts::{ActivationStrategy, ParliamentPolicy};
 // `pub use dpo`:`lib.rs` 的 `pub use debate::{DpoPair, DpoPairGenerator, Parliament}`
 // 与 `prelude` 依赖这两个名字从本模块可见,再导出即保持公开面零变化。
 mod dpo;
+mod fanout;
 mod ops;
+mod pipeline;
 #[cfg(test)]
 mod tests;
 
 pub use dpo::{DpoPair, DpoPairGenerator};
 use ops::{consensus_outcome_label, generate_opinion};
+use pipeline::{DeliberationPath, DeliberationPlan};
 
 // ============================================================
 // 审议投票度量载体(内部)
@@ -170,6 +174,8 @@ pub struct Parliament {
     /// 默认空 Vec = 零行为变化（deliberate 不设闸门，向后兼容）。
     /// 注入后 `deliberate_with_contract_guard` 在审议前强制校验。
     contracts: Vec<nexus_contracts::behavior_contract::BehaviorContract>,
+    /// 实例级观测计数（无锁 AtomicU64；外部仅读快照）
+    observability: ParliamentObservability,
 }
 
 impl Parliament {
@@ -179,6 +185,10 @@ impl Parliament {
     /// - `config`:议会配置(权重、阈值、超时)
     /// - `event_bus`:事件总线,用于发布 `ConsensusReached`/`VoteCast` 事件
     pub fn new(config: ParliamentConfig, event_bus: EventBus) -> Self {
+        // 兼容旧调用：不校验失败，仅记录警告；推荐使用 `try_new` 获得显式错误。
+        if let Err(e) = config.validate() {
+            warn!(error = %e, "ParliamentConfig 非法，继续以给定配置构建议会（建议改用 try_new）");
+        }
         let registry = RoleRegistry::new(&config);
         let vote_counter = VoteCounter::new(&config);
         // 封顶守卫使用配置中的滞后带参数(初始封顶 Full = 不设限)
@@ -208,7 +218,41 @@ impl Parliament {
             cross_vendor_debate: None,
             // P1-4:默认空契约集合(向后兼容，deliberate 不设闸门)
             contracts: Vec::new(),
+            observability: ParliamentObservability::default(),
         }
+    }
+
+    /// 创建议会并校验配置（推荐入口）
+    ///
+    /// 与 [`Parliament::new`] 的唯一差异：非法配置（权重和≠1、阈值越界、超时 0、
+    /// strategy_cap 非法等）返回 `Err(ParliamentError::ConfigError)` 而非静默构建。
+    pub fn try_new(config: ParliamentConfig, event_bus: EventBus) -> Result<Self, ParliamentError> {
+        config.validate()?;
+        Ok(Self::new(config, event_bus))
+    }
+
+    /// 注入共享策略封顶守卫（供 L10 组合根复用同一实例的订阅器）
+    ///
+    /// 重建悖论仪表盘以使用同一 `Arc<StrategyCapGuard>`；默认 `new` 仍创建
+    /// 私有 guard（行为不变）。
+    pub fn with_strategy_cap(mut self, strategy_cap: std::sync::Arc<StrategyCapGuard>) -> Self {
+        self.strategy_cap = strategy_cap;
+        self.paradox_dashboard = std::sync::Mutex::new(ParadoxRiskDashboard::new(
+            Some(self.event_bus.clone()),
+            Some(std::sync::Arc::clone(&self.strategy_cap)),
+        ));
+        self
+    }
+
+    /// 注入学习器策略持有器（测试/上层编排器可注入已学习策略）
+    pub fn with_learner_holder(mut self, holder: ParliamentLearnerHolder) -> Self {
+        self.learner_holder = holder;
+        self
+    }
+
+    /// 读取实例级观测快照（弱一致：各字段独立 Relaxed 读）
+    pub fn observability_snapshot(&self) -> ParliamentObservabilitySnapshot {
+        self.observability.snapshot()
     }
 
     /// v2.3 §(b.4)(1)：对通过异构对抗审查的非参与者结论签发 Certify。
@@ -287,9 +331,9 @@ impl Parliament {
 
     /// 获取策略封顶守卫引用(推理悖论红线风控)
     ///
-    /// 上层编排器(chimera-cli / quest-engine)通过此访问器 `Arc::clone`
-    /// 后调用 `spawn_strategy_cap_subscriber` 启动 ratio 反馈订阅任务;
-    /// 测试可直接调用 `observe()` 驱动状态机。
+    /// 推荐装配方式：组合根（`chimera-cli`）创建共享 `Arc<StrategyCapGuard>`，
+    /// 启动 `spawn_strategy_cap_subscriber` 后通过 [`Parliament::with_strategy_cap`]
+    /// 注入；测试可直接调用 `observe()` 驱动状态机。
     pub fn strategy_cap(&self) -> &std::sync::Arc<StrategyCapGuard> {
         &self.strategy_cap
     }
@@ -394,50 +438,20 @@ impl Parliament {
         // 口径覆盖 Skeptic 检测 + Opinion 收集 + 投票 + 事件发布串行 await,
         // 审议结束时随 DebateCompleted 事件上报(parliament_debate_latency_ms 数据源)。
         let debate_start = Instant::now();
+        self.observability.inc_deliberation();
         // 推理悖论红线风控:策略与封顶取 min(FastPath < Simplified < Full)。
         // 封顶由 StrategyCapGuard 消费 CoordinationRatioReported 反馈维护,
         // 仅做上界不改写学习器输出;Skeptic 检测(下方步骤 0)不受封顶影响。
-        let strategy = self.strategy_cap.apply(policy.strategy());
+        let effective_strategy = self.select_effective_strategy(proposal, policy);
 
-        // 自适应策略选择(当配置启用时)
-        // 计算实时 ratio = debate_latency_ms / max(1, opinions_count)
-        // 注意:此处仅在首次调用时使用默认 ratio,实际 ratio 在辩论完成后更新
-        // StrategyCapGuard::observe 会在后续报告周期中处理
-        let selector = crate::adaptive_strategy::AdaptiveStrategySelector::new(None);
-        let system_load = crate::adaptive_strategy::SystemLoadProbe::probe();
-        let suggested_strategy = selector.select(
-            proposal.risk_level,
-            0.0, // 首次 ratio 未知,使用 0.0(不触发降级)
-            system_load,
-            50, // 默认健康分 50(不触发提升)
-            strategy,
-        );
-        // 最终策略 = min(自适应建议, 封顶)
-        let effective_strategy = min_strategy(
-            suggested_strategy,
-            self.strategy_cap.apply(policy.strategy()),
-        );
-
-        // ============================================================
-        // 步骤 0(前置):审议结果缓存查询
-        // ============================================================
-        // WHY 在 Skeptic 检测之前:缓存键包含 proposal_id/strategy/risk_level_bucket,
-        // 若相同提案+策略+风险桶已审议过,直接返回缓存结果,避免重复编排。
-        // 毒锁降级:使用 unwrap_or_else(|e| e.into_inner()) 恢复(§4.1 约定)。
+        // 缓存键 + 内容摘要（摘要用于防止同 proposal_id 内容变化命中陈旧结果）
+        // 查询时序：放在 Skeptic 检测之后（缓存命中不得绕过红队否决，I-06）
         let cache_key = ProposalKey {
             proposal_id: proposal.proposal_id.clone(),
             strategy: effective_strategy.short_name().to_string(),
             risk_level_bucket: (proposal.risk_level * 20.0) as u32,
         };
-        {
-            let mut cache = self
-                .deliberation_cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some(cached) = cache.get(&cache_key) {
-                return Ok(cached.clone());
-            }
-        }
+        let cache_digest = content_digest(proposal);
 
         // ============================================================
         // 步骤 0:Skeptic 恶意意图检测(三策略共同前置,红队防线)
@@ -448,6 +462,7 @@ impl Parliament {
         if let Some((veto_reason, frozen_capabilities)) =
             self.skeptic.exercise_veto(&quest.quest_id, proposal)
         {
+            self.observability.inc_veto();
             let veto_reason_str = format!(
                 "Skeptic 否决:{:?} 检测到恶意模式 '{}'({:?})— {}",
                 veto_reason.intent_type,
@@ -466,7 +481,7 @@ impl Parliament {
             );
 
             // 发布 SkepticVeto 事件 [Critical]
-            publish_skeptic_veto_event(
+            self.publish_skeptic_veto_event(
                 &self.event_bus,
                 &quest.quest_id,
                 &veto_reason_str,
@@ -482,16 +497,17 @@ impl Parliament {
                     reason = %veto_reason.detail,
                     "能力冻结 (CapabilityFrozen)"
                 );
-                publish_capability_frozen_event(&self.event_bus, cap, &veto_reason.detail).await;
+                self.publish_capability_frozen_event(&self.event_bus, cap, &veto_reason.detail)
+                    .await;
             }
 
             // 否决短路路径也上报审议延迟(无投票,vote_rates 与 quality 均为 None)
-            publish_debate_completed_event(
+            self.publish_debate_completed_event(
                 &self.event_bus,
                 &quest.quest_id,
                 &proposal.proposal_id,
                 debate_start.elapsed().as_secs_f64() * 1000.0,
-                strategy.short_name(),
+                effective_strategy.short_name(),
                 None,
                 None,
                 "Vetoed",
@@ -502,15 +518,32 @@ impl Parliament {
                 veto_reason: veto_reason_str,
                 frozen_capabilities,
             };
-            // 缓存否决结果,避免相同提案再次走 Skeptic 检测
+            // 缓存否决结果（带内容摘要），避免相同提案再次走完整审议
             {
                 let mut cache = self
                     .deliberation_cache
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                cache.insert(cache_key, veto_consensus.clone());
+                cache.insert_with_digest(cache_key, cache_digest, veto_consensus.clone());
             }
             return Ok(veto_consensus);
+        }
+
+        // ============================================================
+        // 步骤 0.2:审议结果缓存查询（Skeptic 之后，命中不得绕过红队否决）
+        // ============================================================
+        {
+            let mut cache = self
+                .deliberation_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(cached) = cache.get_with_digest(&cache_key, &cache_digest) {
+                let cloned = cached.clone();
+                drop(cache);
+                self.observability.inc_cache_hit();
+                return Ok(cloned);
+            }
+            self.observability.inc_cache_miss();
         }
 
         // ============================================================
@@ -546,43 +579,41 @@ impl Parliament {
         // 发布 DebateCompleted 时携带投票率与多维共识质量。
         // MCA P2-1:传递 cross_vendor_assignment 确保 Skeptic 角色解析
         // 使用 AffinityRouter 的跨厂商分配(异厂商通道影响 Skeptic 置信度)。
-        let (consensus, metrics) = match effective_strategy {
-            ActivationStrategy::FastPath => {
-                self.deliberate_fastpath(quest, proposal, cross_vendor_assignment.as_ref())
-                    .await?
-            }
-            ActivationStrategy::Simplified => {
-                self.deliberate_simplified(quest, proposal, cross_vendor_assignment.as_ref())
-                    .await?
-            }
-            ActivationStrategy::Full => {
-                self.deliberate_full(quest, proposal, cross_vendor_assignment.as_ref())
-                    .await?
-            }
+        self.observability.inc_path(effective_strategy);
+        let path = match effective_strategy {
+            ActivationStrategy::FastPath => DeliberationPath::FastPath,
+            ActivationStrategy::Simplified => DeliberationPath::Simplified,
+            ActivationStrategy::Full => DeliberationPath::Full,
         };
+        let product = self
+            .run_deliberation(DeliberationPlan {
+                quest,
+                proposal,
+                path,
+                threshold: self.config.consensus_threshold,
+                cross_vendor: cross_vendor_assignment.as_ref(),
+            })
+            .await?;
 
         // ============================================================
         // 步骤 2~4:审议收尾副作用(发布事件/趋势/缓存/仪表盘)
-        // P2-11:提取为 finalize_deliberation(本函数 253 行超 200 行红线)
         // ============================================================
         self.finalize_deliberation(
             quest,
             proposal,
             debate_start,
-            effective_strategy,
-            metrics.as_ref(),
-            &consensus,
-            cache_key,
+            path,
+            product.metrics.as_ref(),
+            &product.consensus,
+            Some((cache_key, cache_digest)),
         )
         .await;
 
-        Ok(consensus)
+        Ok(product.consensus)
     }
 
     /// 审议收尾副作用:发布 DebateCompleted + 质量趋势 + 缓存 + 悖论仪表盘
     ///
-    /// WHY 独立方法(P2-11):deliberate_with_policy 主流程超 _audit_fnlen 200 行红线;
-    /// 本块为纯收尾(观测事件/缓存/仪表盘),与上方的决策编排正交。
     /// 顺序不变量:发布 → 趋势(缓存前)→ 缓存 → 仪表盘(缓存后),拆分保持原序。
     /// 锁纪律:全部锁在语句级作用域内释放,不跨 await 持锁(§4.4 反模式 1);
     /// publish_debate_completed_event 的 await 在取锁之前完成。
@@ -592,323 +623,110 @@ impl Parliament {
         quest: &Quest,
         proposal: &Proposal,
         debate_start: Instant,
-        effective_strategy: ActivationStrategy,
+        path: DeliberationPath,
         metrics: Option<&DebateVoteMetrics>,
         consensus: &Consensus,
-        cache_key: ProposalKey,
+        cache_entry: Option<(ProposalKey, [u8; 32])>,
     ) {
         // ============================================================
         // 步骤 2:发布 DebateCompleted 观测事件(协调度量接线闭环 + M2 多维质量)
         // ============================================================
-        publish_debate_completed_event(
+        self.publish_debate_completed_event(
             &self.event_bus,
             &quest.quest_id,
             &proposal.proposal_id,
             debate_start.elapsed().as_secs_f64() * 1000.0,
-            effective_strategy.short_name(),
+            path.label(),
             metrics.map(DebateVoteMetrics::vote_rates),
             metrics.map(|m| &m.quality),
             consensus_outcome_label(consensus),
         )
         .await;
 
-        // ============================================================
-        // ADR-064:推送质量指标到趋势分析器(共识判定完成后,缓存写入之前)
-        // ============================================================
-        // WHY 在缓存写入之前:避免缓存命中时跳过趋势分析,确保每次实际
-        // 审议都参与趋势统计。FastPath 路径 metrics=None,不推送。
-        // 毒锁降级:使用 unwrap_or_else(|e| e.into_inner()) 恢复(§4.1 约定)。
-        if let Some(m) = metrics {
-            let mut trend = self.quality_trend.lock().unwrap_or_else(|e| e.into_inner());
-            trend.push(m.quality);
-        }
+        // 质量趋势 + 悖论仪表盘（统一副作用；override 路径复用同一 helper）
+        self.apply_quality_and_dashboard(debate_start, metrics, consensus);
 
         // ============================================================
-        // 步骤 3:缓存审议结果,避免相同提案+策略重复编排
+        // 步骤 3:缓存审议结果（override 不写缓存，避免 0.667 阈值结果污染常规缓存）
         // ============================================================
-        {
+        if let Some((cache_key, cache_digest)) = cache_entry {
             let mut cache = self
                 .deliberation_cache
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            cache.insert(cache_key, consensus.clone());
-        }
-
-        // ============================================================
-        // 悖论风险仪表盘:三信号融合更新(ADR-063/064 推理悖论红线监控)
-        // ============================================================
-        // WHY 在缓存写入之后:避免缓存命中路径跳过仪表盘更新,但缓存写入是
-        // 轻量 Vec 操作(~5µs),仪表盘更新(~2µs)顺序无关紧要。
-        //
-        // 三信号提取:
-        // - ratio: 审议 wall-clock 耗时(秒),作为协调成本/inference_gain proxy
-        //   (花费 5 秒审议 → ratio=5,远超阈值 1.5)
-        // - veto_anomaly_rate: 否决时 1.0(最大异常),否则从 quality 的
-        //   skeptic_stance 推导(skeptic 立场越接近 0.0,否决倾向越高)
-        // - health_score: 质量趋势分析器的综合健康评分(0-100,<40 为异常)
-        {
-            let ratio = debate_start.elapsed().as_secs_f64();
-
-            let veto_anomaly_rate = if matches!(consensus, Consensus::Vetoed { .. }) {
-                1.0f32
-            } else {
-                // skeptic_stance ∈ [0,1],接近 0 = 反对倾向高
-                // 1.0 - skeptic_stance 转换:反对倾向高 → veto_anomaly 高
-                metrics.map_or(0.0f32, |m| {
-                    (1.0f32 - m.quality.skeptic_stance).clamp(0.0, 1.0)
-                })
-            };
-
-            let health_score = {
-                let trend = self.quality_trend.lock().unwrap_or_else(|e| e.into_inner());
-                trend.consensus_health_score()
-            };
-
-            let mut dashboard = self
-                .paradox_dashboard
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            dashboard.update(ratio, veto_anomaly_rate, health_score);
+            cache.insert_with_digest(cache_key, cache_digest, consensus.clone());
         }
     }
 
-    /// FastPath 路径 — 跳过 Opinion 生成,直接返回共识
+    /// 计算实际生效策略：学习/静态策略 → 封顶 → 自适应真实信号（ratio/health/load）
     ///
-    /// # 流程
-    /// 1. 发布 `DebateStarted` 事件(participant_count=0,审计用)
-    /// 2. 生成决议哈希(空 Opinion 列表,仅哈希提案字段)
-    /// 3. 发布 `ConsensusReached` 事件 [Critical]
-    /// 4. 返回 `Consensus::Reached`(无 DPO 训练对,因无 Opinion 可提取)
-    ///
-    /// # WHY 跳过 VoteCast
-    /// FastPath 无角色投票,不发布 VoteCast 事件。审计通过
-    /// DebateStarted + ConsensusReached 两个事件即可还原决策路径。
-    ///
-    /// # WHY 仍生成 decision_hash
-    /// 决议哈希用于 GSOE 进化追踪与审计去重,即使无 Opinion 也需生成。
-    /// `compute_decision_hash(proposal, &[])` 仅哈希提案字段。
-    ///
-    /// # 参数
-    /// - `_cross_vendor`:跨厂商辩论角色分配（FastPath 无 Opinion 生成，仅接收保持签名一致）
-    ///
-    /// # 返回
-    /// `(共识, None)` — FastPath 无投票,投票率恒为 `None`
-    /// (DebateCompleted 事件的 weighted_approval_rate 随之为 None)。
-    async fn deliberate_fastpath(
+    /// - ratio 未知（未 observe 过）→ 规则 3 跳过
+    /// - 系统负载无真实指标（try_probe 返回 None）→ 规则 2 跳过，不伪造 0.5
+    /// - health_score 来自 QualityTrendAnalyzer（锁作用域内取值后立即释放）
+    fn select_effective_strategy(
         &self,
-        quest: &Quest,
         proposal: &Proposal,
-        _cross_vendor: Option<&crate::cross_vendor::CrossVendorAssignment>,
-    ) -> Result<(Consensus, Option<DebateVoteMetrics>), ParliamentError> {
-        // 发布 DebateStarted 事件(participant_count=0,标记 FastPath)
-        info!(
-            quest_id = %quest.quest_id,
-            proposal_id = %proposal.proposal_id,
-            strategy = "FastPath",
-            "辩论开始 (DebateStarted, FastPath — 0 参与者)"
-        );
-        publish_debate_started_event(
-            &self.event_bus,
-            &quest.quest_id,
-            &proposal.proposal_id,
-            0, // FastPath 无参与者
-        )
-        .await;
-
-        // 生成决议哈希(空 Opinion 列表)
-        let decision_hash = compute_decision_hash(proposal, &[]);
-
-        // 构造共识(FastPath 直接达成,无 DPO 训练对)
-        let consensus = Consensus::Reached {
-            decision_hash: decision_hash.clone(),
-            dpo_pair_id: None, // FastPath 无 Opinion,DPO 生成器无法提取 chosen/rejected
+        policy: &ParliamentPolicy,
+    ) -> ActivationStrategy {
+        let base = self.strategy_cap.apply(policy.strategy());
+        let health_score = {
+            let trend = self.quality_trend.lock().unwrap_or_else(|e| e.into_inner());
+            trend.consensus_health_score()
         };
-
-        // 发布 ConsensusReached 事件 [Critical]
-        publish_consensus_event(&self.event_bus, &proposal.quest_id, &decision_hash, None).await;
-
-        Ok((consensus, None))
+        let selector = crate::adaptive_strategy::AdaptiveStrategySelector::new(None);
+        let system_load = crate::adaptive_strategy::SystemLoadProbe::try_probe();
+        let suggested = selector.select_with_signals(
+            proposal.risk_level,
+            self.strategy_cap.last_ratio(),
+            system_load,
+            Some(health_score),
+            base,
+        );
+        min_strategy(suggested, base)
     }
 
-    /// Simplified 路径 — 仅 Architect + Skeptic + Optimizer 三关键角色辩论
+    /// 统一收尾副作用：质量趋势推送 + 悖论仪表盘更新（normal 与 override 共用）
     ///
-    /// # 流程
-    /// 1. 发布 `DebateStarted` 事件(participant_count=3)
-    /// 2. 并发收集 3 关键角色 Opinion(Architect/Skeptic/Optimizer)
-    /// 3. 发布 VoteCast 事件(3 个角色)
-    /// 4. 共识判定(使用 `count_votes`,total_roles=3)
-    /// 5. 若共识达成,生成 DPO 训练对
-    /// 6. 若共识达成,发布 ConsensusReached 事件 [Critical]
-    ///
-    /// # WHY 仅 3 关键角色
-    /// - **Architect**:架构合理性(系统设计维度)
-    /// - **Skeptic**:红队风险审查(安全维度,含否决权)
-    /// - **Optimizer**:性能与资源效率(执行维度)
-    /// - 跳过 Librarian(知识检索)与 Bard(创意发散):中等风险场景下
-    ///   这两个维度的推理增益小于协调成本
-    ///
-    /// # 参数
-    /// - `cross_vendor`:跨厂商辩论角色分配（用于 Skeptic 角色解析，确保异厂商通道影响置信度）
-    ///
-    /// # 返回
-    /// `(共识, Some((加权赞成率, 参与率)))` — 投票率取自 `VoteResult`,
-    /// 供 DebateCompleted 事件携带(共识质量 proxy,协调度量接线闭环)。
-    async fn deliberate_simplified(
+    /// 顺序：趋势 push（锁作用域内）→ 健康分读取 → dashboard.update（锁内比较等级）
+    /// 锁纪律：全部锁短临界区，不跨 `.await`。
+    fn apply_quality_and_dashboard(
         &self,
-        quest: &Quest,
-        proposal: &Proposal,
-        cross_vendor: Option<&crate::cross_vendor::CrossVendorAssignment>,
-    ) -> Result<(Consensus, Option<DebateVoteMetrics>), ParliamentError> {
-        // 简化辩论的 3 个关键角色
-        const SIMPLIFIED_ROLES: [Role; 3] = [Role::Architect, Role::Skeptic, Role::Optimizer];
-
-        // 发布 DebateStarted 事件(participant_count=3)
-        info!(
-            quest_id = %quest.quest_id,
-            proposal_id = %proposal.proposal_id,
-            strategy = "Simplified",
-            "辩论开始 (DebateStarted, Simplified — 3 参与者)"
-        );
-        publish_debate_started_event(
-            &self.event_bus,
-            &quest.quest_id,
-            &proposal.proposal_id,
-            SIMPLIFIED_ROLES.len() as u8,
-        )
-        .await;
-
-        // 并发收集 3 关键角色 Opinion（传递 cross_vendor 用于 Skeptic 角色解析）
-        let opinions = self
-            .collect_opinions_filtered(quest, proposal, &SIMPLIFIED_ROLES, cross_vendor)
-            .await?;
-
-        // 发布 VoteCast 事件(3 个角色)
-        self.publish_vote_events(proposal, &opinions).await;
-
-        // 共识判定(total_roles=3,参与率 = 3/3 = 1.0)
-        let total_roles = SIMPLIFIED_ROLES.len();
-        let result = self
-            .vote_counter
-            .count_votes(&opinions, total_roles, proposal);
-        // 保留投票率(协调度量接线闭环:此前被丢弃,现随事件上报)
-        // M2-T2.2:从 VoteResult 提取度量载体(投票率 + 多维质量),随 DebateCompleted 上报
-        let metrics = DebateVoteMetrics::from_result(&result);
-
-        // DPO 训练对生成(3 角色 Opinion 仍可提取 chosen/rejected)
-        let mut consensus = result.consensus;
-        if let Consensus::Reached { decision_hash, .. } = &consensus {
-            let dpo_pair_id = self
-                .dpo_generator
-                .generate(&proposal.quest_id, &opinions, &consensus)
-                .map(|p| p.pair_id);
-            consensus = Consensus::Reached {
-                decision_hash: decision_hash.clone(),
-                dpo_pair_id,
-            };
+        debate_start: Instant,
+        metrics: Option<&DebateVoteMetrics>,
+        consensus: &Consensus,
+    ) {
+        // ADR-064:推送质量指标到趋势分析器
+        if let Some(m) = metrics {
+            let mut trend = self.quality_trend.lock().unwrap_or_else(|e| e.into_inner());
+            trend.push(m.quality);
+            self.observability.inc_quality_push();
         }
 
-        // 发布 ConsensusReached 事件 [Critical]
-        if let Consensus::Reached {
-            decision_hash,
-            dpo_pair_id,
-        } = &consensus
-        {
-            publish_consensus_event(
-                &self.event_bus,
-                &proposal.quest_id,
-                decision_hash,
-                dpo_pair_id.as_deref(),
-            )
-            .await;
+        // 悖论风险仪表盘:三信号融合更新(ADR-063/064 推理悖论红线监控)
+        let ratio = debate_start.elapsed().as_secs_f64();
+        let veto_anomaly_rate = if matches!(consensus, Consensus::Vetoed { .. }) {
+            1.0f32
+        } else {
+            // skeptic_stance ∈ [0,1],接近 0 = 反对倾向高
+            metrics.map_or(0.0f32, |m| {
+                (1.0f32 - m.quality.skeptic_stance).clamp(0.0, 1.0)
+            })
+        };
+        let health_score = {
+            let trend = self.quality_trend.lock().unwrap_or_else(|e| e.into_inner());
+            trend.consensus_health_score()
+        };
+        let mut dashboard = self
+            .paradox_dashboard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let before = dashboard.risk_level();
+        dashboard.update(ratio, veto_anomaly_rate, health_score);
+        let changed = dashboard.risk_level() != before;
+        drop(dashboard);
+        if changed {
+            self.observability.inc_dashboard_level_change();
         }
-
-        Ok((consensus, Some(metrics)))
-    }
-
-    /// Full 路径 — 5 角色完整辩论(既有行为,向后兼容)
-    ///
-    /// # 流程
-    /// 1. 发布 `DebateStarted` 事件(participant_count=5)
-    /// 2. 并发收集 5 角色 Opinion(Architect/Skeptic/Optimizer/Librarian/Bard)
-    /// 3. 发布 VoteCast 事件(5 个角色)
-    /// 4. 共识判定(使用 `count_votes`,total_roles=5)
-    /// 5. 若共识达成,生成 DPO 训练对
-    /// 6. 若共识达成,发布 ConsensusReached 事件 [Critical]
-    ///
-    /// # WHY 保留为独立方法
-    /// 将 Full 路径从 `deliberate_with_policy` 主体抽离,使三策略
-    /// (FastPath/Simplified/Full)各自独立方法,便于单测与未来扩展。
-    ///
-    /// # 参数
-    /// - `cross_vendor`:跨厂商辩论角色分配（用于 Skeptic 角色解析，确保异厂商通道影响置信度）
-    ///
-    /// # 返回
-    /// `(共识, Some((加权赞成率, 参与率)))` — 语义同 `deliberate_simplified`。
-    async fn deliberate_full(
-        &self,
-        quest: &Quest,
-        proposal: &Proposal,
-        cross_vendor: Option<&crate::cross_vendor::CrossVendorAssignment>,
-    ) -> Result<(Consensus, Option<DebateVoteMetrics>), ParliamentError> {
-        // 发布 DebateStarted 事件(5 参与者)
-        info!(
-            quest_id = %quest.quest_id,
-            proposal_id = %proposal.proposal_id,
-            strategy = "Full",
-            "辩论开始 (DebateStarted, Full — 5 参与者)"
-        );
-        publish_debate_started_event(
-            &self.event_bus,
-            &quest.quest_id,
-            &proposal.proposal_id,
-            self.registry.count() as u8,
-        )
-        .await;
-
-        // 5 角色并行辩论,并发收集 Opinion（传递 cross_vendor 用于 Skeptic 角色解析）
-        let opinions = self.collect_opinions(quest, proposal, cross_vendor).await?;
-
-        // 发布 VoteCast 事件(5 个角色)
-        self.publish_vote_events(proposal, &opinions).await;
-
-        // 共识判定
-        let total_roles = self.registry.count();
-        let result = self
-            .vote_counter
-            .count_votes(&opinions, total_roles, proposal);
-        // 保留投票率(协调度量接线闭环:此前被丢弃,现随事件上报)
-        // M2-T2.2:从 VoteResult 提取度量载体(投票率 + 多维质量),随 DebateCompleted 上报
-        let metrics = DebateVoteMetrics::from_result(&result);
-
-        // DPO 训练对生成
-        let mut consensus = result.consensus;
-        if let Consensus::Reached { decision_hash, .. } = &consensus {
-            let dpo_pair_id = self
-                .dpo_generator
-                .generate(&proposal.quest_id, &opinions, &consensus)
-                .map(|p| p.pair_id);
-            consensus = Consensus::Reached {
-                decision_hash: decision_hash.clone(),
-                dpo_pair_id,
-            };
-        }
-
-        // 发布 ConsensusReached 事件 [Critical]
-        if let Consensus::Reached {
-            decision_hash,
-            dpo_pair_id,
-        } = &consensus
-        {
-            publish_consensus_event(
-                &self.event_bus,
-                &proposal.quest_id,
-                decision_hash,
-                dpo_pair_id.as_deref(),
-            )
-            .await;
-        }
-
-        Ok((consensus, Some(metrics)))
     }
 
     /// 审议提案(带否决覆盖)— 提案 → [Skeptic 否决 → 覆盖] → 辩论 → 投票 → 共识
@@ -949,6 +767,8 @@ impl Parliament {
         // 此前该路径无计时、无 DebateCompleted 发布,复审延迟完全不进协调度量(度量盲区)。
         // strategy 标签统一用 "full-override" 区分常规 deliberate 路径,避免混淆 EWMA 统计。
         let debate_start = Instant::now();
+        self.observability.inc_deliberation();
+        self.observability.inc_override();
 
         // 覆盖标志:记录本次审议是否触发了否决覆盖
         // WHY 独立标志:覆议路径需使用 override_consensus_threshold(0.667),
@@ -985,7 +805,7 @@ impl Parliament {
                 );
 
                 // 仍发布 SkepticVeto 事件(保留完整否决记录)
-                publish_skeptic_veto_event(
+                self.publish_skeptic_veto_event(
                     &self.event_bus,
                     &quest.quest_id,
                     &veto_reason_str,
@@ -994,7 +814,7 @@ impl Parliament {
                 .await;
 
                 // 发布 VetoOverridden 事件 [Critical](覆盖审计)
-                publish_veto_overridden_event(
+                self.publish_veto_overridden_event(
                     &self.event_bus,
                     &quest.quest_id,
                     &proposal.proposal_id,
@@ -1008,6 +828,7 @@ impl Parliament {
                 // 提案继续进入正常辩论流程
             } else {
                 // === 否决路径(无覆盖或票据无效):与 deliberate() 相同 ===
+                self.observability.inc_veto();
                 error!(
                     quest_id = %quest.quest_id,
                     proposal_id = %proposal.proposal_id,
@@ -1017,7 +838,7 @@ impl Parliament {
                     "Skeptic 否决 (SkepticVeto) — 检测到恶意意图"
                 );
 
-                publish_skeptic_veto_event(
+                self.publish_skeptic_veto_event(
                     &self.event_bus,
                     &quest.quest_id,
                     &veto_reason_str,
@@ -1032,12 +853,12 @@ impl Parliament {
                         reason = %veto_reason.detail,
                         "能力冻结 (CapabilityFrozen)"
                     );
-                    publish_capability_frozen_event(&self.event_bus, cap, &veto_reason.detail)
+                    self.publish_capability_frozen_event(&self.event_bus, cap, &veto_reason.detail)
                         .await;
                 }
 
                 // M1-T1.1:否决短路(无有效票据)也上报审议延迟(无投票,vote_rates 与 quality 均为 None)
-                publish_debate_completed_event(
+                self.publish_debate_completed_event(
                     &self.event_bus,
                     &quest.quest_id,
                     &proposal.proposal_id,
@@ -1056,82 +877,38 @@ impl Parliament {
             }
         }
 
-        // === 正常辩论流程(与 deliberate() 步骤 1-7 相同)===
-        info!(
-            quest_id = %quest.quest_id,
-            proposal_id = %proposal.proposal_id,
-            "辩论开始 (DebateStarted)"
-        );
-        publish_debate_started_event(
-            &self.event_bus,
-            &quest.quest_id,
-            &proposal.proposal_id,
-            self.registry.count() as u8,
-        )
-        .await;
-
-        let opinions = self.collect_opinions(quest, proposal, None).await?;
-        self.publish_vote_events(proposal, &opinions).await;
-
-        let total_roles = self.registry.count();
-        // WHY 阈值选择:覆议路径(override_active=true)使用更高的
-        // override_consensus_threshold(0.667),防止轻率绕过红队安全防线;
-        // 常规路径使用 consensus_threshold(0.6)
-        let result = if override_active {
-            self.vote_counter.count_votes_with_threshold(
-                &opinions,
-                total_roles,
-                proposal,
-                self.config.override_consensus_threshold,
-            )
+        // === 统一内核执行（Override 路径：5 角色、覆议阈值；不写缓存）===
+        let path = DeliberationPath::Override;
+        let threshold = if override_active {
+            // WHY 阈值选择:覆议路径(override_active=true)使用更高的
+            // override_consensus_threshold(0.667),防止轻率绕过红队安全防线;
+            // 常规路径使用 consensus_threshold(0.6)
+            self.config.override_consensus_threshold
         } else {
-            self.vote_counter
-                .count_votes(&opinions, total_roles, proposal)
+            self.config.consensus_threshold
         };
-
-        // M1-T1.1 / M2-T2.2:提取度量载体供 DebateCompleted 上报(result.consensus 即将被 move)
-        let metrics = DebateVoteMetrics::from_result(&result);
-
-        let mut consensus = result.consensus;
-        if let Consensus::Reached { decision_hash, .. } = &consensus {
-            let dpo_pair_id = self
-                .dpo_generator
-                .generate(&proposal.quest_id, &opinions, &consensus)
-                .map(|p| p.pair_id);
-            consensus = Consensus::Reached {
-                decision_hash: decision_hash.clone(),
-                dpo_pair_id,
-            };
-        }
-
-        if let Consensus::Reached {
-            decision_hash,
-            dpo_pair_id,
-        } = &consensus
-        {
-            publish_consensus_event(
-                &self.event_bus,
-                &proposal.quest_id,
-                decision_hash,
-                dpo_pair_id.as_deref(),
-            )
-            .await;
-        }
-
-        // M1-T1.1:override 路径发布 DebateCompleted(消除复审延迟度量盲区 + M2 多维质量)
-        publish_debate_completed_event(
-            &self.event_bus,
-            &quest.quest_id,
-            &proposal.proposal_id,
-            debate_start.elapsed().as_secs_f64() * 1000.0,
-            "full-override",
-            Some(metrics.vote_rates()),
-            Some(&metrics.quality),
-            consensus_outcome_label(&consensus),
+        let product = self
+            .run_deliberation(DeliberationPlan {
+                quest,
+                proposal,
+                path,
+                threshold,
+                cross_vendor: None,
+            })
+            .await?;
+        // override 统一收尾：DebateCompleted(strategy="full-override") + 趋势 + 仪表盘；cache=None
+        self.finalize_deliberation(
+            quest,
+            proposal,
+            debate_start,
+            path,
+            product.metrics.as_ref(),
+            &product.consensus,
+            None,
         )
         .await;
 
-        Ok(consensus)
+        Ok(product.consensus)
     }
 
     /// 重新开启被 Skeptic 否决的提案(覆议)
@@ -1224,61 +1001,172 @@ impl Parliament {
         let expected = roles.len();
 
         // M1-T1.2:Arc 共享 quest/proposal,消除每角色深拷贝(O(R×T) → 仅一次 O(T))。
-        // WHY:此前每个角色 future 各 clone 整个 Quest(含全部 Task Vec),
-        // Full=5 角色 × T 任务 = O(R×T) 深拷贝;改为仅一次深拷贝 + 每 future
-        // 克隆 Arc(refcount ~ns)。generate_opinion 签名不变(仍收 &Quest/&Proposal),
-        // 通过 deref 强制从 &Arc<T> 得到 &T;收集后计票语义零改动。
         let quest_arc = std::sync::Arc::new(quest.clone());
         let proposal_arc = std::sync::Arc::new(proposal.clone());
-        // MCA P2-1:Arc 共享 cross_vendor assignment（若存在），避免每角色深拷贝
-        // 先 cloned() 解引用再 Arc::new，避免 `Arc::new(&T)` 产生双重引用
         let cross_vendor_arc = cross_vendor.cloned().map(std::sync::Arc::new);
 
-        // 构建角色 Opinion 生成 future 流
-        let mut stream: FuturesUnordered<_> =
-            roles
-                .iter()
-                .map(|&role| {
-                    let quest = std::sync::Arc::clone(&quest_arc);
-                    let proposal = std::sync::Arc::clone(&proposal_arc);
-                    let cross_vendor = cross_vendor_arc.as_ref().map(std::sync::Arc::clone);
-                    async move {
-                        generate_opinion(role, &quest, &proposal, cross_vendor.as_deref()).await
-                    }
-                })
-                .collect();
+        // 槽位扇出：下标=角色序（Role::all()/SIMPLIFIED_ROLES 规范序），
+        // 完成顺序不再影响输出顺序（修复 decision_hash 非确定，D-12）。
+        let outcome = fanout::collect_n(expected, Some(timeout), |idx| {
+            let role = roles[idx];
+            let quest = std::sync::Arc::clone(&quest_arc);
+            let proposal = std::sync::Arc::clone(&proposal_arc);
+            let cross_vendor = cross_vendor_arc.as_ref().map(std::sync::Arc::clone);
+            async move { generate_opinion(role, &quest, &proposal, cross_vendor.as_deref()).await }
+        })
+        .await;
 
-        // 并发收集,带超时
-        let mut opinions = Vec::new();
-        let collect_future = async {
-            while let Some(opinion) = stream.next().await {
-                opinions.push(opinion);
+        if outcome.timed_out {
+            self.observability.inc_timeout();
+            warn!(
+                proposal_id = %proposal.proposal_id,
+                collected = outcome.completed,
+                expected = expected,
+                "辩论超时,部分角色未完成"
+            );
+            if outcome.completed < expected {
+                self.observability.inc_partial_opinion();
             }
-        };
+        }
 
-        match tokio::time::timeout(timeout, collect_future).await {
-            Ok(()) => {
-                // 所有角色在超时内完成
-                Ok(opinions)
-            }
-            Err(_) => {
-                // 超时:已收集的 Opinion 保留,记录告警
-                warn!(
-                    proposal_id = %proposal.proposal_id,
-                    collected = opinions.len(),
-                    expected = expected,
-                    "辩论超时,部分角色未完成"
-                );
-                // 若无任何 Opinion 收集到,返回超时错误
-                if opinions.is_empty() {
-                    Err(ParliamentError::DebateTimeout {
-                        timeout_ms: self.config.debate_timeout_ms,
-                    })
-                } else {
-                    // 部分收集:继续流程(法定人数检查会处理参与率不足)
-                    Ok(opinions)
-                }
-            }
+        let (opinions, timed_out, completed) = outcome.into_ordered();
+        if timed_out && completed == 0 {
+            // 若无任何 Opinion 收集到,返回超时错误
+            Err(ParliamentError::DebateTimeout {
+                timeout_ms: self.config.debate_timeout_ms,
+            })
+        } else {
+            // 全部或部分收集：继续流程（法定人数检查会处理参与率不足）
+            Ok(opinions)
+        }
+    }
+
+    /// 发布 ConsensusReached（包装 `try_*`，失败计数）
+    async fn publish_consensus_event(
+        &self,
+        _bus: &EventBus,
+        quest_id: &str,
+        decision_hash: &str,
+        dpo_pair_id: Option<&str>,
+    ) {
+        if let Err(e) =
+            try_publish_consensus_event(&self.event_bus, quest_id, decision_hash, dpo_pair_id).await
+        {
+            self.observability.inc_event_publish_failure();
+            warn!(error = %e, "发布 ConsensusReached 事件失败");
+        }
+    }
+
+    /// 发布 DebateStarted（包装 `try_*`，失败计数）
+    async fn publish_debate_started_event(
+        &self,
+        _bus: &EventBus,
+        quest_id: &str,
+        proposal_id: &str,
+        participant_count: u8,
+    ) {
+        if let Err(e) = try_publish_debate_started_event(
+            &self.event_bus,
+            quest_id,
+            proposal_id,
+            participant_count,
+        )
+        .await
+        {
+            self.observability.inc_event_publish_failure();
+            warn!(error = %e, "发布 DebateStarted 事件失败");
+        }
+    }
+
+    /// 发布 SkepticVeto（包装 `try_*`，失败计数）
+    async fn publish_skeptic_veto_event(
+        &self,
+        _bus: &EventBus,
+        quest_id: &str,
+        veto_reason: &str,
+        frozen_capabilities: &[String],
+    ) {
+        if let Err(e) = try_publish_skeptic_veto_event(
+            &self.event_bus,
+            quest_id,
+            veto_reason,
+            frozen_capabilities,
+        )
+        .await
+        {
+            self.observability.inc_event_publish_failure();
+            warn!(error = %e, "发布 SkepticVeto 事件失败");
+        }
+    }
+
+    /// 发布 CapabilityFrozen（包装 `try_*`，失败计数）
+    async fn publish_capability_frozen_event(
+        &self,
+        _bus: &EventBus,
+        capability_id: &str,
+        reason: &str,
+    ) {
+        if let Err(e) =
+            try_publish_capability_frozen_event(&self.event_bus, capability_id, reason).await
+        {
+            self.observability.inc_event_publish_failure();
+            warn!(error = %e, "发布 CapabilityFrozen 事件失败");
+        }
+    }
+
+    /// 发布 VetoOverridden（包装 `try_*`，失败计数）
+    #[allow(clippy::too_many_arguments)]
+    async fn publish_veto_overridden_event(
+        &self,
+        _bus: &EventBus,
+        quest_id: &str,
+        proposal_id: &str,
+        veto_reason: &str,
+        override_reason: &str,
+        override_by: &str,
+    ) {
+        if let Err(e) = try_publish_veto_overridden_event(
+            &self.event_bus,
+            quest_id,
+            proposal_id,
+            veto_reason,
+            override_reason,
+            override_by,
+        )
+        .await
+        {
+            self.observability.inc_event_publish_failure();
+            warn!(error = %e, "发布 VetoOverridden 事件失败");
+        }
+    }
+
+    /// 发布 DebateCompleted（包装 `try_*`，失败计数）
+    #[allow(clippy::too_many_arguments)]
+    async fn publish_debate_completed_event(
+        &self,
+        _bus: &EventBus,
+        quest_id: &str,
+        proposal_id: &str,
+        debate_latency_ms: f64,
+        strategy: &str,
+        vote_rates: Option<(f32, f32)>,
+        quality: Option<&ConsensusQualityMetrics>,
+        outcome: &str,
+    ) {
+        if let Err(e) = try_publish_debate_completed_event(
+            &self.event_bus,
+            quest_id,
+            proposal_id,
+            debate_latency_ms,
+            strategy,
+            vote_rates,
+            quality,
+            outcome,
+        )
+        .await
+        {
+            self.observability.inc_event_publish_failure();
+            warn!(error = %e, "发布 DebateCompleted 事件失败");
         }
     }
 
@@ -1304,6 +1192,7 @@ impl Parliament {
             })
             .collect();
         if let Err(e) = self.event_bus.publish_batch(events).await {
+            self.observability.inc_event_publish_failure();
             warn!(error = %e, "批量发布 VoteCast 事件失败");
         }
     }
