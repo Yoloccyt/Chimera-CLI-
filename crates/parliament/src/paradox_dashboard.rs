@@ -133,14 +133,15 @@ impl Default for ParadoxSignals {
 }
 
 impl ParadoxSignals {
-    /// 钳位到合法定义域；ratio 保留 `INFINITY`（零推理增益属越阈），剔除 NaN 与负值
+    /// 钳位到合法定义域：ratio 保留 `+INFINITY`（零推理增益属越阈）、剔除 NaN 与负值；
+    /// 否决率 `+INFINITY` 钳至 `1.0`，NaN 与负值（含 `-INFINITY`）归零
     fn sanitized(self) -> Self {
         Self {
             coordination_ratio: self.coordination_ratio.filter(|r| !r.is_nan() && *r >= 0.0),
-            veto_anomaly_rate: if self.veto_anomaly_rate.is_finite() {
-                self.veto_anomaly_rate.clamp(0.0, 1.0)
-            } else {
+            veto_anomaly_rate: if self.veto_anomaly_rate.is_nan() {
                 0.0
+            } else {
+                self.veto_anomaly_rate.clamp(0.0, 1.0)
             },
             health_score: self.health_score.min(100),
         }
@@ -228,10 +229,13 @@ pub struct ParadoxRiskAlert {
     /// 当前风险等级
     pub risk_level: RiskLevel,
     /// 主触发信号类别（Clear 等无越阈信号时为 `None`）
+    #[serde(default)]
     pub signal_kind: Option<ParadoxSignalKind>,
     /// 主触发信号的实际触发值
+    #[serde(default)]
     pub triggered_value: f64,
     /// 主触发信号对应的阈值
+    #[serde(default)]
     pub threshold: f64,
 }
 
@@ -1122,5 +1126,84 @@ mod tests {
         assert_eq!(report.current_risk_level, RiskLevel::Yellow);
         assert_eq!(report.current_ratio, 2.0);
         assert_eq!(report.current_health_score, 80);
+    }
+
+    #[test]
+    fn legacy_alert_json_deserializes_with_default_signal_fields() {
+        let legacy = serde_json::json!({
+            "severity": "Warning",
+            "trigger_signals": ["ratio=2.00>1.5"],
+            "timestamp": 1_700_000_000_000u64,
+            "risk_level": "Yellow"
+        });
+        let alert: ParadoxRiskAlert =
+            serde_json::from_value(legacy).expect("缺少新增字段的旧版告警 JSON 应可反序列化");
+        assert_eq!(alert.severity, AlertSeverity::Warning);
+        assert_eq!(alert.trigger_signals, vec!["ratio=2.00>1.5".to_string()]);
+        assert_eq!(alert.timestamp, 1_700_000_000_000);
+        assert_eq!(alert.risk_level, RiskLevel::Yellow);
+        assert_eq!(alert.signal_kind, None);
+        assert_eq!(alert.triggered_value, 0.0);
+        assert_eq!(alert.threshold, 0.0);
+    }
+
+    #[test]
+    fn update_signals_handles_non_finite_ratio_and_veto_rate() {
+        // +INFINITY ratio（零推理增益）保留并越阈 → Yellow，triggered_value = INFINITY
+        let mut inf_ratio = ParadoxRiskDashboard::new(None, None);
+        let level = inf_ratio.update_signals(ParadoxSignals {
+            coordination_ratio: Some(f64::INFINITY),
+            veto_anomaly_rate: 0.0,
+            health_score: 80,
+        });
+        assert_eq!(level, RiskLevel::Yellow);
+        let alert = inf_ratio
+            .alert_history
+            .last()
+            .expect("应记录 ratio 越阈告警");
+        assert_eq!(
+            alert.signal_kind,
+            Some(ParadoxSignalKind::CoordinationRatio)
+        );
+        assert_eq!(alert.triggered_value, f64::INFINITY);
+        assert_eq!(alert.threshold, RATIO_THRESHOLD);
+        assert_eq!(inf_ratio.generate_report().current_ratio, f64::INFINITY);
+
+        // NaN 与 -INFINITY ratio 被过滤为 None → Green，不构造虚假比率
+        for bad_ratio in [f64::NAN, f64::NEG_INFINITY] {
+            let mut dashboard = ParadoxRiskDashboard::new(None, None);
+            let level = dashboard.update_signals(ParadoxSignals {
+                coordination_ratio: Some(bad_ratio),
+                veto_anomaly_rate: 0.0,
+                health_score: 80,
+            });
+            assert_eq!(level, RiskLevel::Green);
+            assert_eq!(dashboard.last_signals.coordination_ratio, None);
+            assert_eq!(dashboard.generate_report().current_ratio, 0.0);
+        }
+
+        // +INFINITY 否决率钳位到 1.0 → Yellow；NaN 与 -INFINITY 归零 → Green
+        let mut inf_veto = ParadoxRiskDashboard::new(None, None);
+        let level = inf_veto.update_signals(ParadoxSignals {
+            coordination_ratio: Some(0.5),
+            veto_anomaly_rate: f32::INFINITY,
+            health_score: 80,
+        });
+        assert_eq!(level, RiskLevel::Yellow);
+        let alert = inf_veto.alert_history.last().expect("应记录否决率越阈告警");
+        assert_eq!(alert.signal_kind, Some(ParadoxSignalKind::VetoAnomalyRate));
+        assert_eq!(alert.triggered_value, 1.0);
+        assert_eq!(alert.threshold, f64::from(VETO_ANOMALY_RATE_THRESHOLD));
+
+        for bad_veto in [f32::NAN, f32::NEG_INFINITY, -0.5] {
+            let mut dashboard = ParadoxRiskDashboard::new(None, None);
+            let level = dashboard.update_signals(ParadoxSignals {
+                coordination_ratio: Some(0.5),
+                veto_anomaly_rate: bad_veto,
+                health_score: 80,
+            });
+            assert_eq!(level, RiskLevel::Green);
+            assert_eq!(dashboard.generate_report().current_veto_anomaly_rate, 0.0);
+        }
     }
 }
