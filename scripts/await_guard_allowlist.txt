@@ -51,7 +51,7 @@ crates/nexus-app-server/src/sse.rs:121         # DESIGN SSE writer: single-conne
 # not a re-key. Its twin key in lock_await_freeze.txt was deleted in the same
 # batch (G-27 machine-checks the two key sets 1:1).
 # Tooth check: revert shutdown() to the multi-line chain -> G-27/G-35 must redden.
-crates/decb-governor/src/governor.rs:565            # SCANNER `current_total` is `*total` copy; state guard already block-scoped
+# (2026-12-17 L8 Round1 A-06): governor.rs 重构后 :565 已无 finding，本 SCANNER 豁免按 shrink-only 删除（与 lock_await_freeze.txt 同批，G-27 键集 1:1）
 # 合流裁决（2026-11-14）：与 lock_await_freeze.txt 同步保留 HEAD 的现役键 :604
 # （feat 侧删的是已被 :604 取代的旧键 :556；G-27 机器校验两表键集 1:1，本行必须成对存在）。
 # Re-keyed 2026-11-07: c6eb9b6 (ADR-253 D1 args 透传) 在本文件上方加行,把
