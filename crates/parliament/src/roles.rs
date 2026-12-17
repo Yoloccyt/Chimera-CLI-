@@ -114,10 +114,11 @@ impl RoleRegistry {
     /// 若角色 ID 已存在,覆盖旧画像。注册后记录 `RoleRegistered` 日志。
     ///
     /// # 错误
-    /// - `ConfigError`:角色权重非法(负数或 NaN)
+    /// - `ConfigError`:角色权重非法(负数或非有限值)
+    /// - `Internal`:注册表写锁中毒
     pub fn register(&self, profile: RoleProfile) -> Result<(), ParliamentError> {
-        // 校验权重合法性(防御外部传入)
-        if profile.voting_weight < 0.0 || profile.voting_weight.is_nan() {
+        // 校验权重合法性(防御外部传入,拒绝负数与 NaN/±∞)
+        if profile.voting_weight < 0.0 || !profile.voting_weight.is_finite() {
             return Err(ParliamentError::ConfigError {
                 detail: format!(
                     "invalid voting_weight {} for role {}",
@@ -135,10 +136,12 @@ impl RoleRegistry {
         let mut registry = self
             .registry
             .write()
-            .map_err(|e| ParliamentError::ConfigError {
+            .map_err(|e| ParliamentError::Internal {
                 detail: format!("registry lock poisoned: {e}"),
             })?;
         registry.insert(role_id.clone(), profile);
+        // 先释放写锁再发布事件,避免 publish_blocking 期间阻塞其他线程读写注册表
+        drop(registry);
 
         // 发布 RoleRegistered 事件(若有 EventBus 连接)
         // WHY publish_blocking:register() 是同步方法,不持有 async runtime;
@@ -346,6 +349,43 @@ mod tests {
             RoleProfile::new("role-nan", Role::Bard, "NaN 权重", "model", f32::NAN, false);
         let result = registry.register(bad_profile);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn register_rejects_infinite_weight() {
+        let registry = make_registry();
+        for weight in [f32::INFINITY, f32::NEG_INFINITY] {
+            let bad_profile =
+                RoleProfile::new("role-inf", Role::Bard, "无限权重", "model", weight, false);
+            let result = registry.register(bad_profile);
+            assert!(result.is_err(), "无限大权重 {weight} 必须被拒绝");
+            assert_eq!(
+                result.unwrap_err().kind(),
+                crate::error::ParliamentErrorKind::Config
+            );
+        }
+    }
+
+    #[test]
+    fn register_poisoned_lock_returns_internal_error() {
+        let registry = std::sync::Arc::new(make_registry());
+        let poisoned = std::sync::Arc::clone(&registry);
+        let join = std::thread::spawn(move || {
+            let _guard = poisoned.registry.write().unwrap();
+            panic!("故意持有写锁 panic 以毒化 RwLock");
+        });
+        assert!(join.join().is_err(), "毒化线程应 panic");
+
+        let profile =
+            RoleProfile::new("role-after-poison", Role::Bard, "测试", "model", 0.1, false);
+        let err = registry
+            .register(profile)
+            .expect_err("写锁中毒后 register 必须返回 Err");
+        assert!(
+            matches!(err, ParliamentError::Internal { .. }),
+            "写锁中毒应归因 Internal, 实际: {err:?}"
+        );
+        assert_eq!(err.kind(), crate::error::ParliamentErrorKind::Internal);
     }
 
     #[test]

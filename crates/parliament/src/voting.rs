@@ -20,6 +20,9 @@ use tracing::warn;
 use crate::config::ParliamentConfig;
 use crate::types::{Consensus, Opinion, Proposal, Role};
 
+/// 比率阈值比较的浮点容差:吸收 f32 除法/求和的末位舍入误差(如 0.45/0.75 = 0.59999994)
+pub(crate) const RATE_EPSILON: f32 = 1e-6;
+
 /// 多维共识质量指标 — 单次审议共识的质量画像(M2-T2.1)
 ///
 /// 在单一 weighted_approval_rate proxy 之外,额外提供弃权率/分歧度/
@@ -38,7 +41,7 @@ pub struct ConsensusQualityMetrics {
     pub abstention_rate: f32,
     /// 意见分歧度 [0.0, 1.0](熵基归一化)
     ///
-    /// 对 position ∈ {0, 1} 两个非弃权离散值计算信息熵
+    /// 对经 `is_reject()`/`is_approve()` 容差分类后的反对(0)/赞成(1)两值计算信息熵
     /// H = -(p0·log₂(p0) + p1·log₂(p1)), 最大值 log₂(2) = 1, 直接归一化到 [0, 1]。
     /// 全体一致 → 0.0; 半赞成半反对(最大分歧)→ 1.0; 全弃权 → 0.0。
     /// WHY 熵基归一化:熵对分布形状更敏感,能更好反映实际分歧度。
@@ -146,8 +149,8 @@ impl VoteCounter {
             opinions.len() as f32 / total_roles as f32
         };
 
-        // 步骤 2:法定人数检查(优先级最高)
-        if participation_rate < self.config.quorum_threshold {
+        // 步骤 2:法定人数检查(优先级最高,含 RATE_EPSILON 容差)
+        if participation_rate + RATE_EPSILON < self.config.quorum_threshold {
             return VoteResult {
                 weighted_approval_rate: 0.0,
                 participation_rate,
@@ -175,7 +178,9 @@ impl VoteCounter {
                     participation_rate,
                     consensus: Consensus::Vetoed {
                         veto_reason,
-                        // 冻结能力列表：本路径恒为空（行为保留）；规则前置否决（Skeptic 短路）才携带 frozen_capabilities
+                        // 冻结能力列表:VoteCounter 计票阶段恒留空;下游 run_deliberation
+                        // (debate/pipeline.rs)捕获投票期 Vetoed 后按投票否决意图填充
+                        // ["sudo", "chmod", "chown"] 并发布 SkepticVeto/CapabilityFrozen 事件。
                         frozen_capabilities: Vec::new(),
                     },
                     // 否决路径仍派生质量画像(Skeptic 立场、分歧度对审计有价值)
@@ -187,8 +192,8 @@ impl VoteCounter {
         // 步骤 4:计算加权赞成率(弃权不计入分母)
         let (weighted_approval_rate, _) = self.compute_weighted_approval(opinions);
 
-        // 步骤 5-6:共识判定
-        let consensus = if weighted_approval_rate >= consensus_threshold {
+        // 步骤 5-6:共识判定(含 RATE_EPSILON 容差;若比率为 NaN,比较恒为 false,天然 fail-closed)
+        let consensus = if weighted_approval_rate + RATE_EPSILON >= consensus_threshold {
             // 共识达成:生成决议哈希
             let decision_hash = compute_decision_hash(proposal, opinions);
             Consensus::Reached {
@@ -239,12 +244,13 @@ impl VoteCounter {
             if o.is_abstain() {
                 abstain_weight += w;
             }
-            if o.position == 0.0 {
+            // 与计票/否决共用 is_reject()/is_approve() 容差,避免 0.9999995 等非规范值分类分裂
+            if o.is_reject() {
                 w0 += w;
-            } else if o.position == 1.0 {
+            } else if o.is_approve() {
                 w1 += w;
             }
-            // position=0.5(弃权)不计入分歧度
+            // 弃权票(is_abstain)不计入分歧度
             if o.role == Role::Skeptic {
                 skeptic_stance = o.position;
             }
@@ -805,6 +811,88 @@ mod tests {
 
         assert!(result.consensus.is_reached());
         assert!((result.weighted_approval_rate - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn exact_sixty_percent_weighted_approval_is_reached() {
+        // f32 舍入陷阱: (0.25 + 0.20) / (0.25 + 0.20 + 0.30) = 0.45 / 0.75
+        // 在 f32 下商为 0.5999999642, 比 0.6f32 (0.6000000238) 小 1 ULP;
+        // 数学上恰为 60%, 应借助 RATE_EPSILON 稳定判为 Reached。
+        let config = ParliamentConfig {
+            architect_weight: 0.25,
+            optimizer_weight: 0.20,
+            librarian_weight: 0.30,
+            skeptic_weight: 0.25,
+            bard_weight: 0.0,
+            ..Default::default()
+        };
+        let counter = VoteCounter::new(&config);
+        let proposal = make_proposal();
+        let opinions = vec![
+            Opinion::new(Role::Architect, 1.0, 0.9, "赞成"),
+            Opinion::new(Role::Optimizer, 1.0, 0.9, "赞成"),
+            Opinion::new(Role::Librarian, 0.0, 0.9, "反对"),
+            Opinion::new(Role::Skeptic, 0.5, 0.5, "弃权"),
+            Opinion::new(Role::Bard, 0.5, 0.5, "弃权"),
+        ];
+
+        let result = counter.count_votes(&opinions, 5, &proposal);
+
+        assert!(
+            (result.weighted_approval_rate - 0.6).abs() <= 1e-6,
+            "加权赞成率应约等于 0.60, 实际 {}",
+            result.weighted_approval_rate
+        );
+        assert!(
+            result.consensus.is_reached(),
+            "数学赞成率恰为 0.60 时应达成共识, 实际: {:?}",
+            result.consensus
+        );
+    }
+
+    #[test]
+    fn non_canonical_position_consistent_between_tally_and_quality() {
+        // position = 0.9999995 与 1.0 的偏差约 4.77e-7 < 1e-6:
+        // is_approve() 判为赞成, 但原始 o.position == 1.0 为 false。
+        // 计票与 compute_quality 必须复用同一 is_approve()/is_reject() 容差分类。
+        let counter = make_counter();
+        let proposal = make_proposal();
+        let near_one = 0.9999995_f32;
+        let opinions = vec![
+            Opinion {
+                role: Role::Architect,
+                position: near_one,
+                confidence: 0.9,
+                rationale: "近似赞成".into(),
+            },
+            Opinion {
+                role: Role::Optimizer,
+                position: near_one,
+                confidence: 0.9,
+                rationale: "近似赞成".into(),
+            },
+            Opinion::new(Role::Librarian, 0.0, 0.9, "反对"),
+            Opinion::new(Role::Skeptic, 0.5, 0.5, "弃权"),
+            Opinion::new(Role::Bard, 0.5, 0.5, "弃权"),
+        ];
+
+        let result = counter.count_votes(&opinions, 5, &proposal);
+
+        assert!(
+            result.consensus.is_reached(),
+            "0.45 / 0.60 = 0.75 加权赞成率应达成共识"
+        );
+        assert!(
+            result.quality.divergence > 0.5,
+            "计票将 0.9999995 计入赞成票时, 质量分歧度也必须将其计入 w1 (实际 divergence={})",
+            result.quality.divergence
+        );
+        // 赞成权重 0.45 vs 反对权重 0.15 → p1=0.75, p0=0.25, 熵基分歧度 ≈ 0.8113
+        assert!(
+            (result.quality.divergence - 0.8113).abs() < 1e-3,
+            "近似赞成与反对并存时分歧度应 ≈ 0.8113, 实际 {}",
+            result.quality.divergence
+        );
     }
 
     #[test]

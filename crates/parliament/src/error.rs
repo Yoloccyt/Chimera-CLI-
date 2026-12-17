@@ -21,11 +21,11 @@ pub enum ParliamentErrorKind {
     Veto,
     /// 行为契约违反
     Contract,
-    /// 配置非法（含角色注册权重非法/锁中毒映射的 ConfigError）
+    /// 配置非法（含配置校验、角色注册权重非法与调用方输入参数非法）
     Config,
     /// 事件发布失败（保留）
     EventPublish,
-    /// 内部状态异常（保留）
+    /// 内部状态异常（如 RwLock 中毒）
     Internal,
 }
 
@@ -78,6 +78,22 @@ pub enum ParliamentError {
     /// 行为契约违反 — 候选在审议前被否决（Milestone B-3c 生产接线，P1-4）
     #[error("行为契约违反: {0}")]
     ContractViolated(String),
+
+    /// 输入参数非法（非有限浮点、越界等）
+    #[error("invalid input `{field}`: {detail}")]
+    InvalidInput {
+        /// 非法字段名
+        field: &'static str,
+        /// 非法原因详情
+        detail: String,
+    },
+
+    /// 内部状态异常（如同步锁中毒）
+    #[error("internal error: {detail}")]
+    Internal {
+        /// 内部异常详情
+        detail: String,
+    },
 }
 
 impl ParliamentError {
@@ -88,8 +104,9 @@ impl ParliamentError {
             Self::DebateTimeout { .. } => ParliamentErrorKind::Timeout,
             Self::QuorumNotMet { .. } => ParliamentErrorKind::Quorum,
             Self::VetoFailed { .. } => ParliamentErrorKind::Veto,
-            Self::ConfigError { .. } => ParliamentErrorKind::Config,
+            Self::ConfigError { .. } | Self::InvalidInput { .. } => ParliamentErrorKind::Config,
             Self::ContractViolated(_) => ParliamentErrorKind::Contract,
+            Self::Internal { .. } => ParliamentErrorKind::Internal,
         }
     }
 }
@@ -172,9 +189,42 @@ mod tests {
                 ParliamentError::ContractViolated("x".into()),
                 ParliamentErrorKind::Contract,
             ),
+            (
+                ParliamentError::InvalidInput {
+                    field: "position",
+                    detail: "must be finite".into(),
+                },
+                ParliamentErrorKind::Config,
+            ),
+            (
+                ParliamentError::Internal {
+                    detail: "registry lock poisoned".into(),
+                },
+                ParliamentErrorKind::Internal,
+            ),
         ];
         for (err, expected) in cases {
             assert_eq!(err.kind(), expected);
         }
+    }
+
+    #[test]
+    fn invalid_input_and_internal_display() {
+        let invalid = ParliamentError::InvalidInput {
+            field: "position",
+            detail: "must be finite and in [0.0, 1.0], got NaN".into(),
+        };
+        let msg = invalid.to_string();
+        assert!(msg.contains("position"), "Display 应含字段名, 实际: {msg}");
+        assert!(msg.contains("NaN"), "Display 应含详情, 实际: {msg}");
+
+        let internal = ParliamentError::Internal {
+            detail: "registry lock poisoned".into(),
+        };
+        let msg = internal.to_string();
+        assert!(
+            msg.contains("registry lock poisoned"),
+            "Display 应含内部错误详情, 实际: {msg}"
+        );
     }
 }

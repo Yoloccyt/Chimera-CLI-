@@ -145,7 +145,7 @@ impl AdaptiveStrategySelector {
     /// 选择策略
     ///
     /// # 参数
-    /// - `risk_level`: 提案风险等级 [0.0, 1.0]
+    /// - `risk_level`: 提案风险等级 [0.0, 1.0]（非有限值按高风险 fail-closed 返回 `Full`）
     /// - `ratio`: 协调成本/推理增益比值
     /// - `system_load`: 系统负载 [0.0, 1.0]
     /// - `health_score`: 共识质量健康分 [0, 100]
@@ -173,7 +173,7 @@ impl AdaptiveStrategySelector {
     /// 选择策略（信号可选；None 的规则跳过，不猜测、不伪造）
     ///
     /// # 参数
-    /// - `risk_level`: 提案风险等级 [0.0, 1.0]
+    /// - `risk_level`: 提案风险等级 [0.0, 1.0]（非有限值按高风险 fail-closed 返回 `Full`）
     /// - `ratio`: 协调成本/推理增益比值（`StrategyCapGuard::last_ratio()`）
     /// - `system_load`: 系统负载（`SystemLoadProbe::try_probe()`）
     /// - `health_score`: 共识质量健康分 [0, 100]（`QualityTrendAnalyzer::consensus_health_score()`）
@@ -186,8 +186,8 @@ impl AdaptiveStrategySelector {
         health_score: Option<u8>,
         current_strategy: ActivationStrategy,
     ) -> ActivationStrategy {
-        // 1. 高风险 → Full
-        if risk_level > self.config.high_risk_threshold {
+        // 1. 高风险(含非有限 risk_level,与 escalation_floor 一致 fail-closed) → Full
+        if !risk_level.is_finite() || risk_level > self.config.high_risk_threshold {
             return ActivationStrategy::Full;
         }
 
@@ -455,6 +455,23 @@ mod tests {
             selector.escalation_floor(0.1, 39.9),
             ActivationStrategy::Full
         );
+    }
+
+    #[test]
+    fn select_non_finite_risk_level_fails_closed_to_full() {
+        let selector = make_selector();
+        for risk in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(
+                selector.select(risk, 0.0, 0.9, 100, ActivationStrategy::FastPath),
+                ActivationStrategy::Full,
+                "非有限 risk_level={risk} 在高负载+高健康分下也必须 fail-closed 升 Full"
+            );
+            assert_eq!(
+                selector.select_with_signals(risk, None, None, None, ActivationStrategy::FastPath),
+                ActivationStrategy::Full,
+                "无额外信号时非有限 risk_level={risk} 也必须升 Full"
+            );
+        }
     }
 
     #[test]

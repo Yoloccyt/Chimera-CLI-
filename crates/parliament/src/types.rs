@@ -13,6 +13,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::error::ParliamentError;
+
 // 使用 L1 Core 的 id_newtype! 宏生成 RoleId newtype
 // WHY 集中宏:消除各 crate 重复实现 newtype,确保所有 ID 类型行为一致
 // (Deref/AsRef/Borrow/From/Display),且 #[serde(transparent)] 保证向后兼容
@@ -179,27 +181,73 @@ pub struct Opinion {
 }
 
 impl Opinion {
-    /// 创建新的意见
+    /// 创建新的意见(兼容构造器,不返回错误)
+    ///
+    /// 非有限 `position`(NaN/±∞)归一为 `0.0`(反对,fail-closed),
+    /// 有限 `position` 钳制到 `[0.0, 1.0]`;非有限 `confidence` 归一为 `0.0`,
+    /// 有限 `confidence` 钳制到 `[0.0, 1.0]`。需显式拒绝非法输入时请用 [`Self::try_new`]。
     pub fn new(role: Role, position: f32, confidence: f32, rationale: impl Into<String>) -> Self {
+        let position = if position.is_finite() {
+            position.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        // f32::clamp 会原样透传 NaN,必须先判 is_finite
+        let confidence = if confidence.is_finite() {
+            confidence.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         Self {
             role,
             position,
-            confidence: confidence.clamp(0.0, 1.0),
+            confidence,
             rationale: rationale.into(),
         }
     }
 
-    /// 判断是否为赞成票(position == 1.0)
+    /// 校验输入合法性并创建新的意见
+    ///
+    /// # 错误
+    /// - [`ParliamentError::InvalidInput`]: `position` 非有限或不在 `[0.0, 1.0]`,
+    ///   或 `confidence` 非有限
+    pub fn try_new(
+        role: Role,
+        position: f32,
+        confidence: f32,
+        rationale: impl Into<String>,
+    ) -> Result<Self, ParliamentError> {
+        if !position.is_finite() || !(0.0..=1.0).contains(&position) {
+            return Err(ParliamentError::InvalidInput {
+                field: "position",
+                detail: format!("position must be finite and in [0.0, 1.0], got {position}"),
+            });
+        }
+        if !confidence.is_finite() {
+            return Err(ParliamentError::InvalidInput {
+                field: "confidence",
+                detail: format!("confidence must be finite, got {confidence}"),
+            });
+        }
+        Ok(Self {
+            role,
+            position,
+            confidence: confidence.clamp(0.0, 1.0),
+            rationale: rationale.into(),
+        })
+    }
+
+    /// 判断是否为赞成票(|position - 1.0| < 1e-6)
     pub fn is_approve(&self) -> bool {
         (self.position - 1.0).abs() < 1e-6
     }
 
-    /// 判断是否为反对票(position == 0.0)
+    /// 判断是否为反对票(|position| < 1e-6)
     pub fn is_reject(&self) -> bool {
         self.position.abs() < 1e-6
     }
 
-    /// 判断是否为弃权票(position == 0.5)
+    /// 判断是否为弃权票(|position - 0.5| < 1e-6)
     pub fn is_abstain(&self) -> bool {
         (self.position - 0.5).abs() < 1e-6
     }
@@ -525,6 +573,68 @@ mod tests {
         assert!((o.confidence - 1.0).abs() < 1e-6);
         let o2 = Opinion::new(Role::Architect, 1.0, -0.5, "低置信度");
         assert!(o2.confidence.abs() < 1e-6);
+    }
+
+    #[test]
+    fn opinion_rejects_non_finite_or_out_of_range_position() {
+        use crate::error::{ParliamentError, ParliamentErrorKind};
+
+        for bad_position in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1.2, -0.1] {
+            let err = Opinion::try_new(Role::Architect, bad_position, 0.9, "非法立场")
+                .expect_err("非有限或越界 position 必须被拒绝");
+            assert!(
+                matches!(
+                    &err,
+                    ParliamentError::InvalidInput {
+                        field: "position",
+                        ..
+                    }
+                ),
+                "position={bad_position} 应返回 InvalidInput(position), 实际: {err:?}"
+            );
+            assert_eq!(err.kind(), ParliamentErrorKind::Config);
+        }
+
+        for bad_confidence in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let err = Opinion::try_new(Role::Architect, 1.0, bad_confidence, "非法置信度")
+                .expect_err("非有限 confidence 必须被拒绝");
+            assert!(
+                matches!(
+                    &err,
+                    ParliamentError::InvalidInput {
+                        field: "confidence",
+                        ..
+                    }
+                ),
+                "confidence={bad_confidence} 应返回 InvalidInput(confidence), 实际: {err:?}"
+            );
+            assert_eq!(err.kind(), ParliamentErrorKind::Config);
+        }
+
+        for valid_position in [0.0, 0.5, 1.0] {
+            let opinion = Opinion::try_new(Role::Skeptic, valid_position, 0.8, "合法输入")
+                .expect("合法 position/confidence 应通过 try_new");
+            assert_eq!(opinion.position, valid_position);
+            assert_eq!(opinion.confidence, 0.8);
+        }
+
+        // 兼容构造器 Opinion::new 不返回 Result: 非有限 position fail-closed 归一为 0.0(反对)
+        for non_finite in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let opinion = Opinion::new(Role::Architect, non_finite, non_finite, "非有限归一化");
+            assert_eq!(opinion.position, 0.0);
+            assert!(opinion.is_reject());
+            assert_eq!(opinion.confidence, 0.0);
+        }
+
+        // 有限越界值与 confidence 一致钳制到 [0.0, 1.0]
+        assert_eq!(
+            Opinion::new(Role::Architect, 1.2, 0.9, "越界").position,
+            1.0
+        );
+        assert_eq!(
+            Opinion::new(Role::Architect, -0.1, 0.9, "越界").position,
+            0.0
+        );
     }
 
     #[test]
