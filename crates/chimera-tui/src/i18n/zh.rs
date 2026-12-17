@@ -153,6 +153,8 @@ pub const SEED_KEYS: &[&str] = &[
     "status.fps",
     "status.frame",
     "status.ratio",
+    // W-H-TUI(ADR-327):hook 审计计数段 label（注入 provider 后渲染）
+    "status.hooks",
     "status.theme",
     "status.layout",
     "status.chat_pending",
@@ -270,7 +272,7 @@ pub const SEED_KEYS: &[&str] = &[
     "panel.parliament.coordination",
     "panel.parliament.gain",
     "panel.parliament.cap",
-    "panel.parliament.immune_unwired",
+    "panel.parliament.immune_unreported",
     // U-3 第二波:Security 面板正文与详情
     "panel.security.body_title",
     "panel.security.no_events",
@@ -279,6 +281,8 @@ pub const SEED_KEYS: &[&str] = &[
     // PS-2(F-6):子代理失败态势(security.rs 右栏 + app/state.rs 告警)
     "panel.security.agent_failures",
     "panel.security.agent_failure_total",
+    // L4 第三波 R-05:沙箱违规打标计数(security.rs 右栏;SecuritySync 事件计数)
+    "panel.security.sandbox_violation_flags",
     "status.agent_failure",
     "panel.security.detail_type",
     "panel.security.detail_quest",
@@ -681,6 +685,8 @@ fn lookup_table_2(key: &str) -> Option<&'static str> {
         "status.fps" => "帧率",
         "status.frame" => "帧数",
         "status.ratio" => "占比",
+        // W-H-TUI(ADR-327):hook 审计计数段 label
+        "status.hooks" => "Hooks拒/审",
         "status.theme" => "主题",
         "status.layout" => "布局",
         // PS-2(F-1):协议握手回执(参数由 app/state.rs 拼接,见 tr 惯例)
@@ -852,7 +858,7 @@ fn lookup_table_3(key: &str) -> Option<&'static str> {
         "panel.parliament.coordination" => "协调",
         "panel.parliament.gain" => "增益",
         "panel.parliament.cap" => "封顶",
-        "panel.parliament.immune_unwired" => "未接线(待 ImmuneSystem 装配)",
+        "panel.parliament.immune_unreported" => "未上报(尚未收到悖论风险事件)",
         // U-3 第二波:Security 面板正文与详情
         "panel.security.body_title" => "安全事件",
         "panel.security.no_events" => "暂无安全事件",
@@ -861,6 +867,8 @@ fn lookup_table_3(key: &str) -> Option<&'static str> {
         // PS-2(F-6):子代理失败态势
         "panel.security.agent_failures" => "子代理失败",
         "panel.security.agent_failure_total" => "累计失败",
+        // L4 第三波 R-05:沙箱违规打标计数(SecuritySync 消费 SandboxViolation)
+        "panel.security.sandbox_violation_flags" => "安全违规打标",
         "status.agent_failure" => "子代理任务失败:",
         "panel.security.detail_type" => "类型:",
         "panel.security.detail_quest" => "任务:",

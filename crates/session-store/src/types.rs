@@ -299,6 +299,20 @@ pub struct StoreConfig {
     pub repair_index_on_open: bool,
     /// 数据目录（JSONL 段文件 + SQLite 树索引）
     pub data_dir: PathBuf,
+    /// 跨会话并行 flush 的 IO 额度（ADR-328 W5-5/S5-1）
+    ///
+    /// 语义：同时进阻塞池执行段追加的**会话组数上限**（`IoBudget` 背压——
+    /// 额度耗尽时等待而非丢弃/无界排队）。组 = 单会话的批内事件切片，
+    /// 组内严格保序（`Offset.seq` 单调），并行只发生在**不同会话的组之间**。
+    /// `1` = 跨会话串行（与 S5-4 之前的行为逐字一致，作逃生门语义保留）。
+    /// 默认 4【待验证，W5-7 基准同轮配对后可调】。
+    pub io_flush_concurrency: usize,
+    /// TreeIndex 读连接池深（ADR-328 S5-5；WAL 多读单写）
+    ///
+    /// 语义：**独立只读连接数**（默认 4【待验证】）。读路径经池轮询并发化,
+    /// 写路径恒走唯一写连接。`0` = 不建池 ⇒ 读写共用单连接（与读池化之前
+    /// 的行为逐字一致）。内存库恒为空池（独立内存库互不可见,见 tree.rs）。
+    pub read_pool_size: usize,
 }
 
 impl Default for StoreConfig {
@@ -310,6 +324,8 @@ impl Default for StoreConfig {
             spawn_flush_loop: true,
             repair_index_on_open: true,
             data_dir: PathBuf::from("data/sessions"),
+            io_flush_concurrency: 4,
+            read_pool_size: 4,
         }
     }
 }
@@ -334,6 +350,10 @@ impl StoreConfig {
             spawn_flush_loop: false,
             repair_index_on_open: true,
             data_dir: dir.into(),
+            // 测试面：并行度 2 / 读池 2——既 exerc 新路径又不放大时序噪声；
+            // 需要严格串行/单读语义的测试显式置 1
+            io_flush_concurrency: 2,
+            read_pool_size: 2,
         }
     }
 }

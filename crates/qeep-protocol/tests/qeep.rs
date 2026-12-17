@@ -173,10 +173,10 @@ async fn test_pending_count() {
     assert_eq!(protocol.pending_count(), 0, "完成后 pending 应为 0");
 }
 
-/// 测试完成后 receipt 记录
+/// 测试失败后完成记录(语义由 completed_count 承载)
 ///
-/// 由于 Receipt<T> 是泛型,protocol 内部不直接存储,
-/// 通过 completed_count 与 orphan_count 间接验证 receipt 被记录。
+/// 协议内部不存储 future 的泛型输出值(结果直接返回调用者),
+/// 通过 completed_count 与 orphan_count 间接验证完成记账。
 #[tokio::test]
 async fn test_receipt_recorded() {
     // P9-T3: 协议超时参数缩放;缺省 scale=1.0 与原行为等价,CI fast 档 scale=0.1
@@ -185,16 +185,17 @@ async fn test_receipt_recorded() {
     let result = protocol.entangle(async { Ok(42) }).await;
 
     assert!(result.is_ok(), "调用应成功");
-    assert_eq!(protocol.completed_count(), 1, "应记录 1 次完成(receipt)");
+    assert_eq!(protocol.completed_count(), 1, "应记录 1 次完成");
     assert_eq!(protocol.pending_count(), 0, "完成后 pending 应为 0");
     assert_eq!(protocol.orphan_count(), 0, "正常完成不应有孤儿");
 
-    // 测试失败情况也记录 receipt
+    // 测试失败情况也计入 completed_count
     // 注:Ok 分支类型无法推断,显式标注 Result<(), QeepError>。
-    let result2: Result<(), QeepError> =
-        protocol.entangle(async { Err(QeepError::Cancelled) }).await;
-    assert!(matches!(result2, Err(QeepError::Cancelled)));
-    assert_eq!(protocol.completed_count(), 2, "失败调用也应记录 receipt");
+    let result2: Result<(), QeepError> = protocol
+        .entangle(async { Err(QeepError::SerializationError("test failure".to_string())) })
+        .await;
+    assert!(matches!(result2, Err(QeepError::SerializationError(_))));
+    assert_eq!(protocol.completed_count(), 2, "失败调用也应计入 completed");
 }
 
 /// 测试并发 entangle 无冲突
@@ -351,16 +352,12 @@ async fn test_orphan_report_fields() {
     assert_eq!(report.reason, reason);
 }
 
-/// 验证所有 QeepError 变体的 Display 实现非空
+/// 验证 QeepError 的 Display 实现非空(3 变体)
 #[tokio::test]
 async fn test_error_display() {
     let errors: Vec<QeepError> = vec![
         QeepError::Timeout,
-        QeepError::Cancelled,
         QeepError::Orphaned,
-        QeepError::AlreadyCompleted,
-        QeepError::AckMissing,
-        QeepError::ReceiptMissing,
         QeepError::SerializationError("test error".to_string()),
     ];
 
@@ -390,12 +387,13 @@ async fn test_entangle_error_propagation() {
     // P9-T3: 协议超时参数缩放;缺省 scale=1.0 与原行为等价,CI fast 档 scale=0.1
     let protocol = QeepProtocol::new(scaled_timeout!(5));
 
-    let result: Result<(), QeepError> =
-        protocol.entangle(async { Err(QeepError::Cancelled) }).await;
+    let result: Result<(), QeepError> = protocol
+        .entangle(async { Err(QeepError::SerializationError("propagated".to_string())) })
+        .await;
 
     assert!(
-        matches!(result, Err(QeepError::Cancelled)),
-        "Cancelled 错误应正确传播"
+        matches!(result, Err(QeepError::SerializationError(_))),
+        "future 返回的错误应原样传播"
     );
     assert_eq!(
         protocol.completed_count(),
@@ -1112,12 +1110,13 @@ async fn test_error_propagation_chain() {
     assert!(matches!(result1, Err(QeepError::Timeout)), "第一次应超时");
 
     // Act 2: 第二次调用返回错误
-    let result2: Result<(), QeepError> =
-        protocol.entangle(async { Err(QeepError::Cancelled) }).await;
+    let result2: Result<(), QeepError> = protocol
+        .entangle(async { Err(QeepError::SerializationError("chain failure".to_string())) })
+        .await;
     // Assert 2: 错误被传播
     assert!(
-        matches!(result2, Err(QeepError::Cancelled)),
-        "第二次应返回 Cancelled"
+        matches!(result2, Err(QeepError::SerializationError(_))),
+        "第二次应返回传入的错误"
     );
 
     // Act 3: 第三次调用成功(恢复)
@@ -1173,11 +1172,13 @@ async fn test_entangle_spawn_error_path() {
     // P9-T3: 协议超时参数缩放;缺省 scale=1.0 与原行为等价,CI fast 档 scale=0.1
     let protocol = QeepProtocol::new(scaled_timeout!(5));
 
-    let handle = protocol.entangle_spawn(async { Err::<(), _>(QeepError::Cancelled) });
+    let handle = protocol.entangle_spawn(async {
+        Err::<(), _>(QeepError::SerializationError("spawn failure".to_string()))
+    });
     let result = handle.await.expect("JoinHandle 不应 panic");
 
     assert!(
-        matches!(result, Err(QeepError::Cancelled)),
+        matches!(result, Err(QeepError::SerializationError(_))),
         "spawn 的错误应正确传播,实际: {:?}",
         result
     );
@@ -1271,18 +1272,14 @@ async fn test_orphan_detector_clear_and_rereport() {
     );
 }
 
-/// 验证所有 QeepError 变体的 Debug 格式非空
+/// 验证 QeepError 的 Debug 格式非空(3 变体)
 ///
 /// 与 test_error_display 配合,覆盖 Debug 和 Display 两种格式。
 #[tokio::test]
 async fn test_qeep_error_debug() {
     let errors: Vec<QeepError> = vec![
         QeepError::Timeout,
-        QeepError::Cancelled,
         QeepError::Orphaned,
-        QeepError::AlreadyCompleted,
-        QeepError::AckMissing,
-        QeepError::ReceiptMissing,
         QeepError::SerializationError("test error".to_string()),
     ];
 
@@ -1395,4 +1392,127 @@ async fn test_take_orphan_reports_drains_queue() {
         "新报告的 call_id 应与已取走的旧报告不同"
     );
     assert_eq!(protocol.orphan_count(), 0, "新报告取走后队列再次清空");
+}
+
+// ═══════════════════════════════════════════════════════════════════
+// W3-A / P-8: 负契约锁 — QeepError 只允许 3 个变体
+// Cancelled / AlreadyCompleted / AckMissing / ReceiptMissing 已于
+// 契约面收缩中删除(零生产构造点),本测试钉住表面防回潮
+// ═══════════════════════════════════════════════════════════════════
+
+/// 负契约锁:QeepError 枚举面 = {Timeout, Orphaned, SerializationError}
+///
+/// WHY 锁定(W3-A / P-8):被删的 4 个变体(Cancelled/AlreadyCompleted/
+/// AckMissing/ReceiptMissing)全仓零生产构造点——协议实现中确认置位即完成,
+/// 不存在 Ack/Receipt 超时检测路径,它们是对外宣称却不存在的检测能力。
+/// 防回潮机制:下方 match 穷尽列出全部 3 个变体,任何人新增第 4 个变体
+/// 而未同步本测试,编译期即失败(match 非穷尽)。
+#[test]
+fn qeep_error_enum_surface_lock() {
+    // 枚举面锁 1:每个现存变体均可构造成功
+    let errors: Vec<QeepError> = vec![
+        QeepError::Timeout,
+        QeepError::Orphaned,
+        QeepError::SerializationError("surface lock".to_string()),
+    ];
+    assert_eq!(
+        errors.len(),
+        3,
+        "QeepError 表面必须恰好 3 个变体(W3-A 负契约锁)"
+    );
+
+    // 枚举面锁 2:match 穷尽性——新增第 4 个变体此处编译失败
+    for err in &errors {
+        let variant_name = match err {
+            QeepError::Timeout => "Timeout",
+            QeepError::Orphaned => "Orphaned",
+            QeepError::SerializationError(_) => "SerializationError",
+        };
+        assert!(!variant_name.is_empty());
+    }
+
+    // 枚举面锁 3:被删变体不可再构造的编译期证据 =
+    // 本文件全量 grep 零命中(Cancelled/AlreadyCompleted/AckMissing/ReceiptMissing),
+    // 由本测试存在性 + 锁 2 的穷尽 match 共同保证。
+}
+
+// ═══════════════════════════════════════════════════════════════════
+// ADR-330 W-E: 边界豁免行为锁——三豁免是设计决策而非缺陷修复目标，
+// 谁改回去必红（防边界豁免被"修复"为误报源）
+// ═══════════════════════════════════════════════════════════════════
+
+/// 豁免 1 锁:超时不属于孤儿（entangle 内部处理,非 detach）
+///
+/// WHY 锁定:如果某天把超时改为也报孤儿，会与 entangle 的 Timeout 返回值
+/// 双重报告同一事件 ⇒ 消费方重复告警。本测试钉住「超时 = entangle 负责,
+/// orphan 队列不管」的分工边界。
+#[tokio::test]
+async fn exemption_timeout_does_not_report_orphan() {
+    let protocol = QeepProtocol::new(Duration::from_millis(10));
+    let _ = protocol
+        .entangle(async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            Ok::<i32, QeepError>(0)
+        })
+        .await;
+    assert_eq!(protocol.orphan_count(), 0, "超时豁免:orphan 队列不得计数");
+}
+
+/// 豁免 2 锁:spawn-detach(JoinHandle 被 drop 未 await)不报孤儿
+///
+/// WHY 锁定:entangle_spawn 返回 JoinHandle 后调用方 drop = 调用方明确放弃
+/// 跟踪,协议不越权接管（ADR-330 W-E 登记边界:业务上等同孤儿但设计不报告）。
+/// 如果某天实现了 detach 检测,本测试须被有意识地改写。
+#[tokio::test]
+async fn exemption_spawn_detach_does_not_report_orphan() {
+    let protocol = QeepProtocol::new(scaled_timeout!(30));
+    let handle = protocol.entangle_spawn(async { Ok::<i32, QeepError>(42) });
+    drop(handle); // 显式 detach(未 await)
+                  // yield 数轮让 spawn future 有机会完成(结果仍正确,只是无人跟踪)
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        protocol.orphan_count(),
+        0,
+        "spawn-detach 豁免:orphan 队列不得计数"
+    );
+}
+
+/// 豁免 3 锁:orphan_reports() 只读快照不 drain 队列
+///
+/// WHY 锁定:orphan_reports() 是诊断面(可反复调用),take_orphan_reports()
+/// 才是消费面。如果 orphan_reports() 意外 drain,诊断调用会吞掉消费面的
+/// 待处理孤儿 ⇒ 重复风暴防线(M11)失效。本测试钉住两接口的分离。
+#[tokio::test]
+async fn exemption_orphan_reports_readonly_does_not_drain() {
+    let protocol = QeepProtocol::new(scaled_timeout!(5));
+    // 用 spawn + abort 构造真实孤儿（与 test_orphan_detection 同法）
+    let p = protocol.clone();
+    let handle = tokio::spawn(async move {
+        p.entangle(async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            Ok::<i32, QeepError>(42)
+        })
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    handle.abort();
+    let _ = handle.await;
+
+    let first = protocol.orphan_reports();
+    assert!(!first.is_empty(), "注入后应有孤儿报告");
+    let count_after_first = protocol.orphan_count();
+    // 二次只读调用不改变队列
+    let second = protocol.orphan_reports();
+    assert_eq!(
+        first.len(),
+        second.len(),
+        "orphan_reports 只读:二次调用不得 drain 队列"
+    );
+    assert_eq!(protocol.orphan_count(), count_after_first, "队列深度不变");
+    // take 才 drain
+    let taken = protocol.take_orphan_reports();
+    assert_eq!(taken.len(), count_after_first, "take 才 drain 队列");
+    assert_eq!(protocol.orphan_count(), 0, "take 后队列清空");
 }

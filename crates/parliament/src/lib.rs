@@ -188,9 +188,7 @@ pub use immune_system::memory_paradox::MemoryParadoxProbe;
 pub use immune_system::reasoning_trap::ReasoningTrapProbe;
 pub use immune_system::types::{ImmuneSystemError, ParadoxProbe, ParadoxReport, ParadoxRiskReport};
 // 直接定义在 immune_system.rs 的符号（非子模块重导出）,可直接导入
-pub use immune_system::{
-    compute_cascade_risk, immune_system_status, ImmuneSystem, ImmuneSystemStatus, StabilityMirror,
-};
+pub use immune_system::{compute_cascade_risk, ImmuneSystem, StabilityMirror};
 // P4-W14.3 S5 接缝:Parliament 激活策略学习器持有器
 pub use learner_holder::ParliamentLearnerHolder;
 pub use reasoning::{transition, ReasoningEvent, ReasoningState};

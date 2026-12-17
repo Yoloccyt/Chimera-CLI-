@@ -299,7 +299,10 @@ pub(super) fn check_auth_keys() -> HealthCheck {
 /// 创建默认策略沙箱并验证命令分类器：安全命令（ls）通过、
 /// 危险命令（rm -rf）被拦截。验证零信任防线在役。
 pub(super) fn check_seccore() -> HealthCheck {
-    // 沙箱构造（默认策略，含攻击类型规则）——验证沙箱运行时在役
+    // 沙箱构造（默认策略，含攻击类型规则）——验证沙箱运行时在役。
+    // W1-A 登记：本探针刻意使用独立 Sandbox 实例（不取进程唯一
+    // `shared_sandbox_owner`），避免探针的分类器验证流量混入生产审计链
+    // 与拦截率统计（SecurityInterceptionReported 口径不被 doctor 污染）。
     let sandbox = Sandbox::with_default_policy();
     // 拦截统计接口可用性（零信任防线数据面）
     let (_, _, _) = sandbox.interception_stats();
@@ -357,9 +360,19 @@ pub(super) fn check_scc_cache(cache: &scc_cache::SccCache) -> HealthCheck {
 /// 第 9 探针的纯判定（无 IO、可独立测试；v3.5 W6-4 诚实降级）。
 ///
 /// WHY 不再“恒 OK”：旧判据把“已装配”当“在役健康”，并把 `条目 0 / 访问 0` 叙述成
-/// “装配初期”——但生产链今天**没有任何 SccCache 写入方**（组合根只装配句柄、探针只读
-/// `stats()`），所以零条目不是初期状态而是**设计态**；拿“命中率会随访问自然上升”讲下去，
-/// 就是把一条未接线的通道叙述成待激活的健康面（终局原则 3：主张必须可证伪）。
+/// “装配初期”——但零条目不是初期状态而是**窄写入面的结果**，拿“命中率会随访问自然
+/// 上升”讲下去，就是把一条通道叙述成待激活的健康面（终局原则 3：主张必须可证伪）。
+///
+/// **写入面口径订正（ADR-328 W0-3，2026-11-20）**：本注释此前称“生产链今天**没有
+/// 任何 SccCache 写入方**”——**该陈述为错**，已订正。实测（按符号名定位）：生产写入
+/// 方**存在且唯一**——`crates/chimera-cli/src/exec_plan.rs::write_scc_entry`
+/// （`ctx.scc.insert(ContextEntry::new(entry_id, content))`），由 `exec` 命令的
+/// 计划执行路径 `crates/chimera-cli/src/commands/exec.rs::run_plan_with_failures_timed`
+/// 驱动，每次计划执行回写**一条** `exec-plan:<plan_id>` 摘要条目。
+/// 真实结论不是“无写入方”，而是“**写入面极窄**”：仅 `exec` 计划面写入、每次一条、
+/// 且不承载通用上下文——所以零条目读作“**尚无 exec 计划跑过**”，而非“通道未接线”。
+/// 该口径同时是 ADR-328 G-172 门（`scripts/check_l3_producer_presence.py`）登记的
+/// `wired` 证据：`SccCache::insert` 有仓外生产消费者。
 ///
 /// 口径沿用本文件已有先例（第 10/11 探针：缺席/未启用记 Warn 而非 Fail）：
 /// - 条目与访问**均为 0** ⇒ `Warn` + 明确写出“零数据流、属设计态、不是故障”；
@@ -478,6 +491,75 @@ pub(super) async fn check_storage_health(cache: &scc_cache::SccCache) -> HealthC
         description: "L3 存储三后端健康度",
         status: health.verdict(),
         message: health.message(),
+    }
+}
+
+/// 检查 11:session-store 持久化面（ADR-329 W-F / O-3 闭环）— 真值源路径
+/// （`composition::session_store_dir`,含 `CHIMERA_SESSION_DIR` 覆盖）下
+/// DB 文件 + WAL sidecar + 段文件计数的文件级健康。
+///
+/// # 进程边界（诚实声明）
+/// `FlushObservability`（flush_failures/pending/last_batch）是 writer 的
+/// 进程本地计数——doctor 独立进程读不到 serve 长驻进程的计数。宿主进程内
+/// 的实时快照经 `AppServer::store_observability()` 暴露（ADR-329 W-F 同批
+/// 落地）；本探针交付的是**文件级**健康（跨进程可测的唯一诚实面）。
+pub(super) async fn check_session_store() -> HealthCheck {
+    let dir = crate::composition::session_store_dir();
+    let db_path = dir.join("sessions.sqlite3");
+    let wal_path = dir.join("sessions.sqlite3-wal");
+    let db_ready = tokio::fs::try_exists(&db_path).await.unwrap_or(false);
+    let wal_ready = tokio::fs::try_exists(&wal_path).await.unwrap_or(false);
+
+    // 段文件计数：目录不存在 = 首次运行前（诚实 Warn,非 Fail）
+    // doctor 无会话清单 ⇒ 全目录 .jsonl 段文件计数（跨会话聚合;段文件命名
+    // = segment_path 的 `{stem}.{index}.jsonl`,session-store/segment.rs:89）
+    let (segment_count, segments_ready) = if tokio::fs::try_exists(&dir).await.unwrap_or(false) {
+        let mut total = 0usize;
+        if let Ok(mut rd) = tokio::fs::read_dir(&dir).await {
+            while let Some(entry) = rd.next_entry().await.ok().flatten() {
+                if entry.path().extension().is_some_and(|e| e == "jsonl") {
+                    total += 1;
+                }
+            }
+        }
+        (total, true)
+    } else {
+        (0, false)
+    };
+
+    let (status, message) = if !db_ready && !segments_ready {
+        (
+            HealthStatus::Warn,
+            format!(
+                "会话存储尚未初始化（首跑前属正常态）:dir={} 不存在;serve/acp 首次落盘后自动创建",
+                dir.display()
+            ),
+        )
+    } else if db_ready {
+        (
+            HealthStatus::Ok,
+            format!(
+                "DB={} (WAL={}) 段文件={} @ {}",
+                db_ready,
+                wal_ready,
+                segment_count,
+                dir.display()
+            ),
+        )
+    } else {
+        (
+            HealthStatus::Warn,
+            format!(
+                "段目录存在但 DB 缺失(索引重建路径,run_session_store_probe 语义):dir={}",
+                dir.display()
+            ),
+        )
+    };
+    HealthCheck {
+        name: "session_store",
+        description: "session-store 持久化面（DB/WAL/段文件,文件级）",
+        status,
+        message,
     }
 }
 

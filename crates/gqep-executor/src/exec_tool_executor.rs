@@ -63,6 +63,9 @@ impl ExecPolicyToolExecutor {
 
 #[async_trait]
 impl ToolExecutor for ExecPolicyToolExecutor {
+    // W4b（ADR-325 D6）：legacy `execute` deprecated——本层保留 legacy 面一个版本窗
+    // （四环 dispatch 经 InProc 已走 typed 面，本方法仅直连 legacy 调用方使用）。
+    #[allow(deprecated)]
     async fn execute(&self, tool_name: &str, args_json: &str) -> Result<String, String> {
         // execpolicy 前置检查（program=工具名,args=[args_json];决策计入审计）
         // W4(ADR-249):evaluate_ref 借用直传,消除原 `args_json.to_string()`
@@ -86,7 +89,7 @@ impl ToolExecutor for ExecPolicyToolExecutor {
 
     // W4/N-6（ADR-249）:能力表透传——修复「包装件单独作 PlanRunner executor
     // 时能力表静默失效（trait 默认空集 ⇒ 整层保守串行）」的 fail-closed 盲区。
-    // 透传是加性修复而非语义漂移：`ToolRuntime::with_optional_delegate` 路径
+    // 透传是加性修复而非语义漂移：`SandBoxedDispatchChain::with_optional_delegate` 路径
     // 的能力视图在包装前就地保留（runtime.rs 既有纪律,不受本转发影响）,本
     // 转发只影响「把包装件直接当 delegate 传入」的场景,使其与直传原始执行器
     // 的行为拉齐（ADR-254 残留清单项,深审 §3.7）。
@@ -101,15 +104,89 @@ impl ToolExecutor for ExecPolicyToolExecutor {
     // 批量副作用声明透传（R11 W1 / ADR-295 D1）——与 W4/N-6 capability_of
     // 透传同一场景：「包装件单独作 PlanRunner executor」时批量声明表若在此
     // 断链，effective_side_effect 第三优先级查表拿到的恒是空集 ⇒ 整层保守
-    // 串行。ToolRuntime 生产路径经 capabilities 视图绕过本包装件（不受本
+    // 串行。SandBoxedDispatchChain 生产路径经 capabilities 视图绕过本包装件（不受本
     // 转发影响），本透传只影响直连场景，与直传原始执行器行为拉齐。
     fn declared_side_effects(&self) -> Vec<(String, nexus_contracts::tool_plan::SideEffectDecl)> {
         self.delegate.declared_side_effects()
     }
+
+    fn declared_access(&self, tool_name: &str) -> nexus_contracts::spec::tool_access::AccessSet {
+        self.delegate.declared_access(tool_name)
+    }
+
+    fn declared_access_for(
+        &self,
+        tool_name: &str,
+        args_json: &str,
+    ) -> nexus_contracts::spec::tool_access::AccessSet {
+        self.delegate.declared_access_for(tool_name, args_json)
+    }
+
+    fn manages_shared_budget(&self, arbiter: &Arc<crate::tool_plane::BudgetArbiter>) -> bool {
+        self.delegate.manages_shared_budget(arbiter)
+    }
+
+    // typed 终点（W4b / ADR-325 D6）：策略前置判定与 [`Self::execute`] 同口径，
+    // Allow 臂按 delegate 的 typed 覆盖态分派——native delegate 带 ctx 透传
+    // typed 面（截断标志与精确归因穿透本层），legacy delegate 经 execute +
+    // `from_legacy_err` 回环（文案逐字保真，不多付桥接装箱税）。
+    // Deny/Ask 臂按语义归 Policy 层（文案由 `error_text` 重构为
+    // `policy:denied: ...`，与 legacy 无前缀形态的差异登记于 V11 映射表；
+    // 生产装配中这两臂被四环 PolicyLayer 前置拦截，属防御纵深路径）。
+    async fn execute_typed(
+        &self,
+        ctx: &crate::toolplan_runner::NodeExecCtx<'_>,
+        tool_name: &str,
+        args_json: &str,
+    ) -> nexus_contracts::tool_result::ToolExecResult {
+        use nexus_contracts::tool_dispatch::DispatchError;
+        use nexus_contracts::tool_result::ToolExecStatus;
+        let call_id = format!("{}-{}", ctx.plan.plan_id, ctx.node_id);
+        match self.policy.evaluate_ref(tool_name, &[args_json]) {
+            PolicyAction::Deny => nexus_contracts::tool_result::ToolExecResult::failed(
+                call_id.clone(),
+                ToolExecStatus::Denied(DispatchError::Policy(format!(
+                    "denied: execpolicy (tool={tool_name})"
+                ))),
+            ),
+            PolicyAction::Ask => nexus_contracts::tool_result::ToolExecResult::failed(
+                call_id.clone(),
+                ToolExecStatus::Denied(DispatchError::Policy(format!(
+                    "ask_required: execpolicy needs approval (tool={tool_name})"
+                ))),
+            ),
+            PolicyAction::Allow => {
+                if self.delegate.typed_terminal() {
+                    self.delegate.execute_typed(ctx, tool_name, args_json).await
+                } else {
+                    #[allow(deprecated)]
+                    let result = self.delegate.execute(tool_name, args_json).await;
+                    match result {
+                        Ok(payload) => {
+                            nexus_contracts::tool_result::ToolExecResult::ok(call_id, payload)
+                        }
+                        Err(err) => nexus_contracts::tool_result::ToolExecResult::from_legacy_err(
+                            call_id, &err,
+                        ),
+                    }
+                }
+            }
+        }
+    }
+
+    // typed 覆盖态随 delegate 透传（R11 W1 capability/declared 同款纪律）：
+    // InProc 桥接据此分派 typed/legacy 快径——delegate 未覆盖时本层保持
+    // legacy 直连，热路径分配数不变（R4-1 棘轮口径）。
+    fn typed_terminal(&self) -> bool {
+        self.delegate.typed_terminal()
+    }
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)] // test-module unwrap is the Rust idiom; E-5 targets production code
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+// test-module unwrap is the Rust idiom; E-5 targets production code
+// W4b（ADR-325 D6）：legacy `execute` deprecated 一版本窗，夹具直调保留
+#[allow(deprecated)]
 mod tests {
     use super::*;
     use seccore::execpolicy::{ExecPolicyRule, RulePattern};

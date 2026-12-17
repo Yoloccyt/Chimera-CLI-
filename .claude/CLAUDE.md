@@ -158,7 +158,10 @@ cargo audit --deny unmaintained --deny unsound `
   --ignore RUSTSEC-2026-0253 `
   --ignore RUSTSEC-2024-0436 `
   --ignore RUSTSEC-2025-0141 `
-  --ignore RUSTSEC-2025-0119
+  --ignore RUSTSEC-2025-0119 `
+  --ignore RUSTSEC-2026-0543 `
+  --ignore RUSTSEC-2026-0319 `
+  --ignore RUSTSEC-2024-0449
 
 # fuzz 配置静态检查（Windows GNU 无法实际运行，fuzz 委托 Linux CI）
 cargo check --manifest-path fuzz/Cargo.toml
@@ -334,7 +337,7 @@ L(N) ──mcp-mesh─── L(M)  ✓ 跨进程通信只能走 MCP Mesh
 5. `cargo fmt --all -- --check`(⚠ Windows 本机因长路径前缀会报 `os error 206`;此时**逐包聚合**等价验:`cargo fmt -p <pkg> -- --check` 对全部 crate(枚举见 `Cargo.toml` `workspace.members`)+ 根 package 逐一跑,任一非 0 即未通过)
 6. `cargo test --workspace --no-fail-fast --jobs 2`(⚠ 16 核宿主不限流会编译面 OOM,报 `memory allocation failed` + 派生 `E0786 invalid metadata`,易被误判为代码回归)
 7. ``cargo test --workspace --release --no-fail-fast -- --ignored --test-threads=1`（**release 模式必需**：`#[ignore]` 基准测试含性能阈值，debug 模式开销 + 并行竞争会污染延迟测量导致 flaky 误报；逐项归属见 `scripts/ignored_test_inventory_freeze.txt`，规则级说明见 `AGENTS.md` §7.2）
-8. `cargo audit --deny unmaintained --deny unsound --ignore RUSTSEC-2026-0190 --ignore RUSTSEC-2026-0002 --ignore RUSTSEC-2026-0253 --ignore RUSTSEC-2024-0436 --ignore RUSTSEC-2025-0141 --ignore RUSTSEC-2025-0119`（与 `.github/workflows/audit.yml` 的 `Run security audit` 步骤逐字一致；P5-T5 2026-08-28 起已不用 `--deny warnings`；2026-09-02 新增 RUSTSEC-2026-0253 lru pop panic-safety 评估登记）
+8. `cargo audit --deny unmaintained --deny unsound --ignore RUSTSEC-2026-0190 --ignore RUSTSEC-2026-0002 --ignore RUSTSEC-2026-0253 --ignore RUSTSEC-2024-0436 --ignore RUSTSEC-2025-0141 --ignore RUSTSEC-2025-0119 --ignore RUSTSEC-2026-0543 --ignore RUSTSEC-2026-0319 --ignore RUSTSEC-2024-0449`（与 `.github/workflows/audit.yml` 的 `Run security audit` 步骤逐字一致；P5-T5 2026-08-28 起已不用 `--deny warnings`；2026-09-02 新增 RUSTSEC-2026-0253 lru pop panic-safety 评估登记；2026-11-28 依赖修复与剩余项见 ADR-348）
 8.5. `bash scripts/check_perf_redlines.sh --selftest && bash scripts/check_perf_redlines.sh --static-only`（红线存在性 + bench 三态清单 + 数据表自证 + `#[ignore]` 归属门;**条目数以门自报为准,不在此抄数**——2026-09-21 曾测 bench 文件 116、ignored total 70;CI 已在 `check` job 阻塞执行）
 9. `cargo check --manifest-path fuzz/Cargo.toml`（Windows-GNU 下通过 `fuzz/src/lib.rs` stub 宏方案验证 fuzz 逻辑语法；**✅ 2026-09-23 实测 EXIT=0（`Finished dev profile in 1m 04s`，0 error）**——原阻断项已消化：`fuzz/Cargo.toml` 悬空边已删，`fuzz/fuzz_targets/cacr_budget_parse.rs` 三个模糊目标整体迁到活体后继面 `mca-gateway`（`spec_loader::parse_profile_toml`/`parse_spec_toml` + `cost_guard::CostGuard`），`[[bin]]` 数仍为 8 故 `fuzz.yml` matrix 未动；变更说明见 `docs/reports/SAB-B0-2-impl-maturity-gate-2026-09-23.md §14`，`agents.md` §10.3 同条目已于 2026-09-24 同步）：`#[cfg(windows)] use chimera_fuzz::fuzz_target` + `#[cfg(not(windows))] use libfuzzer_sys::fuzz_target`）；可选运行 `scripts/check_fuzz_config.ps1`（Windows）或 `scripts/check_fuzz_config.sh`（Linux/macOS）静态验证配置完整性
 10. `docker build -t chimera-cli:rc .`

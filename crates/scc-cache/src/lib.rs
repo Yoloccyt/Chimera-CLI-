@@ -1,8 +1,8 @@
 //! CRATE-CONTRACT BEGIN
 //! LAYER:    L3
 //! ROLE:     推测上下文缓存 — 基于访问模式推测性预取的上下文缓存
-//! BACKEND:  sqlite
-//! PRODUCERS: 5 CacheAffinityApplied,CacheHit,CacheMiss,CachePrefetched,CacheStatsReported
+//! BACKEND:  memory
+//! PRODUCERS: 4 CacheAffinityApplied,CacheHit,CacheMiss,CacheStatsReported
 //! CONSUMERS: 2 chimera-cli,mca-gateway
 //! MATURITY: TRUE
 //! CRATE-CONTRACT END
@@ -13,26 +13,25 @@
 //!
 //! # 核心职责
 //! - 基于 DashMap 的并发安全上下文缓存(Draft/Verify 共享 `Arc<ContextEntry>`)
-//! - 一阶马尔可夫链访问模式学习与推测性预取
 //! - LRU 驱逐策略(Arc 引用保护:strong_count > 1 时不驱逐)
-//! - EventBus 集成:发布 CacheHit/CacheMiss/CachePrefetched/CacheStatsReported 事件
+//! - 语义响应缓存(512 维 CLV 余弦检索,维度校验入口)
+//! - EventBus 集成:发布 CacheHit/CacheMiss/CacheStatsReported 事件
 //!
 //! # 架构红线
 //! - 所有跨层通信走 EventBus(§2.2 依赖铁律)
-//! - SCC(L3)→ GQEP(L6) 向上依赖禁止,预取逻辑在 SCC 内部 tokio::spawn 完成
+//! - SCC(L3)→ GQEP(L6) 向上依赖禁止
 //! - 单函数 ≤ 200 行,禁止 unwrap()/expect() 在非测试代码
 //! - 所有 async fn 满足 Send + 'static 约束
 //!
 //! # 快速示例
 //! ```no_run
-//! use scc_cache::{SccCache, SccConfig, ContextEntry, AccessPatternLearner, ContextId};
+//! use scc_cache::{SccCache, SccConfig, ContextEntry, ContextId};
 //! use event_bus::EventBus;
 //! use std::sync::Arc;
 //!
 //! # async fn run() {
 //! let bus = EventBus::new();
 //! let cache = SccCache::new(SccConfig::default(), bus.clone());
-//! let learner = Arc::new(AccessPatternLearner::new(bus, 0.6));
 //!
 //! // 插入上下文
 //! cache.insert(ContextEntry::new("ctx-1", "content-1"));
@@ -41,12 +40,15 @@
 //! let producer_entry = cache.get_or_prefetch(&ContextId::new("ctx-1")).unwrap();
 //! let verifier_entry = cache.get_or_prefetch(&ContextId::new("ctx-1")).unwrap();
 //! assert!(Arc::ptr_eq(&producer_entry, &verifier_entry));
-//!
-//! // 学习访问模式并预取
-//! learner.record_access(&ContextId::new("ctx-1"), &ContextId::new("ctx-2"));
-//! let prefetched = learner.prefetch(&ContextId::new("ctx-1"), &cache);
 //! # }
 //! ```
+//!
+//! # 退役面登记（ADR-329 W-B,2026-11-21）
+//! 预取学习面（`AccessPatternLearner` / `PrefetchLearnerHolder` / `CachePrefetched`
+//! 事件）整面退场：生产调用全仓为零（G-172 dormant 行自 W2-5 起在册）、语义载体
+//! （马尔可夫学习器）与活面（cache/affinity/semantic_cache）零耦合。`PrefetchStrategy`
+//! 迁入 L0 `nexus-contracts-seams::seams::rl_types`（RLAction::Prefetch 载荷,RL 域
+//! 自持）；`PrefetchPolicy` 壳随面退役。详见 ADR-329。
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs, clippy::all)]
@@ -56,13 +58,10 @@
 pub mod affinity;
 pub mod cache;
 pub mod config;
-pub mod error;
 pub mod lru;
-pub mod prefetch;
 pub mod semantic_cache;
 pub mod types;
 pub mod vendor_profiles;
-pub mod wal;
 
 // === 关键类型重导出,简化外部导入 ===
 pub use affinity::{
@@ -71,25 +70,32 @@ pub use affinity::{
 };
 pub use cache::SccCache;
 pub use config::SccConfig;
-pub use error::SccError;
-pub use prefetch::AccessPatternLearner;
 pub use semantic_cache::{
-    verify_context_ledger, CachedResponse, SemanticEntry, SemanticResponseCache,
+    verify_context_ledger, CachedResponse, SemanticCacheError, SemanticEntry,
+    SemanticResponseCache, CLV_DIMENSION,
 };
-pub use types::{AccessPattern, CacheStats, ContextEntry, ContextId};
+pub use types::{CacheStats, ContextEntry, ContextId};
 pub use vendor_profiles::{
     should_enable_explicit_cache, vendor_profile, BreakpointStrategy, VendorCacheProfile,
 };
-// WHY 顶层导出 SqliteWal:C-02 修复后 SqliteWal 改为 async API(不再实现 WalTrait),
-// 外部调用方需直接引用 SqliteWal 类型以调用 async 方法
-pub use wal::{InMemoryWal, SqliteWal, WalEntry, WalOperation, WalTrait};
+// ADR-328 W2-3：WAL 面（SqliteWal / WalTrait / InMemoryWal / WalEntry / WalOperation，
+// 1,105 行）整体退场——实测零生产消费者（`WalTrait` 跨 crate 引用 = 0；`SqliteWal` 的唯一
+// 「引用」是 mca-gateway 的一处文档注释）。随其退场，`SccError` 的 4 个变体
+// （CacheMiss / PrefetchFailed / PatternNotFound / WalError）**全部**零生产构造点
+// ⇒ 旧错误类型整型退场（`src/error.rs` 一并退场）。
+//
+// ADR-328 W4-5：新增**活的**错误类型 `SemanticCacheError`（CLV 维度校验，
+// 构造点在 `semantic_cache` 模块内，与唯一构造点同处）——它与 W2-3 退场的
+// `SccError`（零构造点的死变体）性质不同，故不复用旧类型、也不复活
+// `src/error.rs` 路径（其退场记录归 ADR 文档所有）。
+//
+// ADR-329 W-B：预取学习面（`AccessPatternLearner` / `PrefetchLearnerHolder` /
+// `AccessPattern` / `CachePrefetched`）随本批整面退场——`AccessPattern` 类型
+// （types.rs）是学习器的产物快照,唯一消费者即学习器 ⇒ 随面退场。
 
 /// 预导入模块 — 提供最常用类型
 pub mod prelude {
     pub use crate::cache::SccCache;
     pub use crate::config::SccConfig;
-    pub use crate::error::SccError;
-    pub use crate::prefetch::AccessPatternLearner;
-    pub use crate::types::{AccessPattern, CacheStats, ContextEntry, ContextId};
-    pub use crate::wal::{InMemoryWal, SqliteWal, WalEntry, WalOperation, WalTrait};
+    pub use crate::types::{CacheStats, ContextEntry, ContextId};
 }

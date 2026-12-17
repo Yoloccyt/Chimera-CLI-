@@ -47,7 +47,7 @@
 //! SQLite 写入只经 spawn_blocking;同步方法仅供阻塞池/无 runtime 环境使用）。
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rusqlite::{params, OptionalExtension};
@@ -56,11 +56,66 @@ use tracing::{debug, warn};
 use crate::error::StoreError;
 use crate::segment::{list_segment_files, segment_path, SegmentFileReader, SegmentMeta};
 use crate::types::{SegmentId, SessionEvent, SessionId};
+use nexus_core::PragmaCapable;
+
+fn sqlite_i64(value: u64, field: &str) -> Result<i64, StoreError> {
+    i64::try_from(value).map_err(|_| StoreError::InvalidInput {
+        reason: format!("{field} 超出 SQLite INTEGER 范围: {value}"),
+    })
+}
+
+/// PRAGMA 能力 wrapper — 本 crate 为 `rusqlite::Connection` 提供 `PragmaCapable` 实现
+///
+/// # WHY 必须用 newtype（不可省）
+///
+/// `PragmaCapable` 属 L1 `nexus-core`，`rusqlite::Connection` 属**外部** crate
+/// ⇒ Rust coherence（孤儿规则）禁止本 crate 直接
+/// `impl PragmaCapable for rusqlite::Connection`。故每个用 rusqlite 的 crate
+/// 各自定义一个薄 newtype（ADR-006《rusqlite 依赖从 nexus-core 下沉到 L3》方案 E；
+/// cmt-tiering 侧同款，见其 `storage_impl.rs`）。
+///
+/// # WHY 只包一层引用
+///
+/// 零拷贝；本类型是**私有**实现细节（不进本 crate 的根 re-export），
+/// 对外只暴露「树索引的 PRAGMA 口径已统一到 L1 单一真值源」这一事实。
+struct PragmaConn<'a>(pub &'a rusqlite::Connection);
+
+impl PragmaCapable for PragmaConn<'_> {
+    fn pragma_update_string(&self, key: &str, value: &str) -> Result<(), nexus_core::NexusError> {
+        self.0.pragma_update(None, key, value).map_err(|e| {
+            nexus_core::NexusError::SerializationError(format!(
+                "SQLite PRAGMA {key}={value} 失败: {e}"
+            ))
+        })
+    }
+
+    fn pragma_update_int(&self, key: &str, value: i64) -> Result<(), nexus_core::NexusError> {
+        self.0.pragma_update(None, key, value).map_err(|e| {
+            nexus_core::NexusError::SerializationError(format!(
+                "SQLite PRAGMA {key}={value} 失败: {e}"
+            ))
+        })
+    }
+}
 
 /// SQLite 树索引 — segments / events 两表的封装
 #[derive(Clone)]
 pub struct TreeIndex {
+    /// 写连接（唯一写者——WAL 模式不变量 I4;写路径与修复路径全部走它）
     conn: Arc<Mutex<rusqlite::Connection>>,
+    /// 只读连接池（ADR-328 S5-5:WAL「一写者 + 多读者」并发能力的兑现）
+    ///
+    /// WHY 独立读者池而非读写共用单连接:旧形态 `Arc<Mutex<Connection>>` 把
+    /// WAL 的多读并发折叠成串行（读与读互斥、读与写互斥）。独立读者连接
+    /// 各自持锁 ⇒ 并发读互不阻塞（读并发度 = 池深）。空池（内存库 /
+    /// `read_pool_size = 0`）⇒ 读路径退化走 `conn`（既有单连接行为,见
+    /// [`Self::read_conn`]）。
+    /// WHY 内存库必为空池:`Connection::open_in_memory()` 每次调用都是**独立**
+    /// 的私有内存库,第二个连接看不到第一个连接的数据——读池只对文件库成立。
+    readers: Box<[Arc<Mutex<rusqlite::Connection>>]>,
+    /// 读池轮询游标（fetch_add 取号,无锁均匀分布;漂移无界属预期——usize 环回。
+    /// WHY Arc:TreeIndex 是 derive(Clone),裸 AtomicUsize 不满足 Clone）
+    rr: Arc<AtomicUsize>,
     /// SQLite 写事务次数（基准指标:单条直写 = N 次,微批 = ceil(N/64) 次）
     transaction_count: Arc<AtomicU64>,
     /// 段文件所在数据目录（`None` = 内存库/无父目录）
@@ -451,7 +506,14 @@ pub fn content_probe_enabled(raw: Option<&str>) -> bool {
 
 impl TreeIndex {
     /// 打开或创建 SQLite 树索引（WAL 模式 + 建表 + 建索引）
-    pub fn open(path: &Path) -> Result<Self, StoreError> {
+    ///
+    /// # 读连接池（ADR-328 S5-5）
+    /// `read_pool_size` 条**独立只读连接**打同一库文件（WAL 多读单写）:
+    /// 读路径经池轮询并发化,写路径仍走唯一写连接。每条读者连接各自设
+    /// `busy_timeout=5000`（写锁等待）+ L1 性能 PRAGMA（synchronous 等
+    /// per-connection 项;`journal_mode` 是库级持久属性,由写连接设定,读者免设）。
+    /// `0` = 不建池 ⇒ 读路径退化走写连接（既有单连接行为）。
+    pub fn open(path: &Path, read_pool_size: usize) -> Result<Self, StoreError> {
         let conn = rusqlite::Connection::open(path).map_err(|e| StoreError::Sqlite {
             reason: format!("打开树索引数据库 {} 失败: {e}", path.display()),
         })?;
@@ -461,16 +523,51 @@ impl TreeIndex {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .map(Path::to_path_buf);
-        Self::init(conn, data_dir)
+        let mut tree = Self::init(conn, data_dir)?;
+        // S5-5:建读者池（文件库专属;内存库 init 后 readers 恒空池 = 降级单连接）
+        let mut readers = Vec::new();
+        for i in 0..read_pool_size {
+            let reader = rusqlite::Connection::open(path).map_err(|e| StoreError::Sqlite {
+                reason: format!("打开树索引读连接 {} 失败: {e}", i),
+            })?;
+            reader
+                .pragma_update(None, "busy_timeout", 5000)
+                .map_err(|e| StoreError::Sqlite {
+                    reason: format!("读连接 {i} 设置 busy_timeout 失败: {e}"),
+                })?;
+            nexus_core::apply_performance_pragmas(&PragmaConn(&reader)).map_err(|e| {
+                StoreError::Sqlite {
+                    reason: format!("读连接 {i} 设置性能 PRAGMA 失败: {e}"),
+                }
+            })?;
+            readers.push(Arc::new(Mutex::new(reader)));
+        }
+        tree.readers = readers.into_boxed_slice();
+        Ok(tree)
     }
 
     /// 打开内存树索引（测试 / 基准用,不落盘）
+    ///
+    /// 内存库恒为空读池（独立内存库互不可见,见 struct 文档）⇒ 读路径退化
+    /// 走唯一连接,行为与读池化之前逐字一致。
     pub fn open_in_memory() -> Result<Self, StoreError> {
         let conn = rusqlite::Connection::open_in_memory().map_err(|e| StoreError::Sqlite {
             reason: format!("打开内存树索引失败: {e}"),
         })?;
         // 内存库无数据目录 ⇒ 内容指纹写入路径全程 no-op（行为与 R11 完全一致）
         Self::init(conn, None)
+    }
+
+    /// 取一条读连接：池轮询（无锁均匀分布）;空池 ⇒ 退化走写连接
+    ///
+    /// 只读方法专用。返回 `Arc` 克隆再 `.lock()`,持锁时长由调用方同步段控制
+    /// （不跨 await——调用方全部经 spawn_blocking 进阻塞池）。
+    fn read_conn(&self) -> Arc<Mutex<rusqlite::Connection>> {
+        if self.readers.is_empty() {
+            return Arc::clone(&self.conn);
+        }
+        let idx = self.rr.fetch_add(1, Ordering::Relaxed) % self.readers.len();
+        Arc::clone(&self.readers[idx])
     }
 
     /// 公共初始化:WAL pragma（红线）+ 性能 pragma + 建表 + 建索引
@@ -480,58 +577,35 @@ impl TreeIndex {
             .map_err(|e| StoreError::Sqlite {
                 reason: format!("设置 journal_mode=WAL 失败: {e}"),
             })?;
-        // WHY synchronous=NORMAL:WAL 模式标准安全档——事务提交只写 WAL 文件,不等
-        // 主库 fsync;断电最多丢最后未 checkpoint 的事务,库文件不会损坏(SQLite 官方
-        // 文档 WAL 模式 NORMAL 语义)。本 crate 崩溃恢复语义以段文件为权威源(lib.rs),
-        // SQLite 仅索引面且可 rebuild,索引丢最后一笔可接受。FULL 档每次 COMMIT 的
-        // fsync 在 Windows FlushFileBuffers 上成本显著(R7 实测固有成本 ~2.9ms/次)。
-        conn.pragma_update(None, "synchronous", "NORMAL")
-            .map_err(|e| StoreError::Sqlite {
-                reason: format!("设置 synchronous=NORMAL 失败: {e}"),
-            })?;
+        // 性能 pragma 统一走 L1 单一真值源（ADR-328 W3-1 / DP-5）。
+        //
+        // WHY 统一：L3 内曾有 4 处各自手写 PRAGMA（synchronous / busy_timeout 等），
+        // 口径会随时间漂移；L1 nexus_core::apply_performance_pragmas 是唯一真值源
+        // （synchronous=NORMAL / cache_size=-65536 / mmap_size=256MB /
+        //  temp_store=MEMORY / wal_autocheckpoint=1000 五条），本 crate 的树索引
+        // 与 cmt-tiering 的卡片库从此同源。
+        //
+        // WHY journal_mode 与 busy_timeout 仍在本处直设：二者**不在** L1 的五条之内
+        // ——journal_mode=WAL 是本 crate 的红线（且必须经 pragma_update），
+        // busy_timeout=5000 是并发读者写锁的等待语义（属本 crate 的并发策略，
+        // 不是通用性能 pragma）。
+        nexus_core::apply_performance_pragmas(&PragmaConn(&conn)).map_err(|e| {
+            StoreError::Sqlite {
+                reason: format!("设置性能 PRAGMA 失败: {e}"),
+            }
+        })?;
         // WHY busy_timeout:写锁被并发读者短暂持有时等待而非立即返回 SQLITE_BUSY
         conn.pragma_update(None, "busy_timeout", 5000)
             .map_err(|e| StoreError::Sqlite {
                 reason: format!("设置 busy_timeout 失败: {e}"),
             })?;
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS segments (
-                segment_id        TEXT    PRIMARY KEY,
-                session_id        TEXT    NOT NULL,
-                segment_index     INTEGER NOT NULL,
-                parent_segment_id TEXT,
-                start_offset      INTEGER NOT NULL,
-                end_offset        INTEGER NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS idx_segments_session
-                ON segments(session_id, segment_index);
-            CREATE TABLE IF NOT EXISTS events (
-                offset     INTEGER NOT NULL,
-                session_id TEXT    NOT NULL,
-                segment_id TEXT    NOT NULL,
-                payload    BLOB    NOT NULL,
-                PRIMARY KEY (session_id, offset)
-            );
-            -- 复合索引:按会话 + offset 的顺序扫描(P2-T3 回放路径)
-            CREATE INDEX IF NOT EXISTS idx_events_session_offset
-                ON events(session_id, offset);
-            -- schema 版本面(R11 W3b,ADR-213 Checkpoint F3 同款模式):
-            -- 未来迁移的分支判据。legacy 库(无此表)经 CREATE IF NOT EXISTS
-            -- 补建后首次打开即补记 v1——两表现状即 v1 形态,无需数据迁移。
-            CREATE TABLE IF NOT EXISTS index_meta (
-                key   TEXT PRIMARY KEY,
-                value TEXT NOT NULL
-            );",
+        let migration = crate::schema_migration::SqliteMigrationConnection::new(&conn);
+        nexus_core::run_migrations(
+            &migration,
+            crate::schema_migration::SESSION_STORE_MIGRATIONS,
         )
-        .map_err(|e| StoreError::Sqlite {
-            reason: format!("初始化树索引表结构失败: {e}"),
-        })?;
-        conn.execute(
-            "INSERT OR IGNORE INTO index_meta (key, value) VALUES ('schema_version', '1')",
-            [],
-        )
-        .map_err(|e| StoreError::Sqlite {
-            reason: format!("登记 schema 版本失败: {e}"),
+        .map_err(|error| StoreError::Sqlite {
+            reason: format!("树索引 schema 迁移失败: {error}"),
         })?;
         // 内容指纹（R12 W3-1）不建表、不加列:`index_meta` 已是 key/value 面,
         // 每会话一条 `content_hash:<session_id>`。WHY 不改 schema:R11 W3b 的
@@ -540,6 +614,8 @@ impl TreeIndex {
         // 读回 None ⇒ 探针按未知处理（见 `content_fingerprint` 文档）。
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            readers: Box::new([]),
+            rr: Arc::new(AtomicUsize::new(0)),
             transaction_count: Arc::new(AtomicU64::new(0)),
             data_dir,
             content_probe_rebuilds: Arc::new(AtomicU64::new(0)),
@@ -674,8 +750,8 @@ impl TreeIndex {
                 meta.session_id.as_str(),
                 meta.segment_index,
                 meta.parent_segment_id.as_ref().map(SegmentId::as_str),
-                meta.start_offset,
-                meta.end_offset,
+                sqlite_i64(meta.start_offset, "start_offset")?,
+                sqlite_i64(meta.end_offset, "end_offset")?,
             ],
         )
         .map_err(|e| StoreError::Sqlite {
@@ -708,7 +784,7 @@ impl TreeIndex {
                     reason: format!("SessionEvent rmp 序列化失败: {e}"),
                 })?;
             stmt.execute(params![
-                row.offset,
+                sqlite_i64(row.offset, "event offset")?,
                 row.session_id.as_str(),
                 row.segment_id.as_str(),
                 payload,
@@ -981,7 +1057,8 @@ impl TreeIndex {
         session_id: &SessionId,
         from: Option<u64>,
     ) -> Result<Vec<StoredEvent>, StoreError> {
-        let conn = self.conn.lock().map_err(|p| StoreError::LockPoisoned {
+        let conn_arc = self.read_conn();
+        let conn = conn_arc.lock().map_err(|p| StoreError::LockPoisoned {
             reason: format!("读回锁中毒: {p}"),
         })?;
         let from = from.unwrap_or(0);
@@ -1015,10 +1092,13 @@ impl TreeIndex {
                     .map_err(|e| StoreError::Sqlite {
                         reason: format!("预编译前缀事件查询失败: {e}"),
                     })?;
+                let from_sql = sqlite_i64(from, "from_offset")?;
+                let prefix_end_sql = sqlite_i64(pe as u64, "prefix_end")?;
                 let rows = stmt
-                    .query_map(params![session_id.as_str(), from, pe], |r| {
-                        Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
-                    })
+                    .query_map(
+                        params![session_id.as_str(), from_sql, prefix_end_sql],
+                        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)),
+                    )
                     .map_err(|e| StoreError::Sqlite {
                         reason: format!("查询前缀事件失败: {e}"),
                     })?;
@@ -1049,9 +1129,10 @@ impl TreeIndex {
                 reason: format!("预编译本段事件查询失败: {e}"),
             })?;
         let rows = stmt
-            .query_map(params![session_id.as_str(), from], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
-            })
+            .query_map(
+                params![session_id.as_str(), sqlite_i64(from, "from_offset")?],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)),
+            )
             .map_err(|e| StoreError::Sqlite {
                 reason: format!("查询本段事件失败: {e}"),
             })?;
@@ -1077,7 +1158,8 @@ impl TreeIndex {
 
     /// 会话树（WI-18）— 该会话全部段节点 + parent 指针
     pub fn tree(&self, session_id: &SessionId) -> Result<SessionTree, StoreError> {
-        let conn = self.conn.lock().map_err(|p| StoreError::LockPoisoned {
+        let conn_arc = self.read_conn();
+        let conn = conn_arc.lock().map_err(|p| StoreError::LockPoisoned {
             reason: format!("会话树锁中毒: {p}"),
         })?;
         let nodes = query_segment_nodes(&conn, session_id)?;
@@ -1089,7 +1171,8 @@ impl TreeIndex {
 
     /// 按段 ID 查段节点（fork_tree 跨会话收集祖先节点用）
     pub fn segment_node(&self, segment_id: &SegmentId) -> Result<SegmentNode, StoreError> {
-        let conn = self.conn.lock().map_err(|p| StoreError::LockPoisoned {
+        let conn_arc = self.read_conn();
+        let conn = conn_arc.lock().map_err(|p| StoreError::LockPoisoned {
             reason: format!("段节点查询锁中毒: {p}"),
         })?;
         let node: Option<SegmentNode> = conn
@@ -1115,7 +1198,8 @@ impl TreeIndex {
     /// `tree()` 只含本会话 segments 行,parent 指针指向外部节点（父段）;
     /// fork_tree 沿指针把祖先节点也拉入 nodes,使树从根到叶完整可遍历。
     pub fn fork_tree(&self, session_id: &SessionId) -> Result<SessionTree, StoreError> {
-        let conn = self.conn.lock().map_err(|p| StoreError::LockPoisoned {
+        let conn_arc = self.read_conn();
+        let conn = conn_arc.lock().map_err(|p| StoreError::LockPoisoned {
             reason: format!("fork 树锁中毒: {p}"),
         })?;
         let mut nodes = query_segment_nodes(&conn, session_id)?;
@@ -1151,7 +1235,8 @@ impl TreeIndex {
     /// # 示例
     /// 链式 fork A → B → C:ancestors(C) = [B 的段, A 的段]
     pub fn ancestors(&self, session_id: &SessionId) -> Result<Vec<SegmentId>, StoreError> {
-        let conn = self.conn.lock().map_err(|p| StoreError::LockPoisoned {
+        let conn_arc = self.read_conn();
+        let conn = conn_arc.lock().map_err(|p| StoreError::LockPoisoned {
             reason: format!("祖先链锁中毒: {p}"),
         })?;
         let nodes = query_segment_nodes(&conn, session_id)?;
@@ -1189,7 +1274,8 @@ impl TreeIndex {
         &self,
         session_id: &SessionId,
     ) -> Result<Vec<SegmentSource>, StoreError> {
-        let conn = self.conn.lock().map_err(|p| StoreError::LockPoisoned {
+        let conn_arc = self.read_conn();
+        let conn = conn_arc.lock().map_err(|p| StoreError::LockPoisoned {
             reason: format!("段来源解析锁中毒: {p}"),
         })?;
         let nodes = query_segment_nodes(&conn, session_id)?;
@@ -1212,8 +1298,8 @@ impl TreeIndex {
     /// 重建 segments/events 行
     ///
     /// # 场景（T2 审查 Important #2 承接）
-    /// `flush_sync` 中段文件 fsync 与索引 insert 非原子:崩溃窗口可能出现
-    /// 「段文件已 fsync、索引缺行」。本方法以段文件为权威源自愈。
+    /// flush 路径（`flush_sync_inner` 的段文件 fsync）与索引 insert 非原子:
+    /// 崩溃窗口可能出现「段文件已 fsync、索引缺行」。本方法以段文件为权威源自愈。
     ///
     /// # 幂等性
     /// events 行用 `INSERT OR IGNORE`（已存在 offset 跳过）;segments 行
@@ -1311,13 +1397,15 @@ impl TreeIndex {
                                 reason: "rebuild 空段文件不可达(已在上层过滤)".into(),
                             })?;
                     let end = records.last().map(|r| r.seq).unwrap_or(start);
+                    let start_sql = sqlite_i64(start, "segment start_offset")?;
+                    let end_sql = sqlite_i64(end, "segment end_offset")?;
                     stmt_seg
                         .execute(params![
                             seg_id.as_str(),
                             session_id.as_str(),
                             idx,
-                            start,
-                            end,
+                            start_sql,
+                            end_sql,
                         ])
                         .map_err(|e| StoreError::Sqlite {
                             reason: format!("rebuild upsert 段 {} 失败: {e}", seg_id),
@@ -1332,7 +1420,7 @@ impl TreeIndex {
                         })?;
                         let inserted = stmt_ev
                             .execute(params![
-                                rec.seq,
+                                sqlite_i64(rec.seq, "event offset")?,
                                 session_id.as_str(),
                                 seg_id.as_str(),
                                 payload,
@@ -1387,7 +1475,8 @@ impl TreeIndex {
     /// 0 = index_meta 面缺失(理论上不可达——init 恒补建;保守口径防手工删表);
     /// 1 = 当前两表 + index_meta 形态。未来 schema 变更以此为迁移分支判据。
     pub fn schema_version(&self) -> Result<u16, StoreError> {
-        let conn = self.conn.lock().map_err(|p| StoreError::LockPoisoned {
+        let conn_arc = self.read_conn();
+        let conn = conn_arc.lock().map_err(|p| StoreError::LockPoisoned {
             reason: format!("index_meta 表锁中毒: {p}"),
         })?;
         let raw: Option<String> = conn
@@ -1405,7 +1494,8 @@ impl TreeIndex {
 
     /// 会话在索引中的最大 offset(尾部探针判据;None = 索引零行)
     pub fn max_offset(&self, session_id: &SessionId) -> Result<Option<u64>, StoreError> {
-        let conn = self.conn.lock().map_err(|p| StoreError::LockPoisoned {
+        let conn_arc = self.read_conn();
+        let conn = conn_arc.lock().map_err(|p| StoreError::LockPoisoned {
             reason: format!("events 表锁中毒: {p}"),
         })?;
         let raw: Option<i64> = conn
@@ -2475,5 +2565,39 @@ mod tests {
         assert_eq!(stats.rows_inserted, 4, "补齐缺失的 4 行");
         assert_eq!(stats.rows_skipped, 4, "已存在 4 行跳过");
         assert_eq!(tree.event_count(Some(&sid)).expect("count"), 8);
+    }
+
+    /// ADR-328 S5-5:读池轮询命中不同连接并回绕（确定性断言,不比墙钟——
+    /// 「两读者同时持有不同连接」由「不同连接存在 + WAL 多读」组合保证,
+    /// 墙钟断言在 CI 时序噪声下不可靠,故不采用）
+    #[test]
+    fn read_pool_rotates_between_readers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tree = TreeIndex::open(&dir.path().join("sessions.sqlite3"), 2).expect("open");
+        let c1 = tree.read_conn();
+        let c2 = tree.read_conn();
+        assert!(!Arc::ptr_eq(&c1, &c2), "轮询命中不同读连接");
+        let c3 = tree.read_conn();
+        assert!(Arc::ptr_eq(&c3, &c1), "轮询回绕到首个读者");
+    }
+
+    /// ADR-328 S5-5:read_pool_size = 0 ⇒ 空池,读路径退化走写连接
+    /// （旧行为双向夹具:谁把退化分支改掉必红）
+    #[test]
+    fn read_pool_zero_degrades_to_writer_conn() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tree = TreeIndex::open(&dir.path().join("sessions.sqlite3"), 0).expect("open");
+        assert!(tree.readers.is_empty(), "0 池 ⇒ 无读者连接");
+        let c = tree.read_conn();
+        assert!(Arc::ptr_eq(&c, &tree.conn), "退化走写连接(读写共用,旧行为)");
+    }
+
+    /// ADR-328 S5-5:内存库恒为空池（独立内存库互不可见,读者共享不了数据——
+    /// 防止未来有人把池化逻辑搬到 open_in_memory 造成「读者读不到数据」的假绿）
+    #[test]
+    fn in_memory_always_has_empty_reader_pool() {
+        let tree = TreeIndex::open_in_memory().expect("open");
+        assert!(tree.readers.is_empty(), "内存库不建读者池");
+        let _ = tree.read_conn(); // 退化路径可用
     }
 }

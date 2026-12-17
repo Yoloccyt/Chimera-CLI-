@@ -24,7 +24,8 @@ pub fn evaluate_fitness(rollout: &GrpoRollout) -> FitnessReport {
 /// 评估单次轨迹的适应度（可选模型评判注入，Milestone C-2）
 ///
 /// - `Some(invoker)`：fitness_score = invoker.judge_fitness（真实模型评判，
-///   Week-7 TODO 闭合）；confidence 与 evidence 保留规则计算
+///   **GATED**：注入缝已就绪但生产不可达（ADR-359 D-2）；confidence 与 evidence
+///   保留规则计算
 /// - `None`：回退规则 (reward+1)/2（现行为保持不变）
 pub fn evaluate_fitness_with_invoker(
     rollout: &GrpoRollout,

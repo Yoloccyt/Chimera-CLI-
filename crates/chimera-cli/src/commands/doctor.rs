@@ -149,7 +149,7 @@ async fn run_probes_parallel(
     fix: bool,
     config_path: Option<PathBuf>,
 ) -> Vec<HealthCheck> {
-    const PROBE_COUNT: usize = 11;
+    const PROBE_COUNT: usize = 12;
 
     // cfg 以 owned 句柄移入 future('static 约束)。Phase 6A/T6A.3:此前两个探针各
     // `cfg.clone()` 一次 = 两次整树深拷（ChimeraConfig 是 14 段的厚结构）；改为
@@ -195,6 +195,10 @@ async fn run_probes_parallel(
         Box::pin(async move { Ok((8, check_scc_cache(&scc_owned))) }),
         Box::pin(async move { Ok((9, check_storage_health(&scc_owned_b).await)) }),
         Box::pin(async move { Ok((10, check_model_assets().await)) }),
+        // ADR-329 W-F（O-3 闭环）:session-store 持久化面探针（文件级;
+        // FlushObservability 实时快照经 AppServer::store_observability()
+        // 供宿主进程消费——进程边界声明见 probes::check_session_store）。
+        Box::pin(async move { Ok((11, check_session_store().await)) }),
     ];
 
     let outcome = ctx.gqep.gather_collected(probes).await;
@@ -337,7 +341,7 @@ mod tests {
 
     /// 验证 `execute` 烟雾路径成功(汇总 total = 11:LLM / 沙箱 / SCC / L3 存储三后端 / 模型资产面已纳入报告)。
     #[tokio::test]
-    async fn test_execute_emits_eleven_dimensions() {
+    async fn test_execute_emits_twelve_dimensions() {
         // 调 execute (json=true 走最小路径,避免 stderr 输出污染测试)
         let cfg = ChimeraConfig::default();
         execute(&cfg, true, false, None)
@@ -410,7 +414,7 @@ mod tests {
     /// gqep 在 gather 完成时发布 GatherCompleted(total, succeeded, failed);
     /// 探针 future 恒 Ok(检查失败是结果而非错误),故 succeeded 恒 = 11。
     #[tokio::test]
-    async fn test_execute_with_ctx_emits_gather_completed_with_eleven_probes() {
+    async fn test_execute_with_ctx_emits_gather_completed_with_twelve_probes() {
         let ctx = crate::composition::build(&ChimeraConfig::default()).expect("装配应成功");
         // §4.4 反模式 3:subscribe 必须在 gather 调用之前同步调用
         let mut rx = ctx.bus.subscribe();
@@ -428,10 +432,10 @@ mod tests {
                 total, succeeded, ..
             } => {
                 assert_eq!(
-                    total, 11,
-                    "探针总数应为 11(M13 +scc_cache;WI-G12 +storage_health;W5-1 R-2 +model_asset_health)"
+                    total, 12,
+                    "探针总数应为 12(M13 +scc_cache;WI-G12 +storage_health;W5-1 R-2 +model_asset_health;ADR-329 W-F +session_store)"
                 );
-                assert_eq!(succeeded, 11, "探针恒 Ok,应全部成功");
+                assert_eq!(succeeded, 12, "探针恒 Ok,应全部成功");
             }
             other => panic!("期望 GatherCompleted,实际 {}", other.type_name()),
         }

@@ -33,13 +33,16 @@ use nexus_contracts::{AtomicOperator, CardMetadata, ExperienceCard};
 /// 卡片查询抽象 — 算子访问历史经验卡片的依赖倒置接口
 ///
 /// 签名对齐 L3 `ExperienceCardStorage.query_by_three_factor / query_by_error_signature`，
-/// 由调用方注入实现（适配 L3 存储或内存缓存）。返回 `Vec<ExperienceCard>`，
-/// 适配层内部处理错误（失败返回空 vec，算子逻辑保持简洁）。
+/// 由调用方注入实现（适配 L3 存储或内存缓存）。查询失败必须显式返回，
+/// 不得转换为空集合，否则调用方无法区分“无匹配历史”与“历史存储不可用”。
 #[async_trait]
 pub trait CardQuery: Send + Sync {
     /// 按错误签名哈希查询历史修复卡片
-    async fn query_by_error_signature(&self, error_hash: &str, limit: usize)
-        -> Vec<ExperienceCard>;
+    async fn query_by_error_signature(
+        &self,
+        error_hash: &str,
+        limit: usize,
+    ) -> Result<Vec<ExperienceCard>, CardQueryError>;
 
     /// 按三因子查询高质量候选卡片
     async fn query_by_three_factor(
@@ -47,7 +50,18 @@ pub trait CardQuery: Send + Sync {
         task_id: &str,
         min_quality: f32,
         k: usize,
-    ) -> Vec<ExperienceCard>;
+    ) -> Result<Vec<ExperienceCard>, CardQueryError>;
+}
+
+/// 历史卡片查询失败 — 由组合根适配层映射底层存储错误
+#[derive(Debug, thiserror::Error)]
+pub enum CardQueryError {
+    /// 底层存储、反序列化或查询执行失败
+    #[error("历史卡片查询失败: {0}")]
+    QueryFailed(
+        /// 底层错误描述（保留给调用方诊断）
+        String,
+    ),
 }
 
 // ============================================================
@@ -55,6 +69,7 @@ pub trait CardQuery: Send + Sync {
 // ============================================================
 
 /// 算子执行上下文 — 算子执行所需的输入
+#[derive(Clone)]
 pub struct OperatorContext {
     /// 任务 ID
     pub task_id: String,
@@ -109,6 +124,12 @@ pub enum OperatorError {
     /// 候选不足（Crossover 需要 ≥2）
     #[error("Insufficient candidates")]
     InsufficientCandidates,
+    /// 未注入历史查询，Debug/Crossover 无法获得可信输入
+    #[error("Experience card history is unavailable")]
+    HistoryUnavailable,
+    /// 历史卡片查询失败
+    #[error("Card query failed: {0}")]
+    CardQueryFailed(#[from] CardQueryError),
     /// 执行失败
     #[error("Execution failed: {0}")]
     ExecutionFailed(String),
@@ -258,11 +279,11 @@ impl AtomicOperatorTrait for DebugOperator {
             .as_ref()
             .ok_or(OperatorError::NoErrorSignature)?;
         // D-3: 通过 CardQuery 查询历史修复方案（依赖倒置）
-        let similar_fixes = if let Some(ref query) = context.card_query {
-            query.query_by_error_signature(&error.error_hash, 5).await
-        } else {
-            Vec::new()
-        };
+        let query = context
+            .card_query
+            .as_ref()
+            .ok_or(OperatorError::HistoryUnavailable)?;
+        let similar_fixes = query.query_by_error_signature(&error.error_hash, 5).await?;
         // 选择评分最高的成功修复方案
         let best_fix = similar_fixes
             .iter()
@@ -321,17 +342,19 @@ impl AtomicOperatorTrait for CrossoverOperator {
 
     async fn execute(&self, context: &OperatorContext) -> Result<OperatorResult, OperatorError> {
         // D-3: 通过 CardQuery 查询三因子高质量候选（依赖倒置）
-        let candidates = if let Some(ref query) = context.card_query {
-            query.query_by_three_factor(&context.task_id, 0.7, 10).await
-        } else {
-            Vec::new()
-        };
+        let query = context
+            .card_query
+            .as_ref()
+            .ok_or(OperatorError::HistoryUnavailable)?;
+        let candidates = query
+            .query_by_three_factor(&context.task_id, 0.7, 10)
+            .await?;
         if candidates.len() < 2 {
             return Err(OperatorError::InsufficientCandidates);
         }
-        // 按新颖度降序（红线 R8: 候选排序用 partial_cmp，规模小可接受）
+        // 只取最新颖的两个父本；Top-K 用线性选择，避免对全部候选排序。
         let mut sorted = candidates;
-        sorted.sort_by(|a, b| {
+        sorted.select_nth_unstable_by(1, |a, b| {
             b.three_factor
                 .novelty
                 .partial_cmp(&a.three_factor.novelty)
@@ -452,13 +475,14 @@ mod tests {
             op.execute(&ctx).await,
             Err(OperatorError::NoErrorSignature)
         ));
-        // 补充错误签名 → 可执行
+        // 补充错误签名与历史查询 → 可执行
         ctx.error_signature = Some(ErrorSignature {
             error_type: "compile_error".into(),
             error_location: "src/x.rs".into(),
             error_summary: "E0308".into(),
             error_hash: "hash-x".into(),
         });
+        ctx.card_query = Some(Arc::new(MockCardQuery { cards: Vec::new() }));
         assert!(op.is_applicable(&ctx));
         let result = op.execute(&ctx).await.expect("Debug 执行成功");
         assert_eq!(result.operator, AtomicOperator::Debug);
@@ -468,10 +492,10 @@ mod tests {
     async fn crossover_operator_insufficient_candidates() {
         let op = CrossoverOperator;
         let ctx = base_context();
-        // 无 card_query → 候选为空 → InsufficientCandidates
+        // 无 card_query → 历史不可用，不得伪装成候选不足
         assert!(matches!(
             op.execute(&ctx).await,
-            Err(OperatorError::InsufficientCandidates)
+            Err(OperatorError::HistoryUnavailable)
         ));
     }
 
@@ -486,8 +510,8 @@ mod tests {
             &self,
             _error_hash: &str,
             limit: usize,
-        ) -> Vec<ExperienceCard> {
-            self.cards.iter().take(limit).cloned().collect()
+        ) -> Result<Vec<ExperienceCard>, CardQueryError> {
+            Ok(self.cards.iter().take(limit).cloned().collect())
         }
 
         async fn query_by_three_factor(
@@ -495,8 +519,30 @@ mod tests {
             _task_id: &str,
             _min_quality: f32,
             k: usize,
-        ) -> Vec<ExperienceCard> {
-            self.cards.iter().take(k).cloned().collect()
+        ) -> Result<Vec<ExperienceCard>, CardQueryError> {
+            Ok(self.cards.iter().take(k).cloned().collect())
+        }
+    }
+
+    struct FailingCardQuery;
+
+    #[async_trait]
+    impl CardQuery for FailingCardQuery {
+        async fn query_by_error_signature(
+            &self,
+            _error_hash: &str,
+            _limit: usize,
+        ) -> Result<Vec<ExperienceCard>, CardQueryError> {
+            Err(CardQueryError::QueryFailed("history backend down".into()))
+        }
+
+        async fn query_by_three_factor(
+            &self,
+            _task_id: &str,
+            _min_quality: f32,
+            _k: usize,
+        ) -> Result<Vec<ExperienceCard>, CardQueryError> {
+            Err(CardQueryError::QueryFailed("history backend down".into()))
         }
     }
 
@@ -533,6 +579,73 @@ mod tests {
         let result = op.execute(&ctx).await.expect("Debug 执行成功");
         // 使用注入的修复方案（parent-1 score 0.9）
         assert!(result.code.contains("Fixed using parent-1"));
+    }
+
+    #[tokio::test]
+    async fn history_dependent_operators_reject_missing_query() {
+        let mut debug_ctx = base_context();
+        debug_ctx.parent_card = Some(parent_card(0.4));
+        debug_ctx.error_signature = Some(ErrorSignature {
+            error_type: "compile_error".into(),
+            error_location: "src/x.rs".into(),
+            error_summary: "E0308".into(),
+            error_hash: "hash-x".into(),
+        });
+        assert!(matches!(
+            DebugOperator.execute(&debug_ctx).await,
+            Err(OperatorError::HistoryUnavailable)
+        ));
+        assert!(matches!(
+            CrossoverOperator.execute(&base_context()).await,
+            Err(OperatorError::HistoryUnavailable)
+        ));
+    }
+
+    #[tokio::test]
+    async fn history_dependent_operators_propagate_query_errors() {
+        let mut debug_ctx = base_context();
+        debug_ctx.parent_card = Some(parent_card(0.4));
+        debug_ctx.error_signature = Some(ErrorSignature {
+            error_type: "compile_error".into(),
+            error_location: "src/x.rs".into(),
+            error_summary: "E0308".into(),
+            error_hash: "hash-x".into(),
+        });
+        debug_ctx.card_query = Some(Arc::new(FailingCardQuery));
+        let error = DebugOperator
+            .execute(&debug_ctx)
+            .await
+            .err()
+            .expect("查询失败必须显式返回");
+        assert!(matches!(
+            error,
+            OperatorError::CardQueryFailed(CardQueryError::QueryFailed(reason))
+                if reason == "history backend down"
+        ));
+
+        let mut crossover_ctx = base_context();
+        crossover_ctx.card_query = Some(Arc::new(FailingCardQuery));
+        assert!(matches!(
+            CrossoverOperator.execute(&crossover_ctx).await,
+            Err(OperatorError::CardQueryFailed(_))
+        ));
+    }
+
+    #[test]
+    fn operator_context_clone_shares_injected_query() {
+        let mut ctx = base_context();
+        ctx.parent_card = Some(parent_card(0.4));
+        ctx.card_query = Some(Arc::new(MockCardQuery { cards: Vec::new() }));
+        let cloned = ctx.clone();
+        assert_eq!(cloned.task_id, ctx.task_id);
+        assert_eq!(
+            cloned.parent_card.as_ref().map(|c| c.card_id.as_ref()),
+            Some("parent-1")
+        );
+        assert!(Arc::ptr_eq(
+            ctx.card_query.as_ref().expect("原上下文有查询"),
+            cloned.card_query.as_ref().expect("克隆上下文有查询")
+        ));
     }
 
     #[test]

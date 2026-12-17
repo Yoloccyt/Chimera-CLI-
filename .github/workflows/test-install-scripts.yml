@@ -31,8 +31,10 @@ on:
         required: false
         default: ''
   schedule:
-    # 每日 UTC 04:00 执行(北京时间 12:00,在 audit.yml 02:00 之后)
-    - cron: '0 4 * * *'
+    # 每日 UTC 04:30 执行(ADR-328 T-3 错峰,2026-11-21:原 04:00 与 coverage/slo
+    # daily 三工作流同窗——bench_check.yml 先例「同刻抢 runner 只会互相拖长排队
+    # 与缓存冷启动」,错开半小时摊平峰值;coverage/slo 04:00 不变)
+    - cron: '30 4 * * *'
   release:
     types: [published]  # Release 发布后自动测试
 

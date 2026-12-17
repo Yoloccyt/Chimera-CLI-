@@ -6,7 +6,7 @@
 //! - 查询嵌入维度不匹配的显式报错
 //! - 惰性 HNSW 索引在写操作后脏重建
 
-#![allow(clippy::unwrap_used, clippy::expect_used)] // test/bench code idiom; E-5 targets production code
+#![allow(clippy::unwrap_used, clippy::expect_used, deprecated)] // test/bench code idiom; E-5 targets production code
 use repo_wiki::{WikiEntry, WikiError, WikiStore};
 
 fn make_entry(id: &str, content: &str, embedding: Vec<f32>) -> WikiEntry {
@@ -132,4 +132,69 @@ async fn test_hybrid_query_dirty_rebuild_after_insert() {
         .unwrap();
     let r2 = store.hybrid_query("检索", Some(&v_a), 5).await.unwrap();
     assert!(r2.iter().any(|r| r.doc_id == "b"));
+}
+
+/// W0-F3 回归:并发写入与 dense 检索竞争时,任何一次写入的失效信号都不得丢失。
+///
+/// 触发方式:首次检索构建索引后,并发执行"插入新条目 × dense 查询"——
+/// 旧布尔脏标记实现下,若某次插入落在重建窗口内会被收尾的无条件清脏吞掉
+/// (该条目从此在 dense 通道静默消失);epoch 版本计数实现下最终检索必须
+/// 召回全部条目。
+#[tokio::test]
+async fn test_hybrid_query_concurrent_write_never_lost() {
+    const N: usize = 8;
+    let tmp = tempfile::tempdir().unwrap();
+    let store = WikiStore::open(&tmp.path().join("wiki.db")).unwrap();
+
+    let v_seed: Vec<f32> = (0..512)
+        .map(|i| if i % 2 == 0 { 1.0 } else { 0.0 })
+        .collect();
+    store
+        .insert(make_entry("seed", "检索基准", v_seed.clone()))
+        .await
+        .unwrap();
+    // 先构建一次索引(built_epoch 推进)
+    let _ = store.hybrid_query("检索", Some(&v_seed), 5).await.unwrap();
+
+    // 并发:N 路插入(全部与 seed 同向量,保证 dense 必然命中)与 dense 查询竞争
+    let mut tasks = Vec::new();
+    for i in 0..N {
+        let store = store.clone();
+        let v = v_seed.clone();
+        tasks.push(tokio::spawn(async move {
+            store
+                .insert(make_entry(&format!("w{i}"), "并发检索", v))
+                .await
+                .unwrap();
+        }));
+    }
+    // 同时持续触发 dense 查询(驱动可能的重建与单飞闸竞争)
+    let query_store = store.clone();
+    let q = v_seed.clone();
+    let query_task = tokio::spawn(async move {
+        for _ in 0..N {
+            let _ = query_store.hybrid_query("检索", Some(&q), 20).await;
+        }
+    });
+    for t in tasks {
+        t.await.unwrap();
+    }
+    query_task.await.unwrap();
+
+    // 最终一致性:全部 N 个并发写入 + seed 都在 dense 召回结果中
+    // (断言 dense_rank.is_some() 而非仅 doc_id 出现——sparse 通道独立
+    // 于 HNSW 索引,单独查 ids 无法检出 dense 失效信号丢失)
+    let results = store.hybrid_query("检索", Some(&v_seed), 20).await.unwrap();
+    for i in 0..N {
+        let id = format!("w{i}");
+        assert!(
+            results
+                .iter()
+                .any(|r| r.doc_id == id && r.dense_rank.is_some()),
+            "并发写入 w{i} 必须在 dense 召回中(失效信号丢失回归)"
+        );
+    }
+    assert!(results
+        .iter()
+        .any(|r| r.doc_id == "seed" && r.dense_rank.is_some()));
 }

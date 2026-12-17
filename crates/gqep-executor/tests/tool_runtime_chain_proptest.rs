@@ -36,6 +36,7 @@ impl ToolDispatcher for CountingTransport {
             self.calls.fetch_add(1, Ordering::SeqCst);
             Ok(DispatchOutcome {
                 content_json: req.args_json.clone(),
+                truncated: false,
             })
         })
     }

@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use gqep_executor::tool_runtime::{BatchLimits, DispatchRequest, ToolRuntime};
+use gqep_executor::tool_runtime::{BatchLimits, DispatchRequest, SandBoxedDispatchChain};
 use gqep_executor::ToolExecutor;
 use seccore::execpolicy::{ExecPolicy, ExecPolicyRule, PolicyAction, RulePattern};
 
@@ -62,8 +62,8 @@ fn allow_policy() -> Arc<ExecPolicy> {
     }))
 }
 
-fn runtime(batch_start: Instant, completions_ms: &Arc<Mutex<Vec<f64>>>) -> ToolRuntime {
-    ToolRuntime::new(
+fn runtime(batch_start: Instant, completions_ms: &Arc<Mutex<Vec<f64>>>) -> SandBoxedDispatchChain {
+    SandBoxedDispatchChain::new(
         Arc::new(RecordingExecutor {
             batch_start,
             completions_ms: Arc::clone(completions_ms),

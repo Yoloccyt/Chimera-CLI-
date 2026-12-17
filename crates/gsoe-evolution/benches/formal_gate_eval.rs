@@ -16,46 +16,50 @@
 //! ```
 
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test/bench/example code idiom; E-5 targets production code
-use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion};
-use gsoe_evolution::aegis::AegisCritic;
-use gsoe_evolution::formal_gate::{FormalVerifierGate, NamedPropertyResult};
-use nexus_contracts::formal_props::VerificationResult;
+use criterion::{black_box, criterion_group, criterion_main, Criterion};
+use gsoe_evolution::aegis::{AegisCritic, AegisCriticConfig};
+use gsoe_evolution::formal_gate::FormalVerifierGate;
+use nexus_contracts::formal_props::{
+    CandidateDigest, EvidenceBinding, FormalEvidence, FormalPropertyId, ProposalId, SignalCounts,
+    VerificationResult,
+};
 use nexus_contracts::{HarnessMeta, HarnessSpec, RetryPolicy};
 
-/// 构造 n 个 Satisfied 具名结果(模拟 n 个验证器全通过)
-fn satisfied_results(n: usize) -> Vec<NamedPropertyResult> {
-    (0..n)
-        .map(|i| {
-            NamedPropertyResult::new(
-                format!("property-{i}"),
+/// 构造七属性 Satisfied 结果。
+fn satisfied_results() -> FormalEvidence {
+    let binding = EvidenceBinding::new(
+        ProposalId::new("bench-proposal"),
+        CandidateDigest::new([0; 32]),
+        0,
+        SignalCounts::default(),
+    );
+    FormalEvidence::from_results(
+        binding,
+        FormalPropertyId::ALL.into_iter().map(|property| {
+            (
+                property,
                 VerificationResult::Satisfied {
                     samples_tested: 100,
                 },
             )
-        })
-        .collect()
+        }),
+    )
 }
 
-/// 门禁聚合开销(不同属性数规模:7 = 当前属性矩阵,64/256 = 未来扩展)
+/// 门禁聚合开销(Strict 合法七属性输入)。
 fn bench_evaluate(c: &mut Criterion) {
     let gate = FormalVerifierGate::new();
-    let mut group = c.benchmark_group("formal_gate/evaluate");
-    for &n in &[7usize, 64, 256] {
-        let results = satisfied_results(n);
-        group.bench_function(BenchmarkId::from_parameter(n), |b| {
-            b.iter(|| {
-                black_box(gate.evaluate(black_box(&results)));
-            });
-        });
-    }
-    group.finish();
+    let results = satisfied_results();
+    c.bench_function("formal_gate/evaluate/7", |b| {
+        b.iter(|| black_box(gate.evaluate(black_box(&results))));
+    });
 }
 
 /// M0-Critic 守卫开销: 单次 run_m0_guard 调用（含分数派生 + 三项验证）
 ///
 /// SLO: < 1µs（纯计算，无 I/O）
 fn bench_m0_critic_guard(c: &mut Criterion) {
-    let critic = AegisCritic::with_config(true, 2.0);
+    let critic = AegisCritic::with_config(AegisCriticConfig::m0(true, 2.0));
 
     let base = HarnessSpec {
         meta: HarnessMeta {

@@ -119,6 +119,11 @@ impl ToolProvider for ProbeProvider {
             side_effect: SideEffectDecl::ReadOnly,
             timeout_ms: 5_000,
             max_concurrency: 16,
+
+            max_rps: 0,
+            max_burst: 0,
+            tool_class: nexus_contracts::spec::tool_access::ToolClass::Io,
+            access: nexus_contracts::spec::tool_access::AccessSet::default(),
             input_schema: None,
         }]
     }
@@ -149,16 +154,15 @@ fn runtime_with(provider: Arc<dyn ToolProvider>) -> Arc<ToolRuntime> {
     let scheduler = Arc::new(BoundedToolScheduler::new(16, 16, 256, 16));
     Arc::new(ToolRuntime::new(
         Arc::new(registry),
-        None,
+        Arc::new(seccore::execpolicy::ExecPolicy::with_default_action(
+            seccore::execpolicy::PolicyAction::Allow,
+        )),
         scheduler,
         ToolRuntimeConfig {
-            interactive_inflight: 16,
-            background_inflight: 16,
-            max_waiters: 256,
-            max_provider_inflight: 16,
             default_timeout_ms: 5_000,
             max_payload_bytes: 4_096,
             max_batch: 64,
+            cleanup_timeout_ms: 30_000,
         },
     ))
 }
@@ -172,16 +176,15 @@ fn echo_runtime() -> Arc<ToolRuntime> {
     let scheduler = Arc::new(BoundedToolScheduler::new(16, 16, 256, 16));
     Arc::new(ToolRuntime::new(
         Arc::new(registry),
-        None,
+        Arc::new(seccore::execpolicy::ExecPolicy::with_default_action(
+            seccore::execpolicy::PolicyAction::Allow,
+        )),
         scheduler,
         ToolRuntimeConfig {
-            interactive_inflight: 16,
-            background_inflight: 16,
-            max_waiters: 256,
-            max_provider_inflight: 16,
             default_timeout_ms: 10_000,
             max_payload_bytes: 4_096,
             max_batch: 64,
+            cleanup_timeout_ms: 30_000,
         },
     ))
 }

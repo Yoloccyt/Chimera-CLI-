@@ -42,7 +42,7 @@
 | Runtime Auditor（五维证据纪律） | V34 §自评估 | `crates/efficiency-monitor/src/auditor.rs`（配套 `monitor.rs`/`dashboard.rs`/`collectors.rs`/`oscillation_detector.rs`） | 已落地 | 高 | Ω₈-Assess；Runtime Auditor 证据纪律 |
 | Ω₁₀ / Ω₁₁（OMEGA 新增定律） | V4 §九定律扩展 | `docs/architecture/ADR-170-omega-11th-laws.md`（正式收录） | 已落地（ADR-170 收录） | 高 | **已由 ADR-170 收录（2026-09-02）**：Ω₁₀-Card / Ω₁₁-Synthesize 作为 Rust 侧扩展定律正式纳入（原"规划中无代码/ADR"表述失效）；守恒表述升级为"十一定律(九基座+两扩展)" |
 | 记忆策略自适应（MinimalRecall→…→AggressivePruning） | V34 §记忆策略 | `crates/mlc-engine/src/memory_strategy_learner.rs`（+ `src/mem_con/controller.rs`） | 已落地 | 高 | 三重悖论免疫·记忆悖论 |
-| 进化悖论 L4 形式化门 | V34 §进化 | `crates/gsoe-evolution/src/formal_gate.rs`、`src/formal/{mod,invariant_closure,critic_monotonicity,lineage_checker}.rs` | 已落地 | 高 | 进化悖论 L4 跃迁；R2 解冻影子期（ADR-053 rev4） |
+| 进化悖论 L4 形式化门 | V34 §进化 | L4 验证器：`crates/decay-engine/src/formal/{mod,invariant_closure,critic_monotonicity,lineage_checker}.rs`；L5 证据聚合门：`crates/gsoe-evolution/src/formal_gate.rs` | 已落地 | 高 | 验证器归 L4，L5 仅消费候选绑定 `FormalEvidence`；R2 解冻影子期（ADR-053 rev4、ADR-342） |
 | 信用分配 SHARP / 三元分解奖励 | CAF §信用 | `crates/parliament/src/sharp.rs`、`src/mappo.rs` | **模块已落地 / 生产零消费** | 高 | Ω₅-Credit；2026-10-09 v3.5 实测：两个类型仅在 `parliament/tests/mappo_sharp_e2e_test.rs` 被构造，全仓无生产装配点 ⇒ 本行不再写“已落地”单值（“导出/存在 ≠ 已接线”，终局原则 3） |
 | 关键路径动态识别（行为定位） | CAF §定位 | `crates/parliament/src/critical_path.rs` | 已落地 | 高 | Ω₇-Locate |
 | 变体隔离 + 停止策略 | CAF §保留 | `crates/parliament/src/variant_pool.rs`（`VariantPool`，导出 `lib.rs:202`；ADR-051 明示 L8 子模块不新建 crate）、`crates/gsoe-evolution/src/checkpoint_preserver.rs` | 已落地 | 高 | Ω₉-Preserve |

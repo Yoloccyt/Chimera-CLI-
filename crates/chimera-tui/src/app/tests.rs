@@ -1043,6 +1043,7 @@ fn dispatch_viz_switch_dimension_osa_honest_no_toggle() -> Result<(), Box<dyn st
     let mut app = make_app()?;
     // i18n:断言中文状态文案,持 locale guard 与 pin En 的渲染测试互斥
     let _locale_guard = crate::i18n::locale_test_guard();
+    crate::i18n::set_locale(crate::i18n::Locale::Zh);
     app.switch_panel_to(PanelId::OsaSparse);
     app.dispatch_action(
         "viz.switch_dimension",
@@ -1136,6 +1137,7 @@ fn dispatch_view_apply_saved_no_file_gives_honest_status() -> Result<(), Box<dyn
     // i18n:断言中文文案,须持 locale 序列化 guard——否则与 guard 测试的
     // En 捕获窗口并行竞态(全量回归实测复现的偶发失败根因)
     let _locale_guard = crate::i18n::locale_test_guard();
+    crate::i18n::set_locale(crate::i18n::Locale::Zh);
     app.dispatch_action(
         "view.apply_saved",
         "{}".to_string(),
@@ -1225,6 +1227,7 @@ fn dispatch_quest_jump_empty_switches_eventstream_honest() -> Result<(), Box<dyn
     let mut app = make_app()?;
     // i18n:断言中文状态文案,持 locale guard 与 pin En 的渲染测试互斥
     let _locale_guard = crate::i18n::locale_test_guard();
+    crate::i18n::set_locale(crate::i18n::Locale::Zh);
     app.state.quest_list = vec![];
     app.dispatch_action(
         "quest.jump",
@@ -1243,6 +1246,7 @@ fn dispatch_quest_jump_multi_switches_eventstream_hint() -> Result<(), Box<dyn s
     let mut app = make_app()?;
     // i18n:断言中文状态文案,持 locale guard 与 pin En 的渲染测试互斥
     let _locale_guard = crate::i18n::locale_test_guard();
+    crate::i18n::set_locale(crate::i18n::Locale::Zh);
     app.state.quest_list = vec![sample_quest("q1", "First"), sample_quest("q2", "Second")];
     // §1.3b:焦点切非 Quest 面板(无选中上下文)以测多 Quest 回退路径
     app.switch_panel_to(PanelId::Budget);
@@ -1525,6 +1529,7 @@ fn test_log_panel_content_uses_state() -> Result<(), Box<dyn std::error::Error>>
     // WHY locale 锁:断言依赖中文文案“系统日志”,并行测试切换语言会偶发失败
     // (既有 flaky,2026-08-07 修复)
     let _locale_guard = crate::i18n::locale_test_guard();
+    crate::i18n::set_locale(crate::i18n::Locale::Zh);
     let snapshot = DataSnapshot {
         latest_events: std::sync::Arc::new(VecDeque::from([NexusEvent::CacheHit {
             metadata: EventMetadata::new("scc-cache"),
@@ -2493,4 +2498,61 @@ fn declared_orchestrated_actions_publish_and_await_receipt() {
              若误加本地 arm,该动作将不再抵达 chimera-cli 编排器)"
         );
     }
+}
+
+// === W-H-TUI(ADR-327):hook 审计计数状态栏段（注入即渲染，未注入零段） ===
+
+/// 固定值 Mock（注入面测试；chimera-cli 侧真实 provider = TuiHookAuditStatsProvider）
+#[derive(Debug)]
+struct FixedHookAudit {
+    pre_denied: u64,
+    post_total: u64,
+}
+impl crate::panels::HookAuditStatsProvider for FixedHookAudit {
+    fn hook_audit_stats(&self) -> crate::panels::HookAuditStats {
+        crate::panels::HookAuditStats {
+            pre_denied: self.pre_denied,
+            post_total: self.post_total,
+        }
+    }
+}
+
+/// 状态栏缓冲文本采集（render_status_bar 直渲，等价 TestBackend 形态）
+fn render_status_bar_text(app: &mut TuiApp) -> String {
+    let area = ratatui::layout::Rect::new(0, 0, 160, 1);
+    let mut buf = ratatui::buffer::Buffer::empty(area);
+    app.render_status_bar(&mut buf, area);
+    buf.content()
+        .iter()
+        .map(|cell| cell.symbol().to_string())
+        .collect()
+}
+
+#[test]
+fn status_bar_renders_hook_audit_segment_when_installed() {
+    let mut app = make_app().expect("测试 app 装配应成功");
+    app.install_hook_audit_provider(std::sync::Arc::new(FixedHookAudit {
+        pre_denied: 2,
+        post_total: 5,
+    }));
+    let text = render_status_bar_text(&mut app);
+    assert!(
+        text.contains("Hooks"),
+        "hook 段 label 必须在场(en/zh 两 locale 均含 Hooks 子串),实际: {text}"
+    );
+    assert!(
+        text.contains("2 / 5"),
+        "双计数必须按 `pre / post` 形态渲染,实际: {text}"
+    );
+}
+
+#[test]
+fn status_bar_omits_hook_segment_when_uninstalled() {
+    // 未注入(默认构建无 hooks feature)⇒ 状态栏零变化(诚实缺省,ADR-327 D5)
+    let mut app = make_app().expect("测试 app 装配应成功");
+    let text = render_status_bar_text(&mut app);
+    assert!(
+        !text.contains("2 / 5"),
+        "未注入 provider 时不得渲染任何 hook 计数段,实际: {text}"
+    );
 }

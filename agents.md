@@ -500,7 +500,7 @@ my-crate/
 event-bus 的 `NexusEvent` 变体清单以 `crates/event-bus/src/types.rs` 为准(types.rs 单表,metadata() 负责分类;event_types.rs 镜像已按 ADR-160 决策 5 退役),关键 Critical 级事件(必须用 mpsc channel 确保送达):
 - `SkepticVeto` / `RedTeamAudit` / `AsaIntervention` / `BudgetExceeded` / `AgentTaskFailed`
 
-> 完整事件清单见 `crates/event-bus/src/types.rs`。`BudgetExceeded` 的 `severity()` 必须 = `EventSeverity::Critical`(C2 修复,2026-06-25;代码权威源 `crates/event-bus/src/registry.rs` 的 `define_event_registry!` 注册表——每行 `Variant => Severity, Topic;`,展开出 `severity()`/`topic()`/`type_name()`/`metadata()` 四个无通配 match,新增变体不定级即编译失败;**勿引行号,会漂移**)。`AgentTaskFailed` 自 v2.0.0-omega 起亦为 Critical(§6.2 红线,走 mpsc 旁路通道)。Critical mpsc 旁路清单与规模(2026-10-11:16/总 20)以 `bus.rs::is_critical_mpsc_event()` 与 `CRITICAL_MPSC_VARIANTS`/`CRITICAL_TOTAL` 常量为唯一事实源,详见 `.trae/rules/nuxus规则.md §5`。
+> 完整事件清单见 `crates/event-bus/src/types.rs`。`BudgetExceeded` 的 `severity()` 必须 = `EventSeverity::Critical`(C2 修复,2026-06-25;代码权威源 `crates/event-bus/src/registry.rs` 的 `define_event_registry!` 注册表——每行 `Variant => Severity, Topic;`,展开出 `severity()`/`topic()`/`type_name()`/`metadata()` 四个无通配 match,新增变体不定级即编译失败;**勿引行号,会漂移**)。`AgentTaskFailed` 自 v2.0.0-omega 起亦为 Critical(§6.2 红线,走 mpsc 旁路通道)。Critical mpsc 旁路清单与规模(2026-11-22:17/总 21)以 `bus.rs::is_critical_mpsc_event()` 与 `CRITICAL_MPSC_VARIANTS`/`CRITICAL_TOTAL` 常量为唯一事实源,详见 `.trae/rules/nuxus规则.md §5`。
 
 ---
 
@@ -620,7 +620,10 @@ cargo audit --deny unmaintained --deny unsound `
   --ignore RUSTSEC-2026-0002 `
   --ignore RUSTSEC-2024-0436 `
   --ignore RUSTSEC-2025-0141 `
-  --ignore RUSTSEC-2025-0119 --ignore RUSTSEC-2026-0253
+  --ignore RUSTSEC-2025-0119 --ignore RUSTSEC-2026-0253 `
+  --ignore RUSTSEC-2026-0543 `
+  --ignore RUSTSEC-2026-0319 `
+  --ignore RUSTSEC-2024-0449
 
 
 # 3a. audit 口径一致性自证（ADR-167 决策 4：CI 与本清单、CLAUDE.md 三处必须逐字等价）

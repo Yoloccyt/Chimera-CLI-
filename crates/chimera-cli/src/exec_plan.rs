@@ -4,7 +4,7 @@
 //! 把声明式 [`ToolPlan`] 接进真实工具执行内核：
 //! - [`BuiltinToolExecutor`]：进程内置工具（`text.echo` / `fs.read` / `fs.list`），
 //!   路径受限（仅相对路径、拒绝 `..`），`fs.read` 有 256 KiB 上限；
-//! - [`RuntimeToolExecutor`]：委托 [`ToolRuntime`] 四环链
+//! - [`RuntimeToolExecutor`]：委托 [`SandBoxedDispatchChain`] 四环链
 //!   （policy → sandbox → route → transport），错误自带 `policy:` / `sandbox:` 归因前缀；
 //! - [`OpTimeoutExecutor`]：单操作超时层；
 //! - [`run_plan_with_failures`] / [`run_plan`]：计划级执行 + 三层超时防护 + SccCache 单点回写。
@@ -21,10 +21,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use gqep_executor::tool_runtime::ToolRuntime;
+use gqep_executor::tool_runtime::SandBoxedDispatchChain;
+use gqep_executor::toolplan_runner::NodeExecCtx;
 use gqep_executor::{PlanGuards, PlanRunner, PlanSummary, ToolExecutor};
 use nexus_contracts::spec::tool_plan::ToolPlan;
 use nexus_contracts::tool_plan::{PlanError, SideEffectDecl};
+use nexus_contracts::tool_result::{ToolExecResult, ToolExecStatus};
 use scc_cache::{ContextEntry, ContextId};
 
 use crate::composition::AppContext;
@@ -39,7 +41,7 @@ pub(crate) const FS_READ_MAX_BYTES: u64 = 256 * 1024;
 
 /// 进程内置工具执行器 — `text.echo` / `fs.read` / `fs.list`
 ///
-/// 作为 [`ToolRuntime`] 的真实 transport delegate 使用；未知工具**恒失败**，
+/// 作为 [`SandBoxedDispatchChain`] 的真实 transport delegate 使用；未知工具**恒失败**，
 /// 绝不返回成功（避免把「未实现」伪装成「执行成功」）。
 #[derive(Debug, Default, Clone, Copy)]
 pub struct BuiltinToolExecutor;
@@ -173,22 +175,36 @@ pub(crate) fn safe_relative_path(raw: &str, tool: &str) -> Result<PathBuf, Strin
     Ok(path.to_path_buf())
 }
 
-/// 四环链执行器 — 委托 [`ToolRuntime::execute`]（policy → sandbox → route → transport）
+/// 四环链执行器 — 委托 [`SandBoxedDispatchChain::execute`]（policy → sandbox → route → transport）
 ///
-/// WHY 不直接给 L7 的 `ToolRuntime` 加 blanket impl：L7 已持有 `ToolExecutor` 实现，
+/// WHY 不直接给 L7 的 `SandBoxedDispatchChain` 加 blanket impl：L7 已持有 `ToolExecutor` 实现，
 /// 本层只做「计划装配点的显式命名」，避免跨层实现耦合。
 pub struct RuntimeToolExecutor {
     /// 四环链运行时（共享 Arc）
-    pub inner: Arc<ToolRuntime>,
+    pub inner: Arc<SandBoxedDispatchChain>,
 }
 
 #[async_trait]
 impl ToolExecutor for RuntimeToolExecutor {
+    // W4b（ADR-325 D6）：execute 已 deprecated——本层保留 legacy 面一个版本窗，
+    // 消费方一律走下方 typed 转发。
+    #[allow(deprecated)]
     async fn execute(&self, tool_name: &str, args_json: &str) -> Result<String, String> {
         ToolExecutor::execute(self.inner.as_ref(), tool_name, args_json).await
     }
 
-    /// 能力视图必须逐层转发到 [`ToolRuntime`]
+    /// typed 终点转发（W4b / ADR-325 D6）：ctx 全穿透到四环链 typed 面
+    /// （截断标志与层型归因自此抵达计划层，`error_text` 文案契约见 V11 映射表）。
+    async fn execute_typed(
+        &self,
+        ctx: &NodeExecCtx<'_>,
+        tool_name: &str,
+        args_json: &str,
+    ) -> ToolExecResult {
+        ToolExecutor::execute_typed(self.inner.as_ref(), ctx, tool_name, args_json).await
+    }
+
+    /// 能力视图必须逐层转发到 [`SandBoxedDispatchChain`]
     ///
     /// WHY 关键:`PlanRunner` 的 `effective_side_effect` 拿到的是**装饰器链最外层**，
     /// 任何一跳省略本方法都会让能力表在现网静默失效（而单测直接用 ProbeExecutor
@@ -207,6 +223,25 @@ impl ToolExecutor for RuntimeToolExecutor {
     fn declared_side_effects(&self) -> Vec<(String, SideEffectDecl)> {
         ToolExecutor::declared_side_effects(self.inner.as_ref())
     }
+
+    fn declared_access(&self, tool_name: &str) -> nexus_contracts::spec::tool_access::AccessSet {
+        self.inner.declared_access(tool_name)
+    }
+
+    fn declared_access_for(
+        &self,
+        tool_name: &str,
+        args_json: &str,
+    ) -> nexus_contracts::spec::tool_access::AccessSet {
+        self.inner.declared_access_for(tool_name, args_json)
+    }
+
+    fn manages_shared_budget(
+        &self,
+        arbiter: &Arc<gqep_executor::tool_plane::BudgetArbiter>,
+    ) -> bool {
+        self.inner.manages_shared_budget(arbiter)
+    }
 }
 
 /// 单操作超时执行器 — 每个工具调用独立 `tokio::time::timeout`
@@ -219,6 +254,8 @@ pub struct OpTimeoutExecutor {
 
 #[async_trait]
 impl ToolExecutor for OpTimeoutExecutor {
+    // W4b（ADR-325 D6）：execute 已 deprecated——本层保留 legacy 面一个版本窗。
+    #[allow(deprecated)]
     async fn execute(&self, tool_name: &str, args_json: &str) -> Result<String, String> {
         match tokio::time::timeout(
             self.per_op_timeout,
@@ -234,38 +271,31 @@ impl ToolExecutor for OpTimeoutExecutor {
         }
     }
 
-    // 能力视图逐层转发（见 RuntimeToolExecutor 的同名方法注释）
-    fn capability_of(&self, tool_name: &str) -> Option<SideEffectDecl> {
-        self.inner.capability_of(tool_name)
-    }
-
-    fn declared_tools(&self) -> Vec<String> {
-        self.inner.declared_tools()
-    }
-
-    // 批量副作用声明逐层转发（R11 W1 / ADR-295 D1，同 capability_of 纪律）
-    fn declared_side_effects(&self) -> Vec<(String, SideEffectDecl)> {
-        self.inner.declared_side_effects()
-    }
-}
-
-/// 失败计数装饰器 — `PlanSummary` 无逐节点状态，本层统计工具失败节点数
-struct CountingExecutor {
-    /// 被装饰执行器
-    inner: Arc<dyn ToolExecutor>,
-    /// 失败节点计数（共享给 `run_plan_with_failures`）
-    failed: Arc<AtomicUsize>,
-}
-
-#[async_trait]
-impl ToolExecutor for CountingExecutor {
-    async fn execute(&self, tool_name: &str, args_json: &str) -> Result<String, String> {
-        match self.inner.execute(tool_name, args_json).await {
-            Ok(value) => Ok(value),
-            Err(err) => {
-                self.failed.fetch_add(1, Ordering::Relaxed);
-                Err(err)
-            }
+    /// typed 终点（W4b / ADR-325 D6）：单操作超时映射为
+    /// [`ToolExecStatus::Timeout`]（精确 deadline 归因）；内层失败/截断原样
+    /// 透传（ctx 全穿透）。超时文案由 legacy `tool op timeout after ...`
+    /// 收敛为 typed `timeout: {tool} after {n}ms`（V11 映射表登记）。
+    async fn execute_typed(
+        &self,
+        ctx: &NodeExecCtx<'_>,
+        tool_name: &str,
+        args_json: &str,
+    ) -> ToolExecResult {
+        let call_id = format!("{}-{}", ctx.plan.plan_id, ctx.node_id);
+        match tokio::time::timeout(
+            self.per_op_timeout,
+            self.inner.execute_typed(ctx, tool_name, args_json),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => ToolExecResult::failed(
+                call_id,
+                ToolExecStatus::Timeout {
+                    tool: tool_name.to_string(),
+                    deadline_ms: self.per_op_timeout.as_millis() as u64,
+                },
+            ),
         }
     }
 
@@ -281,6 +311,96 @@ impl ToolExecutor for CountingExecutor {
     // 批量副作用声明逐层转发（R11 W1 / ADR-295 D1，同 capability_of 纪律）
     fn declared_side_effects(&self) -> Vec<(String, SideEffectDecl)> {
         self.inner.declared_side_effects()
+    }
+
+    fn declared_access(&self, tool_name: &str) -> nexus_contracts::spec::tool_access::AccessSet {
+        self.inner.declared_access(tool_name)
+    }
+
+    fn declared_access_for(
+        &self,
+        tool_name: &str,
+        args_json: &str,
+    ) -> nexus_contracts::spec::tool_access::AccessSet {
+        self.inner.declared_access_for(tool_name, args_json)
+    }
+
+    fn manages_shared_budget(
+        &self,
+        arbiter: &Arc<gqep_executor::tool_plane::BudgetArbiter>,
+    ) -> bool {
+        self.inner.manages_shared_budget(arbiter)
+    }
+}
+
+/// 失败计数装饰器 — `PlanSummary` 无逐节点状态，本层统计工具失败节点数
+struct CountingExecutor {
+    /// 被装饰执行器
+    inner: Arc<dyn ToolExecutor>,
+    /// 失败节点计数（共享给 `run_plan_with_failures`）
+    failed: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl ToolExecutor for CountingExecutor {
+    // W4b（ADR-325 D6）：execute 已 deprecated——本层保留 legacy 面一个版本窗。
+    #[allow(deprecated)]
+    async fn execute(&self, tool_name: &str, args_json: &str) -> Result<String, String> {
+        match self.inner.execute(tool_name, args_json).await {
+            Ok(value) => Ok(value),
+            Err(err) => {
+                self.failed.fetch_add(1, Ordering::Relaxed);
+                Err(err)
+            }
+        }
+    }
+
+    /// typed 终点（W4b / ADR-325 D6）：非 Ok 态计数后原样透传（ctx 全穿透），
+    /// 失败计数口径与 legacy `execute` 面（Err ⇒ 计数）一致。
+    async fn execute_typed(
+        &self,
+        ctx: &NodeExecCtx<'_>,
+        tool_name: &str,
+        args_json: &str,
+    ) -> ToolExecResult {
+        let result = self.inner.execute_typed(ctx, tool_name, args_json).await;
+        if !matches!(result.status, ToolExecStatus::Ok) {
+            self.failed.fetch_add(1, Ordering::Relaxed);
+        }
+        result
+    }
+
+    // 能力视图逐层转发（见 RuntimeToolExecutor 的同名方法注释）
+    fn capability_of(&self, tool_name: &str) -> Option<SideEffectDecl> {
+        self.inner.capability_of(tool_name)
+    }
+
+    fn declared_tools(&self) -> Vec<String> {
+        self.inner.declared_tools()
+    }
+
+    // 批量副作用声明逐层转发（R11 W1 / ADR-295 D1，同 capability_of 纪律）
+    fn declared_side_effects(&self) -> Vec<(String, SideEffectDecl)> {
+        self.inner.declared_side_effects()
+    }
+
+    fn declared_access(&self, tool_name: &str) -> nexus_contracts::spec::tool_access::AccessSet {
+        self.inner.declared_access(tool_name)
+    }
+
+    fn declared_access_for(
+        &self,
+        tool_name: &str,
+        args_json: &str,
+    ) -> nexus_contracts::spec::tool_access::AccessSet {
+        self.inner.declared_access_for(tool_name, args_json)
+    }
+
+    fn manages_shared_budget(
+        &self,
+        arbiter: &Arc<gqep_executor::tool_plane::BudgetArbiter>,
+    ) -> bool {
+        self.inner.manages_shared_budget(arbiter)
     }
 }
 
@@ -329,6 +449,9 @@ impl PlanGuardOverrides {
             // CLI 无对应覆写开关 ⇒ 原样透传基线值：本结构的方法契约是"只能收紧、绝不放宽"，
             // 凭空给一个默认值会悄悄改变 `run_with` 的在飞窗口上界。
             max_parallel: base.max_parallel,
+            // 同上传透传（ADR-333 D3）：CLI 无写窗口覆写开关，Exclusive/Batched
+            // 由配置基线决定，覆写层不替他做选择。
+            write_window: base.write_window,
         }
     }
 }
@@ -470,7 +593,9 @@ pub async fn run_plan_with_failures_timed(
         inner: timed,
         failed: Arc::clone(&failed),
     });
-    let runner = PlanRunner::new(executor, guards).with_concurrency(concurrency);
+    let runner = PlanRunner::new(executor, guards)
+        .with_concurrency(concurrency)
+        .with_arbiter(ctx.tool_plane.shared_arbiter().cloned());
 
     // 外层兜底：计划级 × 2，防止实现缺陷导致永久挂起
     let outer_timeout = Duration::from_millis(plan_timeout_ms.saturating_mul(2).max(1));
@@ -501,6 +626,8 @@ fn write_scc_entry(ctx: &AppContext, summary: &PlanSummary, failed_nodes: usize)
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
+// W4b（ADR-325 D6）：legacy `execute` 已 deprecated 一个版本窗，本夹具直调保留
+#[allow(deprecated)]
 mod tests {
     use super::*;
     use proptest::prelude::*;
@@ -568,7 +695,7 @@ mod tests {
     }
 
     /// R11 W1（ADR-295 D1）：CountingExecutor 的批量声明表逐层转发——
-    /// 计数层是生产计划链最外层（Counting → OpTimeout → Runtime → ToolRuntime），
+    /// 计数层是生产计划链最外层（Counting → OpTimeout → Runtime → SandBoxedDispatchChain），
     /// 任何一层漏转发，MCP 配置驱动的只读声明就到不了 `effective_side_effect`
     /// 查表点（并行封顶保持 0）。修复前本测试必红（trait 默认空集）。
     #[tokio::test]
@@ -582,6 +709,16 @@ mod tests {
             }
             fn declared_side_effects(&self) -> Vec<(String, SideEffectDecl)> {
                 vec![("mcp.acme.search".to_string(), SideEffectDecl::ReadOnly)]
+            }
+            fn declared_access(
+                &self,
+                _tool_name: &str,
+            ) -> nexus_contracts::spec::tool_access::AccessSet {
+                [nexus_contracts::spec::tool_access::ResourceRef::path(
+                    "repo/search",
+                )]
+                .into_iter()
+                .collect()
             }
         }
 
@@ -600,6 +737,10 @@ mod tests {
         );
         assert_eq!(table[0].0, "mcp.acme.search");
         assert_eq!(table[0].1, SideEffectDecl::ReadOnly);
+        let access = counting.declared_access("mcp.acme.search");
+        assert!(access.iter().any(|resource| matches!(resource,
+            nexus_contracts::spec::tool_access::ResourceRef::Path(path) if path == "repo\\search"
+        )), "资源声明必须穿透计数层+超时层，实得 {access:?}");
     }
 
     /// 单操作超时三层收敛：CLI/配置默认 → 计划级 → 全局 gather（>0 才参与）

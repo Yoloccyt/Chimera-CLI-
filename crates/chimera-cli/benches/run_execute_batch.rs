@@ -1,11 +1,11 @@
 //! `run --execute` 批量派发「串行 vs 有界并行」同轮对照基准（ADR-247 / W2）
 //!
-//! WHY 此 bench：F-13 闭环前，`ToolRuntime::execute_batch` 的 4.4× 加速只在
+//! WHY 此 bench：F-13 闭环前，`SandBoxedDispatchChain::execute_batch` 的 4.4× 加速只在
 //! gqep-executor 的 bench 成立，**生产装配路径**（`with_optional_delegate`，
 //! ADR-244 D1）无任何测量。本 bench 在 chimera-cli 侧经生产装配入口构造
-//! ToolRuntime（注入固定延迟执行器模拟真实工具 I/O，零副作用），同轮同机对照：
-//! - `runx_serial_1ms/64`：逐条 `ToolRuntime::dispatch`（优化前唯一生产路径）
-//! - `runx_parallel_1ms/64`：`ToolRuntime::execute_batch`（有界并发，
+//! SandBoxedDispatchChain（注入固定延迟执行器模拟真实工具 I/O，零副作用），同轮同机对照：
+//! - `runx_serial_1ms/64`：逐条 `SandBoxedDispatchChain::dispatch`（优化前唯一生产路径）
+//! - `runx_parallel_1ms/64`：`SandBoxedDispatchChain::execute_batch`（有界并发，
 //!   默认 `BatchLimits`——ADR-247 的首个生产调用方路径）
 //! - `runx_{serial,parallel}_ms0/64`：零延迟编排开销对照
 //!   （ADR-239 D6：零延迟下并行略慢属预期，防止误判为回归）
@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use criterion::{criterion_group, criterion_main, Criterion};
-use gqep_executor::tool_runtime::{BatchLimits, DispatchRequest, ToolRuntime};
+use gqep_executor::tool_runtime::{BatchLimits, DispatchRequest, SandBoxedDispatchChain};
 use gqep_executor::ToolExecutor;
 use seccore::execpolicy::PolicyAction;
 use tokio::runtime::Runtime;
@@ -43,10 +43,10 @@ impl ToolExecutor for DelayExecutor {
     }
 }
 
-/// 经**生产装配入口**构造 ToolRuntime（ADR-244 D1 同款：空规则 + Allow 缺省），
+/// 经**生产装配入口**构造 SandBoxedDispatchChain（ADR-244 D1 同款：空规则 + Allow 缺省），
 /// 确保被测对象是「组合根装出来的那种四环链」而非裸批量内核。
-fn production_runtime(delay_ms: u64) -> ToolRuntime {
-    ToolRuntime::with_optional_delegate(
+fn production_runtime(delay_ms: u64) -> SandBoxedDispatchChain {
+    SandBoxedDispatchChain::with_optional_delegate(
         Some(Arc::new(DelayExecutor { delay_ms })),
         Vec::new(),
         PolicyAction::Allow,

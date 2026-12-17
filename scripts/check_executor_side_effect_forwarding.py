@@ -8,7 +8,7 @@
 WHY 这条规则：能力视图三方法（capability_of / declared_tools /
 declared_side_effects）是装饰器/包装器的「转发契约面」。
 declared_side_effects 是 R9 后加的方法——exec_plan.rs 三个装饰器、
-ToolRuntime、ExecPolicyToolExecutor 都只转发前两个 ⇒ 配置驱动的批量
+四环链 SandBoxedDispatchChain、ExecPolicyToolExecutor 都只转发前两个 ⇒ 配置驱动的批量
 声明表在装饰器链被静默丢弃，MCP 并行封顶保持 0（ADR-295 背景③）。
 「同时覆写前两者」是「本 impl 是能力视图转发面」的可靠签名——只覆写
 execute 的最小实现、只覆写 capability_of 的探针夹具都不是，不误报。

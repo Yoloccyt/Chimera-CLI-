@@ -231,7 +231,7 @@ impl ShadowModeCircuitBreaker {
     ///
     /// 1. 已跳闸 → 保持跳闸,Denied(不可逆,忽略本次观测内容)
     /// 2. 任一 Violated → 跳闸,记录反例,Denied
-    /// 3. ≥1 Satisfied 且 0 Violated → 保持 Armed,Permitted
+    /// 3. ≥1 samples_tested > 0 的 Satisfied 且 0 Violated → 保持 Armed,Permitted
     /// 4. 全 Skipped / 空 → 保持 Armed,瞬态 Denied(证据不足)
     ///
     /// # 参数
@@ -240,7 +240,7 @@ impl ShadowModeCircuitBreaker {
     /// # 返回
     /// RL 更新门控裁决(Permitted / Denied)
     pub fn observe(&mut self, results: &[VerificationResult]) -> RlGateVerdict {
-        self.observations += 1;
+        self.observations = self.observations.saturating_add(1);
 
         // 1. 已跳闸:不可逆,忽略本次观测(fail-closed)
         if self.state == BreakerState::Tripped {
@@ -275,7 +275,9 @@ impl ShadowModeCircuitBreaker {
         }
 
         // 3. 需正面证据:至少一个 Satisfied 才放行(非"没问题就放行")
-        let has_satisfied = results.iter().any(VerificationResult::is_satisfied);
+        let has_satisfied = results.iter().any(|result| {
+            matches!(result, VerificationResult::Satisfied { samples_tested } if *samples_tested > 0)
+        });
         if has_satisfied {
             RlGateVerdict::Permitted
         } else {
@@ -426,6 +428,22 @@ mod tests {
         // 有正面证据(Satisfied)且无违规 → 许可
         let verdict = cb.observe(&[satisfied(), skipped()]);
         assert!(verdict.is_permitted());
+    }
+
+    #[test]
+    fn test_zero_sample_satisfied_is_not_positive_evidence() {
+        let mut cb = ShadowModeCircuitBreaker::new();
+        let verdict = cb.observe(&[VerificationResult::Satisfied { samples_tested: 0 }]);
+        assert!(!verdict.is_permitted());
+        assert!(!cb.is_tripped());
+    }
+
+    #[test]
+    fn test_observations_saturate() {
+        let mut cb = ShadowModeCircuitBreaker::new();
+        cb.observations = u64::MAX;
+        assert!(cb.observe(&[satisfied()]).is_permitted());
+        assert_eq!(cb.observations(), u64::MAX);
     }
 
     #[test]

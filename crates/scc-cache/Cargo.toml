@@ -7,14 +7,16 @@ license.workspace = true
 [dependencies]
 # L1 Core: nexus-core 提供 id_newtype! 宏
 nexus-core = { workspace = true }
-# L0 Contracts: PrefetchPolicy / PrefetchStrategy 预取策略契约（P4-W14.2 S3 接缝）
-# WHY(P4-W14.2): PrefetchPolicy 定义在 L0 nexus-contracts,scc-cache(L3)向下依赖符合 §2.2 铁律
+# L0 Contracts: 三因子/卡片类型（semantic_cache 的 CLV 余弦实现消费 util 面）
+# WHY(P4-W14.2 历注): 原 PrefetchPolicy/PrefetchStrategy 依赖随 ADR-329 W-B 预取面
+# 整删而消失（PrefetchStrategy 迁 rl_types,RL 域自持）;nexus-contracts 依赖保留
+# 是因 semantic_cache 仍消费其 util/util.rs 的 cosine_similarity_slices。
 nexus-contracts = { workspace = true }
-# L1 Core: EventBus 跨层通信,发布 CacheHit/CacheMiss/CachePrefetched/CacheStatsReported 事件
+# L1 Core: EventBus 跨层通信,发布 CacheHit/CacheMiss/CacheStatsReported 事件
 event-bus = { workspace = true }
 # ADR-322:L0-B 事件目录(NexusEvent + payloads + EventTopic);直连此处,不再经 event-bus 的 compat-2x re-export
 nexus-events = { workspace = true }
-# 异步运行时(预取后台任务 tokio::spawn)
+# 异步运行时(事件发布与测试上下文；ADR-328 W4-4 起预取预热已同步化，不再 spawn 后台任务)
 tokio = { workspace = true }
 # 序列化:ContextId 的 newtype 派生
 serde = { workspace = true, features = ["derive"] }
@@ -24,14 +26,14 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 # 线程安全分片锁(缓存条目并发读写)
 dashmap = { workspace = true }
-# UUID(EventMetadata 生成)
 # 时间戳(EventMetadata 生成)
 chrono = { workspace = true }
-# SQLite WAL 持久化(Task 6.2:SqliteWal 真实持久化实现)
+# ADR-328 W2-3：rusqlite 随 WAL 面（1,105 行）整体退场——WAL 面是本 crate 唯一的
+# rusqlite 使用点（实测：退场后 src/ 内 rusqlite 引用 = 0）⇒ 依赖一并摘除，
+# `G-30/G-31 check_declared_dep_usage` 的「声明未用」红因此被消除。
 # WHY rusqlite:workspace 已收录 0.32 + bundled + chrono;
 #   bundled 自动编译 SQLite,Windows 上无需系统预装;
 #   内部 FFI unsafe 不传播到当前 crate(#![forbid(unsafe_code)] 仅约束本 crate 源码)
-rusqlite = { workspace = true }
 
 [dev-dependencies]
 # 基准测试框架
@@ -49,12 +51,8 @@ sha2 = { workspace = true }
 name = "cache_hit"
 harness = false
 
-# Week 8 Task 1.1:WAL 崩溃恢复压测基准
-# 1000 次崩溃恢复无数据丢失验证 + 单次恢复延迟测量
-[[bench]]
-name = "wal_recovery"
-harness = false
-
+# ADR-328 W2-3：wal_recovery 基准随 WAL 面整体退场——它的被测对象（SqliteWal 的
+# 崩溃恢复）已不存在，留着即对着不存在的面量性能。
 # ADR-069:语义缓存基准(查询 <50μs / 插入 <20μs / SHA-256 x2 <5μs)
 [[bench]]
 name = "semantic_cache_bench"

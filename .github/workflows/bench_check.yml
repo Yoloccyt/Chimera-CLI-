@@ -4,7 +4,7 @@ name: Benchmark Check
 # Task 2.4 — criterion benchmark CI 阈值强制
 #
 # 触发:
-#   - PR 到 main/master(路径过滤:仅 benches/Cargo.toml 变更时)
+#   - PR 到 main/master(路径过滤:benches/Cargo.toml 与已登记热路 src 变更)
 #   - push tag v*.*.*-omega(发布前最终验证)
 #   - workflow_dispatch(手动触发,便于调试)
 #
@@ -59,6 +59,9 @@ on:
       # 本 workflow —— 而 tool_plan/llm_tool_loop_bench 量的正是这一层。改坏
       # scheduler.rs 而 PR 不碰 benches/，并行语义的回退要等到日跑才露头。
       - 'crates/gqep-executor/src/**'
+      # A13：L5 纯 src 改动也必须触发性能门（repo-wiki/gsoe 热路）。
+      - 'crates/repo-wiki/src/**'
+      - 'crates/gsoe-evolution/src/**'
       - 'scripts/check_cli_startup.*'
   push:
     tags:
@@ -89,10 +92,9 @@ jobs:
     #   ① 计时完整性：criterion 的 median 是判据本体，同一 runner 上并发跑多个
     #      bench 会让 CPU/内存带宽互相争抢，读数直接失真 —— "阈值判定结果必须与
     #      串行基线一致"这条硬约束排除了"同 job 并行"。
-    #   ② 跨 job matrix 需要把各 leg 的 target/criterion/ 合并回一个裁决面；而
-    #      `check_perf_redlines.py thresholds` 对**零匹配**的键是 advisory
-    #      [SKIP-GHOST]（不致命，见其 mode_thresholds 注释），故任何一条产物在
-    #      合并时丢失都会被静默读成"该键没跑"而不是红 —— 正是本波要消灭的假绿形态。
+    #   ② 跨 job matrix 需要把各 leg 的 target/criterion/ 合并回一个裁决面；
+    #      `check_perf_redlines.py thresholds --strict` 已把零匹配幽灵键变为致命，
+    #      但矩阵合并仍需额外的产物数量对拍，缺一份即红后才能安全并行。
     #      ⇒ 要做并行必须先建"合并 + 产物数量对拍（缺一份即红）"的配套门，
     #      属独立子波次，不在本次执行面收敛范围。
     steps:
@@ -172,7 +174,6 @@ jobs:
           run_bench compute_masks     cargo bench -p osa-coordinator --bench compute_masks
           run_bench delegation        cargo bench -p chimera-mas --bench delegation_bench
           run_bench cache_hit         cargo bench -p scc-cache --bench cache_hit
-          run_bench tiering           cargo bench -p cmt-tiering --bench lsct_tiering_benchmark
           run_bench gather            cargo bench -p gqep-executor --bench gather
           # ===== 工具链并行化重构（ADR-239）新增 =====
           # 四环链分层归因 + 批量派发吞吐对照 + CLI 启动分段 + TUI tick + MCP registry 查找。
@@ -202,9 +203,7 @@ jobs:
           run_bench bus_bench         cargo bench -p event-bus --bench bus_bench
           # R6a（2026-11-16）：telemetry 饱和判定纯函数 bench（perf_thresholds.toml 同步登记）
           run_bench saturation_bench  cargo bench -p nexus-telemetry --bench saturation_bench
-          # P-6 升格（深审 2026-09-25）：cmt 热层 LRU，本地实测 median 45µs
-          # （docs/reports/perf-slo-2026-09-25.md §1.2），与 perf_thresholds.toml 三表同步
-          run_bench hot_lru           cargo bench -p cmt-tiering --bench hot_lru
+          # ADR-328 W2-1：cmt 热层 LRU 性能门（本地实测 median 45µs）随 HotTier 退场移除。
           # P-6 二批（深审 2026-09-25）：nmc 双 bench + gsoe 两热路（实测见 perf-slo-2026-09-25.md）
           run_bench nmc_parallel_encoding cargo bench -p nmc-encoder --bench parallel_encoding
           run_bench nmc_encoding        cargo bench -p nmc-encoder --bench encoding_benchmark
@@ -232,6 +231,11 @@ jobs:
           # 各 8 项（W4a 起 heredoc 已删，TOML 是唯一登记表；I9/I10 键集对拍随之退役）。
           run_bench tool_plan          cargo bench -p gqep-executor --bench tool_plan
           run_bench llm_tool_loop_bench cargo bench -p chimera-cli --bench llm_tool_loop_bench
+          # ADR-355（2026-12-03，L5 波次收口）：共享 DAG 内核（nexus-compute::workflow）
+          # 的领域适配调度面基准（chain64 / wide64 / mixed48 三种 DAG 形状）。
+          # 与 scripts/perf_thresholds.toml 的 [[run_bench]] 同批登记（I7 双源配对）；
+          # 组级阈值键见该文件 [thresholds_ns]/[path_keywords] 的 workflow_scheduler_* 三项。
+          run_bench workflow_scheduler cargo bench -p repo-wiki --bench workflow_scheduler
 
       - name: Assert thresholds
         # W4a（P9 病灶两起实害）：原内嵌 heredoc 的 THRESHOLDS_NS/PATH_KEYWORDS
@@ -245,7 +249,7 @@ jobs:
         # 与同轮新鲜重算逐键对拍。tee 不改变本步成败语义（pipefail 下 python
         # 非 0 仍使本步红）。
         shell: bash
-        run: python3 scripts/check_perf_redlines.py thresholds --criterion-dir target/criterion 2>&1 | tee bench_threshold_legacy.log
+        run: python3 scripts/check_perf_redlines.py thresholds --strict --criterion-dir target/criterion 2>&1 | tee bench_threshold_legacy.log
 
       # W4a 观测位（heredoc 删除后语义迁移）：原 R1-T6 双跑比对（heredoc vs py 核）
       # 的左源已删，本步改为「上一步 CI 落盘结果 vs 同轮新鲜重算」的逐键一致判定

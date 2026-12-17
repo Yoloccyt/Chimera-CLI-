@@ -379,6 +379,7 @@ mod tests {
                 }
                 Ok(DispatchOutcome {
                     content_json: req.args_json.clone(),
+                    truncated: false,
                 })
             })
         }

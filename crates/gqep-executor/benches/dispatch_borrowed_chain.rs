@@ -2,7 +2,7 @@
 //!
 //! # 设计（deepdive §3.6）
 //!
-//! - **同一条生产装配链**：`ToolRuntime::new(Arc::new(EchoExecutor), allow_policy)`
+//! - **同一条生产装配链**：`SandBoxedDispatchChain::new(Arc::new(EchoExecutor), allow_policy)`
 //!   （双参形态，runtime.rs 既有签名）；owned 与 borrowed 臂共用同一实例，
 //!   交替插入同一 `BenchmarkGroup`（同机同进程同轮，禁跨轮对比）。
 //! - 6 测点 = `{owned, borrowed} × {c1, c4, c8}`：c1 = 串行基线；c4/c8 用
@@ -30,7 +30,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use criterion::{criterion_group, criterion_main, Criterion};
 use futures::stream::{FuturesUnordered, StreamExt};
-use gqep_executor::tool_runtime::ToolRuntime;
+use gqep_executor::tool_runtime::SandBoxedDispatchChain;
 use gqep_executor::ToolExecutor;
 use seccore::execpolicy::{ExecPolicy, ExecPolicyRule, PolicyAction, RulePattern};
 use tokio::sync::Semaphore;
@@ -111,8 +111,8 @@ const N: usize = 64;
 
 fn bench_dispatch_borrowed_chain(c: &mut Criterion) {
     let rt = tokio::runtime::Runtime::new().expect("tokio multi-thread runtime build failed");
-    let runtime =
-        ToolRuntime::new(Arc::new(EchoExecutor), allow_policy()).expect("生产装配链应构造成功");
+    let runtime = SandBoxedDispatchChain::new(Arc::new(EchoExecutor), allow_policy())
+        .expect("生产装配链应构造成功");
     let owned_req = request();
     // 借用视图构造在计时区外（借自循环外拥有缓冲）
     let borrowed_req = gqep_executor::tool_runtime::DispatchRequestRef::from(&owned_req);

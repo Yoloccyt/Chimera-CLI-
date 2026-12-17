@@ -3,7 +3,7 @@
 //! ROLE:     事件目录 — NEXUS-OMEGA 跨层通信的纯类型契约面(ADR-322)
 //! BACKEND:  memory
 //! PRODUCERS: 0 -
-//! CONSUMERS: 35 chimera-cli,chimera-mas,chimera-tui,chtc-bridge,cmt-tiering…
+//! CONSUMERS: 34 chimera-cli,chimera-mas,chimera-tui,chtc-bridge,csn-substitutor…
 //! MATURITY: TRUE
 //! CRATE-CONTRACT END
 //! 事件目录 — NEXUS-OMEGA 跨层通信的纯类型契约面(ADR-322)

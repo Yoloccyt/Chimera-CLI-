@@ -134,3 +134,26 @@ fail-fast = false
 [profile.slo.slow-timeout]
 period = '120s'
 terminate-after = 3
+
+# =============================================================================
+# L5 HNSW 重建测试串行组
+#
+# WHY: hnsw_rebuild_invariants / hnsw_rebuild_scale 的每个用例都独占一次全量
+# HNSW 重建(SEED_ENTRIES=1_200 debug 实测 duration_ms=6743),且共享
+# `bridge()` 全局 rayon 池(num_cpus−2=14 线程,bridge/mod.rs:167-184)与
+# tokio blocking 池。并行执行会:
+#   ① 互相污染 write_during_build 的 120ms 构建窗口与 deadline_cancelled 的
+#      1500ms deadline 窗口(两者都是时序敏感断言);
+#   ② 50K/100K 档峰值(0.71/1.15 GiB)叠加即 OOM(本机可用仅 2.33 GiB)。
+#
+# 写法依据(2026-12-04 实测验证 rc=0):`[test-groups]` 只能**顶层**声明
+# (per-profile 键是 unknown key,见本文件 slo 档注释 ①),配
+# `[[profile.default.overrides]]` 的 `filter` 须能在选择集上命中。
+# 包级 `-p repo-wiki` 运行不受影响(已实测 `cargo nextest list -p repo-wiki` rc=0)。
+# =============================================================================
+[test-groups]
+l5-hnsw-rebuild-serial = { max-threads = 1 }
+
+[[profile.default.overrides]]
+filter = 'binary(hnsw_rebuild_invariants) | binary(hnsw_rebuild_scale)'
+test-group = 'l5-hnsw-rebuild-serial'

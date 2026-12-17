@@ -27,7 +27,10 @@ pub struct EvolutionPolicy {
     pub selection_pressure: f32,
     /// 精英保留比例 [0.0, 1.0]
     pub elite_ratio: f32,
-    /// 每轮采样轨迹数
+    /// 每轮采样轨迹数(运行时权威源)
+    ///
+    /// WHY 是权威源(ADR-359 D-5):采样规模随策略演进并被持久化/恢复
+    /// (`restore_core_state`),`GsoeConfig::default_rollout_count` 只是初始种子。
     pub rollout_count: u32,
 }
 
@@ -44,9 +47,9 @@ impl EvolutionPolicy {
                 reason: format!("mutation_rate={mutation_rate} 超出 [0.0, 1.0]"),
             });
         }
-        if selection_pressure < 0.0 {
+        if !selection_pressure.is_finite() || selection_pressure < 0.0 {
             return Err(crate::error::GsoeError::InvalidPolicy {
-                reason: format!("selection_pressure={selection_pressure} 不能为负"),
+                reason: format!("selection_pressure={selection_pressure} 必须有限且非负"),
             });
         }
         if !(0.0..=1.0).contains(&elite_ratio) {
@@ -54,9 +57,19 @@ impl EvolutionPolicy {
                 reason: format!("elite_ratio={elite_ratio} 超出 [0.0, 1.0]"),
             });
         }
+        // WHY 双边界:下界是 GRPO 组内优势的统计前提;上界是内存放大防护
+        // (D-14),与 `GsoeConfig::validate` 共用同一上限,两条入口一致 fail-closed。
         if rollout_count < 2 {
             return Err(crate::error::GsoeError::InvalidPolicy {
                 reason: format!("rollout_count={rollout_count} 至少为 2(GRPO 组内优势需要)"),
+            });
+        }
+        if rollout_count > crate::config::MAX_ROLLOUT_COUNT {
+            return Err(crate::error::GsoeError::InvalidPolicy {
+                reason: format!(
+                    "rollout_count={rollout_count} 超过上限 {}(内存边界)",
+                    crate::config::MAX_ROLLOUT_COUNT
+                ),
             });
         }
         Ok(Self {
@@ -156,7 +169,10 @@ pub struct FitnessReport {
 pub struct EvolutionResult {
     /// 进化后的新策略
     pub new_policy: EvolutionPolicy,
-    /// 相对上一代的改进幅度(新平均适应度 - 旧平均适应度)
+    /// 改进幅度 = 新策略平均适应度 - 旧策略平均适应度(可负:负值表示退化)
+    ///
+    /// WHY 可负(ADR-359 D-4):改进幅度按**新旧策略各测一次**同 seed 采样求得,
+    /// 而非「同代 elite 均值 - 同代种群均值」——后者恒 ≥ 0,永远无法表达退化。
     pub improvement: f32,
     /// 进化世代数(从 1 开始)
     pub generation: u64,
@@ -192,6 +208,32 @@ mod tests {
     fn test_evolution_policy_rollout_count_too_small() {
         let err = EvolutionPolicy::new(0.1, 1.5, 0.2, 1).unwrap_err();
         assert!(matches!(err, crate::error::GsoeError::InvalidPolicy { .. }));
+    }
+
+    #[test]
+    fn test_evolution_policy_rejects_non_finite_selection_pressure() {
+        for pressure in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let error = EvolutionPolicy::new(0.1, pressure, 0.2, 8).unwrap_err();
+            assert!(matches!(
+                error,
+                crate::error::GsoeError::InvalidPolicy { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn test_evolution_policy_rejects_rollout_over_max() {
+        // D-14:策略边界与配置边界共用 MAX_ROLLOUT_COUNT 上限。
+        let error =
+            EvolutionPolicy::new(0.1, 1.5, 0.2, crate::config::MAX_ROLLOUT_COUNT + 1).unwrap_err();
+        assert!(matches!(
+            error,
+            crate::error::GsoeError::InvalidPolicy { .. }
+        ));
+        assert!(
+            EvolutionPolicy::new(0.1, 1.5, 0.2, crate::config::MAX_ROLLOUT_COUNT).is_ok(),
+            "恰好等于上限的采样数应允许"
+        );
     }
 
     #[test]

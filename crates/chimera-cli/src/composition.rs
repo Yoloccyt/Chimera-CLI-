@@ -19,69 +19,1142 @@
 //! 生产代码命令级自建总线装配点已清零；doctor 的 `check_event_bus` 消费
 //! 组合根共享 bus 并统计订阅者数（健康探针，非命令装配，有意保留）。
 
-use crate::config::{ChimeraConfig, ToolPolicyAction};
+use crate::config::{ChimeraConfig, ToolBudgetMode, ToolPolicyAction};
+use crate::config_types::{RepoWikiConfig, WorkflowConfig};
 use anyhow::{Context, Result};
 use event_bus::{logging::BusLogger, EventBus};
 use gqep_executor::tool_plane::ToolProvider as _;
+use gsoe_evolution::{
+    EvolutionFeedbackState, EvolutionOperatorRouter, FeedbackMetrics, SharedOperatorRouter,
+    ThreeFactorSelector,
+};
 use nexus_app_server::{AppServer, AppServerConfig, QuestBackend};
+use nexus_contracts::workflow_contract::{
+    NodeId, NodeSpec, ResourceBudget, ResourceClass, RetryPolicy, WorkflowKind, WorkflowNodeState,
+    WorkflowPort, WorkflowRunState, WorkflowSnapshot, WorkflowSubmission,
+};
 use quest_engine::QuestEngine;
+use repo_wiki::workflow::WikiWorkflowPort;
+use repo_wiki::WikiStore;
 use std::sync::{Arc, OnceLock};
 
 // R2 解冻阶段③ 前置：进化编排器（T3.1,feature-gated）
 #[cfg(feature = "r2_unfreeze")]
+use decay_engine::formal::{
+    CriticMonotonicityChecker, DecayConsistencyChecker, InvariantClosureChecker, LineageChecker,
+    LineageGraph,
+};
+#[cfg(feature = "r2_unfreeze")]
 use decay_engine::ShadowModeCircuitBreaker;
 #[cfg(feature = "r2_unfreeze")]
+use gsoe_evolution::formal_gate::FormalEvidenceCollector;
+#[cfg(feature = "r2_unfreeze")]
+use gsoe_evolution::types::EvolutionPolicy;
+#[cfg(feature = "r2_unfreeze")]
+use gsoe_evolution::workflow_adapter::GsoeWorkflowSinks;
+#[cfg(feature = "r2_unfreeze")]
 use gsoe_evolution::{GsoeConfig, GsoeEvolutionEngine};
+#[cfg(feature = "r2_unfreeze")]
+use nexus_contracts::formal_props::{
+    EvidenceBinding, FormalEvidence, FormalPropertyId, VerificationResult,
+};
 
-/// 进化编排器 — 封装 evolve_with_formal_verification 主路径（R2 解冻阶段③ 前置）
+/// 生产候选证据采集器：校验候选本身，并调用 L4 验证器处理当前真实观测快照。
 ///
-/// WHY 独立结构体：将 GSOE 引擎 + 熔断器封装为单一抽象，
-/// 供 CLI/TUI 调用方通过 `step()` 方法执行完整进化循环（含 L4 门）。
+/// 偏好、因果和学习轨迹尚无生产观测源，因此对应属性保持 `Skipped`；已有 L4
+/// 验证器在空快照上同样返回 `Skipped`。Strict 门会 fail-closed，绝不合成
+/// `Satisfied`。后续接入真实快照时扩展本实现，不改变编排器的 propose/collect/commit 协议。
+#[cfg(feature = "r2_unfreeze")]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct RuntimeFormalEvidenceCollector;
+
+#[cfg(feature = "r2_unfreeze")]
+impl RuntimeFormalEvidenceCollector {
+    /// 创建无内部状态的生产采集器。
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+#[cfg(feature = "r2_unfreeze")]
+impl FormalEvidenceCollector for RuntimeFormalEvidenceCollector {
+    fn collect(
+        &self,
+        binding: &EvidenceBinding,
+        candidate: &EvolutionPolicy,
+    ) -> Result<FormalEvidence, gsoe_evolution::error::GsoeError> {
+        // 策略字段公开可写，不能只依赖构造器；采集边界再次拒绝非有限/越界候选。
+        EvolutionPolicy::new(
+            candidate.mutation_rate,
+            candidate.selection_pressure,
+            candidate.elite_ratio,
+            candidate.rollout_count,
+        )?;
+        let results = [
+            (
+                FormalPropertyId::LineageDag,
+                LineageChecker::verify_dag_property(&LineageGraph::new()),
+            ),
+            (
+                FormalPropertyId::CriticMonotonicity,
+                CriticMonotonicityChecker::new().verify_monotonicity(&[], &[]),
+            ),
+            (
+                FormalPropertyId::PreferenceConsistency,
+                skipped("偏好观测管道尚未接入生产"),
+            ),
+            (
+                FormalPropertyId::CausalConsistency,
+                skipped("因果观测管道尚未接入生产"),
+            ),
+            (
+                FormalPropertyId::LearningMonotonicity,
+                skipped("学习轨迹观测管道尚未接入生产"),
+            ),
+            (
+                FormalPropertyId::DecayConsistency,
+                DecayConsistencyChecker::new().verify_decay_monotonic(&[]),
+            ),
+            (
+                FormalPropertyId::InvariantClosure,
+                InvariantClosureChecker::new().verify_satisfaction_propagation(&[], &[]),
+            ),
+        ];
+        Ok(FormalEvidence::from_results(binding.clone(), results))
+    }
+}
+
+#[cfg(feature = "r2_unfreeze")]
+fn skipped(reason: &str) -> VerificationResult {
+    VerificationResult::Skipped {
+        reason: reason.to_string(),
+    }
+}
+
+/// 进化编排器 — 封装 propose → collect → commit 主路径（R2 解冻阶段③ 前置）
+///
+/// WHY 独立结构体：将 GSOE 引擎、候选证据采集器、熔断器与事件总线封装为
+/// 单一抽象，供 CLI/TUI 调用方通过 `step()` 执行完整进化循环（含 L4 门）。
 #[cfg(feature = "r2_unfreeze")]
 pub struct EvolutionOrchestrator {
     /// GSOE 进化引擎（L5 Knowledge）
     engine: GsoeEvolutionEngine,
+    /// 候选形式化证据采集器（L10 组合根注入）
+    collector: Arc<dyn FormalEvidenceCollector>,
     /// 影子模式熔断器（L4 Security, fail-closed 门）
     breaker: ShadowModeCircuitBreaker,
     /// 事件总线（用于发布 Critical 事件）
     event_bus: EventBus,
+    /// 候选 spec 谱系注册表（r2_unfreeze 显式接线）。
+    spec_registry: gsoe_evolution::SpecRegistry,
+    /// CI 连续回归显著性检测器。
+    significance: gsoe_evolution::SignificanceDetector,
+    /// 历史最佳 checkpoint 保留器。
+    checkpoint_preserver: gsoe_evolution::CheckpointPreserver,
+    /// AEGIS 四阶段辅助进化流水线。
+    aegis: gsoe_evolution::AegisPipeline,
+    /// 自我改进四步流水线。
+    self_improvement: gsoe_evolution::SelfImprovementPipeline,
+    /// EPTS 周度任务合成与门禁。
+    epts: gsoe_evolution::EptsPipeline,
+    /// RTL Shadow 只读反馈收集器。
+    rtl_shadow: gsoe_evolution::rtl_shadow::AsyncFeedbackCollector,
+    /// 独立算子执行面;组合根注入的共享路由器(Task 7 / D-20)——
+    /// 与 experience_loop 的卡片反馈消费同一实例,装配口径唯一。
+    operator_router: gsoe_evolution::SharedOperatorRouter,
+    /// D-07: GSOE 状态持久化 store。None = 内存态(行为与 Task 5 前一致);
+    /// Some = r2_unfreeze 组合根注入(打开失败已 fail-closed 于 build())。
+    state_store: Option<Arc<dyn gsoe_evolution::EvolutionStateStore>>,
+    /// 当前已持久化修订号(CAS 基准;0 = 尚未持久化)。
+    state_revision: u64,
+    /// 持久化是否已 hydrate(惰性:首个变异/读操作前完成 load+drain+重放)。
+    persistence_hydrated: bool,
+    /// 自 hydrate 以来是否有未落盘的内存变更。
+    persistence_dirty: bool,
+    /// hydrate 失败的粘性错误(fail-closed:后续一切持久化操作原样拒绝,
+    /// 不半恢复、不静默退回内存态)。
+    persistence_error: Option<String>,
 }
 
 #[cfg(feature = "r2_unfreeze")]
 impl EvolutionOrchestrator {
-    /// 构造进化编排器
+    /// 构造进化编排器，显式注入候选感知的证据采集器。
     pub fn new(
         engine: GsoeEvolutionEngine,
         breaker: ShadowModeCircuitBreaker,
         event_bus: EventBus,
+        collector: Arc<dyn FormalEvidenceCollector>,
+        // Task 7(D-20):共享算子路由器由组合根注入——不再自建无 CardQuery 的
+        // 第二实例,evolve 命令与 experience_loop 的反馈状态天然一致。
+        operator_router: gsoe_evolution::SharedOperatorRouter,
     ) -> Self {
         Self {
             engine,
+            collector,
             breaker,
+            spec_registry: gsoe_evolution::SpecRegistry::with_event_bus(event_bus.clone()),
+            significance: gsoe_evolution::SignificanceDetector::new(),
+            checkpoint_preserver: gsoe_evolution::CheckpointPreserver::new(),
+            aegis: gsoe_evolution::AegisPipeline::new(),
+            self_improvement: gsoe_evolution::SelfImprovementPipeline::new(),
+            epts: gsoe_evolution::EptsPipeline::new(),
+            rtl_shadow: gsoe_evolution::rtl_shadow::AsyncFeedbackCollector::new(),
+            operator_router,
             event_bus,
+            state_store: None,
+            state_revision: 0,
+            persistence_hydrated: false,
+            persistence_dirty: false,
+            persistence_error: None,
         }
     }
 
-    /// 单次进化迭代（含 L4 形式化验证门）
+    /// D-07: 注入 GSOE 状态持久化 store(r2_unfreeze 组合根专用)。
     ///
-    /// # 流程
-    /// 1. 获取 7 个形式化属性的验证结果（来自 EmptyFormalProvider → 全 Skipped）
-    /// 2. 调用 engine.evolve_with_formal_verification 执行进化 + 门禁裁决
-    /// 3. 许可则应用新策略，否决则回退并发布 Critical 事件
+    /// 注入后首个变异/读操作前会惰性 hydrate(load 快照 + drain outbox 重放);
+    /// 此后每次提交/注册走「save(快照+outbox 同事务)→ 发布 → mark」三段序。
+    pub fn with_state_store(mut self, store: Arc<dyn gsoe_evolution::EvolutionStateStore>) -> Self {
+        self.state_store = Some(store);
+        self
+    }
+
+    /// 当前已持久化修订号(None = 未注入 store 或尚未 hydrate)。
     ///
-    /// # 返回
-    /// - `Ok(())`: 进化成功
-    /// - `Err(_)`: 进化被否决（门禁失败或熔断器跳闸）
+    /// 读前会惰性 hydrate(保证跨进程读取看到的是库内真实 revision)。
+    pub async fn state_revision(
+        &mut self,
+    ) -> Result<Option<u64>, gsoe_evolution::error::GsoeError> {
+        self.ensure_persistence_hydrated().await?;
+        Ok(self.state_store.as_ref().map(|_| self.state_revision))
+    }
+
+    /// 当前世代（x-23 Task 10 安全门不越权断言的可观测面）。
     ///
-    /// ⚠️ TODO: This method is currently a placeholder awaiting formal API definitions.
-    /// See Phase 2 for implementation of EmptyFormalProvider.collect_results() and
-    /// GsoeEvolutionEngine::default().
-    pub async fn step(&mut self) -> Result<(), gsoe_evolution::error::GsoeError> {
-        // Placeholder implementation - returns Ok to allow compilation during Phase 1
-        // Full implementation will be added in Phase 2 when formal APIs are defined
-        tracing::warn!("EvolutionOrchestrator::step() is a placeholder (Phase 1)");
+    /// 严格门拒绝提交后世代不得推进——DAG 编排路径下该断言证明
+    /// 编排未绕过 `commit_for_persistence` 的门（拒绝 = 零状态变更）。
+    pub fn generation(&self) -> u64 {
+        self.engine.generation()
+    }
+
+    /// 强制落盘当前内存态(组合根 flush 专用;无变更时为零开销 no-op)。
+    pub async fn flush_persistence(&mut self) -> Result<(), gsoe_evolution::error::GsoeError> {
+        self.ensure_persistence_hydrated().await?;
+        if !self.persistence_dirty {
+            return Ok(());
+        }
+        self.persist_now(Vec::new()).await
+    }
+
+    /// 惰性 hydrate:load 快照 → 恢复组件 → drain outbox 重放未发布事件。
+    ///
+    /// 幂等(仅首次执行);失败为**粘性**错误——记 `persistence_error`,
+    /// 后续一切持久化操作原样拒绝(fail-closed,不半恢复)。
+    async fn ensure_persistence_hydrated(
+        &mut self,
+    ) -> Result<(), gsoe_evolution::error::GsoeError> {
+        if let Some(error) = &self.persistence_error {
+            return Err(gsoe_evolution::error::GsoeError::ConfigError {
+                reason: format!("GSOE 持久化已不可用(fail-closed): {error}"),
+            });
+        }
+        if self.persistence_hydrated {
+            return Ok(());
+        }
+        self.persistence_hydrated = true; // attempt-once:失败也定格,靠粘性错误拦截后续
+        let Some(store) = self.state_store.clone() else {
+            return Ok(());
+        };
+        let hydrate_result: Result<(), String> = async {
+            let snapshot = store.load().await.map_err(|error| error.to_string())?;
+            if let Some(snapshot) = snapshot {
+                let gsoe_evolution::EvolutionSnapshot {
+                    policy,
+                    generation,
+                    signal_counts,
+                    registry,
+                    best_checkpoints,
+                    significance,
+                    revision,
+                    ..
+                } = snapshot;
+                self.engine
+                    .restore_core_state(policy, generation, signal_counts)
+                    .map_err(|error| error.to_string())?;
+                self.spec_registry
+                    .restore(registry)
+                    .map_err(|error| error.to_string())?;
+                significance.apply_to(&mut self.significance);
+                Self::restore_checkpoints(&best_checkpoints, &mut self.checkpoint_preserver)?;
+                self.state_revision = revision;
+            }
+            // 至少一次重放:save 后、mark 前崩溃的未发布事件在此补发。
+            // 重复发布(发布后、mark 前崩溃)由事件消费方幂等承担。
+            let pending = store
+                .drain_outbox()
+                .await
+                .map_err(|error| error.to_string())?;
+            let mut max_seq = 0u64;
+            for outbox in &pending {
+                if let Err(error) = self.event_bus.publish_blocking(outbox.event.clone()) {
+                    tracing::warn!(error = %error, seq = outbox.seq, "outbox 重放发布失败");
+                }
+                max_seq = max_seq.max(outbox.seq);
+            }
+            if max_seq > 0 {
+                store
+                    .mark_outbox_published(max_seq)
+                    .await
+                    .map_err(|error| error.to_string())?;
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(error) = hydrate_result {
+            self.persistence_error = Some(error.clone());
+            return Err(gsoe_evolution::error::GsoeError::ConfigError {
+                reason: format!("GSOE 持久化 hydrate 失败(fail-closed): {error}"),
+            });
+        }
         Ok(())
     }
+
+    /// 从快照恢复历史最佳 checkpoint(Ω₉-Preserve 跨重启延续)。
+    ///
+    /// 经 `CheckpointPreserver::evaluate` 公开 API 重放:持久化值只含有限分数
+    /// (写入侧 D-14 已拒 NaN/∞),逐项重放逐项裁决,精确还原 best 表。
+    fn restore_checkpoints(
+        checkpoints: &[gsoe_evolution::PersistedCheckpoint],
+        preserver: &mut gsoe_evolution::CheckpointPreserver,
+    ) -> Result<(), String> {
+        for persisted in checkpoints {
+            preserver
+                .evaluate(&gsoe_evolution::Checkpoint::new(
+                    persisted.task_type.clone(),
+                    persisted.score,
+                    persisted.metadata.clone(),
+                ))
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// 组装完整快照(全组件状态的一次性只读汇聚)。
+    fn assemble_snapshot(&self) -> gsoe_evolution::EvolutionSnapshot {
+        gsoe_evolution::EvolutionSnapshot {
+            schema_version: gsoe_evolution::state::migration::SCHEMA_VERSION,
+            revision: self.state_revision.saturating_add(1),
+            policy: self.engine.current_policy().clone(),
+            generation: self.engine.generation(),
+            signal_counts: self.engine.signal_counts(),
+            registry: self.spec_registry.capture(),
+            best_checkpoints: self
+                .checkpoint_preserver
+                .best_checkpoints()
+                .values()
+                .map(|checkpoint| gsoe_evolution::PersistedCheckpoint {
+                    task_type: checkpoint.task_type.clone(),
+                    score: checkpoint.score,
+                    metadata: checkpoint.metadata.clone(),
+                })
+                .collect(),
+            significance: gsoe_evolution::SignificanceState::capture(&self.significance),
+            rtl_shadow: self
+                .rtl_shadow
+                .shadow_report()
+                .iter()
+                .map(gsoe_evolution::PersistedShadowRow::from_shadow_row)
+                .collect(),
+        }
+    }
+
+    /// 持久化三段序核心(D-07):save(快照+events 同事务)→ 发布 → mark。
+    ///
+    /// - 无 store:no-op(内存态行为不变);
+    /// - save 失败(BudgetExceeded/RevisionConflict/Unavailable):错误上抛,
+    ///   事件**不发布**——「状态未存、事件先发」的反向半提交按构造不存在;
+    /// - 发布失败:warn 不阻断,outbox 未置标行由下次启动重放兜底。
+    async fn persist_now(
+        &mut self,
+        events: Vec<nexus_events::NexusEvent>,
+    ) -> Result<(), gsoe_evolution::error::GsoeError> {
+        self.ensure_persistence_hydrated().await?;
+        let Some(store) = self.state_store.clone() else {
+            // 无 store(非 r2_unfreeze 装配):与 engine.commit() 内联路径等价,
+            // 直接发布事件,行为与 Task 5 前完全一致。
+            self.engine.publish_commit_events(&events);
+            return Ok(());
+        };
+        let snapshot = self.assemble_snapshot();
+        let receipt = store
+            .save(&snapshot, self.state_revision, events.clone())
+            .await
+            .map_err(|error| gsoe_evolution::error::GsoeError::ConfigError {
+                reason: format!("GSOE 状态落盘失败: {error}"),
+            })?;
+        self.state_revision = receipt.revision;
+        self.persistence_dirty = false;
+        if !events.is_empty() {
+            self.engine.publish_commit_events(&events);
+            // I-2:mark 上界 = 本批 outbox 最大 seq(与 revision 无等值关系);
+            // save 已随同事务写入本批行,receipt.outbox_up_to_seq 精确覆盖。
+            store
+                .mark_outbox_published(receipt.outbox_up_to_seq)
+                .await
+                .map_err(|error| gsoe_evolution::error::GsoeError::ConfigError {
+                    reason: format!("GSOE outbox 置标失败: {error}"),
+                })?;
+        }
+        Ok(())
+    }
+
+    /// 单次进化迭代：候选生成、证据采集、breaker 观测与严格门禁、受控提交。
+    ///
+    /// 当前生产采集器对缺少真实观测的属性返回 `Skipped`，因此严格门禁拒绝是
+    /// 预期的 fail-closed 行为；拒绝不会修改策略、世代或待处理信号。
+    ///
+    /// D-07(注入 store 时):提交走持久化三段序——`commit_for_persistence`
+    /// 只变更内存并返回待发布事件;`persist_now` 完成
+    /// save(快照+outbox 同事务)→ publish_blocking → mark。事件绝不先于
+    /// 状态落盘发布(「状态已存、事件未发」的崩溃窗口由 outbox 重放兜底)。
+    pub async fn step(&mut self) -> Result<(), gsoe_evolution::error::GsoeError> {
+        self.ensure_persistence_hydrated().await?;
+        let proposal = self.engine.propose()?;
+        let evidence = self
+            .collector
+            .collect(proposal.binding(), proposal.new_policy())?;
+        let receipt = self
+            .engine
+            .commit_for_persistence(proposal, evidence, &mut self.breaker, Some(&self.event_bus))
+            .await?;
+        // M-3:提交成功后先置 dirty 再落盘——若 persist_now 失败(save 拒绝),
+        // flush_persistence 仍会重试落盘,消除「save 失败后 flush no-op
+        // 静默丢失本世代」的通道。
+        self.persistence_dirty = true;
+        self.persist_now(receipt.events).await?;
+        Ok(())
+    }
+
+    /// 适配外部 Harness 描述并登记到候选谱系。
+    ///
+    /// D-07: 变更标记 persistence_dirty(由 flush_persistence/step 落盘)。
+    pub fn register_descriptor(
+        &mut self,
+        descriptor: gsoe_evolution::ExternalHarnessDescriptor,
+    ) -> Result<u32> {
+        let spec = gsoe_evolution::MetaAgentAdapter::adapt(&descriptor)?;
+        let version = self.spec_registry.register(spec)?;
+        self.persistence_dirty = true;
+        Ok(version)
+    }
+
+    /// 登记已验证的候选 spec,供 AEGIS 等阶段写回谱系。
+    pub fn register_spec(&mut self, spec: nexus_contracts::HarnessSpec) -> Result<u32> {
+        let version = self.spec_registry.register(spec)?;
+        self.persistence_dirty = true;
+        Ok(version)
+    }
+
+    /// 登记 AEGIS 接受的候选并设为 A/B 候选(**不自动 promote**,D-19)。
+    ///
+    /// # 流程
+    /// 1. 基线 spec 未登记时先登记(确立 active);已登记(`VersionConflict`)
+    ///    视为 active 已确立,继续后续步骤——CLI 侧基线可能经
+    ///    `register_descriptor` 先行登记过;
+    /// 2. 候选 spec 登记(谱系 append-only);
+    /// 3. `set_candidate` 绑定 Critic 携带的物化 CI 证据(A/B 测试入口)。
+    ///
+    /// # 返回
+    /// 候选版本号。active 版本保持不变,promote 须经独立治理步骤。
+    pub fn register_aegis_candidate(
+        &mut self,
+        base: &nexus_contracts::HarnessSpec,
+        candidate: gsoe_evolution::AcceptedCandidate,
+    ) -> Result<u32> {
+        match self.spec_registry.register(base.clone()) {
+            Ok(_) | Err(gsoe_evolution::SpecRegistryError::VersionConflict { .. }) => {}
+            Err(error) => return Err(error.into()),
+        }
+        let name = candidate.spec.meta.name.clone();
+        let version = self.spec_registry.register(candidate.spec)?;
+        self.spec_registry
+            .set_candidate(&name, version, candidate.evidence)?;
+        self.persistence_dirty = true;
+        Ok(version)
+    }
+
+    /// 记录一次 CI 回归,返回是否达到通道 B 否决证据阈值。
+    pub fn record_ci_regression(&mut self) -> bool {
+        self.significance.record_regression();
+        self.persistence_dirty = true;
+        self.significance.is_veto_justified()
+    }
+
+    /// 记录一次 CI 通过,重置连续回归 streak。
+    pub fn record_ci_pass(&mut self) {
+        self.significance.record_pass();
+        self.persistence_dirty = true;
+    }
+
+    /// 评估并保留历史最佳 checkpoint。
+    ///
+    /// D-14:非有限(NaN/∞)分数由 CheckpointPreserver 显式拒绝
+    /// (`GsoeError::ConfigError`),不得静默保留旧最佳。
+    pub fn preserve_checkpoint(
+        &mut self,
+        checkpoint: gsoe_evolution::Checkpoint,
+    ) -> Result<gsoe_evolution::PreserveDecision, gsoe_evolution::error::GsoeError> {
+        let decision = self.checkpoint_preserver.evaluate(&checkpoint)?;
+        self.persistence_dirty = true;
+        Ok(decision)
+    }
+
+    /// 运行 EPTS 周度合成;不修改生产策略。
+    pub fn run_epts(
+        &self,
+        trajectories: &[(&str, &str, &str)],
+        per_template: usize,
+    ) -> (
+        Vec<gsoe_evolution::SynthesizedTask>,
+        gsoe_evolution::EptsStatus,
+    ) {
+        self.epts.run_week(trajectories, per_template)
+    }
+
+    /// 记录一条 RTL Shadow 反馈,仅更新影子统计。
+    pub fn record_rtl_feedback(
+        &mut self,
+        signature: gsoe_evolution::rtl_shadow::ContextSignature,
+        kind: gsoe_evolution::rtl_shadow::CandidateKind,
+        signal: gsoe_evolution::rtl_shadow::FeedbackSignal,
+    ) {
+        self.rtl_shadow.record(signature, kind, signal);
+        self.persistence_dirty = true;
+    }
+
+    /// 返回 RTL Shadow 只读报告。
+    pub fn rtl_shadow_rows(&self) -> Vec<gsoe_evolution::rtl_shadow::ShadowRow> {
+        self.rtl_shadow.shadow_report()
+    }
+
+    /// 执行独立算子;未注入历史查询时 Debug/Crossover 明确失败。
+    ///
+    /// 锁纪律(Task 7):std 互斥锁内只完成选择/克隆/统计(`prepare_execute`),
+    /// 释放锁后在锁外 await 算子执行——禁止持锁跨 await(§4.4-1)。
+    pub async fn run_operator(
+        &self,
+        context: gsoe_evolution::OperatorContext,
+    ) -> Result<gsoe_evolution::OperatorResult, gsoe_evolution::OperatorError> {
+        let prepared = self
+            .operator_router
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .prepare_execute(&context.task_type, &context)?;
+        prepared.execute().await
+    }
+
+    /// 共享算子路由器只读访问(D-20 装配一致性对拍与下游接线用)。
+    pub fn operator_router(&self) -> &gsoe_evolution::SharedOperatorRouter {
+        &self.operator_router
+    }
+
+    /// 运行 AEGIS 四阶段辅助进化。
+    pub async fn run_aegis(
+        &mut self,
+        trajectories: &[gsoe_evolution::TrajectoryOutcome],
+        base_spec: nexus_contracts::HarnessSpec,
+        ci_gate: &dyn gsoe_evolution::CiGate,
+        workspace_root: &std::path::Path,
+    ) -> Result<gsoe_evolution::CriticVerdict> {
+        Ok(self
+            .aegis
+            .run_once(trajectories, &base_spec, ci_gate, workspace_root)
+            .await?)
+    }
+
+    /// 运行自我改进四步流水线。
+    pub async fn run_self_improvement(
+        &mut self,
+        requirements: &gsoe_evolution::ImprovementRequirements,
+        ci_gate: &dyn gsoe_evolution::CiGate,
+        workspace_root: &std::path::Path,
+    ) -> gsoe_evolution::ImprovementResult {
+        self.self_improvement
+            .run(requirements, ci_gate, workspace_root)
+            .await
+    }
+}
+
+/// 进化反馈四计数 sink（Task 7 / D-08）：BusLogger 注册句柄，周期镜像。
+///
+/// 注册名不带 `_total` 后缀（prometheus-client 编码自动追加）；渲染名：
+/// `chimera_evolution_feedback_lagged_total` 等四个计数器。镜像只递增差值，
+/// 保证计数器单调且与 `EvolutionFeedbackState::metrics()` 单一事实源对拍。
+#[derive(Clone)]
+pub struct FeedbackMetricSinks {
+    lagged: event_bus::logging::RegisteredCounter,
+    dropped: event_bus::logging::RegisteredCounter,
+    poisoned: event_bus::logging::RegisteredCounter,
+    evicted: event_bus::logging::RegisteredCounter,
+}
+
+impl FeedbackMetricSinks {
+    /// 装配期一次性注册四计数器（必须先于 `BusLogger` 被 Arc 收编进总线）。
+    pub fn register(logger: &mut BusLogger) -> Self {
+        Self {
+            lagged: logger.register_counter(
+                "chimera_evolution_feedback_lagged",
+                "Evolution feedback broadcast lag (SlowConsumerDropped) events",
+            ),
+            dropped: logger.register_counter(
+                "chimera_evolution_feedback_dropped",
+                "Evolution feedback event stream terminations",
+            ),
+            poisoned: logger.register_counter(
+                "chimera_evolution_feedback_poisoned",
+                "Evolution feedback mutex poison recoveries",
+            ),
+            evicted: logger.register_counter(
+                "chimera_evolution_feedback_evicted",
+                "Evolution feedback bounded-container evicted entries",
+            ),
+        }
+    }
+
+    /// 把 `current` 相对 `last` 的增量镜像进 Prometheus 计数器并刷新基准。
+    pub fn mirror(&self, current: FeedbackMetrics, last: &mut FeedbackMetrics) {
+        if current.lagged_events > last.lagged_events {
+            self.lagged
+                .inc_by(current.lagged_events - last.lagged_events);
+        }
+        if current.dropped_events > last.dropped_events {
+            self.dropped
+                .inc_by(current.dropped_events - last.dropped_events);
+        }
+        if current.poisoned_locks > last.poisoned_locks {
+            self.poisoned
+                .inc_by(current.poisoned_locks - last.poisoned_locks);
+        }
+        if current.evicted_entries > last.evicted_entries {
+            self.evicted
+                .inc_by(current.evicted_entries - last.evicted_entries);
+        }
+        *last = current;
+    }
+}
+
+/// 进化反馈接线束（Task 7 / D-08 / D-09 / D-20）：全进程唯一实例。
+///
+/// 组合根一次创建：有界 [`EvolutionFeedbackState`] 与挂载共享存储三因子选择器的
+/// [`EvolutionOperatorRouter`] 同源出生；`experience_loop`（订阅器 + 卡片反馈）
+/// 与 `EvolutionOrchestrator`（evolve 命令）注入同一 `router`，从机制上消除
+/// "同名不同装配"的第二实例。指标 sink 接入 BusLogger 现有 metrics 面。
+#[derive(Clone)]
+pub struct EvolutionFeedbackPlane {
+    /// 全进程唯一进化算子路由器（策略/选择器/共享反馈状态）。
+    pub router: SharedOperatorRouter,
+    /// router 选择路径与变体/父本订阅器共享的有界反馈状态。
+    pub state: Arc<std::sync::Mutex<EvolutionFeedbackState>>,
+    /// lag/drop/poison/evict 四计数 BusLogger 句柄（周期镜像）。
+    pub metric_sinks: FeedbackMetricSinks,
+}
+
+impl EvolutionFeedbackPlane {
+    /// 生产装配：共享状态 → 共享存储选择器 → ThreeFactor 路由器。
+    ///
+    /// 策略与超参沿用 `experience_loop` 既有生产配方（ThreeFactor, 1.414/0.1/1.0）；
+    /// 记忆合成器与卡片查询由 `spawn_experience_loop` 在 L2/L3 就绪后注入。
+    pub fn assemble(metric_sinks: FeedbackMetricSinks) -> Self {
+        let state = Arc::new(std::sync::Mutex::new(EvolutionFeedbackState::new()));
+        let router: SharedOperatorRouter = Arc::new(std::sync::Mutex::new(
+            EvolutionOperatorRouter::new(nexus_contracts::OperatorSelectionStrategy::ThreeFactor)
+                .with_three_factor_selector(
+                    ThreeFactorSelector::new(1.414, 0.1, 1.0).with_shared_state(Arc::clone(&state)),
+                ),
+        ));
+        Self {
+            router,
+            state,
+            metric_sinks,
+        }
+    }
+
+    /// 测试装配：独立 plane（不挂进程总线 logger，计数器自注册自消费）。
+    #[must_use]
+    pub fn for_test() -> Self {
+        Self::assemble(FeedbackMetricSinks::register(&mut BusLogger::new(
+            "evolution-feedback-test",
+        )))
+    }
+}
+
+/// 工作流平面 —— L5 `WorkflowPort` 的惰性装配载体（x-23 Task 10，组合根唯一构造点）
+///
+/// WHY 惰性（`OnceLock`）：eager 打开会让 `chimera completions` 等无关命令也
+/// 创建 wiki DB 文件 + 审计写线程（对非消费者是行为税）。惰性使仅
+/// `wiki`/`evolve` 类真实消费者付打开成本，而构造点仍唯一归组合根（C12 纪律），
+/// 命令侧零自建。
+///
+/// # 装配内容（x-23 Task 10 歧义裁决）
+/// - 默认构建 = wiki 三 handler（WikiIngest/WikiSearch/SkillLoad，经
+///   [`repo_wiki::workflow::handler::WikiWorkflowHandlers`]）;
+/// - `r2_unfreeze` 追加 gsoe 三 handler（SpecValidate/CiEvaluate/FitnessEvaluate）
+///   —— 在 evolve 命令侧并入提交表（gsoe handler 定义本身在该 feature 门后）。
+pub struct WorkflowPlane {
+    /// wiki DB 路径（审计诊断面 + 首次打开目标;`~` 已在组合根展开）
+    db_path: std::path::PathBuf,
+    /// 组合根共享事件总线（生产 WikiStore 装配面 ⇒ 写线程真实投递 `WikiUpdated`）
+    ///
+    /// WHY 必填而非可选:总线缺失即生产零投递（auditor 经验沉淀率分子恒 0），
+    /// 缺线必须是构造期编译错误而不是运行期静默（ADR-357 DEC-L5-17）。
+    /// WHY 可克隆共享:`EventBus::clone` 共享同一 broadcast 通道与计数，
+    /// 故命令面与本平面注入的是同一总线实例（禁止新建第二个 bus）。
+    bus: EventBus,
+    /// L10 `repo_wiki` 段（P1 配置面收敛：本平面与命令面**必须**用同一份配置开库，
+    /// 否则同一 DB 会被两套 `vector_dim`/`read_pool_size` 打开 ⇒ 维度错配）
+    repo_wiki_cfg: RepoWikiConfig,
+    /// L10 `workflow` 段（映射到 L5 `WorkflowPortConfig`）
+    workflow_cfg: WorkflowConfig,
+    /// gsoe 评估正文回流通道（`r2_unfreeze` 专用）
+    ///
+    /// # WHY 归平面而非每次提交新建
+    /// 分块执行体在端口打开时**一次性注册**（`register_chunked_cpu_handler` 拒绝同
+    /// kind 重复注册），而分块路径与整体路径必须写**同一个** sinks —— 否则提交方
+    /// `run_evaluation_dag` 读到的适应度报告会在分块开启时静默变空。故 sinks 由平面
+    /// 持有并经 [`Self::gsoe_sinks`] 同源分发给提交方与分块执行体。
+    #[cfg(feature = "r2_unfreeze")]
+    gsoe_sinks: Arc<GsoeWorkflowSinks>,
+    // WHY `Arc<OnceLock<…>>` 而非裸 `OnceLock`：指标落盘任务（`experience_loop`
+    // 的 5s 周期任务）是 `'static` 的 `tokio::spawn`，无法借用本平面；把 cell 放进
+    // `Arc` 后 [`Self::l5_registry_source`] 可零成本克隆出一个**只读**句柄交给后台
+    // 任务，任务在每次 tick 时现取 registry（平面可能晚于 dump 任务打开）。语义不变：
+    // `OnceLock` 仍保证单次初始化，`get()` 的返回值仍是同一 `Arc<WikiWorkflowPlane>`。
+    cell: Arc<OnceLock<Arc<WikiWorkflowPlane>>>,
+}
+
+/// L5 指标 registry 的**只读**后台句柄（W-V8 P5 / ADR-372）。
+///
+/// # WHY 需要独立句柄
+/// 指标落盘任务（`experience_loop::dump_metrics_once`）是 `'static` 的
+/// `tokio::spawn` 任务，拿不到 `&WorkflowPlane`；本句柄只持有一个
+/// `Arc<OnceLock<…>>`，**不打开**惰性平面、不触盘、不注册任何执行体。
+///
+/// # 为什么不是快照
+/// 平面是惰性打开的（`get()` 可能晚于 dump 任务启动）。快照会让「dump 早于
+/// 首次 DAG 消费」的场景永远拿不到 L5 指标；句柄每次 tick 现取，平面一旦
+/// 打开，下一个 tick 即自动带上 L5 段。
+#[derive(Clone)]
+pub struct L5RegistrySource {
+    cell: Arc<OnceLock<Arc<WikiWorkflowPlane>>>,
+}
+
+impl L5RegistrySource {
+    /// 当前已装配的 L5 生产 registry；平面未打开（`get()` 未调用）时为 `None`。
+    #[must_use]
+    pub fn registry(&self) -> Option<&prometheus_client::registry::Registry> {
+        self.cell.get().map(|plane| &plane.l5_registry)
+    }
+}
+
+/// `WorkflowPlane` 的装配输入 —— 事件总线 + 由 L10 配置映射出的两套 L5 配置。
+///
+/// # WHY 聚合成一个值
+/// `WorkflowPlane::new` 的唯一生产构造点在 `build_with_sharding`，而该函数已是
+/// fnlen 棘轮的 GROWTH 红项（230→260）。再加第 3、4 个位置参数会让它继续变长；
+/// 把「总线 + 两段配置」聚成一个值，构造点保持两参，行数零增长。
+pub struct WorkflowPlaneEnv {
+    /// 组合根共享事件总线
+    bus: EventBus,
+    /// L10 `repo_wiki` 段
+    repo_wiki_cfg: RepoWikiConfig,
+    /// L10 `workflow` 段
+    workflow_cfg: WorkflowConfig,
+}
+
+impl WorkflowPlaneEnv {
+    /// 由 L10 配置 + 组合根总线构造装配输入（配置克隆，零 IO）。
+    #[must_use]
+    pub fn from_config(config: &ChimeraConfig, bus: EventBus) -> Self {
+        Self {
+            bus,
+            repo_wiki_cfg: config.repo_wiki.clone(),
+            workflow_cfg: config.workflow.clone(),
+        }
+    }
+}
+
+/// L5 能力端口聚合 —— L10 组合根只依赖本结构，不依赖 `WikiStore` 具体类型。
+///
+/// # WHY 四面端口必须同源出生
+/// 检索面 / 写面 / 生命周期面 / 读面必须指向**同一个** `WikiStore` 实例：写面提交后前移的
+/// 索引 epoch 只有被同一实例的生命周期面读到才一致；若四面各持一个实例，「写后立即
+/// 检索」会读到旧索引。构造时只建**一个** `Arc<WikiStore>`，四面均由 `Arc::clone`
+/// 得到同一份对象，不存在第二个实例。
+///
+/// # WHY 命名不沿用 L0 的检索/嵌入聚合类型
+/// L0 那份聚合器属 GATED 面（`tests/knowledge_ports_gated.rs` 机械守卫「出现生产
+/// 消费者即红」），语义与本结构不同；换名可同时避开该守卫与读者误读。
+pub struct L5Ports {
+    /// L0 检索端口（混合检索 / 按序批量回取 / 计数）。
+    pub search: Arc<dyn nexus_contracts::knowledge::KnowledgeSearchPort>,
+    /// L5 写面端口（条目 UPSERT / 归档 / 锚点 / Quest 原子沉淀）。
+    pub write: Arc<dyn repo_wiki::ports::WikiWritePort>,
+    /// L5 生命周期 / 运维端口（索引重建 / 指标刷新 / 事件总线注入 / 配置观测）。
+    pub lifecycle: Arc<dyn repo_wiki::ports::WikiLifecyclePort>,
+    /// L5 读面端口（列举 / 精确读取 / 分页 / 锚点审计 / 能力查询；W-V8 P2 / ADR-369）。
+    pub read: Arc<dyn repo_wiki::ports::WikiReadPort>,
+}
+
+impl L5Ports {
+    /// 由**一个** `WikiStore` 句柄派生四面端口（单实例四视图，零二次打开）。
+    #[must_use]
+    pub fn from_store(store: WikiStore) -> Self {
+        let shared: Arc<WikiStore> = Arc::new(store);
+        // WHY 用 turbofish 钉住 `Arc::<WikiStore>::clone`：裸 `Arc::clone(&shared)` 的
+        // 泛型参数会被期望类型反向推导成 `dyn Trait`，参数随即与 `&Arc<WikiStore>` 对不上；
+        // 钉住后返回值是 `Arc<WikiStore>`，再由带注解的 `let` 完成 unsize coercion。
+        let search: Arc<dyn nexus_contracts::knowledge::KnowledgeSearchPort> =
+            Arc::<WikiStore>::clone(&shared);
+        let write: Arc<dyn repo_wiki::ports::WikiWritePort> = Arc::<WikiStore>::clone(&shared);
+        let lifecycle: Arc<dyn repo_wiki::ports::WikiLifecyclePort> =
+            Arc::<WikiStore>::clone(&shared);
+        let read: Arc<dyn repo_wiki::ports::WikiReadPort> = Arc::<WikiStore>::clone(&shared);
+        Self {
+            search,
+            write,
+            lifecycle,
+            read,
+        }
+    }
+}
+
+/// 工作流平面实体 —— 首次 `get()` 后常驻（store 与 port 共享同一 DB）
+pub struct WikiWorkflowPlane {
+    /// 【L10 只依赖此】L5 能力端口聚合
+    pub ports: Arc<L5Ports>,
+    /// 共享 wiki 存储（DAG handler 与命令直连读复用同一写线程/读池）
+    ///
+    /// 兼容层：L5 内部实现（`WikiWorkflowHandlers`）仍以具体类型为签名，尚未迁移的
+    /// 调用点继续读本字段；迁移完成后由 4.4 依赖倒置整体移除。
+    #[deprecated(note = "use ports")]
+    pub store: WikiStore,
+    /// L5 工作流端口（具体类型保留 `flush_audit` 停机语义——
+    /// 进程退出前必须排空审计写线程，否则审计行随进程消亡）
+    pub port: Arc<WikiWorkflowPort>,
+    /// L5 指标**生产** registry（[`wire_l5_metrics`] 的注册目标）。
+    ///
+    /// WHY 独立实例而非 `BusLogger` 的那份：`BusLogger` 在组合根经
+    /// `EventBus::set_logger` 被 `Arc` 收编（此后只可不可变借用），而本平面是
+    /// **惰性**打开的（`OnceLock`）——store/port 出生时总线侧已无 `&mut Registry`
+    /// 通道。故本平面显式构造一份生产 registry 并常驻于此。
+    ///
+    /// **消费面（W-V8 P5 / ADR-372）**：`experience_loop` 的既有
+    /// `CHIMERA_METRICS_DUMP_PATH` 落盘路径追加编码本 registry
+    /// （[`WorkflowPlane::l5_registry_source`] 提供 `'static` 只读句柄）。
+    /// 仍无 HTTP 抓取端点（ADR-259 已否决 `/metrics` 端口暴露），该缺口不变。
+    pub l5_registry: prometheus_client::registry::Registry,
+    /// L5 指标句柄（与 `store` / `port` 共享同一组 `Arc`，非状态复制）。
+    pub l5_metrics: repo_wiki::metrics::registry::L5MetricsHandle,
+}
+
+/// 把 L5 指标注册进组合根的 Prometheus `Registry`（生产路径，fail-closed）。
+///
+/// # WHY 独立函数
+/// ① `build_with_sharding` 已是 fnlen 棘轮 GROWTH 红项，接线逻辑不得内联进去；
+/// ② 注册失败必须**显式上抛**（重复注册 / 编码失败），抽成函数后 `get()` 只需一处 `?`，
+///    杜绝「注册失败就跳过 ⇒ 指标面静默缺失」。
+///
+/// # 错误
+/// 目标 registry 已含同名指标，或注册前编码 registry 失败 ⇒ `Err`。
+pub fn wire_l5_metrics(
+    registry: &mut prometheus_client::registry::Registry,
+    store: &WikiStore,
+    port: &WikiWorkflowPort,
+) -> Result<repo_wiki::metrics::registry::L5MetricsHandle> {
+    repo_wiki::metrics::registry::register_l5_metrics(
+        registry,
+        store.metrics_arc(),
+        Arc::clone(port.telemetry()),
+        port.audit_dropped(),
+    )
+    .map_err(|error| anyhow::anyhow!("L5 指标注册失败(fail-closed): {error}"))
+}
+
+/// 装配 `WikiWorkflowPlane`：同一 `WikiStore` 实例同时供给端口聚合与兼容句柄。
+///
+/// # WHY 抽成独立函数
+/// ① `build_with_sharding` 已是 fnlen 棘轮红项（230→260），新增装配逻辑不得内联进去；
+/// ② 把「deprecated 兼容字段」的填充点隔离到单一函数，`#[allow(deprecated)]` 的作用域
+/// 随之收敛到这一处，不会顺带掩盖其它 deprecated 用法。
+///
+/// # WHY `store.clone()` 不算「第二个实例」
+/// `WikiStore::clone` 只克隆句柄：写通道 / 读池 / HNSW 槽 / 事件总线插槽全部是内部
+/// `Arc` 的 `Arc::clone`，**不开新连接、不新建写线程**，故 `ports` 与 `store` 指向同一
+/// 底层实例。
+#[allow(deprecated)] // WHY: 兼容层字段在本装配点同源填充（4.4 依赖倒置后才移除）
+fn assemble_wiki_workflow_plane(
+    store: WikiStore,
+    port: WikiWorkflowPort,
+    l5_registry: prometheus_client::registry::Registry,
+    l5_metrics: repo_wiki::metrics::registry::L5MetricsHandle,
+) -> WikiWorkflowPlane {
+    WikiWorkflowPlane {
+        ports: Arc::new(L5Ports::from_store(store.clone())),
+        store,
+        port: Arc::new(port),
+        l5_registry,
+        l5_metrics,
+    }
+}
+
+/// 终态轮询上限 = 运行 deadline + 收尾宽限（内核 deadline 裁决后的落盘余量）
+const WORKFLOW_FINALIZE_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
+/// 终态轮询间隔（短睡眠;快照读取为锁内短临界区，无事件流接口前的最简观测）
+const WORKFLOW_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(10);
+
+impl WorkflowPlane {
+    /// 构造惰性平面（不触盘;打开推迟到首个 DAG 消费者）
+    ///
+    /// `env`：组合根共享事件总线 + L10 两段配置 —— 注入生产 WikiStore，使写线程
+    /// 提交后真实投递 `WikiUpdated`（ADR-357 DEC-L5-17），并让存储面/端口资源界
+    /// 真正由配置驱动（P1 配置面收敛）。
+    #[must_use]
+    pub fn new(db_path: std::path::PathBuf, env: WorkflowPlaneEnv) -> Self {
+        Self {
+            db_path,
+            bus: env.bus,
+            repo_wiki_cfg: env.repo_wiki_cfg,
+            workflow_cfg: env.workflow_cfg,
+            // WHY 在构造点建（零 IO）：`GsoeWorkflowSinks` 是纯内存容器；惰性打开的
+            // 语义不变（`get()` 未调用前不触盘、不注册任何执行体）。
+            #[cfg(feature = "r2_unfreeze")]
+            gsoe_sinks: Arc::new(GsoeWorkflowSinks::default()),
+            cell: Arc::new(OnceLock::new()),
+        }
+    }
+
+    /// L5 生产 registry 的**只读**出口（`None` = 平面尚未打开）。
+    ///
+    /// WHY 返回 `Option` 而非触发 `get()`：指标落盘 / 抓取面**不得**为观测而
+    /// 打开 wiki 库（那会给非消费者命令付「建库 + 审计写线程」的行为税，与
+    /// 惰性平面「零打开税」的立意直接冲突）。未初始化时调用方必须**显式降级**。
+    #[must_use]
+    pub fn l5_registry(&self) -> Option<&prometheus_client::registry::Registry> {
+        self.cell.get().map(|plane| &plane.l5_registry)
+    }
+
+    /// 克隆一个可移入 `'static` 后台任务的只读 L5 registry 句柄（零 IO）。
+    #[must_use]
+    pub fn l5_registry_source(&self) -> L5RegistrySource {
+        L5RegistrySource {
+            cell: Arc::clone(&self.cell),
+        }
+    }
+
+    /// gsoe 评估正文回流通道（与本平面注册的分块执行体**同源**）
+    ///
+    /// 提交方（`commands::evolve::run_evaluation_dag`）必须用本句柄构造 handler
+    /// 注册表，否则分块开启时整体路径与分块路径会写进两个不同的 sinks。
+    #[cfg(feature = "r2_unfreeze")]
+    #[must_use]
+    pub fn gsoe_sinks(&self) -> Arc<GsoeWorkflowSinks> {
+        Arc::clone(&self.gsoe_sinks)
+    }
+
+    /// wiki DB 路径（审计诊断输出用）
+    #[must_use]
+    pub fn db_path(&self) -> &std::path::Path {
+        &self.db_path
+    }
+
+    /// 终态轮询上限（配置运行 deadline + 收尾宽限）
+    ///
+    /// WHY 从常量改为配置派生：P1 起 `run_timeout` 来自 `workflow.run_timeout_ms`
+    /// （L10 默认段钉的是重构前生产硬编码的 900s，非 L5 库默认 300s），
+    /// 等待上限必须跟着走，否则配置调大 deadline 时会被一个写死的等待上限提前砍掉。
+    /// 默认 `900s + 30s = 930s`，与重构前的 `WORKFLOW_WAIT_TIMEOUT` 逐字一致。
+    #[must_use]
+    pub fn wait_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.workflow_cfg.run_timeout_ms) + WORKFLOW_FINALIZE_GRACE
+    }
+
+    /// 取（或首开）工作流平面：WikiStore + WikiWorkflowPort 同 DB 出生
+    ///
+    /// 打开失败显式上抛（不静默降级为直连接口——DAG 失败必须可观测,
+    /// x-23 歧义裁决 #3）；重复调用返回同一 `Arc`。
+    pub async fn get(&self) -> Result<Arc<WikiWorkflowPlane>> {
+        if let Some(plane) = self.cell.get() {
+            return Ok(Arc::clone(plane));
+        }
+        let db_path = self.db_path.clone();
+        // WHY 带 bus 打开:写线程提交后路径据此投递 `WikiUpdated`
+        // (ADR-357 DEC-L5-17)。DAG handler 持的是本 store 的 clone,
+        // 而 clone 共享同一 bus 插槽 ⇒ handler 侧写入同样真实投递。
+        // WHY 带 cfg 打开:与命令面（wiki/grep）走同一配置化入口，杜绝两套维度/读池。
+        let store = crate::db_open::open_wiki_store_with_bus_and_config(
+            db_path.clone(),
+            self.bus.clone(),
+            &self.repo_wiki_cfg,
+        )
+        .await?;
+        let config = crate::config_mapping::workflow_config_to_port_config(&self.workflow_cfg)?;
+        let port = WikiWorkflowPort::open(&db_path, config)
+            .map_err(|e| anyhow::anyhow!("WikiWorkflowPort 打开失败(fail-closed): {e}"))?;
+        // W-V8 P3（ADR-370）：注册 `FitnessEvaluate` 分块 CPU 执行体。
+        // WHY 注册失败必须显式上抛：静默跳过会让「配了 cpu_chunk_size > 0 却没生效」
+        // 在观测面上不可见（driver 侧对未注册 kind 本就 fail-closed 拒绝，此处只是
+        // 把装配错误提前到打开点）。默认 `cpu_chunk_size = 0` ⇒ driver 不进分派面，
+        // 注册本身零行为变更。
+        #[cfg(feature = "r2_unfreeze")]
+        port.register_chunked_cpu_handler(Arc::new(
+            crate::workflow_chunked::FitnessEvaluateChunked::new(Arc::clone(&self.gsoe_sinks)),
+        ))
+        .map_err(|e| anyhow::anyhow!("分块 CPU 执行体注册失败(fail-closed): {e}"))?;
+        // D-17（W-V7 / ADR-367）：L5 指标注册进生产 registry —— 这是 store 与 port
+        // 都已构造、且 registry 可变借用可得的唯一时刻。注册失败显式上抛（fail-closed），
+        // 绝不静默跳过：指标面静默缺失比装配失败更难诊断。
+        let mut l5_registry = prometheus_client::registry::Registry::default();
+        let l5_metrics = wire_l5_metrics(&mut l5_registry, &store, &port)?;
+        Ok(Arc::clone(self.cell.get_or_init(|| {
+            Arc::new(assemble_wiki_workflow_plane(
+                store,
+                port,
+                l5_registry,
+                l5_metrics,
+            ))
+        })))
+    }
+}
+
+/// 节点声明需求 —— `workflow_node_spec` 的命名参数载体
+/// （clippy 七参上限:预算/重试/优先级聚合成单结构,调用点可读性反升）
+#[derive(Debug, Clone)]
+pub struct WorkflowNodeReq {
+    /// 节点 ID（图内唯一）
+    pub id: String,
+    /// 业务种类（handlers 键控依据）
+    pub kind: WorkflowKind,
+    /// 前驱依赖
+    pub dependencies: Vec<NodeId>,
+    /// 资源亲和（内核选路）
+    pub resource: ResourceClass,
+    /// 节点级绝对执行上限
+    pub max_duration: std::time::Duration,
+    /// 最大尝试次数（≥1;Transient/DeadlineExceeded 才退避重试）
+    pub max_attempts: u32,
+    /// 调度优先级
+    pub priority: nexus_contracts::TaskPriority,
+}
+
+/// 构造节点规格（输入 digest 由提交方对输入正文计算，审计只留 digest）
+#[must_use]
+pub fn workflow_node_spec(req: &WorkflowNodeReq, input: &[u8]) -> NodeSpec {
+    NodeSpec {
+        id: NodeId::new(req.id.clone()),
+        kind: req.kind,
+        dependencies: req.dependencies.clone(),
+        priority: req.priority,
+        resource: req.resource,
+        budget: ResourceBudget {
+            max_items: 1,
+            max_bytes: input.len().max(1),
+            max_duration: req.max_duration,
+        },
+        retry: RetryPolicy {
+            max_attempts: req.max_attempts.max(1),
+            initial_backoff: std::time::Duration::from_millis(50),
+            max_backoff: std::time::Duration::from_secs(1),
+        },
+        input_digest: repo_wiki::workflow::handler::sha256_hex(input),
+    }
+}
+
+/// 提交 DAG 并等待终局（含审计 flush）——非 `Succeeded` 产出可观测诊断
+///
+/// # 失败可观测（x-23 歧义裁决 #3：不吞错）
+/// 运行非 Succeeded（含 Partial——部分技能加载失败不得静默降级）时，
+/// 错误面携带 `dag_id` / `run_id` / 终态 / 逐失败节点（状态+错误摘要） /
+/// 审计落点（`workflow_runs` + `workflow_node_audit` @ wiki DB）。
+/// 提交方 CLI 命令原样上抛，退出码非零。
+///
+/// # 审计 flush
+/// 端口审计走专用写线程（`try_send` 有界队列）;one-shot 命令进程退出
+/// 即丢未刷盘行。此处终态后显式 flush，保证 run/node 审计行可查询。
+pub async fn run_workflow_to_completion(
+    plane: &WorkflowPlane,
+    submission: WorkflowSubmission,
+) -> Result<WorkflowSnapshot> {
+    let resolved = plane.get().await?;
+    let dag_id = submission.spec.id.to_string();
+    let audit_at = format!(
+        "workflow_runs/workflow_node_audit @ {}",
+        plane.db_path.display()
+    );
+    let port: Arc<dyn WorkflowPort> = resolved.port.clone();
+    let run_id = port.submit(submission).await.map_err(|e| {
+        crate::error::ChimeraCliError::EngineError(format!("工作流提交失败(dag={dag_id}): {e}"))
+    })?;
+    let wait_timeout = plane.wait_timeout();
+    let deadline = std::time::Instant::now() + wait_timeout;
+    let snapshot = loop {
+        let snap = port.snapshot(run_id.clone()).await.map_err(|e| {
+            crate::error::ChimeraCliError::EngineError(format!(
+                "工作流快照读取失败(run_id={run_id}): {e}"
+            ))
+        })?;
+        if !matches!(snap.state, WorkflowRunState::Running) {
+            break snap;
+        }
+        if std::time::Instant::now() > deadline {
+            let _ = port.cancel(run_id.clone()).await;
+            return Err(crate::error::ChimeraCliError::EngineError(format!(
+                "工作流等待终态超时(dag={dag_id}, run_id={run_id}, 上限 {wait_timeout:?}; 审计: {audit_at})"
+            ))
+            .into());
+        }
+        tokio::time::sleep(WORKFLOW_POLL_INTERVAL).await;
+    };
+    // 审计 flush：终局 run 行 + 全部 node 行在此刻落盘（进程退出前的确定性回执）
+    // WHY 显式上抛：flush 失败 = 审计可能未落盘，one-shot 命令必须在退出前可诊断
+    // （旧实现 `let _ =` 静默吞掉队列满/写线程退出两类失败）。
+    resolved.port.flush_audit().await.map_err(|error| {
+        crate::error::ChimeraCliError::EngineError(format!(
+            "审计 flush 失败(dag={dag_id}, 审计位置: {audit_at}): {error}"
+        ))
+    })?;
+    if matches!(snapshot.state, WorkflowRunState::Succeeded) {
+        return Ok(snapshot);
+    }
+    let failed_nodes: Vec<String> = snapshot
+        .nodes
+        .iter()
+        .filter(|node| {
+            matches!(
+                node.state,
+                WorkflowNodeState::Failed
+                    | WorkflowNodeState::Cancelled
+                    | WorkflowNodeState::Skipped
+            )
+        })
+        .map(|node| {
+            format!(
+                "{}[{:?}]{}",
+                node.node_id.as_str(),
+                node.state,
+                node.error
+                    .as_ref()
+                    .map(|error| format!(": {error}"))
+                    .unwrap_or_default()
+            )
+        })
+        .collect();
+    Err(crate::error::ChimeraCliError::EngineError(format!(
+        "工作流运行失败: dag={dag_id} run_id={} state={:?} 失败节点=[{}]; 审计位置: {audit_at}",
+        snapshot.run_id,
+        snapshot.state,
+        failed_nodes.join(", "),
+    ))
+    .into())
 }
 
 /// 集中装配产物 — 依赖注入的一揽子载体（C12）
@@ -118,7 +1191,9 @@ pub struct AppContext {
     /// 传输环 delegate 在此**唯一装配**为 [`crate::exec_plan::BuiltinToolExecutor`]
     /// （ADR-244 D1）。此前 `exec` 路径局部再装配一份，导致同进程内两种传输语义
     /// （同名工具两种归因）；收敛后 `exec` 复用本字段，策略规则与默认动作单源。
-    pub tool_runtime: Arc<gqep_executor::tool_runtime::ToolRuntime>,
+    pub tool_runtime: Arc<gqep_executor::tool_runtime::SandBoxedDispatchChain>,
+    /// 与四环链传输环共享的 ToolPlane；计划面复用其预算仲裁实例。
+    pub tool_plane: Arc<gqep_executor::tool_plane::ToolRuntime>,
     /// SubAgent Quest 执行引擎（ADR-257 D1/D2：与 [`Self::engine`] 浅共享同一
     /// Quest 注册表；tokio 异步锁允许跨 await 持有——join_next 收 `&mut`
     /// （JoinSet 所有权语义），同一实例 spawn/join 串行化代价已登记 ADR-257）。
@@ -135,7 +1210,18 @@ pub struct AppContext {
     /// `Some(names)`=组合根从 `config.model_router` 解析出的去重 provider 通道名，
     /// 供 `chimera parliament` 命令经 `CrossVendorDebate::from_provider_names` 注入。
     pub cross_vendor_providers: Option<Vec<String>>,
-    /// R2 解冻阶段③ 前置：进化编排器（封装 evolve_with_formal_verification 主路径）
+    /// W2-A（P-1）：SandboxViolation 打标计数面 —— L9 订阅载体
+    /// （`SecurityViolationSink`）的共享观测表，供下游（TUI 等）读取。
+    pub security_flags: Arc<quest_engine::SecurityViolationFlags>,
+    /// Task 7（D-08/D-09/D-20）：进化反馈接线束 —— 全进程唯一的算子路由器 +
+    /// 有界反馈状态 + 四计数指标 sink。experience_loop 与 EvolutionOrchestrator
+    /// 注入同一实例，杜绝同名不同装配的第二路由器。
+    pub evolution_feedback_plane: EvolutionFeedbackPlane,
+    /// x-23 Task 10：L5 工作流平面（惰性 `WorkflowPort` 装配）。
+    /// `chimera wiki --ingest/--skills/<query>` 与 `chimera evolve`（r2_unfreeze）
+    /// 经其提交真实 DAG；非消费者命令零打开税。
+    pub workflow: WorkflowPlane,
+    /// R2 解冻阶段③ 前置：进化编排器（封装 propose→collect→commit 主路径）
     #[cfg(feature = "r2_unfreeze")]
     pub evolution_orchestrator: Option<EvolutionOrchestrator>,
     /// 非 r2_unfreeze 构建下的字段占位(保持元组尺寸一致,无运行时足迹)
@@ -210,12 +1296,27 @@ pub fn tool_runtime_policy(
             ToolPolicyAction::Ask => seccore::execpolicy::PolicyAction::Ask,
             ToolPolicyAction::Deny => seccore::execpolicy::PolicyAction::Deny,
         };
-        rules.push(seccore::execpolicy::ExecPolicyRule {
-            pattern: seccore::execpolicy::RulePattern::new(program, args_glob),
-            action,
-        });
+        // 每条配置规则连续展开等价名，保持全局首次命中语义；拆成全局两轮会改变优先级。
+        for equivalent_program in crate::tool_plane::unified_adapter::policy_program_names(program)
+        {
+            rules.push(seccore::execpolicy::ExecPolicyRule {
+                pattern: seccore::execpolicy::RulePattern::new(equivalent_program, args_glob),
+                action,
+            });
+        }
     }
     (rules, default_action)
+}
+
+/// 从声明式配置构造唯一的共享执行策略实例。
+#[must_use]
+pub fn tool_exec_policy(config: &ChimeraConfig) -> Arc<seccore::execpolicy::ExecPolicy> {
+    let (rules, default_action) = tool_runtime_policy(config);
+    let mut policy = seccore::execpolicy::ExecPolicy::with_default_action(default_action);
+    for rule in rules {
+        policy = policy.add_rule(rule);
+    }
+    Arc::new(policy)
 }
 
 /// 装配 AppContext（唯一组合根入口，C12）
@@ -273,11 +1374,14 @@ pub fn build_with_sharding(
     //
     // W3(ADR-248 C-A): 装配时序为「构造 → 注册批量归因计数器 → set_logger」——
     // 注册写的是 logger 内部 Registry，必须先于 Arc 收编（bus.rs:1113-1116 收值）；
-    // sink 句柄在下方 ToolRuntime 装配处经 with_batch_sink 注入。
+    // sink 句柄在下方 SandBoxedDispatchChain 装配处经 with_batch_sink 注入。
     let mut bus_logger = BusLogger::new("chimera-cli");
     let tool_batch_sink = Arc::new(crate::metrics_sink::TelemetryBatchSink::register(
         &mut bus_logger,
     ));
+    // Task 7(D-08):进化反馈 lag/drop/poison/evict 四计数注册进同一 Registry——
+    // 必须先于 set_logger 的 Arc 收编;镜像 reporter 在 experience_loop 装配。
+    let feedback_sinks = FeedbackMetricSinks::register(&mut bus_logger);
     bus.set_logger(bus_logger);
     // E-1 (ADR-191 D4): 可选 Critical WAL 持久化。默认关=保留 LogCriticalSink;
     // 设 CHIMERA_CRITICAL_WAL_PATH 则把“无 mpsc 订阅者”的 Critical 事件 JSONL 落盘,
@@ -335,9 +1439,7 @@ pub fn build_with_sharding(
     chimera_mas::gea_bridge::register_mas_experts(&gea);
     let gea_ms = phase_t.elapsed().as_secs_f64() * 1000.0;
 
-    let phase_t = std::time::Instant::now();
-    let gqep = gqep_executor::GqepExecutor::new(gqep_executor::GqepConfig::default(), bus.clone());
-    let gqep_ms = phase_t.elapsed().as_secs_f64() * 1000.0;
+    // GQEP 在共享 ToolPlane 装配后构造，以获取同一个仲裁实例（见下方四环链）。
     // P1 候选③（ADR-211 Accepted 2026-10-12）:mas-sched claim 准入调度器。
     // WHY with_rate_limit: broker 护栏（防轮询风暴）随批携带；ephemeral 进程内
     // 单次 claim 不触发阈值，跨进程防护留待常驻宿主（serve/tui）复用同一实例。
@@ -354,71 +1456,6 @@ pub fn build_with_sharding(
     let scc = scc_cache::SccCache::new(scc_cache::SccConfig::default(), bus.clone());
     let scc_ms = phase_t.elapsed().as_secs_f64() * 1000.0;
 
-    let phase_t = std::time::Instant::now();
-    // R11 W3c(ADR-295 D5,UD-4 分级启用):cmt-tiering 分层决策闭环生产接线——
-    // 此前 `CmtCoordinator::new*` 生产构造点为零(lib.rs 装配态订正链明载
-    // 「分层决策闭环未接线」)。decay 降级闭环默认启用(机证充分);LSCT 自动
-    // 升降级独立开关默认关(影子先行,观察一轮后翻)。
-    //
-    // # 环境变量(对齐仓库惯例:CHIMERA_W4_DISABLED/CHIMERA_SCHED_CLAIM 同款)
-    // - `CHIMERA_CMT_DECAY_DISABLED=1` → 跳过接线(回旧行为)
-    // - `CHIMERA_CMT_LSCT=1` → 追加启用 LSCT 两腿(决策腿+执行腿,须同时装配
-    //   闭环才成立,见 lsct_policy.rs 文档)
-    // - `CHIMERA_CMT_DECAY_INTERVAL_MS` → 衰减周期(默认 60000,影子期标定旋钮)
-    // - `CHIMERA_CMT_DIR` → 持久化根目录(设值 ⇒ SQLite 持久化形态;未设 ⇒
-    //   **内存态**)。WHY 持久化显式启用:路径决策属配置面(ChimeraConfig 冻结
-    //   15 字段面不动),且 C-63 教训——默认静默落盘会让测试与生产共用目录,
-    //   把垃圾写进用户主目录。生产部署设 `CHIMERA_CMT_DIR`(如 ~/.chimera)。
-    //
-    // # N-4 降级姿态(lib.rs 订正链要求的接线前置)
-    // 构造失败仅 warn 不阻断启动;无 tokio runtime(同步测试)只构造不 spawn
-    // 循环;幂等周期腿随 runtime 生命周期(M50 差异已在 spawn_decay_cycle_loop
-    // 文档登记:衰减无状态,跳过/中断一轮无害)。
-    if std::env::var("CHIMERA_CMT_DECAY_DISABLED").is_err() {
-        let cmt_built = match std::env::var_os("CHIMERA_CMT_DIR").filter(|d| !d.is_empty()) {
-            Some(dir) => cmt_tiering::CmtCoordinator::new(
-                cmt_config_at(std::path::Path::new(&dir)),
-                bus.clone(),
-            ),
-            None => cmt_tiering::CmtCoordinator::new_in_memory(
-                cmt_tiering::CmtConfig::default(),
-                bus.clone(),
-            ),
-        };
-        match cmt_built {
-            Ok(cmt) => {
-                let cmt = std::sync::Arc::new(cmt);
-                if tokio::runtime::Handle::try_current().is_ok() {
-                    let interval_ms = std::env::var("CHIMERA_CMT_DECAY_INTERVAL_MS")
-                        .ok()
-                        .and_then(|v| v.parse::<u64>().ok())
-                        .filter(|v| *v > 0)
-                        .unwrap_or(60_000);
-                    // 幂等周期腿:句柄 detach(随 runtime 生命周期,见上 N-4 注)
-                    let _decay =
-                        cmt.spawn_decay_cycle_loop(std::time::Duration::from_millis(interval_ms));
-                    // LSCT 两腿默认关(UD-4):决策腿+执行腿成对装配
-                    if std::env::var("CHIMERA_CMT_LSCT").is_ok() {
-                        let _policy =
-                            cmt.spawn_lsct_policy(cmt_tiering::lsct::LsctConfig::default());
-                        let _sub = cmt.spawn_lsct_subscriber();
-                    }
-                    tracing::debug!(
-                        decay_interval_ms = interval_ms,
-                        "cmt-tiering decay 闭环已接线(ADR-295 D5)"
-                    );
-                } else {
-                    tracing::debug!("无 tokio runtime,cmt 衰减循环不启动(仅显式驱动)");
-                }
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "cmt-tiering 接线失败,降级为未接线(不阻断启动)");
-            }
-        }
-    }
-    let cmt_ms = phase_t.elapsed().as_secs_f64() * 1000.0;
-
-    let phase_t = std::time::Instant::now();
     // ADR-240 W2-T1 + ADR-244 D1：装配工具运行时四环链（policy → sandbox → route → transport）。
     //
     // WHY 在组合根：沙箱层是全局安全前置，命令层装配必然漏路径。
@@ -431,21 +1468,23 @@ pub fn build_with_sharding(
     // 语义伪造（方案病灶 P2；行为变化 = url 型假成功 → 显式失败 fail-loud，
     // 批路径写类/未知 MCP 无放行位 → AskRequired fail-closed，见 ADR-32X）。
     // SharedToolPlane 预装配：四环链装配点在此提前触发共享单例（OnceLock 首调
-    // 决定缓存），LLM 面 `shared_tool_plane()` 后续取同一实例——MCP 会话池、
+    // 决定缓存），LLM 面 `ensure_tool_plane_from_config` 后续取同一实例——MCP 会话池、
     // 调度器、注册表全进程唯一。
-    let (tool_rules, tool_default_action) = tool_runtime_policy(config);
-    let shared_plane = shared_tool_plane_with(config)
+    let shared_plane = ensure_tool_plane_from_config(config)
         .map_err(|e| anyhow::anyhow!("共享工具执行面装配失败（四环链前置）: {e:#}"))?;
+    let phase_t = std::time::Instant::now();
+    let gqep = gqep_executor::GqepExecutor::new(gqep_executor::GqepConfig::default(), bus.clone())
+        .with_arbiter(shared_plane.runtime().shared_arbiter().cloned());
+    let gqep_ms = phase_t.elapsed().as_secs_f64() * 1000.0;
     let tool_delegate: Arc<dyn gqep_executor::ToolExecutor> = Arc::new(
         crate::tool_plane::UnifiedExecutorAdapter::from_shared_plane(
             shared_plane.runtime().clone(),
             config,
         ),
     );
-    let tool_runtime = gqep_executor::tool_runtime::ToolRuntime::with_optional_delegate(
+    let tool_runtime = gqep_executor::tool_runtime::SandBoxedDispatchChain::with_policy(
         Some(tool_delegate),
-        tool_rules,
-        tool_default_action,
+        Arc::clone(shared_plane.runtime().exec_policy()),
     )
     .map_err(|e| anyhow::anyhow!("工具运行时四环链装配失败: {e}"))?
     // W3(ADR-248):批量归因出口——execute_batch 的 BatchAttribution 经
@@ -457,7 +1496,6 @@ pub fn build_with_sharding(
         gqep_ms,
         sched_ms,
         scc_ms,
-        cmt_ms,
         tool_runtime_ms,
         "composition phase timings"
     );
@@ -477,15 +1515,40 @@ pub fn build_with_sharding(
     // engine 构造后、AppContext 移出前同步完成，§4.4 反模式 3 纪律）。
     spawn_critical_subscriber(&bus);
 
+    // W2-A（P-1）：SandboxViolation L9 订阅载体装配 —— quest-engine 打标
+    // 计数面入 AppContext 供下游观测（TUI 等）；订阅任务句柄同
+    // spawn_critical_subscriber 先例不保留（纯消费型订阅者，无状态需回收）。
+    let security_flags = Arc::new(quest_engine::SecurityViolationFlags::default());
+    quest_engine::SecurityViolationSink::spawn_task(&bus, Arc::clone(&security_flags));
+
+    // Task 7(D-20):进化反馈接线束在组合根单点装配 —— router/feedback state/metric
+    // sinks 同源出生;下游(evolve 编排器、TUI experience_loop)只克隆不重建。
+    let evolution_feedback_plane = EvolutionFeedbackPlane::assemble(feedback_sinks);
+
     // R2 解冻阶段③ 前置：进化编排器装配（T3.1,feature-gated）
     #[cfg(feature = "r2_unfreeze")]
-    let evolution_orchestrator = Some(EvolutionOrchestrator::new(
-        // WHY 显式 `GsoeConfig::default()` 而非 `GsoeEvolutionEngine::default()`:
-        // 引擎未实现 Default(仅 new(GsoeConfig)),此前写法使 r2_unfreeze 分支从未编译通过。
-        GsoeEvolutionEngine::new(GsoeConfig::default()),
-        ShadowModeCircuitBreaker::new(),
-        bus.clone(),
-    ));
+    let evolution_orchestrator = {
+        // D-07(计划 Task 6): GSOE 状态持久化 — eager 打开独立 SQLite 状态库,
+        // 失败 fail-closed(错误上抛,绝不静默退回内存态,裁决 3)。
+        // 默认 ~/.chimera/gsoe/state.db;CHIMERA_GSOE_STATE_DB 可覆盖(测试封闭)。
+        let state_store = gsoe_evolution::SqliteEvolutionStateStore::open(
+            &gsoe_evolution::default_state_db_path(),
+        )
+        .map_err(|error| anyhow::anyhow!("GSOE 状态存储打开失败(fail-closed,拒绝装配): {error}"))?;
+        Some(
+            EvolutionOrchestrator::new(
+                // WHY 显式 `GsoeConfig::default()` 而非 `GsoeEvolutionEngine::default()`:
+                // 引擎未实现 Default(仅 new(GsoeConfig)),此前写法使 r2_unfreeze 分支从未编译通过。
+                GsoeEvolutionEngine::with_event_bus(GsoeConfig::default(), bus.clone()),
+                ShadowModeCircuitBreaker::with_event_bus(bus.clone()),
+                bus.clone(),
+                Arc::new(RuntimeFormalEvidenceCollector::new()),
+                // Task 7(D-20):注入组合根共享路由器,不再自建无 CardQuery 的第二实例。
+                evolution_feedback_plane.router.clone(),
+            )
+            .with_state_store(Arc::new(state_store)),
+        )
+    };
     #[cfg(not(feature = "r2_unfreeze"))]
     let _evolution_orchestrator: Option<()> = None;
     tracing::debug!(
@@ -523,6 +1586,10 @@ pub fn build_with_sharding(
     } else {
         None
     };
+    // WHY 传组合根这唯一 bus 实例（clone 共享同一 broadcast 通道）：wiki 写线程
+    // 据此真实投递 `WikiUpdated`，auditor 的经验沉淀率分子才有真值
+    // （ADR-357 DEC-L5-17）。禁止在此新建第二个 bus。
+    let workflow_bus = bus.clone();
     Ok(AppContext {
         bus,
         engine,
@@ -535,7 +1602,14 @@ pub fn build_with_sharding(
         #[cfg(feature = "r2_island_repayment")]
         hook_registry,
         tool_runtime: Arc::new(tool_runtime),
+        tool_plane: Arc::clone(shared_plane.runtime()),
         cross_vendor_providers,
+        security_flags,
+        evolution_feedback_plane,
+        workflow: WorkflowPlane::new(
+            crate::commands::wiki::expand_db_path(&config.repo_wiki.db_path)?,
+            WorkflowPlaneEnv::from_config(config, workflow_bus),
+        ),
         #[cfg(feature = "r2_unfreeze")]
         evolution_orchestrator,
         #[cfg(not(feature = "r2_unfreeze"))]
@@ -546,7 +1620,7 @@ pub fn build_with_sharding(
 /// 取工具执行面（Phase 3 / ADR-229）— 仅供 `chimera tool` 与 LLM/Quest 入口使用。
 ///
 /// ADR-234 S4 起它是一条**取用**而非一次装配：进程内只装配一次，后续返回同一实例
-/// （见 [`shared_tool_plane`]）。
+/// （见 [`ensure_tool_plane_from_config`]）。
 ///
 /// WHY 不塞进 [`AppContext`]：one-shot 命令不应为工具执行面付装配税。
 /// WHY 不收 `EventBus` 参数：执行面的可观测承诺是 `ToolMetrics` 快照 + tracing
@@ -558,7 +1632,7 @@ pub fn build_with_sharding(
 pub fn build_tool_runtime(
     config: &ChimeraConfig,
 ) -> Result<Arc<gqep_executor::tool_plane::ToolRuntime>> {
-    Ok(Arc::clone(shared_tool_plane_with(config)?.runtime()))
+    Ok(Arc::clone(ensure_tool_plane_from_config(config)?.runtime()))
 }
 
 /// 进程内共享的工具执行面（ADR-234 S4）。
@@ -571,26 +1645,48 @@ pub fn build_tool_runtime(
 /// WHY 这份快照不会与真注册集漂移：`ToolRuntime::new` 收走 `Arc<ToolRegistry>` 之后，
 /// 对外只暴露 `&Arc<ToolRegistry>`，而 `ToolRegistry::register` 需要 `&mut self`
 /// ⇒ 装配之后不存在晚注册通道，工具集合按构造即冻结。
-pub(crate) struct SharedToolPlane {
+pub struct SharedToolPlane {
     runtime: Arc<gqep_executor::tool_plane::ToolRuntime>,
     descriptors: Vec<gqep_executor::tool_plane::ToolDescriptor>,
     /// MCP 会话保活：客户端任务跑在它自己的 runtime 上（ADR-235 S6）。
     /// 无 `enabled` server 时是空装配、不建 runtime；**字段存在即会话存活**。
     _mcp: crate::tool_plane::McpPlane,
+    /// Hooks 审计队列保活；退出前由统一命令边界显式 shutdown/drain。
+    #[cfg(feature = "hooks")]
+    hook_chain: Option<Arc<crate::tool_plane::hooked_provider::HookChain>>,
 }
 
 impl SharedToolPlane {
-    pub(crate) fn runtime(&self) -> &Arc<gqep_executor::tool_plane::ToolRuntime> {
+    /// 返回进程内共享的工具运行时。
+    pub fn runtime(&self) -> &Arc<gqep_executor::tool_plane::ToolRuntime> {
         &self.runtime
     }
 
-    pub(crate) fn descriptors(&self) -> &[gqep_executor::tool_plane::ToolDescriptor] {
+    /// 返回装配时冻结的工具描述符快照。
+    pub fn descriptors(&self) -> &[gqep_executor::tool_plane::ToolDescriptor] {
         &self.descriptors
+    }
+
+    /// Stop PostToolUse admission and drain every accepted audit before exit.
+    ///
+    /// Repeated calls are safe. Without the `hooks` feature this is a zero-cost no-op.
+    pub async fn shutdown(&self) {
+        #[cfg(feature = "hooks")]
+        if let Some(chain) = &self.hook_chain {
+            chain.shutdown().await;
+        }
+    }
+}
+
+/// Drain the process-wide tool plane, if it was assembled.
+pub async fn shutdown_shared_tool_plane() {
+    if let Some(plane) = SHARED_TOOL_PLANE.get() {
+        plane.shutdown().await;
     }
 }
 
 /// 唯一实例槽。`OnceLock` 而非 `Mutex<Option<..>>`：装配是一次性的，读多写零，
-/// 且失败时**不写入**（见 [`shared_tool_plane`]），所以不存在"缓存了错误"的形态。
+/// 且失败时**不写入**（见 [`ensure_tool_plane_from_config`]），所以不存在"缓存了错误"的形态。
 static SHARED_TOOL_PLANE: OnceLock<SharedToolPlane> = OnceLock::new();
 
 /// 取共享执行面；首次调用时装配，之后返回同一份。
@@ -604,14 +1700,7 @@ static SHARED_TOOL_PLANE: OnceLock<SharedToolPlane> = OnceLock::new();
 /// 语义变更（如实登记）：执行面限额读的是**首次装配时**的 `CHIMERA_TOOL_*`。
 /// 全仓无任何进程内 `set_var("CHIMERA_TOOL…")` 调用点（现取 0 命中），而 `chimera`
 /// 的进程生命周期就是命令生命周期，故实际行为不变。
-pub(crate) fn shared_tool_plane() -> Result<&'static SharedToolPlane> {
-    // LLM 路径（run.rs）不持有配置对象，用默认配置 —— 与 `llm_answer_with` 里
-    // `ChimeraConfig::default()` 的口径一致；配置驱动装配见 `build_tool_runtime`。
-    shared_tool_plane_with(&ChimeraConfig::default())
-}
-
-/// 带配置的取用入口：**首次调用决定缓存**（进程内 config/env 视为不变）。
-fn shared_tool_plane_with(config: &ChimeraConfig) -> Result<&'static SharedToolPlane> {
+pub fn ensure_tool_plane_from_config(config: &ChimeraConfig) -> Result<&'static SharedToolPlane> {
     if let Some(existing) = SHARED_TOOL_PLANE.get() {
         return Ok(existing);
     }
@@ -619,18 +1708,62 @@ fn shared_tool_plane_with(config: &ChimeraConfig) -> Result<&'static SharedToolP
     Ok(SHARED_TOOL_PLANE.get_or_init(|| built))
 }
 
+/// 从配置构造共享预算；Off/None/0 均不装配，旧配置缺省 Observe。
+fn shared_budget_arbiter(
+    config: &ChimeraConfig,
+) -> Option<Arc<gqep_executor::tool_plane::BudgetArbiter>> {
+    if config.tool_policy.arbiter_mode == ToolBudgetMode::Off {
+        return None;
+    }
+    let total = std::num::NonZeroUsize::new(config.tool_policy.arbiter_total?)?;
+    let mode = match config.tool_policy.arbiter_mode {
+        ToolBudgetMode::Off => return None,
+        ToolBudgetMode::Observe => gqep_executor::tool_plane::BudgetMode::Observe,
+        ToolBudgetMode::Apply => gqep_executor::tool_plane::BudgetMode::Apply,
+    };
+    Some(Arc::new(
+        gqep_executor::tool_plane::BudgetArbiter::new_with_mode(total, mode),
+    ))
+}
+
 /// 真正的装配体（原 `build_tool_runtime` 的函数体，逐语句搬移，语义未改）。
 fn assemble_tool_plane(config: &ChimeraConfig) -> Result<SharedToolPlane> {
     let plane = crate::tool_plane::ToolPlaneConfig::from_env();
     let mut registry = gqep_executor::tool_plane::ToolRegistry::new();
-    registry.register(Arc::new(crate::tool_plane::EchoToolProvider::new()))?;
-    registry.register(Arc::new(crate::tool_plane::ProcessToolProvider::new(
-        plane.max_payload_bytes,
+    // W-H（ADR-327）：hook 审计链（默认不启用 ⇒ 原样注册，零行为）。
+    // `hooks` feature + config.hooks.enabled=true 才构建 HookChain；未启用或
+    // 挂载文件缺失 ⇒ hook_chain=None，wrap 透传原 provider。
+    #[cfg(feature = "hooks")]
+    let hook_chain = crate::tool_plane::hooked_provider::HookChain::from_config(config);
+    #[cfg(not(feature = "hooks"))]
+    let hook_chain: Option<std::marker::PhantomData<u8>> = None;
+    let wrap_hooks = |provider: Arc<dyn gqep_executor::tool_plane::ToolProvider>|
+        -> Arc<dyn gqep_executor::tool_plane::ToolProvider> {
+        #[cfg(feature = "hooks")]
+        if let Some(chain) = &hook_chain {
+            return chain.wrap_provider(provider);
+        }
+        let _ = &hook_chain;
+        provider
+    };
+    registry.register(wrap_hooks(Arc::new(
+        crate::tool_plane::EchoToolProvider::new(),
+    )))?;
+    registry.register(wrap_hooks(Arc::new(
+        crate::tool_plane::ProcessToolProvider::new(
+            // W1-A（P-4）：进程唯一 SandboxOwner 注入 —— 执行链与经验闭环
+            // 拦截率报告器共享同一沙箱实例，SecurityInterceptionReported
+            // 不再系统性低估。
+            crate::tool_plane::shared_sandbox_owner(),
+            plane.max_payload_bytes,
+        ),
     )))?;
     // W1（L2 方案 §7 W1-c）：fs 只读工具补齐进 tool_plane——LLM 发布面自此与
     // 计划面共享同一 fs 工具集（实现同源 exec_plan，双面行为逐位一致）。
     // 行为变化登记：LLM tools 表 +2（fs.read/fs.list，均 ReadOnly）。
-    registry.register(Arc::new(crate::tool_plane::FsToolsProvider::new()))?;
+    registry.register(wrap_hooks(Arc::new(
+        crate::tool_plane::FsToolsProvider::new(),
+    )))?;
     // MCP provider 走"装配期发现快照"（ADR-235 S6）：只对 `enabled = true` 的
     // server 建连 + `initialize` + `tools/list`；单个 server 失败只跳过它自己，
     // 不阻塞启动（D6）。HTTP 传输不在本波范围 ⇒ 显式 warn 后跳过（D2）。
@@ -644,29 +1777,43 @@ fn assemble_tool_plane(config: &ChimeraConfig) -> Result<SharedToolPlane> {
         &mcp_plane.snapshot,
     )));
     if !mcp_provider.descriptors().is_empty() {
-        registry.register(mcp_provider)?;
+        registry.register(wrap_hooks(mcp_provider))?;
     }
-    let scheduler = Arc::new(gqep_executor::tool_plane::BoundedToolScheduler::new(
-        plane.max_inflight,
-        plane.max_inflight,
-        256,
-        plane.max_inflight,
-    ));
-    let runtime_config = gqep_executor::tool_plane::ToolRuntimeConfig {
+    // ADR-333 D2：跨执行面预算仲裁面 opt-in（`[tool_policy] arbiter_total`）。
+    // 总池 Some(t) 且 t>0 时装配 `BudgetArbiter`，经 `with_arbiter` 注入 scheduler；
+    // None/0 = 不注入 = 现状零行为变化。装配期零流量约束同下方
+    // `seed_provider_caps` 注释区：仲裁 consult 点在 acquire 内，注入必须在
+    // **任何流量前** —— composition 是进程内唯一满足条件的调用点。
+    // WHY 无重复注入风险：assemble_tool_plane 每次调用都新建 scheduler（无状态
+    // builder），注入随构造一次性完成；静态单例槽 SHARED_TOOL_PLANE 只缓存首个
+    // 成功装配的结果，后续调用拿到同一份，不存在二次叠加。
+    let arbiter = shared_budget_arbiter(config);
+    let limits = gqep_executor::tool_plane::SchedulerLimits {
         interactive_inflight: plane.max_inflight,
         background_inflight: plane.max_inflight,
         max_waiters: 256,
         max_provider_inflight: plane.max_inflight,
+    };
+    let scheduler = Arc::new(
+        gqep_executor::tool_plane::BoundedToolScheduler::from_limits(limits).with_arbiter(arbiter),
+    );
+    let runtime_config = gqep_executor::tool_plane::ToolRuntimeConfig {
         default_timeout_ms: plane.default_timeout_ms,
         max_payload_bytes: plane.max_payload_bytes,
         max_batch: 1024,
+        cleanup_timeout_ms: 30_000,
     };
     let runtime = Arc::new(gqep_executor::tool_plane::ToolRuntime::new(
         Arc::new(registry),
-        None,
+        tool_exec_policy(config),
         scheduler,
         runtime_config,
     ));
+    // P-11 注册期确定性化：全部 provider 注册完成后、任何 acquire 流量之前
+    // 预设 per-provider 额度（同 provider 多 descriptor 声明取 min）——消除
+    // 「首个 acquire 调用者决定容量」的已知偏差。WHY 必须放装配点：seed 的
+    // 前置条件就是「零流量」，composition 是进程内唯一满足该条件的调用点。
+    runtime.seed_provider_caps();
     // 描述符在装配点取一次（排序后的全集），此后各轮应答只借用同一段内存。
     // WHY 这里不违反「Top-K 必须 select_nth_unstable」：Top-K 铁律针对的是
     // 「从 N 里取前 K」，本处是 N==K 的全量列举，`sort_by` 是为报告/模型的
@@ -677,6 +1824,8 @@ fn assemble_tool_plane(config: &ChimeraConfig) -> Result<SharedToolPlane> {
         descriptors,
         // 保活：这里一 drop，MCP 的 runtime 与会话全部结束。
         _mcp: mcp_plane,
+        #[cfg(feature = "hooks")]
+        hook_chain: hook_chain.map(Arc::new),
     })
 }
 
@@ -774,22 +1923,6 @@ fn session_dir_from(override_dir: Option<std::ffi::OsString>) -> std::path::Path
     std::path::PathBuf::from(home)
         .join(".chimera")
         .join("sessions")
-}
-
-/// 纯函数：给定持久化根目录构造 CMT 配置（路径面统一到 `<root>/memory/` 下）。
-///
-/// 与 [`session_dir_from`] 同族（同 override 家族、同路径规划纪律）：三个
-/// 存储面（warm db / cold / ice）集中一处，备份/清理脚本记一套路径。
-/// 调用方 = `build()` 的 CMT 接线（`CHIMERA_CMT_DIR` 在场时）。
-#[must_use]
-fn cmt_config_at(root: &std::path::Path) -> cmt_tiering::CmtConfig {
-    let mem = root.join("memory");
-    cmt_tiering::CmtConfig {
-        warm_db_path: mem.join("cmt_warm.db"),
-        cold_dir: mem.join("cold"),
-        ice_dir: mem.join("ice"),
-        ..cmt_tiering::CmtConfig::default()
-    }
 }
 
 /// 装配协议宿主 AppServer（真实核心后端，C1）
@@ -984,6 +2117,7 @@ pub fn build_mca_probe_stack(
 /// R10 WP-T3 骨架冒烟:mca feature 下探针栈构造——空目录=空表 + Observe 模式
 /// + health 可用(observe 手动档,不烧 token)
 #[cfg(all(test, feature = "mca"))]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
 mod probe_stack_tests {
     use super::*;
 
@@ -1010,31 +2144,91 @@ mod probe_stack_tests {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::field_reassign_with_default
+)]
 mod tests {
     use super::*;
     use nexus_contracts::app::{AppEvent, AppOp, Item, ThreadStartParams, UserInput};
+
+    #[test]
+    fn budget_mode_defaults_to_observe_and_off_is_not_assembled() {
+        let mut cfg = ChimeraConfig::default();
+        cfg.tool_policy.arbiter_total = Some(1);
+        let arbiter = shared_budget_arbiter(&cfg).expect("legacy config should assemble Observe");
+        assert_eq!(
+            arbiter.mode(),
+            gqep_executor::tool_plane::BudgetMode::Observe
+        );
+        cfg.tool_policy.arbiter_mode = ToolBudgetMode::Off;
+        assert!(shared_budget_arbiter(&cfg).is_none());
+        cfg.tool_policy.arbiter_mode = ToolBudgetMode::Apply;
+        let arbiter = shared_budget_arbiter(&cfg).expect("Apply should assemble");
+        assert_eq!(arbiter.mode(), gqep_executor::tool_plane::BudgetMode::Apply);
+    }
+
+    /// A11 RED：LLM 直达的共享 ToolRuntime 必须执行与四环链同源的 Deny 策略。
+    #[tokio::test]
+    async fn shared_tool_plane_direct_invoke_honors_configured_deny() {
+        let cfg = ChimeraConfig {
+            tool_policy: crate::config_types::ToolPolicyConfig {
+                default_action: ToolPolicyAction::Allow,
+                rules: vec![crate::config_types::ToolPolicyRuleDef {
+                    pattern: "text.echo".to_string(),
+                    action: ToolPolicyAction::Deny,
+                }],
+                ..crate::config_types::ToolPolicyConfig::default()
+            },
+            ..ChimeraConfig::default()
+        };
+        let plane = assemble_tool_plane(&cfg).expect("共享工具执行面应装配成功");
+        let outcome = plane
+            .runtime()
+            .invoke(
+                gqep_executor::tool_plane::ToolInvocation {
+                    call_id: "a11-deny".to_string(),
+                    tool: "echo.echo".to_string(),
+                    args_json: r#"{"text":"must-not-run"}"#.to_string(),
+                    timeout_ms: None,
+                    priority: gqep_executor::tool_plane::ToolPriority::Normal,
+                    origin: gqep_executor::tool_plane::ToolOrigin::Llm,
+                    quest_id: None,
+                    task_id: None,
+                    approved: true,
+                },
+                &tokio_util::sync::CancellationToken::new(),
+            )
+            .await;
+
+        assert_eq!(
+            outcome.status,
+            gqep_executor::tool_plane::ToolStatus::Denied,
+            "配置 Deny 必须在直达 provider 之前短路，实际: {outcome:?}"
+        );
+        assert!(outcome.payload.is_none(), "被拒调用不得产生 provider 载荷");
+    }
+
+    #[cfg(feature = "hooks")]
+    #[tokio::test]
+    async fn shared_tool_plane_exposes_idempotent_audit_shutdown() {
+        let plane = assemble_tool_plane(&ChimeraConfig::default()).expect("tool plane assembly");
+        plane.shutdown().await;
+        plane.shutdown().await;
+    }
 
     fn make_ctx() -> AppContext {
         build(&ChimeraConfig::default()).expect("装配应成功")
     }
 
-    /// R11 W3c(ADR-295 D5):cmt 持久化配置路径面——三存储面统一到
-    /// `<root>/memory/` 下(与 session_dir_from 同族的路径规划纪律)
-    #[test]
-    fn cmt_config_at_routes_all_faces_under_root() {
-        let cfg = cmt_config_at(std::path::Path::new("/tmp/cmt-root"));
-        assert_eq!(
-            cfg.warm_db_path,
-            std::path::PathBuf::from("/tmp/cmt-root/memory/cmt_warm.db")
-        );
-        assert_eq!(
-            cfg.cold_dir,
-            std::path::PathBuf::from("/tmp/cmt-root/memory/cold")
-        );
-        assert_eq!(
-            cfg.ice_dir,
-            std::path::PathBuf::from("/tmp/cmt-root/memory/ice")
+    /// A11：四环链与 ToolPlane 直达路径必须共享同一份策略 Arc。
+    #[tokio::test]
+    async fn composition_shares_exact_policy_arc_between_dispatch_paths() {
+        let ctx = build(&ChimeraConfig::default()).expect("装配应成功");
+        assert!(
+            Arc::ptr_eq(ctx.tool_runtime.exec_policy(), ctx.tool_plane.exec_policy()),
+            "四环链不得复制策略；两条路径必须观察同一份规则与默认动作"
         );
     }
 
@@ -1239,19 +2433,21 @@ mod tests {
     /// ③ 与注册表实况同名同序 —— 证明 ①② 缓存的是真内容而非一份空东西。
     #[test]
     fn shared_tool_plane_descriptors_are_a_snapshot_not_a_relist() {
-        let cached = shared_tool_plane()
+        let cached = ensure_tool_plane_from_config(&ChimeraConfig::default())
             .expect("assemble shared tool plane")
             .descriptors();
         assert!(
             !cached.is_empty(),
             "空描述符会让下面的指针等值断言恒真（dangling 指针彼此相等）"
         );
-        let again = shared_tool_plane().expect("second access").descriptors();
+        let again = ensure_tool_plane_from_config(&ChimeraConfig::default())
+            .expect("second access")
+            .descriptors();
         assert!(
             std::ptr::eq(cached.as_ptr(), again.as_ptr()),
             "两次取用必须返回同一段内存，而不是每次重新 clone + sort 一张新表"
         );
-        let fresh = shared_tool_plane()
+        let fresh = ensure_tool_plane_from_config(&ChimeraConfig::default())
             .expect("access")
             .runtime()
             .registry()
@@ -1266,6 +2462,180 @@ mod tests {
                 .map(|descriptor| descriptor.name.as_str())
                 .collect::<Vec<_>>(),
             "快照必须与注册表实况逐位相同（两侧都已按名排序）"
+        );
+    }
+}
+
+/// W2-B（P-9）：ShadowBreakerTripped 断链接线机证 —— r2_unfreeze feature 档。
+///
+/// build() 的熔断器构造与本模块测试逐字同源（`with_event_bus(bus.clone())`）：
+/// 接线若退回无总线构造（`ShadowModeCircuitBreaker::new()`），
+/// `trip → bus 收到事件` 即断链，本模块锁定之。
+#[cfg(all(test, feature = "r2_unfreeze"))]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::field_reassign_with_default
+)]
+mod r2_breaker_bus_tests {
+    use super::*;
+    use gsoe_evolution::error::GsoeError;
+    use gsoe_evolution::formal_gate::FormalEvidenceCollector;
+    use gsoe_evolution::types::EvolutionPolicy;
+    use nexus_contracts::formal_props::{
+        CandidateDigest, EvidenceBinding, FormalEvidence, FormalPropertyId, ProposalId,
+        SignalCounts, VerificationResult,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn binding() -> EvidenceBinding {
+        EvidenceBinding::new(
+            ProposalId::new("composition-test"),
+            CandidateDigest::new([7; 32]),
+            0,
+            SignalCounts::default(),
+        )
+    }
+
+    struct SatisfiedCollector {
+        calls: AtomicUsize,
+    }
+
+    impl FormalEvidenceCollector for SatisfiedCollector {
+        fn collect(
+            &self,
+            binding: &EvidenceBinding,
+            _candidate: &EvolutionPolicy,
+        ) -> Result<FormalEvidence, GsoeError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(FormalEvidence::from_results(
+                binding.clone(),
+                FormalPropertyId::ALL.into_iter().map(|property| {
+                    (
+                        property,
+                        VerificationResult::Satisfied { samples_tested: 1 },
+                    )
+                }),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn orchestrator_proposes_collects_and_commits_bound_candidate() {
+        let bus = EventBus::new();
+        let mut events = bus.subscribe();
+        let collector = Arc::new(SatisfiedCollector {
+            calls: AtomicUsize::new(0),
+        });
+        let mut orchestrator = EvolutionOrchestrator::new(
+            GsoeEvolutionEngine::with_event_bus(GsoeConfig::default(), bus.clone()),
+            ShadowModeCircuitBreaker::with_event_bus(bus.clone()),
+            bus.clone(),
+            Arc::clone(&collector) as Arc<dyn FormalEvidenceCollector>,
+            EvolutionFeedbackPlane::for_test().router,
+        );
+
+        orchestrator.step().await.expect("完整绑定证据应允许提交");
+
+        assert_eq!(collector.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(orchestrator.engine.generation(), 1);
+        let mut saw_update = false;
+        while let Ok(event) =
+            tokio::time::timeout(std::time::Duration::from_millis(100), events.recv()).await
+        {
+            if matches!(
+                event,
+                Ok(nexus_events::NexusEvent::GsoePolicyUpdated { .. })
+            ) {
+                saw_update = true;
+                break;
+            }
+        }
+        assert!(saw_update, "成功提交必须发布策略更新事件");
+    }
+
+    #[tokio::test]
+    async fn runtime_collector_fail_closed_rejection_preserves_engine_state() {
+        let bus = EventBus::new();
+        let collector = RuntimeFormalEvidenceCollector::new();
+        let evidence = collector
+            .collect(&binding(), &EvolutionPolicy::default())
+            .expect("合法候选应产生完整但诚实的证据");
+        assert_eq!(evidence.binding(), &binding());
+        assert!(evidence.validate_strict().is_err());
+        assert!(FormalPropertyId::ALL.into_iter().all(|property| evidence
+            .get(property)
+            .is_some_and(VerificationResult::is_skipped)));
+
+        let mut orchestrator = EvolutionOrchestrator::new(
+            GsoeEvolutionEngine::try_new(GsoeConfig::default()).unwrap(),
+            ShadowModeCircuitBreaker::with_event_bus(bus),
+            EventBus::new(),
+            Arc::new(collector),
+            EvolutionFeedbackPlane::for_test().router,
+        );
+        let before = orchestrator.engine.current_policy().clone();
+        let signals = orchestrator.engine.signal_counts();
+        let error = orchestrator.step().await.expect_err("无观测数据必须拒绝");
+        assert!(matches!(
+            error,
+            GsoeError::FormalVerificationRejected { .. }
+        ));
+        assert_eq!(orchestrator.engine.generation(), 0);
+        assert_eq!(orchestrator.engine.current_policy(), &before);
+        assert_eq!(orchestrator.engine.signal_counts(), signals);
+    }
+
+    #[test]
+    fn runtime_collector_rejects_non_finite_candidate() {
+        let collector = RuntimeFormalEvidenceCollector::new();
+        let mut candidate = EvolutionPolicy::default();
+        candidate.selection_pressure = f32::NAN;
+        let error = collector
+            .collect(&binding(), &candidate)
+            .expect_err("非有限候选不得进入验证");
+        assert!(matches!(error, GsoeError::InvalidPolicy { .. }));
+    }
+
+    #[tokio::test]
+    async fn shadow_breaker_emits_on_trip() {
+        // 装配面锁定：feature 档 build() 应产出进化编排器（接线存在性）
+        let ctx = build(&ChimeraConfig::default()).expect("feature 档装配应成功");
+        assert!(
+            ctx.evolution_orchestrator.is_some(),
+            "r2_unfreeze 档应装配 EvolutionOrchestrator"
+        );
+
+        // 断链修复机证：与 build() 同源的带总线构造，trip 一次 →
+        // bus 收到 ShadowBreakerTripped（Critical，双通道并集 broadcast 可达）
+        let bus = EventBus::new();
+        let mut rx = bus.subscribe();
+        let mut breaker = ShadowModeCircuitBreaker::with_event_bus(bus.clone());
+
+        let verdict = breaker.observe(&[VerificationResult::Violated {
+            counterexample: "属性 M1 反例（测试构造）".to_string(),
+            samples_tested: 1,
+        }]);
+        assert!(
+            matches!(verdict, decay_engine::RlGateVerdict::Denied { .. }),
+            "违规观测应触发跳闸 Denied"
+        );
+
+        // 轮询等待 ShadowBreakerTripped 到达（broadcast 异步投递，最久 2s）
+        let mut saw_tripped = false;
+        for _ in 0..40 {
+            match tokio::time::timeout(std::time::Duration::from_millis(50), rx.recv()).await {
+                Ok(Ok(nexus_events::NexusEvent::ShadowBreakerTripped { .. })) => {
+                    saw_tripped = true;
+                    break;
+                }
+                Ok(Ok(_)) => continue,
+                _ => break,
+            }
+        }
+        assert!(
+            saw_tripped,
+            "带总线构造的熔断器跳闸应发布 ShadowBreakerTripped（P-9 断链修复）"
         );
     }
 }

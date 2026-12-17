@@ -283,13 +283,7 @@ fn test_topic_mapping_covers_all_variants() {
             compressed_size: 50,
             ratio: 0.5,
         },
-        NexusEvent::CapabilityTiered {
-            metadata: EventMetadata::new("test-source"),
-            capability_id: "c-1".into(),
-            from_tier: "Hot".into(),
-            to_tier: "Warm".into(),
-            reason: "test".into(),
-        },
+        // ADR-329 W-C: CapabilityTiered 样本随变体退役删除。
         NexusEvent::NmcEncoded {
             metadata: EventMetadata::new("test-source"),
             modality: "Text".into(),
@@ -600,22 +594,13 @@ fn test_topic_mapping_covers_all_variants() {
             metadata: EventMetadata::new("test-source"),
             cache_key: "k-1".into(),
         },
-        NexusEvent::CachePrefetched {
-            metadata: EventMetadata::new("test-source"),
-            prefetched_ids: vec![],
-        },
+        // ADR-329 W-B: CachePrefetched 随 scc-cache 预取面退役，从本样本清单移除。
         NexusEvent::CacheStatsReported {
             metadata: EventMetadata::new("test-source"),
             hit_rate: 0.8,
             eviction_count: 5,
         },
-        NexusEvent::LsctTierSwitched {
-            metadata: EventMetadata::new("test-source"),
-            capability_id: "c-1".into(),
-            from_tier: "Warm".into(),
-            to_tier: "Hot".into(),
-            reason: "test".into(),
-        },
+        // ADR-329 W-C: LsctTierSwitched 样本随变体退役删除。
         // === Agent (7) === Task 4 CHIMERA-MAS 多 Agent 协作(ADR-026)
         // 7 个变体均映射到 EventTopic::Agent,severity 仅 AgentTaskFailed 为 Critical
         NexusEvent::AgentTaskDelegated {
@@ -672,11 +657,13 @@ fn test_topic_mapping_covers_all_variants() {
         },
     ];
 
-    // 守护：变体总数必须等于 74（67 原有 + 7 个 Agent 变体,与 NexusEvent 当前定义一致）
+    // 守护：变体总数必须等于 71（67 原有 + 7 个 Agent 变体 - CachePrefetched
+    // [ADR-329 W-B] - CapabilityTiered/LsctTierSwitched [ADR-329 W-C],
+    // 与 NexusEvent 当前定义一致）
     assert_eq!(
         variants.len(),
-        74,
-        "测试构造的变体数应为 74（67 原有 + 7 个 Agent 变体,与 NexusEvent 当前定义一致）"
+        71,
+        "测试构造的变体数应为 71（67 原有 + 7 个 Agent 变体 - 3 个退役变体,与 NexusEvent 当前定义一致）"
     );
 
     // 遍历每个变体，验证 topic() 返回值在 all_topics 集合内（无 panic）

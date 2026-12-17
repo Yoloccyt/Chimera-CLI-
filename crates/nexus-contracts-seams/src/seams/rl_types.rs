@@ -27,9 +27,130 @@ use crate::decay_profile::DecayProfile;
 use crate::density::DensityTier;
 use crate::memory_strategy::MemoryTaskPhase;
 use crate::parliament_policy::ActivationStrategy;
-use crate::prefetch::PrefetchStrategy;
 use crate::recall_quota::RecallQuota;
 use crate::strategy::MemoryStrategy;
+
+// ============================================================
+// PrefetchStrategy — S3 预取策略臂集（ADR-329 W-B 自 seams/prefetch 迁入）
+// ============================================================
+
+/// 预取策略 — 五种预取行为（S3 接缝臂集）
+///
+/// 决定 RL 回放池中 `RLAction::Prefetch` 动作的语义（阈值 + Top-K）。
+/// ADR-329 W-B（2026-11-21）：原宿主 `seams/prefetch.rs`（`PrefetchPolicy`
+/// 策略壳 + scc-cache 学习面契约）随 scc-cache 预取学习面整面退场——
+/// 本枚举是 `RLAction::Prefetch` 的载荷（RL 域自有的动作语义,与 scc-cache
+/// 实现解耦）,故迁入 rl_types 归 RL 域自持。
+///
+/// # 设计决策（WHY）
+/// - **枚举而非字符串**: 5 种策略有限且固定，枚举提供编译期穷尽性检查
+/// - **Copy + Clone**: 枚举为单元变体，Copy 语义零成本
+/// - **`Standard` 默认**: 对应既有 `prefetch_threshold=0.6` 行为，向后兼容
+/// - **不暴露具体阈值数值**: 策略语义而非数值参数，避免 bandit 探索到无效组合
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum PrefetchStrategy {
+    /// 不预取 — threshold=1.1（永不触发），top_k=0
+    ///
+    /// WHY 适用稀疏编辑: 编辑历史稀疏时马尔可夫链预测置信度低，
+    /// 预取命中率低且消耗资源，禁用预取更经济。
+    NoPrefetch = 1,
+
+    /// 保守预取 — threshold=0.8，top_k=5
+    ///
+    /// WHY 适用高置信度: 仅对高概率（≥0.8）的转移预取，
+    /// 避免预取低相关上下文占用缓存空间。
+    Conservative = 2,
+
+    /// 标准预取 — threshold=0.6（默认 fallback），top_k=10
+    ///
+    /// WHY 通用默认: 平衡预取命中率与资源消耗，对应既有 scc-cache 行为。
+    Standard = 3,
+
+    /// 激进预取 — threshold=0.3，top_k=20
+    ///
+    /// WHY 适用密集编辑: 编辑历史密集时局部性强，预取命中率高，
+    /// 降低阈值扩大预取范围可显著减少缓存未命中。
+    Aggressive = 4,
+
+    /// 固定 Top-3 预取 — threshold=0.0（无阈值），top_k=3
+    ///
+    /// WHY 适用紧凑缓存: 缓存容量受限时，固定取 Top-3 概率上下文，
+    /// 避免预取过多条目挤占热点条目空间。
+    TopK3 = 5,
+}
+
+impl PrefetchStrategy {
+    /// 所有预取策略（按枚举值升序，便于遍历初始化 LinUCB 臂集）
+    pub const ALL: [Self; 5] = [
+        Self::NoPrefetch,
+        Self::Conservative,
+        Self::Standard,
+        Self::Aggressive,
+        Self::TopK3,
+    ];
+
+    /// 返回臂数（5 个策略对应 LinUCB 5 臂）
+    pub const ARM_COUNT: usize = 5;
+
+    /// 返回策略简称（用于日志/调试与 ArmId 构造）
+    pub const fn short_name(self) -> &'static str {
+        match self {
+            Self::NoPrefetch => "no-prefetch",
+            Self::Conservative => "conservative",
+            Self::Standard => "standard",
+            Self::Aggressive => "aggressive",
+            Self::TopK3 => "topk3",
+        }
+    }
+
+    /// 返回预取概率阈值（0.0-1.1）
+    ///
+    /// - `NoPrefetch` 返回 1.1：永不满足 `prob >= threshold`，等价于禁用预取
+    /// - `TopK3` 返回 0.0：所有预测都满足阈值，仅受 top_k 限制
+    /// - 其他策略按语义设定阈值
+    pub const fn prefetch_threshold(self) -> f32 {
+        match self {
+            Self::NoPrefetch => 1.1,
+            Self::Conservative => 0.8,
+            Self::Standard => 0.6,
+            Self::Aggressive => 0.3,
+            Self::TopK3 => 0.0,
+        }
+    }
+
+    /// 返回最大预取候选数（Top-K）
+    ///
+    /// `NoPrefetch` 返回 0：预取列表为空，等价于禁用预取。
+    /// `TopK3` 返回 3：固定取 Top-3。
+    pub const fn top_k(self) -> usize {
+        match self {
+            Self::NoPrefetch => 0,
+            Self::Conservative => 5,
+            Self::Standard => 10,
+            Self::Aggressive => 20,
+            Self::TopK3 => 3,
+        }
+    }
+
+    /// 是否禁用预取（NoPrefetch 专用）
+    pub const fn disabled(self) -> bool {
+        matches!(self, Self::NoPrefetch)
+    }
+}
+
+impl Default for PrefetchStrategy {
+    /// 默认策略 = `Standard`（向后兼容 `prefetch_threshold=0.6` 行为）
+    fn default() -> Self {
+        Self::Standard
+    }
+}
+
+impl std::fmt::Display for PrefetchStrategy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.short_name())
+    }
+}
 
 // ============================================================
 // RLAction — 接缝动作封闭枚举
@@ -62,7 +183,7 @@ pub enum MemPiAction {
 /// |---|---|---|
 /// | `Density` | S1 | `DensityTier`（hcw-window 密度档位） |
 /// | `Memory` | S2 | `MemoryStrategy`（mlc-engine 记忆策略） |
-/// | `Prefetch` | S3 | `PrefetchStrategy`（scc-cache 预取策略） |
+/// | `Prefetch` | S3 | `PrefetchStrategy`（RL 预取策略臂集,ADR-329 W-B 迁入） |
 /// | `Selector` | S4 | `SelectorPolicy`（selector 权重策略） |
 /// | `Parliament` | S5 | `ActivationStrategy`（Parliament 激活策略） |
 /// | `Decay` | S6 | `DecayProfile`（decay-engine 衰减档位） |

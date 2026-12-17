@@ -16,7 +16,8 @@ use nexus_contracts::affinity::CacheSupport;
 use scc_cache::affinity::plan_breakpoints;
 use scc_cache::semantic_cache::{DEFAULT_MAX_ENTRIES_PER_NS, DEFAULT_SIMILARITY_THRESHOLD};
 use scc_cache::{
-    CacheHitTracker, CachePrefix, PrefixKind, SccCache, SccConfig, SessionAffinityTracker,
+    CacheHitTracker, CachePrefix, ContextEntry, ContextId, PrefixKind, SccCache, SccConfig,
+    SessionAffinityTracker,
 };
 
 /// 面 1:命中率观测 — per-provider / global / semantic 三口径（u8 百分数契约锁定）
@@ -108,4 +109,28 @@ fn cache_stats_face_zero_traffic_baseline() {
     let affinity = SessionAffinityTracker::new();
     assert_eq!(affinity.tracked_sessions(), 0);
     assert_eq!(affinity.preferred("quest-x"), None);
+}
+
+/// 面 3b:统计快照更新判定覆盖命中与未命中两条路径(ADR-328 W4-3)
+///
+/// 更新判定若绑在命中分支内,第 100 次访问恰好落在未命中路径时快照不刷新 ⇒
+/// 统计面停留在旧值。此处锁定改后的语义:快照反映真实累计值,与命中与否无关。
+#[test]
+fn cache_stats_face_snapshot_updates_on_miss_path() {
+    let cache = SccCache::new(SccConfig::new(), EventBus::new());
+    cache.insert(ContextEntry::new("ctx-1", "content"));
+
+    // 前 99 次命中,第 100 次未命中
+    for _ in 0..99 {
+        assert!(cache.get_or_prefetch(&ContextId::new("ctx-1")).is_some());
+    }
+    assert!(cache.get_or_prefetch(&ContextId::new("ctx-miss")).is_none());
+
+    let stats = cache.stats();
+    assert!(
+        (stats.hit_rate - 0.99).abs() < 1e-6,
+        "未命中路径也必须刷新统计快照,实际 hit_rate = {}",
+        stats.hit_rate
+    );
+    assert_eq!(stats.entry_count, 1, "快照条目数须反映真实条目数");
 }

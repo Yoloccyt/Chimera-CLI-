@@ -252,3 +252,24 @@
 > **决策者**: E01 首席架构师 + E02 安全架构师 + E05 生产系统专家(分布式评审)
 > **事实核验**: P0-W0.1.4(seccore 零 wasmtime 依赖 / sandbox.rs 全平台进程级隔离 / `wasmtime = "0.39"` 捏造纠正 / 根 Cargo.toml L58 孤儿声明)
 > **实施路线图**: P1(清理孤儿声明)→ P3-W12.1(wasmtime PoC + Linux gVisor CI 验证 + 决策 4 高危操作升级通道)
+
+---
+
+## 修订记录（2026-11-22 补登，ADR-330 W-A / ADR-331 W-L4-1）
+
+> 本节为**事后补登**：ADR-330（`docs/architecture/ADR-330-l4-security-refactor.md`）W-A 批次的
+> commit message 与伞 ADR 文本均声称「ADR-035 修订节随批」，但本文件本体当时未同步——
+> 治理断言与盘面背离由 L4 残留收口批（ADR-331 W-L4-1）修正补写。本节只追加，不改写上文正文。
+
+**退役裁决（ADR-330 W-A，2026-11-21）**：本 ADR 决策 2（:66-74）承诺的
+「SandboxBackend 分发逻辑」wasmtime PoC **部分未履行即退役**——PoC 从未兑现为生产分发面。
+ADR-330 W-A 物理删除 seccore 三死面：
+
+- `crates/seccore/src/sandbox_wasm.rs`（532 行，WasmSandbox PoC 承载面）
+- `crates/seccore/src/paddock_sandbox.rs`（Paddock-Sandbox 解耦 PoC，v3.4.0 §9.1 提案，从未接线生产）
+- `AsaSandboxCoordinator`（asa.rs 链尾死面）+ `WasmSandboxError` + wasmtime(optional)/async-trait 依赖 + `wasm-sandbox` feature + 9 用例测试，合计 −2,060 行
+
+**生效语义**：seccore 的沙箱后端收敛为单一现实——`Sandbox`（gVisor Linux 生产 /
+进程隔离 Windows/macOS 降级，ADR-001）；`SandboxBackend` 分发抽象不再保留。
+本 ADR 自此以「退役记录」状态生效，其威胁模型分析（wasmtime 供应链面评估）
+保留作为历史依据，不再作为实施承诺。

@@ -6,6 +6,15 @@
 //! 请求的 CLV（512 维上下文潜在向量）与缓存条目的 CLV 做余弦相似度匹配，
 //! 超过阈值（默认 0.92）视为语义等价，直接返回缓存响应（跳过厂商调用）。
 //!
+//! # CLV 维度校验（ADR-328 W4-5）
+//! CLV 必须是 512 维。维度非法的向量在**入口**即被拒绝：
+//! - 写入侧（`try_insert`）：返回 `SemanticCacheError::InvalidClvDimension`，
+//!   **不写入索引**（否则余弦按 `min(len)` 静默截断 ⇒ 静默的错误检索结果）。
+//! - 查询侧（`lookup` / `lookup_with_context`）：按 miss 处理（返回 None），
+//!   避免畸形查询产生误命中。
+//!
+//! 维度常量取自 L1 单一真值源 `nexus_core::CLV::DIMENSION`。
+//!
 //! # 隐私隔离
 //! 每个 namespace（quest_id）独立分区，`lookup` 只在同一 namespace 内搜索，
 //! 禁止跨命名空间命中（NamespaceQuota 隔离红线）。
@@ -28,7 +37,7 @@ use std::sync::{Arc, RwLock};
 
 use dashmap::DashMap;
 use nexus_contracts::affinity::TokenCacheKey;
-use nexus_core::cosine_similarity_slices;
+use nexus_core::{cosine_similarity_slices, CLV};
 
 /// 默认相似度阈值（保守，避免误命中）
 ///
@@ -41,6 +50,34 @@ pub const DEFAULT_SIMILARITY_THRESHOLD: f32 = 0.92;
 /// WHY 256: 暴力扫描 O(N) 在 256 条目时 ~7.2μs，可接受；
 /// 超过后 LRU 驱逐最旧条目（hit_count 最低 + created_at 最早）。
 pub const DEFAULT_MAX_ENTRIES_PER_NS: usize = 256;
+
+/// CLV 固定维度 — 与 L1 `nexus_core::CLV::DIMENSION` 同源(512)
+///
+/// WHY 取自 L1 单一真值源而非本地字面量:CLV 维度是全仓语义表示的契约
+/// (nmc-encoder 产出 / mca-gateway 指纹 / hcw-window 召回共用同一常量),
+/// 本地再写一个 512 会在维度演进时形成第二真值源。
+pub const CLV_DIMENSION: usize = CLV::DIMENSION;
+
+/// 语义缓存错误类型 — CLV 维度校验失败
+///
+/// # 为何是独立的新类型(而非复用已退场的 `SccError`)
+///
+/// ADR-328 W2-3 随 WAL 面整删了 `crates/scc-cache/src/error.rs` 与 `SccError`,
+/// 理由是**当时** 4 个变体全部零生产构造点(死错误类型)。本错误有**活的**生产
+/// 构造点(CLV 维度校验),与彼时性质不同,故不复用旧类型、也不复活被退场的
+/// `src/error.rs` 路径(其退场记录归 ADR 文档所有),而是与唯一的构造点
+/// (本模块)同处。
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SemanticCacheError {
+    /// CLV 向量维度不等于 512(必须严格相等,否则余弦计算被静默截断)
+    #[error("CLV 维度非法:期望 {expected} 维,实际 {actual} 维")]
+    InvalidClvDimension {
+        /// 期望维度(512)
+        expected: usize,
+        /// 实际维度
+        actual: usize,
+    },
+}
 
 /// 语义缓存条目 — 缓存的响应 + 匹配元数据
 #[derive(Debug)]
@@ -129,6 +166,12 @@ impl SemanticResponseCache {
     /// 不一致（上下文已漂移）则跳过该 entry（按 miss 处理）——
     /// cache hit ≠ correctness，上下文变更后复用旧响应可能产生错误内容。
     /// None = 不校验（保持原 `lookup` 语义）。
+    ///
+    /// # CLV 维度校验（ADR-328 W4-5）
+    /// 查询向量维度不等于 [`CLV_DIMENSION`]（512）时按 **miss** 处理（返回 None）：
+    /// 维度非法的查询不可能与 512 维条目合法匹配，而余弦计算会按 `min(len)` 静默
+    /// 截断 ⇒ 会产生**误命中**。降级为 miss 即「未命中 → 走厂商调用」，
+    /// 语义正确且不污染缓存（写入侧由 `try_insert` 拒绝畸形向量）。
     pub fn lookup_with_context(
         &self,
         namespace: &str,
@@ -136,6 +179,15 @@ impl SemanticResponseCache {
         query_clv: &[f32],
         current_context_hash: Option<&[u8; 32]>,
     ) -> Option<CachedResponse> {
+        if query_clv.len() != CLV_DIMENSION {
+            tracing::error!(
+                expected = CLV_DIMENSION,
+                actual = query_clv.len(),
+                "语义缓存查询:CLV 维度非法,按未命中处理"
+            );
+            return None;
+        }
+
         let partition = self.namespaces.get(namespace)?;
         let entries = partition.entries.read().ok()?;
 
@@ -172,10 +224,29 @@ impl SemanticResponseCache {
         })
     }
 
-    /// 插入缓存条目 — 写入指定 namespace
+    /// 插入缓存条目 — 写入指定 namespace（CLV 维度校验 + 容量驱逐）
     ///
-    /// 超过容量上限时驱逐 hit_count 最低的条目（LRU 近似）。
-    pub fn insert(
+    /// # 错误
+    /// - `SemanticCacheError::InvalidClvDimension`：CLV 维度不等于
+    ///   [`CLV_DIMENSION`]（512）⇒ **拒绝写入**，索引不被污染。
+    ///
+    /// # 判定源（ADR-328 D6）
+    /// 实际判定委托 L1 `nexus_core::eviction::select_lowest_heat`（LFU 口径）。
+    /// WHY 是 LFU 而不是 LRU：语义缓存的命中由**相似度阈值**决定，复用价值由热度
+    /// 体现，比新鲜度更能代表其价值。旧注释称此处为「LRU 近似」**名实不符**
+    /// （实现按 `hit_count` 取最小 = LFU）——现由 L1 模块的命名把它讲准了。
+    ///
+    /// # 参数
+    /// - `namespace`：命名空间（quest 隔离域）
+    /// - `key`：复合缓存键（精确匹配层）
+    /// - `clv`：请求的 CLV 向量（必须 512 维）
+    /// - `response`：缓存的响应内容
+    /// - `context_hash`：缓存时的上下文哈希（Context Ledger 漂移校验用）
+    /// - `now_secs`：创建时间（Unix 秒）
+    ///
+    /// # 返回
+    /// `Ok(())` 表示条目已写入；维度非法时返回错误且**不写入任何条目**。
+    pub fn try_insert(
         &self,
         namespace: &str,
         key: TokenCacheKey,
@@ -183,7 +254,18 @@ impl SemanticResponseCache {
         response: &str,
         context_hash: [u8; 32],
         now_secs: u64,
-    ) {
+    ) -> Result<(), SemanticCacheError> {
+        // CLV 维度校验：非 512 维的向量一旦进入向量索引，
+        // 余弦计算会按 min(len) 静默截断（见 nexus_contracts::util::
+        // cosine_similarity_slices）⇒ 产生「看似正常」的错误检索结果。
+        // 故在入口拒绝，不让畸形向量污染索引。
+        if clv.len() != CLV_DIMENSION {
+            return Err(SemanticCacheError::InvalidClvDimension {
+                expected: CLV_DIMENSION,
+                actual: clv.len(),
+            });
+        }
+
         let partition = self.namespaces.entry(namespace.into()).or_default();
 
         let mut entries = match partition.entries.write() {
@@ -191,15 +273,19 @@ impl SemanticResponseCache {
             Err(poisoned) => poisoned.into_inner(),
         };
 
-        // 容量检查：超限驱逐 hit_count 最低的条目
+        // 容量检查：超限驱逐热度最低的条目
         if entries.len() >= self.max_entries_per_ns {
-            // 找 hit_count 最低的索引（O(N)，N ≤ 256 可接受）
-            if let Some(evict_idx) = entries
+            // 候选表：(下标, 龄=0 无新鲜度语义, 热度=hit_count)
+            // WHY 龄恒 0：LFU 口径下新鲜度只作并列时的次级定序键，而本缓存的
+            // `created_at` 是 Unix 秒；置 0 让并列退化为「按位置定序」，仍完全确定。
+            let candidates: Vec<nexus_core::eviction::EvictionCandidate<usize>> = entries
                 .iter()
                 .enumerate()
-                .min_by_key(|(_, e)| e.hit_count.load(Ordering::Relaxed))
-                .map(|(i, _)| i)
-            {
+                .map(|(index, entry)| (index, 0u64, entry.hit_count.load(Ordering::Relaxed)))
+                .collect();
+            let decision =
+                nexus_core::eviction::select_lowest_heat(&candidates, &|_: &usize| false);
+            if let Some(evict_idx) = decision.victim {
                 entries.swap_remove(evict_idx);
             }
         }
@@ -212,6 +298,33 @@ impl SemanticResponseCache {
             created_at: now_secs,
             hit_count: AtomicU64::new(0),
         });
+
+        Ok(())
+    }
+
+    /// 插入缓存条目 — 写入指定 namespace（维度非法时拒绝写入并记 error 日志）
+    ///
+    /// # 为何保留本签名（不返回 `Result`）
+    ///
+    /// 仓外生产消费者（`crates/mca-gateway/src/adapters.rs` 的语义缓存回填路径）
+    /// 以**语句形态**调用本方法；改成 `Result` 会在**仓外**产生
+    /// `unused_must_use` 告警，而跨 crate 改动不在本工作项的授权范围内。
+    /// 需要严格错误语义的入口是 [`SemanticResponseCache::try_insert`]（返回错误）。
+    ///
+    /// 本方法的行为：对维度非法的输入**拒绝写入**并记 `error` 日志
+    /// （优雅降级——跳过缓存写入，不污染向量索引）；维度合法时与 `try_insert` 等价。
+    pub fn insert(
+        &self,
+        namespace: &str,
+        key: TokenCacheKey,
+        clv: Vec<f32>,
+        response: &str,
+        context_hash: [u8; 32],
+        now_secs: u64,
+    ) {
+        if let Err(err) = self.try_insert(namespace, key, clv, response, context_hash, now_secs) {
+            tracing::error!(error = %err, "语义缓存拒绝写入:CLV 维度非法,已跳过该条目");
+        }
     }
 
     /// 清空指定 namespace 的全部缓存（会话结束/回滚时调用）
@@ -475,6 +588,99 @@ mod tests {
             cache.lookup("q", &key, &below).is_none(),
             "相似度 0.91 < 阈值 0.92 必须 miss"
         );
+    }
+
+    // ============================================================
+    // ADR-328 W4-5:CLV 维度校验（入口拒绝非 512 维向量）
+    // ============================================================
+
+    /// 非 512 维输入被拒且**不写入**索引；512 维正常路径不受影响
+    #[test]
+    fn try_insert_rejects_wrong_dimension_without_writing() {
+        let cache = SemanticResponseCache::default();
+        let key = test_key();
+
+        // 低于 512 维
+        let err = cache
+            .try_insert("q", key.clone(), vec![0.5; 256], "r", [0u8; 32], 1)
+            .unwrap_err();
+        assert_eq!(
+            err,
+            SemanticCacheError::InvalidClvDimension {
+                expected: 512,
+                actual: 256
+            }
+        );
+        assert_eq!(cache.namespace_len("q"), 0, "被拒的向量不得写入索引");
+
+        // 高于 512 维
+        let err = cache
+            .try_insert("q", key.clone(), vec![0.5; 513], "r", [0u8; 32], 1)
+            .unwrap_err();
+        assert_eq!(
+            err,
+            SemanticCacheError::InvalidClvDimension {
+                expected: 512,
+                actual: 513
+            }
+        );
+        assert_eq!(cache.namespace_len("q"), 0, "被拒的向量不得写入索引");
+
+        // 512 维正常路径不受影响
+        cache
+            .try_insert("q", key.clone(), test_clv(0.5), "r", [0u8; 32], 1)
+            .unwrap();
+        assert_eq!(cache.namespace_len("q"), 1);
+        assert!(cache.lookup("q", &key, &test_clv(0.5)).is_some());
+    }
+
+    /// 兼容入口 `insert` 对维度非法的输入同样拒绝写入（优雅降级，不污染索引）
+    #[test]
+    fn insert_refuses_wrong_dimension_without_writing() {
+        let cache = SemanticResponseCache::default();
+        cache.insert("q", test_key(), vec![0.5; 256], "r", [0u8; 32], 1);
+        assert_eq!(cache.namespace_len("q"), 0, "维度非法的向量不得进入索引");
+
+        // 合法维度照常写入
+        cache.insert("q", test_key(), test_clv(0.5), "r", [0u8; 32], 1);
+        assert_eq!(cache.namespace_len("q"), 1);
+    }
+
+    /// 查询侧：维度非法的查询按 miss 处理（不产生误命中）
+    ///
+    /// WHY 需要此断言：余弦计算按 `min(len)` 截断，256 维查询与 512 维条目
+    /// 的相似度会被算成 1.0 ⇒ 若无校验即产生**误命中**。
+    #[test]
+    fn lookup_with_wrong_dimension_is_miss() {
+        let cache = SemanticResponseCache::default();
+        let key = test_key();
+        cache.insert("q", key.clone(), test_clv(0.5), "r", [0u8; 32], 1);
+
+        assert!(
+            cache.lookup("q", &key, &vec![0.5_f32; 256]).is_none(),
+            "维度非法的查询必须按未命中处理"
+        );
+        assert!(
+            cache
+                .lookup_with_context("q", &key, &vec![0.5_f32; 256], Some(&[0u8; 32]))
+                .is_none(),
+            "维度非法的查询必须按未命中处理"
+        );
+        // 512 维正常路径不受影响
+        assert!(cache.lookup("q", &key, &test_clv(0.5)).is_some());
+    }
+
+    proptest::proptest! {
+        /// 属性测试：任意非 512 维的 CLV 都被拒且不写入索引
+        #[test]
+        fn try_insert_rejects_any_wrong_dimension(
+            dim in (0usize..=1024).prop_filter("维度必须非 512", |d| *d != CLV_DIMENSION),
+        ) {
+            let cache = SemanticResponseCache::default();
+            let res = cache.try_insert("q", test_key(), vec![0.5; dim], "r", [0u8; 32], 1);
+            prop_assert!(res.is_err(), "非 512 维必须被拒");
+            prop_assert_eq!(cache.namespace_len("q"), 0, "被拒的向量不得写入索引");
+        }
     }
 
     // ============================================================

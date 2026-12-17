@@ -26,8 +26,7 @@ use tracing::{error, warn};
 use crate::asa_ppo::PpoCritic;
 use crate::asa_score_fusion::ScoreFusion;
 use crate::error::SecCoreError;
-use crate::sandbox::Sandbox;
-use crate::types::{Command, ExecutionResult, RiskLevel};
+use crate::types::RiskLevel;
 
 /// 干预动作 — ASA 审计后的处置决策。
 ///
@@ -153,8 +152,8 @@ impl Default for OperationHistory {
 
 /// ASA 审计器 — 基于 Critic PPO 思想的实时审计与介入。
 ///
-/// Week 5 占位实现:基于规则的评分模型。
-/// P3-3 增强:集成 PPO Critic 模型和 ScoreFusion 评分融合器。
+/// P3-3 已增强:集成 PPO Critic 模型(冷启动时退化到规则评分)和 ScoreFusion
+/// 评分融合器(规则评分 Block 时优先取 PPO 高置信度评分)。
 ///
 /// # 评分融合策略
 /// - PPO 未初始化(冷启动):仅使用规则评分
@@ -524,11 +523,11 @@ impl AsaAuditor {
     }
 }
 
-/// 计算正确性分数 — 基于括号匹配的简单语法检查(Week 5 占位)。
+/// 计算正确性分数 — 基于括号匹配的语法检查(ADR-330 W-D 债清偿)。
 ///
 /// 检查 () [] {} 是否匹配。匹配返回 0.9,不匹配返回 0.3。
-/// DEFERRED(T8-3 Audit): 替换为基于 PVL Verifier 的语法检查需要 PVL 语法定义文件,
-/// 当前括号匹配已覆盖常见语法错误场景,满足 Week 5 安全审计需求。
+/// T8-3 Audit 已裁决收案：PVL 语法定义文件不存在 ⇒ PVL Verifier 接线裁决
+/// 不做,括号匹配覆盖常见语法错误场景已满足安全审计需求(刻意保留,非待办)。
 fn compute_correctness_score(content: &str) -> f32 {
     let parens = content.matches('(').count() as i32 - content.matches(')').count() as i32;
     let brackets = content.matches('[').count() as i32 - content.matches(']').count() as i32;
@@ -576,67 +575,7 @@ fn build_ppo_state(keyword_count: usize, history_rate: f32, complexity: f32) -> 
     ]
 }
 
-/// ASA-沙箱协同器 — 串联 ASA 审计与沙箱执行。
-///
-/// 协同流程:
-/// 1. ASA 事中审计(Allow/Warn/Block)
-/// 2. Block 的操作不进入沙箱(事中拦截优先),直接返回 Err
-/// 3. Allow/Warn 的操作进入沙箱执行
-/// 4. 沙箱执行结果反馈到 ASA 历史失败率(反馈闭环)
-pub struct AsaSandboxCoordinator {
-    /// ASA 审计器
-    auditor: AsaAuditor,
-    /// 零信任沙箱
-    sandbox: Sandbox,
-}
-
-impl AsaSandboxCoordinator {
-    /// 创建协同器,持有审计器与沙箱。
-    pub fn new(auditor: AsaAuditor, sandbox: Sandbox) -> Self {
-        Self { auditor, sandbox }
-    }
-
-    /// 审计并执行操作 — ASA 事中拦截 + 沙箱执行 + 反馈闭环。
-    ///
-    /// 注意:此方法用 `&mut self` 而非 `&self`,因为 Sandbox::audit_and_execute
-    /// 需要 `&mut self`(沙箱的 audit_chain 有状态)。
-    ///
-    /// # 参数
-    /// - `input`:操作审计信息(用于 ASA 评分)
-    /// - `command`:待执行的命令(将 clone 后传入沙箱)
-    ///
-    /// # 返回
-    /// - `Ok(ExecutionResult)`:ASA 通过 + 沙箱执行成功
-    /// - `Err(SecCoreError::AsaBlocked)`:ASA Block,操作未进入沙箱
-    /// - `Err(SecCoreError::*)`:沙箱执行失败(已更新 ASA 历史失败率)
-    pub async fn execute_with_audit(
-        &mut self,
-        input: &OperationAuditInput,
-        command: &Command,
-    ) -> Result<ExecutionResult, SecCoreError> {
-        // 步骤1:ASA 事中审计(Allow/Warn/Block)
-        // Block 级别在此返回 Err,不进入沙箱(事中拦截优先)
-        self.auditor.audit_and_intervene(input)?;
-
-        // 步骤2:Allow/Warn 的操作进入沙箱执行
-        // WHY: command clone 因为 Sandbox::audit_and_execute 需要 owned Command
-        match self.sandbox.audit_and_execute(command.clone()).await {
-            Ok(result) => {
-                // 步骤3:执行成功,更新历史(成功)
-                self.auditor.record_success();
-                Ok(result)
-            }
-            Err(e) => {
-                // 步骤4:执行失败(沙箱违规),更新历史(失败)
-                // 反馈闭环:失败率上升,后续审计更严格
-                self.auditor.record_failure(&input.operation_id);
-                Err(e)
-            }
-        }
-    }
-
-    /// 获取 ASA 审计器引用(用于测试与监控)。
-    pub fn auditor(&self) -> &AsaAuditor {
-        &self.auditor
-    }
-}
+// ADR-330 W-A（2026-11-21）: AsaSandboxCoordinator 随 Sandbox 执行体链尾退役
+// （生产调用数=0,audit.rs:16-19 书面自认;唯一调用方是本文件自身的
+// audit_and_execute 转发链——零外部消费者）。Sandbox 本体保留为审计/观测面
+// （拦截率报告器 + doctor 探针,ADR-330 D2）。

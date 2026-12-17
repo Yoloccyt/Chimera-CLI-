@@ -106,31 +106,36 @@ async fn subagent_event_publishes_agent_task() {
     result.expect("Quest 创建成功");
     assert_eq!(task_id, handle.task_id);
 
-    // 排空订阅缓冲,断言 Delegated 与 Completed 均到达且 task_id 归属正确
+    // 分片总线可能在线程池中异步投递；join 返回不等于订阅端已排空，必须有界等待。
     let mut saw_delegated = false;
     let mut saw_completed = false;
-    for _ in 0..64 {
-        match rx.try_recv() {
-            Ok(Some(event)) => match event {
-                event_bus::NexusEvent::AgentTaskDelegated { task_id: tid, .. } => {
+    let collect = async {
+        while !saw_delegated || !saw_completed {
+            match rx.recv().await {
+                Ok(event_bus::NexusEvent::AgentTaskDelegated { task_id: tid, .. }) => {
                     assert_eq!(tid, task_id, "Delegated 归属正确");
                     saw_delegated = true;
                 }
-                event_bus::NexusEvent::AgentTaskCompleted { task_id: tid, .. } => {
+                Ok(event_bus::NexusEvent::AgentTaskCompleted { task_id: tid, .. }) => {
                     assert_eq!(tid, task_id, "Completed 归属正确");
                     saw_completed = true;
                 }
-                _ => {}
-            },
-            Ok(None) | Err(_) => break,
+                Ok(_) => {}
+                Err(_) => break,
+            }
         }
-    }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(2), collect)
+        .await
+        .expect("AgentTask 事件应在有界时间内到达");
     assert!(saw_delegated, "AgentTaskDelegated 应可订阅到");
     assert!(saw_completed, "AgentTaskCompleted 应可订阅到");
 }
 
 /// 集成 5（反向）：SubAgent 闭包仅 `create_quest`——生产文本扫描无第二执行链
-/// （零旁路 ToolRuntime:适配器不派发工具、不经四环以外执行面）。
+/// （零旁路沙箱派发链:适配器不派发工具、不经四环以外执行面；
+/// S3 改名后四环链类型为 `SandBoxedDispatchChain`，旧名 `ToolRuntime` 仍一并禁扫
+/// ——tool_plane 执行面亦不得成为旁路）。
 #[test]
 fn subagent_delegation_not_bypassing_tool_runtime() {
     let src = include_str!("../../nexus-app-server/src/subagent_engine.rs");
@@ -139,16 +144,17 @@ fn subagent_delegation_not_bypassing_tool_runtime() {
         src.contains("engine.create_quest"),
         "适配器执行体应经 QuestEngine::create_quest"
     );
-    // 反向:无第二执行链（不派发工具/不触碰 ToolRuntime/不直调 mesh）
+    // 反向:无第二执行链（不派发工具/不触碰四环链/工具面运行时/不直调 mesh）
     for banned in [
         "tool_runtime",
         "ToolRuntime",
+        "SandBoxedDispatchChain",
         ".dispatch(",
         "execute_transaction",
     ] {
         assert!(
             !src.contains(banned),
-            "适配器不得引入旁路执行链（{banned}）——零旁路 ToolRuntime 不变量"
+            "适配器不得引入旁路执行链（{banned}）——零旁路沙箱派发链不变量"
         );
     }
 }

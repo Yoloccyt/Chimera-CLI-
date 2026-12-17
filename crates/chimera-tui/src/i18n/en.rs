@@ -327,6 +327,8 @@ fn lookup_table_2(key: &str) -> Option<&'static str> {
         "status.fps" => "FPS",
         "status.frame" => "Frame",
         "status.ratio" => "Ratio",
+        // W-H-TUI(ADR-327):hook audit segment label
+        "status.hooks" => "Hooks",
         "status.theme" => "Theme",
         "status.layout" => "Layout",
         "status.chat_pending" => "Chat lands in M3b",
@@ -502,7 +504,7 @@ fn lookup_table_3(key: &str) -> Option<&'static str> {
         "panel.parliament.coordination" => "Coord",
         "panel.parliament.gain" => "Gain",
         "panel.parliament.cap" => "Cap",
-        "panel.parliament.immune_unwired" => "not wired (pending ImmuneSystem assembly)",
+        "panel.parliament.immune_unreported" => "not reported (no paradox risk event yet)",
         // U-3 wave 2: Security panel body & details
         "panel.security.body_title" => "Security Events",
         "panel.security.no_events" => "No security events",
@@ -511,6 +513,8 @@ fn lookup_table_3(key: &str) -> Option<&'static str> {
         // PS-2(F-6):agent failure posture
         "panel.security.agent_failures" => "Agent Failures",
         "panel.security.agent_failure_total" => "Total failures",
+        // L4 wave 3 R-05:sandbox violation flag count (SecuritySync consumes SandboxViolation)
+        "panel.security.sandbox_violation_flags" => "Sandbox Violation Flags",
         "status.agent_failure" => "Agent task failed:",
         "panel.security.detail_type" => "Type:",
         "panel.security.detail_quest" => "Quest:",

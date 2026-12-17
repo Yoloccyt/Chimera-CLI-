@@ -323,7 +323,7 @@ impl EventBus {
     ///
     /// 返回 [`CriticalSubscriberBuilder`](crate::subscriber::CriticalSubscriberBuilder)`<Unsubscribed>`,
     /// 用于订阅 §6.2 红线定义的 Critical 安全/治理告警事件(is_critical_mpsc_event
-    /// 清单,当前 18 类;第三轮 T1.3 纠漂)的 mpsc 旁路通道。
+    /// 清单,当前 17 类;第三轮 T1.3 纠漂)的 mpsc 旁路通道。
     ///
     /// 与 [`subscriber`](Self::subscriber) 区别:返回 `mpsc::Receiver` 而非 `EventReceiver`,
     /// 确保在 broadcast Lagged 场景下仍能收到 Critical 事件。

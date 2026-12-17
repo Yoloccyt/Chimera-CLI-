@@ -459,15 +459,18 @@ fn bench_mlc_l2_knn_top10_4096(c: &mut Criterion) {
 // SubTask 20.5: wiki_knn@1000 / wiki_knn@10 — Wiki 向量 KNN
 // ============================================================
 
-/// `wiki_knn` 基准 — repo-wiki VectorIndex::search 在不同规模下的 KNN 延迟
+/// `wiki_knn` 基准 — nexus-compute HnswStore::top_k 在不同规模下的 KNN 延迟
+/// (W1-R1:原 VectorIndex 已退役,HnswStore 为生产唯一向量索引实现)
 ///
 /// 目标:
-/// - `wiki_knn@1000` < 10ms(1000 条目 KNN,内存降级实现性能上限)
+/// - `wiki_knn@1000` < 10ms(1000 条目 KNN 性能上限)
 /// - `wiki_knn@10` < 1ms(10 条目 KNN,小规模性能基线)
 ///
-/// 预填充 N 个向量(512-dim,与 CLV::DIMENSION 对齐),然后 search Top-K。
-/// VectorIndex 使用 RwLock<HashMap>,search 为 O(n) 遍历。
+/// 预填充 N 个向量(512-dim,与 CLV::DIMENSION 对齐),然后 top_k Top-10。
+/// HnswStore 基于 HNSW 图算法,支持 10K-100K entry 生产规模。
 fn bench_wiki_knn(c: &mut Criterion) {
+    use nexus_contracts::VectorStore;
+
     let mut group = c.benchmark_group("wiki_knn");
 
     let sizes: [(&str, usize); 2] = [("at_1000", 1000), ("at_10", 10)];
@@ -476,12 +479,12 @@ fn bench_wiki_knn(c: &mut Criterion) {
         // 1000 规模较大,降低 sample_size
         group.sample_size(if size >= 1000 { 20 } else { 50 });
 
-        // 预填充向量索引
-        let idx = repo_wiki::VectorIndex::new(CLV::DIMENSION);
+        // 预填充向量索引(W1-R1:VectorIndex 退役,改 HnswStore 生产实现)
+        let idx = nexus_compute::HnswStore::with_dim(CLV::DIMENSION);
         for i in 0..size {
             let mut v = vec![0.0f32; CLV::DIMENSION];
             v[i % CLV::DIMENSION] = 1.0;
-            idx.upsert(&format!("e-{i}"), &v).expect("upsert 成功");
+            idx.upsert(&format!("e-{i}"), &v, ()).expect("upsert 成功");
         }
         // query 向量:零向量(触发零向量边界,返回 0.0 相似度)
         let query = vec![0.0f32; CLV::DIMENSION];
@@ -491,7 +494,7 @@ fn bench_wiki_knn(c: &mut Criterion) {
             &(idx, query),
             |b, (idx, query)| {
                 b.iter(|| {
-                    let results = idx.search(query, 10).expect("KNN 检索成功");
+                    let results = idx.top_k(query, 10, "").expect("KNN 检索成功");
                     criterion::black_box(results);
                 });
             },

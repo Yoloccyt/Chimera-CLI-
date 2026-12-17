@@ -110,3 +110,11 @@
 | **D-11** | **方言外退出码归环境**：`rc ∉ {0,1,2}` 或 `rc==2 且 expect!=2` 判 `env`（`abnormal-exit:rc=…` / `gate-declared-undecidable`），两侧分类器各实现一份且由跨引擎测试比对**三分判决本身** | 实测一次被污染的全量 run 把 `rc=127`（shell 没启动命令）、`3221225773`（fastfail）、`2147516553`（控制台/RPC）、门自宣不可判定的 `rc=2` 全部记成 `mismatch`＝假红；而 `expect=1` 的门遇同形状会是**静默假绿**。G-138 已强制 `expect ∈ {0,1,2}`，故方言外码必非判决。刻意不共享 import：回滚面不得依赖被回滚物 | 九条被误记的门单独逐门重跑全达期望；legacy 自检 26→28→32；修后 HEAD 全量 `ok=133 env-fail=0` 作**反证**（新规则不吞在册真红）；`test_legacy_and_govd_classifiers_agree_on_every_env_fixture` |
 | **D-12** | mutating 守卫的判断**上移到规划之前**并点名被挡任务；原拒跑分支不可达 | `cmd_run` 读的是 `planner.plan()` 之后的 `ordered`，而 `selected_by()` 早已丢弃 mutating 行 ⇒ 条件永假，守卫退化成静默跳过——不变红也不告警，没有外力能揭穿。只统计"本 profile 真会选到"的行，故限定 release 的 mutating 行不会挡住 pr 档 | `MutatingGuardTests` 5 例（数执行器被调用次数）：无旗标 rc=2 且零调用、脏树 rc=2 且零调用、有旗标且干净**确实执行**、改动落在 `tmp/`、`target/` 之外 ⇒ `POLICY-VIOLATION` + rc=2、pr 档不误拒 |
 | **D-13** | 删除 `RunMeta.extra`：从未赋值、从未读取，却出现在每次 `run_start` 与 `report.json` 里恒为 `{}` | 可达性清扫（89 个模块级定义 + dataclass 字段）的产物。"留个扩展点"若无代码填、无消费者读，就是装饰性接口，与 D-10 的旗标同族；它出现在**证据结构**里更糟——读报告会把它当信息。顺带记录：删后遗留的未用导入被 G-121/H2 当场判红（`[GAP][DEADIMPORT] model.py`），修完转绿——顺序如实入册而非粉饰 | 新产物 `run keys` 已无 `extra`、`run_start` payload 无 `extra`；`imports 590→589`；79 tests OK |
+
+---
+
+## §7 现势注记（2026-11-22，ADR-332 W-T2 补登；本节只追加不改写上文）
+
+- §2.6 profile 表的各档门数（pr=133/140、nightly=143、release=146）为 2026-10-29 落档时点值；清单现取 **169 门 = 162 light + 7 heavy**（heavy=7 为 ADR-328 D7 终态锁），以 `govd list --profile <p>` 现报为准，本表计数不回写。
+- ADR-332 W-T2 起组级 `concurrency` cap 由 `cli.execute_capped` 的组级 BoundedSemaphore **真实强制**（修复「注释承诺、实现缺席」的声明-强制背离：原调度环只按 `exclusive` 分区，自由任务仅受全局 `jobs` 约束）；`resource` 字段本批仍为元数据，其强制属行为面扩大，ADR-332 登记 GATED。
+- report.json 遥测面增补（加性键，既有键形状不变）：`group_stats`（各组 wait_s/peak）、`critical_path_s(approx)` + `critical_path_label`（needs=0 下诚实近似 = max(exclusive 链墙钟合计, 最长单门)，不伪称 DAG 真关键路径）。

@@ -57,17 +57,20 @@
 #       (FixedClock / MemFs / MockNet / SeedRng42) have a production caller.
 #   nexus-core::lib::newtype
 #       unwired helper on the L0-B core face.
-#   nexus-compute::dispatch::DispatchPlan::Async  [enum VARIANT -- NOT a row]
-#       L1-H-3 verdict (b): every registered TaskKind is CPU-only, so
-#       `TaskKind::is_io_bound()` is constantly false and this variant is an
-#       unreachable reserved state (marked `#[doc(hidden)]`, kept to preserve
-#       downstream `match` exhaustiveness). A variant is not a standalone
-#       `pub` item, so this gate's PUB_ITEM_RE never scans it: registered here
-#       as a comment only, deliberately NOT added as a row.
-#       Lift the reservation by adding an IO-bound TaskKind (is_io_bound ->
-#       true) and removing both `#[doc(hidden)]` and this note.
 #   （2026-11-18 注：`nexus-core::decay::apply_exponential_decay` 已按 L1-C-2
 #     物理删除,故本表同步删行 —— 这正是 STALE 方向该做的事,不是放宽。）
+#
+# nexus-core::io_dispatch::{IoBudget, IoPermit, OrderedCollector}
+#   ADR-328 D3/W5-1 新增的 L1 IO 调度原语。零装配原因：**本批只建原语，
+#   生产接线在 W5-5**（session-store 写路径挂 IoBudget 背压、按提交序号
+#   归位乱序完成结果、批量结果走守恒判据）。
+#   解除完成（ADR-328 S5-1/S5-3/S5-4，2026-11-21）：三原语全部转 live——
+#   S5-1 挂 IoBudget（额度=StoreConfig::io_flush_concurrency）;S5-3/S5-4
+#   并行 flush 组经 OrderedCollector 按提交序号归位 + BatchOutcome 守恒
+#   ⇒ 本组三行**全部删除**（接线即 live;IoPermit 随 IoBudget.acquire 同批）。
+#   注：IoBudget/IoPermit 是「额度背压」的一对（acquire 返回 IoPermit，
+#   drop 归还额度）；OrderedCollector 是「按提交序号归位」面（完成序乱入、
+#   提交序归位）。三者互不消费，故各自单列一行。
 
 event-bus::backpressure::SlowConsumerDetector
 event-bus::causal/buffer::CausalBuffer

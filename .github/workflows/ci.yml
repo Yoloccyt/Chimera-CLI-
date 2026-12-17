@@ -133,6 +133,14 @@ jobs:
       # 刻意保留为独立 step 的：cargo fmt / fmt(fuzz) / clippy / nextest（sccache 命中
       # 与失败定位）、工具安装、actionlint（校验 workflow 自身，非清单判据）、
       # git 可追溯性断言。
+      # T-4 裁决（ADR-328,2026-11-21）——为什么不把残留的 6 个串行静态步
+      # （fmt×2/clippy/machete/typos/taplo）并进清单并行面：
+      # ① clippy 是长杆且 --jobs 2 自治（Windows GNU OOM 约束,AGENTS §7.1）,
+      #   并进清单会与 heavy 门在 cargo_semaphore=true 下互斥排队,总时长反而变长;
+      # ② fmt/typos/taplo/machete 均为秒级轻步且依赖本 job 专用缓存/工具安装步,
+      #   拆独立 job 徒增 runner 冷启动与 CI 分钟数;
+      # ③ 11 条 --selftest 前导保持步内串行:它们是"门有牙"的自证（fail-closed）,
+      #   并行化不改变总时长（均 <1s）,串行序保住失败定位的首因可读性。
       # ============================================================
       - name: Static gates (manifest-driven, parallel)
         run: |
@@ -149,6 +157,7 @@ jobs:
           python3 scripts/check_nexus_core_dep_freeze.py --selftest
           python3 scripts/check_contract_consumers.py --selftest
           bash scripts/check_crate_reachability.sh --selftest
+          python3 scripts/check_l3_producer_presence.py --selftest
           # --ci = 只跑 CI 面（跳过清单声明 ci_exempt 的门）；缺少该旗标会把
           # Windows 权威执行体（.ps1）与收口审计项一起拖进阻塞面并被读成红。
           python3 scripts/run_gate_manifest.py --ci --jobs 4
@@ -234,13 +243,13 @@ jobs:
       - name: Test (workspace, 快速回归)
         # WHY 命令裁剪(2026-08-05 实测,冷全量 ~30min):
         # - --exclude chimera-e2e-tests:根 package 的 E2E/压测 [[test]] 独立二进制的
-        #   口径注（2026-10-22 现取，防下一轮误判为陈旧数字）：根 Cargo.toml 的
-        #   [[test]] 声明共 **35**，分解 = 31 个 `tests/e2e/*` + 2 个 `tests/stress/*`
-        #   + 2 个非 e2e（owasp_top10 / composition_root_omega_learner_test）；
-        #   此前“41”为陈旧值，已按 `Select-String -CaseSensitive '^\[\[test\]\]'` 实测订正。
+        #   口径注（计数以根 Cargo.toml `[[test]]` 现取为准，勿手抄时点值——"41"→"35"
+        #   两轮漂移皆因手抄）：2026-11-30 实测 **33**，分解 = 29 个 `tests/e2e/*` +
+        #   2 个 `tests/stress/*` + 2 个非 e2e（owasp_top10 /
+        #   composition_root_omega_learner_test）；量取 `grep -c '^\[\[test\]\]' Cargo.toml`。
         #   编译+链接+运行移出快轨,由下方 e2e job 并行承担(门禁不丢失);
         #   “不丢失”的两端证据：排除是**按 package 级**
-        #   （`--exclude chimera-e2e-tests` 排除根包全部 35 个 [[test]]），而 e2e job 跑
+        #   （`--exclude chimera-e2e-tests` 排除根包全部 [[test]]，计数现取），而 e2e job 跑
         #   `cargo nextest run -p chimera-e2e-tests -E 'not binary(/stress/)'` ⇒ 同一包内除压测外
         #   全跑；剩下的压测由 `stress.yml`（nightly 03:00 UTC，`-E 'binary(/stress/)'`）接住。
         #   ⇒ 改任何一个过滤式都会破这个闭合，三条（快轨 exclude / e2e -E / stress.yml -E）必须同批看。
@@ -445,7 +454,10 @@ jobs:
   # 不设 continue-on-error:门控代码编译/测试失败必须阻塞合入。
   # ============================================================
   mca-feature:
-    name: check · test (--features mca)
+    # W-H(ADR-327):本 job 扩载为 feature 组合旁路——mca,hooks 双 feature
+    # 组合态(hooks 测试在默认编译里不存在,mod.rs cfg 门;cargo-hack
+    # --each-feature 只覆盖单 feature 生产码编译态,不覆盖测试态)。
+    name: check · test (--features mca,hooks)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -467,10 +479,11 @@ jobs:
         with:
           workspaces: '.'
           # WHY 独立缓存键: feature 集不同,target 产物与默认轨不可混用
+          # (键值保留 mca-feature 惯例名——现承载 mca,hooks 组合态,改键值即缓存失效)
           key: mca-feature
 
-      - name: Type check (workspace, --features mca)
-        run: cargo check --workspace --all-targets --features mca
+      - name: Type check (workspace, --features mca,hooks)
+        run: cargo check --workspace --all-targets --features mca,hooks
 
       - name: Install cargo-nextest
         # WHY 与 fmt job 对齐:Test 步骤改用 nextest 排除 stress(见其 WHY)
@@ -491,13 +504,44 @@ jobs:
       - name: Feature matrix check (cargo-hack)
         run: cargo hack check --workspace --each-feature --no-dev-deps --exclude chimera-e2e-tests
 
-      - name: Test (workspace, --features mca)
+      - name: Clippy (workspace, --features mca,hooks)
+        run: cargo clippy --workspace --all-targets --features mca,hooks -- -D warnings
+
+      - name: Test (workspace, --features mca,hooks)
         # WHY nextest + 排除 stress(2026-08-19 修复):cargo test 串行跑全部 target
         # (含 35+ E2E + stress)在 2 核 runner 与其余 3 job 并行时资源竞争 flaky
         # (70d840f 轮 success / e50e626 轮 panic,同代码异结果);与 fmt job 的
         # ci-fast 档对齐,stress 由独立 stress.yml 承担;mca_quota_switch_e2e 在根
-        # package 仍被编译运行(feature 门控保留)。
-        run: cargo nextest run --workspace --features mca -E 'not binary(/stress/)' --no-fail-fast
+        # package 仍被编译运行(feature 门控保留)。W-H(ADR-327):hooks 5 测试
+        # 随 mca,hooks 组合态在此执行(默认编译里不存在,消除 CI 回归盲区)。
+        run: cargo nextest run --workspace --features mca,hooks -E 'not binary(/stress/)' --no-fail-fast
+
+  # ============================================================
+  # A14：r2_unfreeze 独立旁路。默认关闭不等于门控代码免验；
+  # 真实观测不足时 Strict 拒绝是预期行为，feature 编译/测试仍必须绿。
+  # ============================================================
+  r2-feature:
+    name: check · test (--features r2_unfreeze)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.97.1
+        with:
+          components: rustfmt clippy
+      - name: Cache cargo registry & target
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: '.'
+          key: r2-unfreeze-feature
+      - name: Type check (--features r2_unfreeze)
+        run: cargo check -p chimera-cli --all-targets --features r2_unfreeze
+      - name: Clippy (--features r2_unfreeze)
+        run: cargo clippy -p chimera-cli --all-targets --features r2_unfreeze -- -D warnings
+      - name: Test (--features r2_unfreeze)
+        run: cargo test -p chimera-cli --features r2_unfreeze --no-fail-fast
 
   # ============================================================
   # P1-7: repo-wiki CI benchmark 阈值断言(可选,不阻塞合并)
@@ -544,45 +588,13 @@ jobs:
         run: bash scripts/check_repo_wiki_benchmark.sh
 
   # ============================================================
-  # governance-shadow — govd pr profile, deliberately non-blocking (ADR-228 §3.6 / I7)
-  # ① 现状: 本 job 是 govd 执行面的影子通道 —— 它与 check job 里已转为**阻塞**的
-  #    "Static gates (manifest-driven, parallel)" 步跑同一份 pr profile 清单，
-  #    存在的价值只剩"同 ref 两执行面的 [SUM] 逐键对拍"(证明并发调度与串行枚举
-  #    判定一致)。它自身非阻塞，故冲突不会因此被吞:阻塞面已是 check job。
-  # ② 转阻塞/退场的机检条件(满足任一即删本 job，而不是把它翻成阻塞 — 翻成阻塞
-  #    等于同一批判据跑两遍并各写一份台账):
-  #    (a) 同一 run 的 check job 与 shadow 的 `[SUM] ok/mismatch/env-fail/unknown/skip`
-  #        五个计数逐项相等，且满足此条件连续 3 次(GitHub 上按 run 号区间取,
-  #        数据源 `gh run view --json jobs` + 两个 job 的 artifact）；
-  #    (b) 或 `--ci` 面落地后 shadow 的 ci_exempt 差集非空(说明两侧清单边界已不同,
-  #        影子对拍不再有意义)。
-  # ③ 责任批次: ADR-228 §3.6 / I7 的迁移条款;执行面收敛见 TC-C 批次(本步)。
-  # 计数不在此登记(ADR-234 S9 顺带订正：旧文案钉死过 "133 light gates"，而现值是
-  # 清单自报数——门数每次增减都会让这句话变陈旧，故改为不写数)。
+  # governance-shadow —— 【已退役（ADR-328 T-2,2026-11-21）】
+  # 原 job：govd pr profile 影子通道（continue-on-error,ADR-228 §3.6 / I7），
+  # 阻塞面转正（ADR-316/ADR-323）后仅余「同 ref 两执行面 [SUM] 对拍」职能。
+  # 退役机检条件（本注释原载,满足任一即删）: **(b) 已满足**——check job 跑
+  # `run_gate_manifest.py --ci`（清单 ci_exempt 过滤,现取 27 条豁免）,shadow 跑
+  # `govd run --profile pr`（不过滤）⇒ 两侧 [SUM] 总数天然不同,对拍失去意义。
+  # 条件 (a)（五计数连续 3 次相等）不再可达。job 删除 = 每日 CI 节省一个
+  # 30 分钟上限的冗余对拍 runner;govd 运行证据仍由 check job 的
+  # "Upload govd artifacts" 步承载（tmp/govd/runs/）。
   # ============================================================
-  governance-shadow:
-    name: govd pr shadow (non-blocking)
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    continue-on-error: true
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-
-      # 裁决：两侧同一步，HEAD 的 "135 light gates" 属易漂计数（见上文「计数不在此登记」），
-      # 取 feat/toolplane-execution 的不锁计数命名；命令体两侧一致，无参数并集需求。
-      - name: govd pr profile (all light gates, non-blocking shadow)
-        run: python3 -m scripts.govd run --profile pr --jobs 4 --report junit
-
-      - name: Upload govd run artifacts
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: govd-shadow
-          path: tmp/govd/runs/**/*
-          if-no-files-found: warn

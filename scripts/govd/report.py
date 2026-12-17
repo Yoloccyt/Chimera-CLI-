@@ -20,12 +20,13 @@ SUMMARY_FIELDS = ("peak_concurrency", "total_wall_s", "serial_wall_s",
 class Telemetry:
     """Run-level schedule observability: peak concurrency, wall clock, waits.
 
-    WHY a collector fed by the scheduler instead of arithmetic over attempts:
-    peak concurrency, total wall clock and exclusive-domain waiting are
-    properties of the *schedule*, not of any single attempt. Only the dispatch
-    points can observe them, so `cli.cmd_run` feeds this object and the report
-    layer only renders the numbers (one fact, one measurement site).
-
+    Task 11 起等待口径分三路（都是调度器的属性，不是任何单门 attempt 的属性）：
+      * queue_wait —— 任务入 ready 队列到真正发射的墙钟（含等槽位与等资源）；
+      * resource_wait —— 队头最高分任务资源被占（exclusive 键 / group cap）
+        的墙钟，按键聚合——保留原 snapshot 里 exclusive_wait_s / group_stats
+        的键形状，消费方不因调度器换代而断；
+      * cancel_cleanup —— 中断杀树的回收统计（killed/lingering/wait_s）。
+    观测只增不改键：telemetry 永远不许反过来弄坏一轮 run。
     All methods are thread-safe. A caller that never feeds it still gets zeros
     from `snapshot()` -- observability must never be able to break a run.
     """
@@ -37,8 +38,15 @@ class Telemetry:
         self._peak = 0
         self._started = clock()
         self._ended = None
-        # exclusive key -> {"enqueued": ts, "last_end": ts | None, "wait_s": s}
+        # exclusive key -> 资源等待秒（任务 ready 但键被占的累计墙钟）
         self._exclusive = {}
+        # group -> {"wait_s": f, "peak": i, "active": i}
+        self._groups = {}
+        self._queue_total = 0.0
+        self._queue_max = 0.0
+        self._cleanup = {"killed": 0, "lingering": 0, "wait_s": 0.0}
+        # (seconds, label) — label 为 dag_critical_path 的 "A -> B -> C"
+        self._critical = (0.0, "")
 
     def gate_entered(self):
         with self._lock:
@@ -51,37 +59,52 @@ class Telemetry:
             if self._active > 0:
                 self._active -= 1
 
-    def exclusive_enqueued(self, key):
+    def queue_wait(self, waited_s):
+        """任务从入 ready 队列到发射的墙钟（调度循环在发射点喂）。"""
         with self._lock:
-            self._exclusive.setdefault(
-                key, {"enqueued": self._clock(), "last_end": None,
-                      "wait_s": 0.0})
+            self._queue_total += waited_s
+            if waited_s > self._queue_max:
+                self._queue_max = waited_s
 
-    def exclusive_gate_started(self, key):
-        """Count the waiting accrued by one gate of an exclusive chain.
+    def resource_wait_tick(self, kind, key, dt):
+        """队头任务因资源不可用的等待切片（调度循环每拍喂一次）。
 
-        First gate of the chain waits from the chain's enqueue moment; every
-        later gate waits from the previous gate's end. The sum per key is the
-        time the chain spent *not* executing (queueing + inter-gate gaps), which
-        is exactly what a serial fallback would add on top of the gate wall
-        clocks.
+        kind ∈ {"exclusive", "group"}；其它 kind 忽略（防御：归因失败时
+        宁可丢观测，不可写坏既有键的形状）。
         """
-        now = self._clock()
+        if dt <= 0:
+            return
         with self._lock:
-            row = self._exclusive.get(key)
-            if row is None:
-                return
-            base = row["last_end"] if row["last_end"] is not None else row["enqueued"]
-            waited = now - base
-            if waited > 0:
-                row["wait_s"] += waited
+            if kind == "exclusive":
+                self._exclusive[key] = self._exclusive.get(key, 0.0) + dt
+            elif kind == "group":
+                row = self._groups.setdefault(
+                    key, {"wait_s": 0.0, "peak": 0, "active": 0})
+                row["wait_s"] += dt
 
-    def exclusive_gate_finished(self, key):
-        now = self._clock()
+    def group_gate_entered(self, group):
         with self._lock:
-            row = self._exclusive.get(key)
-            if row is not None:
-                row["last_end"] = now
+            row = self._groups.setdefault(
+                group, {"wait_s": 0.0, "peak": 0, "active": 0})
+            row["active"] += 1
+            if row["active"] > row["peak"]:
+                row["peak"] = row["active"]
+
+    def group_gate_left(self, group):
+        with self._lock:
+            row = self._groups.get(group)
+            if row is not None and row["active"] > 0:
+                row["active"] -= 1
+
+    def cancel_cleanup(self, killed, lingering, wait_s):
+        """中断杀树回收统计（kill_registered_tree 的结果原样记录）。"""
+        with self._lock:
+            self._cleanup = {"killed": killed, "lingering": lingering,
+                             "wait_s": round(wait_s, 3)}
+
+    def set_critical_path(self, seconds, label):
+        with self._lock:
+            self._critical = (seconds, label)
 
     def stop(self):
         with self._lock:
@@ -93,13 +116,25 @@ class Telemetry:
             end = self._ended if self._ended is not None else self._clock()
             total = round(max(end - self._started, 0.0), 3)
             peak = self._peak
-            waits = {k: round(v["wait_s"], 3)
+            waits = {k: round(v, 3)
                      for k, v in sorted(self._exclusive.items())}
+            groups = {g: {"wait_s": round(v["wait_s"], 3), "peak": v["peak"]}
+                      for g, v in sorted(self._groups.items())}
+            critical_s, critical_label = self._critical
+            queue_total = self._queue_total
+            queue_max = self._queue_max
+            cleanup = dict(self._cleanup)
         serial = round(sum(a.duration_s for a in attempts), 3)
         gain = round(serial / total, 3) if total > 0 else 0.0
         return {"peak_concurrency": peak, "total_wall_s": total,
                 "serial_wall_s": serial, "parallelism_gain": gain,
-                "exclusive_wait_s": waits}
+                "exclusive_wait_s": waits,
+                "group_stats": groups,
+                "critical_path_s": round(critical_s, 3),
+                "critical_path_label": critical_label,
+                "queue_wait_s": round(queue_total, 3),
+                "queue_wait_max_s": round(queue_max, 3),
+                "cancel_cleanup": cleanup}
 
 
 
@@ -148,6 +183,14 @@ def to_json(meta, attempts, skipped, telemetry=None):
         snap = telemetry.snapshot(attempts)
         doc["summary"] = {k: snap[k] for k in SUMMARY_FIELDS}
         doc["exclusive_wait_s"] = snap["exclusive_wait_s"]
+        # ADR-332 W-T2 与 Task 11：additive keys only —— 既有键形状不变,
+        # 新键只增不改名（queue_wait / cancel_cleanup 为 Task 11 新增）。
+        doc["group_stats"] = snap["group_stats"]
+        doc["critical_path_s"] = snap["critical_path_s"]
+        doc["critical_path_label"] = snap["critical_path_label"]
+        doc["queue_wait_s"] = snap["queue_wait_s"]
+        doc["queue_wait_max_s"] = snap["queue_wait_max_s"]
+        doc["cancel_cleanup"] = snap["cancel_cleanup"]
     return json.dumps(doc, indent=2, sort_keys=True, ensure_ascii=False)
 
 
@@ -197,5 +240,17 @@ def step_summary(meta, attempts, skipped, journal_sha, telemetry=None):
         lines.append("| parallelism_gain | %.3f |" % snap["parallelism_gain"])
         for key, wait_s in snap["exclusive_wait_s"].items():
             lines.append("| exclusive_wait_s.%s | %.3f |" % (key, wait_s))
+        for grp, stats in snap["group_stats"].items():
+            lines.append("| group_wait_s.%s | %.3f |" % (grp, stats["wait_s"]))
+            lines.append("| group_peak.%s | %d |" % (grp, stats["peak"]))
+        lines.append("| queue_wait_s(total) | %.3f |" % snap["queue_wait_s"])
+        lines.append("| queue_wait_max_s | %.3f |" % snap["queue_wait_max_s"])
+        cleanup = snap["cancel_cleanup"]
+        lines.append("| cancel_cleanup.killed | %d |" % cleanup["killed"])
+        lines.append("| cancel_cleanup.lingering | %d |" % cleanup["lingering"])
+        lines.append("| cancel_cleanup.wait_s | %.3f |" % cleanup["wait_s"])
+        # Task 11：真实 DAG 关键路径（planner.dag_critical_path），非近似口径。
+        lines.append("| critical_path_s | %.3f |" % snap["critical_path_s"])
+        lines.append("| critical_path_label | %s |" % snap["critical_path_label"])
     return chr(10).join(lines) + chr(10)
 

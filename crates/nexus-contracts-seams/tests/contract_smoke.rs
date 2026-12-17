@@ -17,9 +17,8 @@ fn facade_and_sibling_paths_are_same_type() {
 
 #[test]
 fn density_tier_json_roundtrip() {
-    for tier in [ViaSibling::Rho05] {
-        let json = serde_json::to_string(&tier).expect("序列化失败");
-        let back: ViaSibling = serde_json::from_str(&json).expect("反序列化失败");
-        assert_eq!(tier, back);
-    }
+    let tier = ViaSibling::Rho05;
+    let json = serde_json::to_string(&tier).expect("序列化失败");
+    let back: ViaSibling = serde_json::from_str(&json).expect("反序列化失败");
+    assert_eq!(tier, back);
 }

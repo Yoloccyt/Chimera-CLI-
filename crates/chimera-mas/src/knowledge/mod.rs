@@ -13,7 +13,7 @@
 //!   ↓ miss
 //! 2. 同僚互询(脱敏上下文,经 AgentConsultRequested 事件)— 短路命中则返回
 //!   ↓ miss
-//! 3. Wiki 检索(repo-wiki FTS5 + 内存 KNN,Top-K via select_nth_unstable)
+//! 3. Wiki 检索(L0 KnowledgeSearchPort；实现为 repo-wiki Current-only FTS/HNSW)
 //!   ↓
 //! 返回结果(或 KnowledgeRetrievalFailed 错误)
 //! ```
@@ -22,7 +22,12 @@
 //!
 //! - `expert_consult` — ExpertConsultant 专家旗舰咨询(SLA + 信号量并发控制)
 //! - `mutual_inquiry` — MutualInquirer 同僚互询(正则脱敏 + ContextIsolationGuard 协同)
-//! - `wiki_retrieval` — WikiRetriever Wiki 检索(FTS5 + Top-K O(n))
+//! - `wiki_retrieval` — WikiRetriever Wiki 检索(L0 端口,GATED)
+//!
+//! ## 生产状态
+//!
+//! `KnowledgeChain` 与 `WikiRetriever` 当前均为 **GATED**:没有真实生产消费者。
+//! L10 可注入知识端口,但在消费者接入前不得宣称三级检索闭环已启用。
 //!
 //! ## 关键约束(§6.2 红线)
 //!
@@ -34,7 +39,7 @@
 //!
 //! ## 相关 ADR
 //!
-//! - ADR-026 决策 5:复用 event-bus / quest-engine / repo-wiki,不新建 AgentMessageBus
+//! - ADR-026 决策 5:复用 event-bus / quest-engine；A10 起 Wiki 经 L0 端口，不依赖 L5
 
 pub mod expert_consult;
 pub mod mutual_inquiry;
@@ -43,9 +48,11 @@ pub mod wiki_retrieval;
 // === 关键类型重导出 ===
 pub use expert_consult::{ConsultSla, ExpertConsultant};
 pub use mutual_inquiry::MutualInquirer;
-pub use wiki_retrieval::WikiRetriever;
+pub use wiki_retrieval::{KnowledgeRisk, WikiRetriever, DEFAULT_WIKI_RISK_THRESHOLD};
 
-/// 三级知识检索链 — 顺序执行本地 / 同僚 / Wiki 检索
+/// 三级知识检索链 — 顺序执行本地 / 同僚 / Wiki 检索。
+///
+/// **GATED**:当前没有真实生产消费者,仅提供端口化后的可测试能力。
 ///
 /// 设计参考 §18.1:本地 mlc L0/L1(<1ms)→ 同僚互询(脱敏)→ Wiki(FTS5 + KNN)。
 /// 任一级命中即短路返回,避免不必要的下游检索开销。
@@ -55,7 +62,7 @@ pub struct KnowledgeChain {
     pub local_result: Option<String>,
     /// 同僚互询器(脱敏 + AgentConsultRequested)
     pub inquirer: Option<MutualInquirer>,
-    /// Wiki 检索器(FTS5 + 内存 KNN)
+    /// Wiki 检索器(L0 端口，Current-only FTS/HNSW)
     pub wiki: Option<WikiRetriever>,
 }
 
