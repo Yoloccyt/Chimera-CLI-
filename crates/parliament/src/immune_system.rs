@@ -11,7 +11,7 @@
 //! - **事件订阅镜像**：通过 event-bus 订阅 StabilityGuard 事件维护镜像状态（方案 A）
 //!
 //! # 设计原则（ADR-046 决策 5/9）
-//! - **facade 而非重实现**：底层 CircuitBreaker/DegradationChain 复用 chimera-mas stability.rs
+//! - **简化自持镜像（非复用）**：自身以简化版 StabilityMirror（事件驱动计数；一次失败即 Open 不自动恢复）近似熔断状态，未复用 chimera-mas stability.rs 实现
 //! - **依赖铁律**：通过 event-bus 订阅 chimera-mas 事件,不直接 `use chimera_mas::StabilityGuard`
 //! - **不可进化面**：接口签名/枚举变体集/数据结构禁止 Harness spec 演化（决策 9）
 //!

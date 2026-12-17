@@ -19,9 +19,9 @@ mtpe-executor.PSEUDO=1  # crates/mtpe-executor/src/predictor.rs:35
 mtpe-executor.SIMPLIFIED-CN=2  # crates/mtpe-executor/src/fallback.rs:14
 nmc-encoder.DEFERRED=1  # crates/nmc-encoder/src/perceptors/desktop.rs:17
 nmc-encoder.PLACEHOLDER-CN=14  # crates/nmc-encoder/src/config.rs:14
-parliament.NOT-IMPL-CN=3  # crates/parliament/src/ahirt.rs:290
-parliament.PLACEHOLDER-CN=11  # crates/parliament/src/ahirt.rs:637
-parliament.SIMPLIFIED-CN=1  # crates/parliament/src/adaptive_strategy.rs:42
+parliament.NOT-IMPL-CN=3  # crates/parliament/src/ahirt.rs:291
+parliament.PLACEHOLDER-CN=10  # crates/parliament/src/ahirt.rs:638（ROTATE 11→10：A-10/A-19 后 --emit 实测 10，只减，L8 2026-12-17）
+# parliament.SIMPLIFIED-CN=1 已退役（A-10 注释清理移除「简化实现」旧标记，--emit 实测 0，L8 2026-12-17 删行）
 pvl-layer.PLACEHOLDER-CN=8  # crates/pvl-layer/src/producer.rs:11（+2：第三波 V3 注释诚实化批次——verifier.rs from_seccore doc 如实标注「占位实现」×2；真实债务：dynamic-blacklist feature 门控桩，SIMPLIFIED-CN=1 同源登记）
 pvl-layer.SIMPLIFIED-CN=1  # crates/pvl-layer/src/verifier.rs:123
 # seccore.PLACEHOLDER-CN=1 已退役（ADR-331 W-L4-4,2026-11-22）:escalation.rs:40

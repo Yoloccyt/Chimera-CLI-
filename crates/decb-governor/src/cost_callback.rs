@@ -19,7 +19,7 @@ use crate::types::BudgetConsumption;
 ///
 /// 当 mca-gateway 完成一次会话后，通过 `StreamSessionCompleted` 事件
 /// 携带的 `cost_actual_micro` 字段，回写到 decb-governor 的预算消耗统计，
-/// 使预算利用率计算包含真实成本。
+/// 使预算利用率计算包含真实成本。（注：生产接线现走 `cost_subscriber::spawn_cost_subscriber`（A-12）；本类型当前无生产构造点）
 ///
 /// # 线程安全
 /// 内部持有 `Arc<Mutex<DecbGovernor>>`，与主线程通过 Mutex 同步。

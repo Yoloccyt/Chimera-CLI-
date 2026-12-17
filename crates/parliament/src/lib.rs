@@ -4,7 +4,7 @@
 //! BACKEND:  memory
 //! PRODUCERS: 15 AhirtProbeCompleted,CapabilityFrozen,CertifyIssued,ConsensusReached,CrossVendorNegotiation…
 //! CONSUMERS: 2 chimera-cli,chimera-mas
-//! MATURITY: NOT-IMPL-CN|PLACEHOLDER-CN|SIMPLIFIED-CN
+//! MATURITY: NOT-IMPL-CN|PLACEHOLDER-CN
 //! CRATE-CONTRACT END
 //! 对抗性议会 — 5 角色对抗性审议与决策治理
 //!

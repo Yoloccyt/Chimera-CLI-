@@ -175,7 +175,7 @@ impl VoteCounter {
                     participation_rate,
                     consensus: Consensus::Vetoed {
                         veto_reason,
-                        // 冻结能力列表:当前为空,Week 5 Task 31 接入 SecCore 后填充
+                        // 冻结能力列表：本路径恒为空（行为保留）；规则前置否决（Skeptic 短路）才携带 frozen_capabilities
                         frozen_capabilities: Vec::new(),
                     },
                     // 否决路径仍派生质量画像(Skeptic 立场、分歧度对审计有价值)

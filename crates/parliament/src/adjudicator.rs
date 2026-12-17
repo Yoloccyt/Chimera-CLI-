@@ -21,7 +21,7 @@
 //!    变体本体在 L5 SpecRegistry；不耦合 L5 内部类型）
 //! 2. 原型引用 `nexus_contracts::{ParliamentDecision, Vote}` 但 L0 无此类型
 //!    → 定义在本模块（避免 L0 契约膨胀，单消费方无跨 crate 共享需求）
-//! 3. `process_score: Option<f32>` 为 L7 [`TrajectoryProcessScore`] 协同的
+//! 3. `process_score: Option<f32>`（预留字段：当前无读取方，仅存储/测试透传）为 L7 [`TrajectoryProcessScore`] 协同的
 //!    数值松耦合输入（调用方填充 overall()，不引入 L8→L7 依赖边）
 //!
 //! # 语义边界（与既有模块）
@@ -68,7 +68,7 @@ pub struct VariantPerformance {
     pub history_scores: Vec<f32>,
     /// 配置哈希（novelty config_diff 来源，与基线比较）
     pub config_hash: u64,
-    /// L7 过程评分（可选，调用方从 TrajectoryProcessScore.overall() 填充，D-5）
+    /// L7 过程评分（预留字段，当前无读取方；调用方从 TrajectoryProcessScore.overall() 填充，D-5）
     pub process_score: Option<f32>,
 }
 
@@ -103,7 +103,7 @@ pub struct AdjudicationResult {
 pub struct ThreeFactorAdjudicator {
     /// Skeptic 进步阈值（progress > 阈值 → Approve）
     pub skeptic_threshold: f32,
-    /// Security 回归容忍外的质量阈值（保留配置对称性）
+    /// Security 回归容忍外的质量阈值（⚠ 当前无读取方，仅保留配置对称；Security 票由 has_regression 一票否决 + regression_tolerance 判定）
     pub security_threshold: f32,
     /// Execution 质量阈值（quality > 阈值 → Approve；> 0.8×阈值 → Abstain）
     pub execution_threshold: f32,

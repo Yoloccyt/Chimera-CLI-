@@ -139,7 +139,7 @@ pub struct Parliament {
     /// 策略封顶守卫(推理悖论红线风控,ratio 反馈驱动的审议深度上限)
     ///
     /// WHY Arc:订阅器(`spawn_strategy_cap_subscriber`)需与 Parliament
-    /// 共享同一守卫实例,上层编排器通过 `strategy_cap()` 访问器
+    /// 共享同一守卫实例:组合根（A-09）经 `with_strategy_cap` 注入共享 Arc，
     /// Arc::clone 后启动后台订阅任务。与 LinUCB 互补:封顶仅做 min 上界,
     /// 学习器输出不被改写。
     strategy_cap: std::sync::Arc<StrategyCapGuard>,

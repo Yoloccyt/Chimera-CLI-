@@ -86,7 +86,7 @@ pub enum AlertSeverity {
     Critical,
 }
 
-/// 悖论风险预警事件 — 通过 Event Bus 或 tracing 发布
+/// 悖论风险预警事件 — 仅经 Event Bus 发布（复用 `EfficiencyAlertTriggered`，非独立 NexusEvent 变体，Q-09）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ParadoxRiskAlert {
     /// 预警严重级别
