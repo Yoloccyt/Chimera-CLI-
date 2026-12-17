@@ -11,7 +11,11 @@
 //! - `Proposal.risk_level` 为 f32 ∈ [0.0, 1.0]:与 UserIntent.risk_level(0-100)不同,
 //!   议会内部归一化为 [0.0, 1.0] 便于阈值比较
 
+use std::collections::VecDeque;
+
 use serde::{Deserialize, Serialize};
+
+use crate::error::ParliamentError;
 
 // 使用 L1 Core 的 id_newtype! 宏生成 RoleId newtype
 // WHY 集中宏:消除各 crate 重复实现 newtype,确保所有 ID 类型行为一致
@@ -164,6 +168,7 @@ impl Proposal {
 ///
 /// `position` ∈ {0.0(反对), 0.5(弃权), 1.0(赞成)},
 /// 用 f32 而非 enum 便于加权计算(Σ 权重 × 立场)。
+/// 非规范值（如 0.25/0.75）在质量指标中按 0.5 分侧计入分歧度熵桶。
 /// `confidence` ∈ [0.0, 1.0] 表示角色对自身判断的置信度,
 /// 当前占位实现未使用,Week 6 NMC 接入真实模型后用于置信度加权。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -179,27 +184,73 @@ pub struct Opinion {
 }
 
 impl Opinion {
-    /// 创建新的意见
+    /// 创建新的意见(兼容构造器,不返回错误)
+    ///
+    /// 非有限 `position`(NaN/±∞)归一为 `0.0`(反对,fail-closed),
+    /// 有限 `position` 钳制到 `[0.0, 1.0]`;非有限 `confidence` 归一为 `0.0`,
+    /// 有限 `confidence` 钳制到 `[0.0, 1.0]`。需显式拒绝非法输入时请用 [`Self::try_new`]。
     pub fn new(role: Role, position: f32, confidence: f32, rationale: impl Into<String>) -> Self {
+        let position = if position.is_finite() {
+            position.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        // f32::clamp 会原样透传 NaN,必须先判 is_finite
+        let confidence = if confidence.is_finite() {
+            confidence.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         Self {
             role,
             position,
-            confidence: confidence.clamp(0.0, 1.0),
+            confidence,
             rationale: rationale.into(),
         }
     }
 
-    /// 判断是否为赞成票(position == 1.0)
+    /// 校验输入合法性并创建新的意见
+    ///
+    /// # 错误
+    /// - [`ParliamentError::InvalidInput`]: `position` 非有限或不在 `[0.0, 1.0]`,
+    ///   或 `confidence` 非有限
+    pub fn try_new(
+        role: Role,
+        position: f32,
+        confidence: f32,
+        rationale: impl Into<String>,
+    ) -> Result<Self, ParliamentError> {
+        if !position.is_finite() || !(0.0..=1.0).contains(&position) {
+            return Err(ParliamentError::InvalidInput {
+                field: "position",
+                detail: format!("position must be finite and in [0.0, 1.0], got {position}"),
+            });
+        }
+        if !confidence.is_finite() {
+            return Err(ParliamentError::InvalidInput {
+                field: "confidence",
+                detail: format!("confidence must be finite, got {confidence}"),
+            });
+        }
+        Ok(Self {
+            role,
+            position,
+            confidence: confidence.clamp(0.0, 1.0),
+            rationale: rationale.into(),
+        })
+    }
+
+    /// 判断是否为赞成票(|position - 1.0| < 1e-6)
     pub fn is_approve(&self) -> bool {
         (self.position - 1.0).abs() < 1e-6
     }
 
-    /// 判断是否为反对票(position == 0.0)
+    /// 判断是否为反对票(|position| < 1e-6)
     pub fn is_reject(&self) -> bool {
         self.position.abs() < 1e-6
     }
 
-    /// 判断是否为弃权票(position == 0.5)
+    /// 判断是否为弃权票(|position - 0.5| < 1e-6)
     pub fn is_abstain(&self) -> bool {
         (self.position - 0.5).abs() < 1e-6
     }
@@ -318,17 +369,32 @@ pub struct ProposalKey {
     pub risk_level_bucket: u32,
 }
 
+/// 缓存条目（私有）：键 + 可选内容摘要 + 结果
+#[derive(Debug)]
+struct CacheEntry {
+    key: ProposalKey,
+    /// 内容摘要（SHA-256）；None 表示兼容旧 `insert` 路径（忽略摘要匹配）
+    digest: Option<[u8; 32]>,
+    consensus: Consensus,
+}
+
 /// 审议结果 LRU 缓存 — 最多 10 条
 ///
-/// 使用 `Vec<(ProposalKey, Consensus)>` 实现简单 LRU,
-/// 最近访问的条目在末尾,淘汰时移除头部。
+/// 使用 `VecDeque<CacheEntry>` 实现 LRU：最近访问的条目在尾部，
+/// 超限时 `pop_front()` O(1) 淘汰最久未使用条目。
 ///
-/// WHY 手写 LRU 而非 `lru` crate:避免引入新依赖(Vec 手写足够
-/// 处理 10 条规模,符合 §4.1 零新依赖铁律)。
+/// 插入（`insert` / `insert_with_digest`）先按 `(proposal_id, strategy)` 驱逐旧条目：
+/// 同一提案修改内容或风险桶重试时只保留最新结果，不会重复占槽挤掉其他提案。
+///
+/// 新增 `get_with_digest`/`insert_with_digest`：同 `ProposalKey` 且内容摘要一致才命中，
+/// 防止同 proposal_id 内容变化时返回陈旧结果；旧 `get`/`insert` 保持兼容语义。
+///
+/// WHY 手写 LRU 而非 `lru` crate:避免引入新依赖(10 条规模 `VecDeque` 足够,
+/// 符合 §4.1 零新依赖铁律)。
 #[derive(Debug)]
 pub struct DeliberationCache {
-    /// 缓存条目(最近使用在末尾)
-    entries: Vec<(ProposalKey, Consensus)>,
+    /// 缓存条目(最近使用在尾部)
+    entries: VecDeque<CacheEntry>,
     /// 最大条目数
     max_entries: usize,
 }
@@ -340,37 +406,64 @@ impl DeliberationCache {
     /// - `max_entries`:最大条目数,`None` 时默认为 10
     pub fn new(max_entries: Option<usize>) -> Self {
         Self {
-            entries: Vec::new(),
+            entries: VecDeque::new(),
             max_entries: max_entries.unwrap_or(10),
         }
     }
 
-    /// 查找缓存条目,并将命中条目移动到末尾(LRU 保序)
+    fn touch_and_get(&mut self, pos: usize) -> Option<&Consensus> {
+        let entry = self.entries.remove(pos)?;
+        self.entries.push_back(entry);
+        // push_back 后 back() 必命中(LRU 保序不变量);漂移态视作未命中返 None(保守,无 panic 面)
+        self.entries.back().map(|entry| &entry.consensus)
+    }
+
+    /// 查找缓存条目,并将命中条目移动到末尾(LRU 保序)——兼容语义（忽略 digest）
     ///
     /// # 返回
     /// - `Some(&Consensus)`:命中,返回缓存结果的引用
     /// - `None`:未命中
     pub fn get(&mut self, key: &ProposalKey) -> Option<&Consensus> {
-        let pos = self.entries.iter().position(|(k, _)| k == key)?;
-        // 将命中条目移到末尾(最近使用)
-        let entry = self.entries.remove(pos);
-        self.entries.push(entry);
-        // push 后 last() 必命中(LRU 保序不变量);漂移态视作未命中返 None(保守,无 panic 面)
-        self.entries.last().map(|(_, consensus)| consensus)
+        let pos = self.entries.iter().position(|entry| entry.key == *key)?;
+        self.touch_and_get(pos)
     }
 
-    /// 插入或覆盖缓存条目
+    /// 查找缓存条目：要求 key 与内容摘要均匹配
+    pub fn get_with_digest(&mut self, key: &ProposalKey, digest: &[u8; 32]) -> Option<&Consensus> {
+        let pos = self
+            .entries
+            .iter()
+            .position(|entry| entry.key == *key && entry.digest.as_ref() == Some(digest))?;
+        self.touch_and_get(pos)
+    }
+
+    /// 插入或覆盖缓存条目（兼容语义：digest=None）
     ///
-    /// 若键已存在,更新值并移动到末尾;超限时淘汰头部(最久未使用)。
+    /// 先驱逐同 `(proposal_id, strategy)` 的旧条目再追加到尾部;超限时 `pop_front()` 淘汰最旧条目。
     pub fn insert(&mut self, key: ProposalKey, consensus: Consensus) {
-        // 若已存在,移除旧条目(后续 push 新条目到末尾)
-        if let Some(pos) = self.entries.iter().position(|(k, _)| *k == key) {
-            self.entries.remove(pos);
-        }
-        self.entries.push((key, consensus));
-        // 淘汰最久未使用的条目(头部)
+        self.insert_entry(CacheEntry {
+            key,
+            digest: None,
+            consensus,
+        });
+    }
+
+    /// 插入或覆盖缓存条目：带内容摘要（先驱逐同 `(proposal_id, strategy)` 的旧条目）
+    pub fn insert_with_digest(&mut self, key: ProposalKey, digest: [u8; 32], consensus: Consensus) {
+        self.insert_entry(CacheEntry {
+            key,
+            digest: Some(digest),
+            consensus,
+        });
+    }
+
+    fn insert_entry(&mut self, entry: CacheEntry) {
+        self.entries.retain(|old| {
+            old.key.proposal_id != entry.key.proposal_id || old.key.strategy != entry.key.strategy
+        });
+        self.entries.push_back(entry);
         while self.entries.len() > self.max_entries {
-            self.entries.remove(0);
+            self.entries.pop_front();
         }
     }
 
@@ -480,6 +573,68 @@ mod tests {
         assert!((o.confidence - 1.0).abs() < 1e-6);
         let o2 = Opinion::new(Role::Architect, 1.0, -0.5, "低置信度");
         assert!(o2.confidence.abs() < 1e-6);
+    }
+
+    #[test]
+    fn opinion_rejects_non_finite_or_out_of_range_position() {
+        use crate::error::{ParliamentError, ParliamentErrorKind};
+
+        for bad_position in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1.2, -0.1] {
+            let err = Opinion::try_new(Role::Architect, bad_position, 0.9, "非法立场")
+                .expect_err("非有限或越界 position 必须被拒绝");
+            assert!(
+                matches!(
+                    &err,
+                    ParliamentError::InvalidInput {
+                        field: "position",
+                        ..
+                    }
+                ),
+                "position={bad_position} 应返回 InvalidInput(position), 实际: {err:?}"
+            );
+            assert_eq!(err.kind(), ParliamentErrorKind::Config);
+        }
+
+        for bad_confidence in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let err = Opinion::try_new(Role::Architect, 1.0, bad_confidence, "非法置信度")
+                .expect_err("非有限 confidence 必须被拒绝");
+            assert!(
+                matches!(
+                    &err,
+                    ParliamentError::InvalidInput {
+                        field: "confidence",
+                        ..
+                    }
+                ),
+                "confidence={bad_confidence} 应返回 InvalidInput(confidence), 实际: {err:?}"
+            );
+            assert_eq!(err.kind(), ParliamentErrorKind::Config);
+        }
+
+        for valid_position in [0.0, 0.5, 1.0] {
+            let opinion = Opinion::try_new(Role::Skeptic, valid_position, 0.8, "合法输入")
+                .expect("合法 position/confidence 应通过 try_new");
+            assert_eq!(opinion.position, valid_position);
+            assert_eq!(opinion.confidence, 0.8);
+        }
+
+        // 兼容构造器 Opinion::new 不返回 Result: 非有限 position fail-closed 归一为 0.0(反对)
+        for non_finite in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let opinion = Opinion::new(Role::Architect, non_finite, non_finite, "非有限归一化");
+            assert_eq!(opinion.position, 0.0);
+            assert!(opinion.is_reject());
+            assert_eq!(opinion.confidence, 0.0);
+        }
+
+        // 有限越界值与 confidence 一致钳制到 [0.0, 1.0]
+        assert_eq!(
+            Opinion::new(Role::Architect, 1.2, 0.9, "越界").position,
+            1.0
+        );
+        assert_eq!(
+            Opinion::new(Role::Architect, -0.1, 0.9, "越界").position,
+            0.0
+        );
     }
 
     #[test]
@@ -691,6 +846,57 @@ mod tests {
         assert!(cache.get(&keys[0]).is_some(), "被访问的 p-0 应保留");
         assert!(cache.get(&keys[1]).is_none(), "未访问的 p-1 应被淘汰");
         assert!(cache.get(&keys[2]).is_some(), "p-2 应保留");
+    }
+
+    #[test]
+    fn cache_replaces_same_proposal_without_evicting_others() {
+        let mut cache = DeliberationCache::new(None);
+        let reached = |tag: &str| Consensus::Reached {
+            decision_hash: tag.to_string(),
+            dpo_pair_id: None,
+        };
+        let key_of = |id: &str, bucket: u32| ProposalKey {
+            proposal_id: id.to_string(),
+            strategy: "full".to_string(),
+            risk_level_bucket: bucket,
+        };
+        let digest_of = |seed: u8| [seed; 32];
+
+        for i in 0..9u8 {
+            let id = format!("p-other-{i}");
+            cache.insert_with_digest(key_of(&id, 4), digest_of(i), reached(&id));
+        }
+        cache.insert_with_digest(key_of("p-target", 4), digest_of(100), reached("v0"));
+        assert_eq!(cache.len(), 10);
+
+        for retry in 0..10u8 {
+            cache.insert_with_digest(
+                key_of("p-target", 4 + u32::from(retry % 2)),
+                digest_of(101 + retry),
+                reached(&format!("v{}", retry + 1)),
+            );
+        }
+
+        assert_eq!(cache.len(), 10, "同提案重试不得挤占其他提案的缓存槽位");
+        for i in 0..9u8 {
+            let id = format!("p-other-{i}");
+            assert_eq!(
+                cache.get_with_digest(&key_of(&id, 4), &digest_of(i)),
+                Some(&reached(&id)),
+                "{id} 应仍然命中"
+            );
+        }
+        assert_eq!(
+            cache.get_with_digest(&key_of("p-target", 5), &digest_of(110)),
+            Some(&reached("v10")),
+            "目标提案应命中最新一次结果"
+        );
+        assert!(
+            cache
+                .get_with_digest(&key_of("p-target", 4), &digest_of(100))
+                .is_none(),
+            "旧风险桶/旧摘要的陈旧条目必须被替换"
+        );
     }
 
     #[test]

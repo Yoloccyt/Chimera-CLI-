@@ -43,12 +43,12 @@ fn auto_perm() -> PermissionCtx {
     }
 }
 
-/// 准入前置全放行的 ToolRuntime（本文件只验传输选择，不验策略）
+/// 准入前置全放行的 SandBoxedDispatchChain（本文件只验传输选择，不验策略）
 ///
 /// delegate=None ⇒ 传输环装恒拒绝执行器，但本文件从不派发（只调 `admit`），
 /// 故不影响断言；policy 显式 Allow 以保持与 ADR-246 缺省一致。
-fn allow_runtime() -> gqep_executor::tool_runtime::ToolRuntime {
-    gqep_executor::tool_runtime::ToolRuntime::with_optional_delegate(
+fn allow_runtime() -> gqep_executor::tool_runtime::SandBoxedDispatchChain {
+    gqep_executor::tool_runtime::SandBoxedDispatchChain::with_optional_delegate(
         None,
         vec![],
         seccore::execpolicy::PolicyAction::Allow,

@@ -8,6 +8,20 @@
 //! "gsoe 变体评估 rayon（Shadow 限定，R2 约束）"）——并行化只加速
 //! 评估计算，不改变任何策略写入路径（转正仍须议会审批 ADR-142）。
 //!
+//! # 模块面状态：GATED（零生产消费者；ADR-359 D-3）
+//!
+//! WHY 标 GATED 而非 LIVE：本模块的 `score_batch` / `select_elite` **没有任何
+//! 外部消费者**——全仓 grep 的命中只有本模块自身的单元测试与 `mlc-engine` 的
+//! 一处文档引用（非代码引用）。生产进化链路的适应度评估走的是
+//! `policy/fitness.rs` 的 `evaluate_population`，与本模块无关。
+//!
+//! # 两套「适应度」互不可比（ADR-359 D-3）
+//!
+//! 本模块的样本级评分 = `0.6·success_rate + 0.4·confidence`（输入是变体快照的
+//! 成功率与置信度），而生产口径 `policy/fitness.rs` 的评分 = `(reward + 1) / 2`
+//! （输入是单条 rollout 的奖励）。二者**无任何换算关系**——同名的「适应度」在
+//! 两个模块里指两个不同的量，跨模块比较必然出错。本模块仅供影子并行评估使用。
+//!
 //! # 设计
 //! 复用 Phase 1 ComputeBridge（nexus-core::compute）：批量适应度评分经
 //! `bridge().route(GsoeEvaluate, n)` 三态判定 → `spawn_compute_batch` 并行；
@@ -56,16 +70,16 @@ fn parallel_enabled() -> bool {
 fn merge_with_serial(
     results: Vec<Result<f32, nexus_compute::ComputeError>>,
     samples: &[FitnessSample],
-    serial: &[f32],
 ) -> Vec<f32> {
     results
         .into_iter()
-        .zip(serial.iter().copied())
-        .enumerate()
-        .map(|(idx, (r, fallback))| {
-            r.unwrap_or_else(|err| {
+        .zip(samples)
+        .map(|(result, sample)| {
+            result.unwrap_or_else(|err| {
+                // 只为失败项计算回退值，避免并行前再串行评分整个批次。
+                let fallback = score(sample);
                 tracing::warn!(
-                    variant_id = %samples[idx].variant_id,
+                    variant_id = %sample.variant_id,
                     error = %err,
                     fallback,
                     "并行适应度评分失败，回退串行同式值（不计 0 分）"
@@ -76,6 +90,10 @@ fn merge_with_serial(
         .collect()
 }
 
+fn score(sample: &FitnessSample) -> f32 {
+    0.6 * sample.success_rate + 0.4 * sample.confidence
+}
+
 /// 批量适应度评分 — 串/并行双路径，结果逐元素一致
 ///
 /// 综合分 = 0.6·成功率 + 0.4·置信度（纯计算，无 IO/await——rayon 契约）。
@@ -84,12 +102,8 @@ pub fn score_batch(samples: &[FitnessSample]) -> Vec<f32> {
     if samples.is_empty() {
         return Vec::new();
     }
-    let scores: Vec<f32> = samples
-        .iter()
-        .map(|s| 0.6 * s.success_rate + 0.4 * s.confidence)
-        .collect();
     if !parallel_enabled() {
-        return scores;
+        return samples.iter().map(score).collect();
     }
     // ComputeBridge 路由（GsoeEvaluate 阈值 500，Phase 1 已登记）→ 并行
     let kind = nexus_compute::TaskKind::GsoeEvaluate;
@@ -97,16 +111,13 @@ pub fn score_batch(samples: &[FitnessSample]) -> Vec<f32> {
         nexus_compute::DispatchPlan::Rayon => {
             // spawn_compute_batch 接受闭包迭代器（每 item 一闭包）
             // WHY cloned：闭包需 'static（rayon 池跨线程），样本为小值复制捕获
-            let closures = samples
-                .iter()
-                .cloned()
-                .map(|s| move || 0.6 * s.success_rate + 0.4 * s.confidence);
+            let closures = samples.iter().cloned().map(|s| move || score(&s));
             let results = bridge().spawn_compute_batch(kind, closures);
             // 与串行逐元素一致（确定性；并行仅加速，不改语义）；
             // 失败项回退串行同式值而不是 0.0（见 [`merge_with_serial`]）
-            merge_with_serial(results, samples, &scores)
+            merge_with_serial(results, samples)
         }
-        _ => scores,
+        _ => samples.iter().map(score).collect(),
     }
 }
 
@@ -189,7 +200,7 @@ mod tests {
             Err(ComputeError::Panicked),
             Err(ComputeError::Saturated),
         ];
-        let merged = merge_with_serial(results, &s, &serial);
+        let merged = merge_with_serial(results, &s);
 
         assert_eq!(merged.len(), 3, "长度必须与输入对齐（调用方按下标索引）");
         assert!((merged[0] - 0.9).abs() < 1e-6, "成功项保留并行值");

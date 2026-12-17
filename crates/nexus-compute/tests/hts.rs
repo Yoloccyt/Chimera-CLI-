@@ -16,7 +16,8 @@ use nexus_compute::{
 
 #[test]
 fn hts_table_lookup_is_total_and_monotone_free_of_zero_entries() {
-    // 契约:十类登记全部可查,阈值/chunk 为正,chunk 为 2 的幂（分块树前提）
+    // 契约:全部登记类（ALL 单源遍历）可查,阈值/chunk 为正,chunk 为 2 的幂（分块树前提）
+    // ——IoBound 的 1/1 登记亦满足正数与 2 的幂（2^0）约束
     let table = HtsTable::default();
     for kind in TaskKind::ALL {
         let entry = table.get(kind);
@@ -201,7 +202,12 @@ fn hts_table_stays_consistent_with_dispatch_route_surface() {
             threshold,
             "{kind:?} 全局桥表项偏离 HtsTable::default()"
         );
-        // 阈值即干净切割点:n−1 → Inline,n → Rayon（io=false 的登记事实）
+        // 阈值即干净切割点:n−1 → Inline,n → Rayon
+        // （仅 CPU 型:IoBound 的 io=true 判定先于阈值切割,任意规模直投 Async——
+        // 其路由断言见 tests/dispatch.rs `dispatch_async_is_reachable_via_io_bound`）
+        if kind.is_io_bound() {
+            continue;
+        }
         assert_eq!(
             bridge.route(kind, threshold.saturating_sub(1)),
             DispatchPlan::Inline

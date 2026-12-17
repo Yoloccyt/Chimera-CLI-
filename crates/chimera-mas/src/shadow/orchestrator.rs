@@ -20,7 +20,7 @@
 //!
 //! ```text
 //! 熔断器(L4 ShadowModeCircuitBreaker,Tripped 即全拒)
-//!   → 范围(L5 UnfreezeScope,OutOfScope 即拒)
+//!   → 范围(L4 UnfreezeScope,OutOfScope 即拒)
 //!   → 证据门(资格层 s_min/AHIRT 硬门 → 排名层加权 ε_win)
 //!   → 批次账本(检查点门控,防 optional stopping)
 //!   → 胜率门(min(Wilson, bootstrap) 单侧 95% 下界 > 0.5)
@@ -42,9 +42,11 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
-use decay_engine::{ResetAuthorization, RlGateVerdict, ShadowModeCircuitBreaker};
+use decay_engine::{
+    ResetAuthorization, RlGateVerdict, RlUpdateTarget, ScopeVerdict, ShadowModeCircuitBreaker,
+    UnfreezeScope,
+};
 use event_bus::EventBus;
-use gsoe_evolution::{RlUpdateTarget, ScopeVerdict, UnfreezeScope};
 use nexus_contracts::formal_props::VerificationResult;
 use nexus_events::{EventMetadata, NexusEvent};
 
@@ -159,7 +161,7 @@ pub struct ShadowModeOrchestrator {
     config: ShadowModeConfig,
     /// L4 熔断器(fail-closed,任一形式化属性 Violated 即永久跳闸)
     breaker: ShadowModeCircuitBreaker,
-    /// L5 解冻范围守卫(fail-closed 白名单)
+    /// L4 解冻范围守卫(fail-closed 白名单)
     scope: UnfreezeScope,
     /// 影子评估目标(须在 scope 白名单内)
     target: RlUpdateTarget,

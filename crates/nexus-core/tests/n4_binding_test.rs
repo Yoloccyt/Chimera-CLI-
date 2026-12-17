@@ -15,7 +15,7 @@
 //!    工作项”的裁决记录将绑定行置为 `ADJUDICATED_IN_PLACE_FALLBACK_2026_10_08`；
 //!    裁决全文见登记册头注与本批报告，不是只改台账。
 //! 2. `n4_anchor_inventory_matches_code` —— 点位盘点与代码不失联（10-04 盘点的 7 点位
-//!    加 W5-2 R-4 第 8 点位）：每个锚点文件必须存在且仍调 `.spawn_compute_batch(`
+//!    加 W5-2 R-4 第 8 点位）：每个锚点文件必须存在且仍调登记册 API 列标记的入口
 //!    （点位消失或迁移 ⇒ 盘点基线失联,翻红）。
 //! 3. `n4_registry_is_wellformed` —— 登记册 schema 守卫（唯一绑定行 / 枚举姿势 /
 //!    可解析触发器）。
@@ -108,9 +108,10 @@ fn n4_anchor_inventory_matches_code() {
         let path = root.join(rel);
         let text = std::fs::read_to_string(&path)
             .unwrap_or_else(|e| panic!("锚点文件缺失 {rel}: {e} —— 7 点位盘点失联"));
+        let api = fields[2];
         assert!(
-            text.contains(".spawn_compute_batch("),
-            "{rel} 不再调 spawn_compute_batch —— 点位消失/迁移,姿态基线失联,须重新裁决 N-4"
+            text.contains(&format!(".{api}(")) || text.contains(&format!("::{api}(")),
+            "{rel} 不再调 {api} —— 点位消失/迁移,姿态基线失联,须重新裁决 N-4"
         );
         anchors += 1;
     }

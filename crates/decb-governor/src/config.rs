@@ -99,40 +99,15 @@ impl DecbConfig {
     /// - `urgency_factor_max` > `urgency_factor_min`
     /// - 所有时间间隔 > 0
     /// - 所有成本单价 >= 0
+    /// - `tier_switch_lag_ms` <= `i64::MAX`(允许 0 表示无滞后;防 `as i64` 环绕)
     pub fn validate(&self) -> Result<(), DecbError> {
-        // WHY B3 加固:total_budget_limit 与四组因子(复杂度/紧急度/成本单价/
-        // 溢出阈值)参与预算算术——NaN 参与比较恒为 false,可穿透下方
-        // `<= 0.0`/`< 0.0`/倒挂比较;±inf 同理穿透上限类检查。NaN
-        // total_budget_limit 会使 check_overflow 恒走 Degraded 分支(服务
-        // 不可用 + Critical 事件风暴)。is_finite() 同时拒绝 NaN 与 ±inf,
-        // 置于校验链最前实现配置边界 fail-closed。base_budget 与双档位阈值
-        // 不在此列:[0.0, 1.0] 的 contains 检查已天然拒绝 NaN/±inf。
-        for (name, val) in [
-            ("total_budget_limit", self.total_budget_limit),
-            ("cost_per_token", self.cost_per_token),
-            ("cost_per_tool_call", self.cost_per_tool_call),
-            ("overflow_warn_ratio", self.overflow_warn_ratio),
-            ("overflow_degrade_ratio", self.overflow_degrade_ratio),
-            ("overflow_critical_ratio", self.overflow_critical_ratio),
-        ] {
-            if !val.is_finite() {
-                return Err(DecbError::ConfigError {
-                    detail: format!("{name} ({val}) must be finite"),
-                });
-            }
-        }
-        for (name, val) in [
-            ("complexity_factor_min", self.complexity_factor_min),
-            ("complexity_factor_max", self.complexity_factor_max),
-            ("urgency_factor_min", self.urgency_factor_min),
-            ("urgency_factor_max", self.urgency_factor_max),
-        ] {
-            if !val.is_finite() {
-                return Err(DecbError::ConfigError {
-                    detail: format!("{name} ({val}) must be finite"),
-                });
-            }
-        }
+        self.validate_thresholds()?;
+        self.validate_costs()?;
+        self.validate_factors()?;
+        self.validate_overflow()
+    }
+
+    fn validate_thresholds(&self) -> Result<(), DecbError> {
         if !(0.0..=1.0).contains(&self.base_budget) || self.base_budget.is_nan() {
             return Err(DecbError::ConfigError {
                 detail: format!(
@@ -165,6 +140,25 @@ impl DecbConfig {
                 ),
             });
         }
+        Ok(())
+    }
+
+    fn validate_costs(&self) -> Result<(), DecbError> {
+        // WHY B3 加固:NaN 参与比较恒为 false,可穿透 `<= 0.0`/`< 0.0` 检查;
+        // ±inf 同理穿透上限类检查。NaN total_budget_limit 会使 check_overflow
+        // 恒走 Degraded 分支(服务不可用 + Critical 事件风暴),须在配置边界
+        // fail-closed。base_budget 与双档位阈值由 [0.0, 1.0] contains 天然拒绝。
+        for (name, val) in [
+            ("total_budget_limit", self.total_budget_limit),
+            ("cost_per_token", self.cost_per_token),
+            ("cost_per_tool_call", self.cost_per_tool_call),
+        ] {
+            if !val.is_finite() {
+                return Err(DecbError::ConfigError {
+                    detail: format!("{name} ({val}) must be finite"),
+                });
+            }
+        }
         if self.total_budget_limit <= 0.0 {
             return Err(DecbError::ConfigError {
                 detail: format!(
@@ -173,13 +167,6 @@ impl DecbConfig {
                 ),
             });
         }
-        if self.overflow_check_interval_ms == 0 {
-            return Err(DecbError::ConfigError {
-                detail: "overflow_check_interval_ms must be > 0".into(),
-            });
-        }
-        // WHY 允许 tier_switch_lag_ms = 0:表示无滞后,用于测试或需要立即切换的场景。
-        // 生产环境建议使用默认值 10000ms 避免频繁切换。
         if self.cost_per_token < 0.0 {
             return Err(DecbError::ConfigError {
                 detail: format!("cost_per_token must be >= 0, got {}", self.cost_per_token),
@@ -192,6 +179,22 @@ impl DecbConfig {
                     self.cost_per_tool_call
                 ),
             });
+        }
+        Ok(())
+    }
+
+    fn validate_factors(&self) -> Result<(), DecbError> {
+        for (name, val) in [
+            ("complexity_factor_min", self.complexity_factor_min),
+            ("complexity_factor_max", self.complexity_factor_max),
+            ("urgency_factor_min", self.urgency_factor_min),
+            ("urgency_factor_max", self.urgency_factor_max),
+        ] {
+            if !val.is_finite() {
+                return Err(DecbError::ConfigError {
+                    detail: format!("{name} ({val}) must be finite"),
+                });
+            }
         }
         if self.complexity_factor_max <= self.complexity_factor_min {
             return Err(DecbError::ConfigError {
@@ -209,14 +212,33 @@ impl DecbConfig {
                 ),
             });
         }
+        Ok(())
+    }
+
+    fn validate_overflow(&self) -> Result<(), DecbError> {
+        if self.overflow_check_interval_ms == 0 {
+            return Err(DecbError::ConfigError {
+                detail: "overflow_check_interval_ms must be > 0".into(),
+            });
+        }
+        // 允许 tier_switch_lag_ms = 0(无滞后);上限防 `as i64` 毫秒转换环绕为负值
+        if self.tier_switch_lag_ms > i64::MAX as u64 {
+            return Err(DecbError::ConfigError {
+                detail: format!("tier_switch_lag_ms {} > i64::MAX", self.tier_switch_lag_ms),
+            });
+        }
         // WHY 校验溢出阈值:三级阈值必须严格递增(warn < degrade < critical),
         // 否则 check_overflow 的 if-elif 链会失效(如 warn >= critical 时永不到达 critical 分支)。
-        // 有限性已由前置 is_finite 门保证,此处只管符号。
         for (name, val) in [
             ("overflow_warn_ratio", self.overflow_warn_ratio),
             ("overflow_degrade_ratio", self.overflow_degrade_ratio),
             ("overflow_critical_ratio", self.overflow_critical_ratio),
         ] {
+            if !val.is_finite() {
+                return Err(DecbError::ConfigError {
+                    detail: format!("{name} ({val}) must be finite"),
+                });
+            }
             if val < 0.0 {
                 return Err(DecbError::ConfigError {
                     detail: format!("{name} ({val}) must be >= 0.0"),
@@ -339,6 +361,27 @@ mod tests {
             ..Default::default()
         };
         assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn test_validate_switch_lag_exceeding_i64_max_rejected() {
+        // 防止 `tier_switch_lag_ms as i64` 环绕为负值导致冷却失效
+        let boundary = DecbConfig {
+            tier_switch_lag_ms: i64::MAX as u64,
+            ..Default::default()
+        };
+        assert!(boundary.validate().is_ok());
+
+        for bad in [i64::MAX as u64 + 1, u64::MAX] {
+            let cfg = DecbConfig {
+                tier_switch_lag_ms: bad,
+                ..Default::default()
+            };
+            assert!(
+                cfg.validate().is_err(),
+                "tier_switch_lag_ms = {bad} 应被拒绝"
+            );
+        }
     }
 
     #[test]

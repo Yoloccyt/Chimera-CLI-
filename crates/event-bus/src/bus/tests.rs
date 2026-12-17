@@ -26,7 +26,7 @@ use crate::types::EventMetadata;
 /// Critical 变体构造测试辅助(D-8 口径)
 ///
 /// WHY pub(crate):shard.rs 的 Lane 判定全量断言(21 Critical → Critical)
-/// 复用本模块构造事件,避免两处维护 22 个变体构造代码漂移(新增 Critical
+/// 复用本模块构造事件,避免两处维护 21 个变体构造代码漂移(新增 Critical
 /// 事件时只需改此处一处,三处清单同步守护见 test_critical_double_list_d8_counts)。
 /// 仅测试构建存在(cfg(test)),生产零足迹。
 #[cfg(test)]
@@ -34,7 +34,7 @@ use crate::types::EventMetadata;
 pub(crate) mod tests_helpers {
     use super::*;
 
-    /// 全量 18 个 mpsc 旁路变体构造(D-8 口径,双清单同步红线)
+    /// 全量 17 个 mpsc 旁路变体构造(D-8 口径,双清单同步红线)
     pub fn all_mpsc_critical_variants() -> Vec<NexusEvent> {
         vec![
             // C-64b（M49 后半）：沙箱违规升 Critical 后进 mpsc 旁路
@@ -135,11 +135,7 @@ pub(crate) mod tests_helpers {
                 reason: "stagnation".into(),
                 preserve_best: true,
             },
-            NexusEvent::ErrorSignatureMatched {
-                metadata: EventMetadata::new("t"),
-                error_hash: "h".into(),
-                matched_card_ids: vec![],
-            },
+            // ErrorSignatureMatched 样本已随变体退役删除（ADR-333 前批 U3，2026-11-22 用户授权）。
             // L4 深度优化 P1-1:验证器失败升入 mpsc 旁路(双清单同步)
             NexusEvent::FormalVerificationFailed {
                 metadata: EventMetadata::new("t"),
@@ -155,9 +151,9 @@ pub(crate) mod tests_helpers {
         ]
     }
 
-    /// 全量 22 个 severity() Critical 变体构造(D-8 口径)
+    /// 全量 21 个 severity() Critical 变体构造(D-8 口径)
     ///
-    /// 22 = 18(mpsc 旁路,见 [`all_mpsc_critical_variants`])
+    /// 21 = 17(mpsc 旁路,见 [`all_mpsc_critical_variants`])
     ///   + 4(历史 Critical 只走 broadcast:CheckpointSaved/ConsensusReached/
     ///     SlowConsumerDropped/OrphanCallDetected,按既定设计不回退通道归属)。
     pub fn all_severity_critical_variants() -> Vec<NexusEvent> {
@@ -192,7 +188,7 @@ pub(crate) mod tests_helpers {
 
     /// 按变体名构造 Critical 事件(供 LANE_FORBIDDEN_SHARD 逐名断言)
     ///
-    /// 名字不在 22 清单中返回 None(调用方断言消息定位漂移名字)。
+    /// 名字不在 21 清单中返回 None(调用方断言消息定位漂移名字)。
     pub fn critical_variant_by_name(name: &str) -> Option<NexusEvent> {
         all_severity_critical_variants()
             .into_iter()
@@ -499,10 +495,14 @@ mod suite {
                 reason: "stagnation".into(),
                 preserve_best: true,
             },
-            NexusEvent::ErrorSignatureMatched {
+            // ADR-333 前批 U3(2026-11-22):ErrorSignatureMatched 退役,以 SandboxViolation
+            // 替补——保持「MCA M0 子集 14 个必投事件不回退」锁的清单规模与双清单断言意图
+            // (安全/资源语义同族,均为 severity() Critical 且必须确保投递)。
+            // C-64b（M49 后半）：沙箱违规升 Critical 后进 mpsc 旁路
+            NexusEvent::SandboxViolation {
                 metadata: EventMetadata::new("t"),
-                error_hash: "h".into(),
-                matched_card_ids: vec![],
+                violation_type: "path_traversal".into(),
+                detail: "attempted /etc/passwd".into(),
             },
             // L4 深度优化 P1-1(+1):验证器失败升入旁路(与 registry.rs 定级同步)
             NexusEvent::FormalVerificationFailed {
@@ -555,7 +555,7 @@ mod suite {
             "severity() Critical 变体数必须等于 CRITICAL_TOTAL({CRITICAL_TOTAL})"
         );
 
-        // 18 个 mpsc 变体:is_critical_mpsc_event 必中 + severity() Critical
+        // 17 个 mpsc 变体:is_critical_mpsc_event 必中 + severity() Critical
         for event in &mpsc_variants {
             assert!(
                 is_critical_mpsc_event(event),
@@ -569,12 +569,12 @@ mod suite {
                 event.type_name()
             );
         }
-        // 22 个 Critical 变体:severity() 全部为 Critical(21 口径)
+        // 21 个 Critical 变体:severity() 全部为 Critical
         for event in &critical_variants {
             assert_eq!(
                 event.severity(),
                 EventSeverity::Critical,
-                "{} 应命中 severity() Critical 清单(21 口径)",
+                "{} 应命中 severity() Critical 清单",
                 event.type_name()
             );
         }
@@ -589,7 +589,7 @@ mod suite {
             );
         }
 
-        // LANE_FORBIDDEN_SHARD 分片禁区声明:22 个名字与 Critical 清单一一对应
+        // LANE_FORBIDDEN_SHARD 分片禁区声明:21 个名字与 Critical 清单一一对应
         // WHY 双向断言:T12 分片实现将按此清单禁止切片 Critical 单流;
         // 任一方向缺失都意味着声明与实际清单漂移
         assert_eq!(
@@ -1537,10 +1537,10 @@ mod suite {
     /// OrphanCallDetected)按既定设计只走 broadcast,误捕即回潮破裂。
     #[test]
     // 函数名 exact_13_not_17 为历史标签(T17 立测时的旧规模),现值以
-    // CRITICAL_MPSC_VARIANTS=18 为准(C-64b 后;改名留 T3)
+    // CRITICAL_MPSC_VARIANTS=17 为准(U3 删 ErrorSignatureMatched 后;改名留 T3)
     fn mpsc_bypass_exact_13_not_17() {
         let mpsc = tests_helpers::all_mpsc_critical_variants();
-        assert_eq!(mpsc.len(), CRITICAL_MPSC_VARIANTS, "18 名单规模锁定");
+        assert_eq!(mpsc.len(), CRITICAL_MPSC_VARIANTS, "17 名单规模锁定");
         for ev in &mpsc {
             assert!(
                 is_critical_mpsc_event(ev),
@@ -1572,7 +1572,7 @@ mod suite {
         );
     }
 
-    /// T17(b) 分片红线:18 个 mpsc 旁路变体全部判定为 Critical 车道(永不进分片,
+    /// T17(b) 分片红线:17 个 mpsc 旁路变体全部判定为 Critical 车道(永不进分片,
     /// 单流旁路投递)—— 分片(shard)仅服务非 Critical,与 event_lane/§11.2 对齐。
     #[test]
     fn mpsc_critical_variants_are_single_stream_never_sharded() {

@@ -7,6 +7,10 @@ license.workspace = true
 description = "NEXUS-OMEGA L0-B 核心基础面 — CPU 卸载计算面（ComputeBridge/HTS/DetReduce/利用率/遥测适配，ADR-309 自 nexus-core 迁出）"
 
 [dependencies]
+# L0 Contracts：通用 VectorStore/VectorStoreExt 契约与 Top-K 纯函数。
+nexus-contracts = { workspace = true }
+# A2：通用 HNSW 生产实现（纯 Rust，f32 + DistCosine）。
+hnsw_rs = { workspace = true }
 # L0-B 同层依赖：事件总线是遥测上报通道（同层互引允许，§2.2）。
 event-bus = { workspace = true }
 # ADR-322:L0-B 事件目录(NexusEvent + payloads + EventTopic);直连此处,不再经 event-bus 的 compat-2x re-export
@@ -25,6 +29,10 @@ tracing = { workspace = true }
 # 缝合点 ChaCha8Rng（seam.rs，Ω₇ 可测试性根基）与 reduce 确定性分桶。
 rand = { workspace = true }
 thiserror = { workspace = true }
+# x-23 Task 9:workflow 内核 — DagRunner 在飞集合(FuturesUnordered 流式轮询)
+# 与外部取消令牌(CancellationToken)。
+futures = { workspace = true }
+tokio-util = { workspace = true }
 # spawn_saturation_reporter 返回 JoinHandle + #[tokio::test] 单测形态。
 tokio = { workspace = true }
 
@@ -47,6 +55,13 @@ harness = false
 # WHY 门禁口径:bench 末尾固定 n 单次采样打印 audit_overhead_pct(T8 单行采样模式)
 [[bench]]
 name = "reduce_bench"
+harness = false
+
+# H6 量化对照 —— 逐条 upsert / insert_batch / hnsw_rs::parallel_insert（10K & 100K）；
+# dev-only（bench_inventory_freeze.txt 已登记）：一次性裁决数据，
+# 裁决口径 speedup_A_over_B < 1.5 ⇒ H6 否决。
+[[bench]]
+name = "hnsw_parallel_insert"
 harness = false
 
 [lints]

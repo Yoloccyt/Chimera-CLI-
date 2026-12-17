@@ -479,6 +479,10 @@ fn test_a08_data_integrity_tamper_detected() {
         stderr: String::new(),
         duration: Duration::from_millis(10),
         audit_hash: "0".repeat(64),
+        pid: None,
+        stdout_bytes: b"hello\n".to_vec(),
+        stderr_bytes: Vec::new(),
+        output_truncated: false,
     };
 
     // 追加两条审计记录
@@ -511,6 +515,10 @@ fn test_a08_data_integrity_index_tamper() {
         stderr: String::new(),
         duration: Duration::from_millis(5),
         audit_hash: "0".repeat(64),
+        pid: None,
+        stdout_bytes: b"test\n".to_vec(),
+        stderr_bytes: Vec::new(),
+        output_truncated: false,
     };
 
     chain.append(&spec, &result).unwrap();

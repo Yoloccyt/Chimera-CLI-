@@ -17,7 +17,6 @@ use ratatui::widgets::{Block, Borders, Paragraph, Widget};
 use crate::panels::Panel;
 use crate::render;
 use crate::types::{PanelId, TuiCommand, TuiState};
-use nexus_events::NexusEvent;
 
 /// Memory 面板
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
@@ -86,33 +85,10 @@ impl MemoryPanel {
                 Span::from(mm.tier.clone()),
             ]),
             Line::from(""),
-            // Task 3.3 事件驱动化治理:原 cmt_tiering::tier_distribution() 全局
-            // 占位函数已事件驱动化(CapabilityTierStatsReported 事件)。此处从
-            // latest_events 事件流派生最近一次四层条目数统计;无事件时显示
-            // N/A(诚实展示,消除虚假数据固化,与 Cargo.toml Task 3.3 治理记录一致)。
-            {
-                let last_stats = state.latest_events.iter().rev().find_map(|e| match e {
-                    NexusEvent::CapabilityTierStatsReported {
-                        hot,
-                        warm,
-                        cold,
-                        ice,
-                        ..
-                    } => Some((*hot, *warm, *cold, *ice)),
-                    _ => None,
-                });
-                match last_stats {
-                    Some((hot, warm, cold, ice)) => Line::from(format!(
-                        "{}: Hot:{} | Warm:{} | Cold:{} | Ice:{}",
-                        crate::t!("panel.memory.storage"),
-                        hot,
-                        warm,
-                        cold,
-                        ice
-                    )),
-                    None => Line::from(format!("{}: N/A", crate::t!("panel.memory.storage"))),
-                }
-            },
+            // ADR-329 W-C（2026-11-21）:原事件驱动派生（Task 3.3,CapabilityTierStatsReported
+            // 事件流）随变体退役收敛为恒 N/A——语义载体（CMT 四层机器,ADR-328 W2-1
+            // 整删）不存在 ⇒「无数据」即终态事实（诚实展示,消除虚假数据固化）。
+            Line::from(format!("{}: N/A", crate::t!("panel.memory.storage"))),
             Line::from(""),
             Line::from(crate::t!("panel.footer")),
         ];

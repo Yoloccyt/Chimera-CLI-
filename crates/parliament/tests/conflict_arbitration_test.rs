@@ -6,7 +6,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test/bench code idiom; E-5 targets production code
 #![forbid(unsafe_code)]
 
-use async_trait::async_trait;
 use nexus_contracts::memory_pyramid::{AtomicCardType, AtomicMemoryCard};
 use parliament::{
     ArbitrationResult, ConflictArbitrator, ModelDecision, ModelJudge, RuleBasedRetriever,
@@ -96,14 +95,15 @@ async fn four_decisions_closure() {
 #[tokio::test]
 async fn mock_judge_injection() {
     struct FixedJudge(ModelDecision);
-    #[async_trait]
     impl ModelJudge for FixedJudge {
-        async fn judge(
-            &self,
-            _new_card: &AtomicMemoryCard,
-            _candidates: &[AtomicMemoryCard],
-        ) -> ModelDecision {
-            self.0.clone()
+        fn judge<'a>(
+            &'a self,
+            _new_card: &'a AtomicMemoryCard,
+            _candidates: &'a [AtomicMemoryCard],
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ModelDecision> + Send + 'a>>
+        {
+            let decision = self.0.clone();
+            Box::pin(async move { decision })
         }
     }
     // 注入 Update 决策 judge

@@ -11,8 +11,8 @@
 //! - 旧策略始终保留（单调性不变量）
 
 use event_bus::EventBus;
-use gsoe_evolution::{formal_gate::NamedPropertyResult, GsoeConfig, GsoeEvolutionEngine};
-use nexus_contracts::VerificationResult;
+use gsoe_evolution::{EvolutionProposal, GsoeConfig, GsoeEvolutionEngine};
+use nexus_contracts::spec::formal_props::{FormalEvidence, FormalPropertyId, VerificationResult};
 
 /// 构建进化编排器测试夹具(简化版,不含后悔率采集)
 ///
@@ -20,41 +20,57 @@ use nexus_contracts::VerificationResult;
 /// 避免误导性的"装配需要 bus"假设。
 fn build_orchestrator() -> (GsoeEvolutionEngine, decay_engine::ShadowModeCircuitBreaker) {
     (
-        GsoeEvolutionEngine::new(GsoeConfig::default()),
+        GsoeEvolutionEngine::try_new(GsoeConfig::default()).expect("默认配置应构造成功"),
         decay_engine::ShadowModeCircuitBreaker::new(),
+    )
+}
+
+#[derive(Clone, Copy)]
+enum Outcome {
+    Satisfied,
+    Violated,
+    Skipped,
+}
+
+fn evidence(proposal: &EvolutionProposal, outcome: Outcome) -> FormalEvidence {
+    FormalEvidence::from_results(
+        proposal.binding().clone(),
+        FormalPropertyId::ALL.into_iter().map(|property| {
+            let result = match outcome {
+                Outcome::Satisfied => VerificationResult::Satisfied {
+                    samples_tested: 100,
+                },
+                Outcome::Skipped => VerificationResult::Skipped {
+                    reason: "no data".into(),
+                },
+                Outcome::Violated if property == FormalPropertyId::DecayConsistency => {
+                    VerificationResult::Violated {
+                        counterexample: "检测到有向环".into(),
+                        samples_tested: 10,
+                    }
+                }
+                Outcome::Violated => VerificationResult::Satisfied {
+                    samples_tested: 100,
+                },
+            };
+            (property, result)
+        }),
     )
 }
 
 #[tokio::test]
 async fn e2e_r2_unfreeze_normal_path() {
-    // 场景 1: 正常路径 - 7 个属性全 Skipped(模拟 EmptyFormalProvider 语义)
+    // 场景 1: 全 Skipped 证据不足以放行候选。
     let bus = EventBus::new();
     let (mut engine, mut breaker) = build_orchestrator();
-
-    // 构造全 Skipped 结果（模拟 EmptyFormalProvider）
-    let results: Vec<_> = [
-        "lineage-dag",
-        "critic-monotonicity",
-        "preference-consistency",
-        "causal-consistency",
-        "learning-monotonicity",
-        "decay-consistency",
-        "invariant-closure",
-    ]
-    .iter()
-    .map(|p| {
-        NamedPropertyResult::new(
-            *p,
-            VerificationResult::Skipped {
-                reason: "no data".into(),
-            },
-        )
-    })
-    .collect();
-
-    // 所有结果都是 Skipped → fail-closed 应失败
+    let proposal = engine.propose().expect("proposal");
     let result = engine
-        .evolve_with_formal_verification(&results, &mut breaker, Some(&bus))
+        .commit(
+            proposal.clone(),
+            evidence(&proposal, Outcome::Skipped),
+            &mut breaker,
+            Some(&bus),
+        )
         .await;
 
     assert!(result.is_err(), "全 Skipped 应门禁失败（fail-closed）");
@@ -66,54 +82,14 @@ async fn e2e_r2_unfreeze_violation_path() {
     let bus = EventBus::new();
     let (mut engine, mut breaker) = build_orchestrator();
 
-    let results = vec![
-        NamedPropertyResult::new(
-            "decay-consistency",
-            VerificationResult::Violated {
-                counterexample: "检测到有向环".into(),
-                samples_tested: 10,
-            },
-        ),
-        NamedPropertyResult::new(
-            "lineage-dag",
-            VerificationResult::Satisfied {
-                samples_tested: 100,
-            },
-        ),
-        NamedPropertyResult::new(
-            "critic-monotonicity",
-            VerificationResult::Satisfied {
-                samples_tested: 100,
-            },
-        ),
-        NamedPropertyResult::new(
-            "preference-consistency",
-            VerificationResult::Satisfied {
-                samples_tested: 100,
-            },
-        ),
-        NamedPropertyResult::new(
-            "causal-consistency",
-            VerificationResult::Satisfied {
-                samples_tested: 100,
-            },
-        ),
-        NamedPropertyResult::new(
-            "learning-monotonicity",
-            VerificationResult::Satisfied {
-                samples_tested: 100,
-            },
-        ),
-        NamedPropertyResult::new(
-            "invariant-closure",
-            VerificationResult::Satisfied {
-                samples_tested: 100,
-            },
-        ),
-    ];
-
+    let proposal = engine.propose().expect("proposal");
     let result = engine
-        .evolve_with_formal_verification(&results, &mut breaker, Some(&bus))
+        .commit(
+            proposal.clone(),
+            evidence(&proposal, Outcome::Violated),
+            &mut breaker,
+            Some(&bus),
+        )
         .await;
 
     assert!(result.is_err(), "违规应门禁失败");
@@ -125,30 +101,76 @@ async fn e2e_r2_unfreeze_all_satisfied_path() {
     let bus = EventBus::new();
     let (mut engine, mut breaker) = build_orchestrator();
 
-    let results: Vec<_> = [
-        "lineage-dag",
-        "critic-monotonicity",
-        "preference-consistency",
-        "causal-consistency",
-        "learning-monotonicity",
-        "decay-consistency",
-        "invariant-closure",
-    ]
-    .iter()
-    .map(|p| {
-        NamedPropertyResult::new(
-            *p,
-            VerificationResult::Satisfied {
-                samples_tested: 100,
-            },
-        )
-    })
-    .collect();
-
+    let proposal = engine.propose().expect("proposal");
     let result = engine
-        .evolve_with_formal_verification(&results, &mut breaker, Some(&bus))
+        .commit(
+            proposal.clone(),
+            evidence(&proposal, Outcome::Satisfied),
+            &mut breaker,
+            Some(&bus),
+        )
         .await;
 
     assert!(result.is_ok(), "全 Satisfied 应通过门禁");
     assert_eq!(engine.generation(), 1, "generation 应递增");
+}
+
+#[tokio::test]
+async fn e2e_r2_unfreeze_rejection_preserves_state_inv042() {
+    // INV-042 单调性不变量(W0-F1,ADR-L5-1):门禁否决后,
+    // generation/current_policy 与进化前逐字段一致,且事件流不发布
+    // GsoePolicyUpdated。修复前 evolve_once 先提交状态、门禁否决只 return
+    // Err,引擎状态被污染;现改为"先提议、裁决通过才提交",否决路径
+    // 零状态污染,无回滚义务。
+    let bus = EventBus::new();
+    let mut rx = bus.subscribe();
+    let mut engine = GsoeEvolutionEngine::with_event_bus(GsoeConfig::default(), bus.clone());
+    let mut breaker = decay_engine::ShadowModeCircuitBreaker::new();
+
+    let policy_before = engine.current_policy().clone();
+    let generation_before = engine.generation();
+
+    let proposal = engine.propose().expect("proposal");
+    let outcome = engine
+        .commit(
+            proposal.clone(),
+            evidence(&proposal, Outcome::Violated),
+            &mut breaker,
+            Some(&bus),
+        )
+        .await;
+    assert!(
+        outcome.is_err(),
+        "存在 Violated 属性应门禁失败(fail-closed)"
+    );
+
+    assert_eq!(
+        engine.generation(),
+        generation_before,
+        "INV-042:否决后 generation 不得递增"
+    );
+    assert_eq!(
+        engine.current_policy(),
+        &policy_before,
+        "INV-042:否决后 current_policy 逐字段保留"
+    );
+
+    // 否决路径允许发布 Critical 审计事件 FormalVerificationFailed(经参数 bus,
+    // fail-closed 留痕);但提交路径的 GsoePolicyUpdated/EvolutionTriggered
+    // 绝不发布。订阅先于引擎构造,逐个校验事件流内容。
+    match rx.try_recv() {
+        Ok(Some(event_bus::NexusEvent::FormalVerificationFailed {
+            property,
+            generation,
+            ..
+        })) => {
+            assert_eq!(property, "formal_property_violated");
+            assert_eq!(generation, generation_before, "事件世代号应为否决前世代");
+        }
+        other => panic!("否决路径应仅发布 FormalVerificationFailed,实际收到: {other:?}"),
+    }
+    match rx.try_recv() {
+        Ok(None) => {}
+        other => panic!("否决路径不应发布第二个事件,实际收到: {other:?}"),
+    }
 }

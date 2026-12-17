@@ -13,7 +13,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test/bench code idiom; E-5 targets production code
 use chrono::{DateTime, Duration, Utc};
-use cmt_tiering::{CmtConfig, CmtError, DecayCalculator, Tier, DEMOTION_THRESHOLD};
+use cmt_tiering::{CmtError, DecayCalculator, Tier, DEMOTION_THRESHOLD};
 
 /// 构造指定访问次数与最后访问时间的测试条目
 fn make_entry_with_access(
@@ -40,17 +40,13 @@ fn test_decay_new_zero_tau_returns_error() {
 }
 
 #[test]
-fn test_decay_from_config() {
-    let config = CmtConfig::default();
-    let calc = DecayCalculator::from_config(&config).unwrap();
-    assert_eq!(calc.tau_seconds(), 86400); // 默认 τ=24h
-}
-
-#[test]
-fn test_decay_from_config_custom_tau() {
-    let config = CmtConfig::default().with_decay_tau_seconds(3600); // 1 小时
-    let calc = DecayCalculator::from_config(&config).unwrap();
-    assert_eq!(calc.tau_seconds(), 3600);
+fn test_decay_tau_is_configurable() {
+    // ADR-328 W2-1：`CmtConfig`（四层存储配置）随四层退场，`from_config` 一并退役；
+    // τ 现在直接由 `DecayCalculator::new` 给出（默认 24h 见下）。
+    let calc = DecayCalculator::new(86_400).unwrap();
+    assert_eq!(calc.tau_seconds(), 86_400); // 默认 τ=24h
+    let custom = DecayCalculator::new(3_600).unwrap();
+    assert_eq!(custom.tau_seconds(), 3_600); // 1 小时
 }
 
 #[test]

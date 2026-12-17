@@ -11,9 +11,10 @@
 //! 2. **审议否决路径**:Security 关切 → 一票否决,变体不入池不登记
 //! 3. **奖励欺骗守护**:超限变体被 Critic 拒绝,不进入审议
 
-use gsoe_evolution::ci_gate::MockCiGate;
+use gsoe_evolution::ci_gate::{CandidateCiEvidence, MockCiGate};
 use gsoe_evolution::spec_registry::SpecRegistry;
 use gsoe_evolution::{AegisPipeline, TrajectoryOutcome};
+use gsoe_evolution::{CandidateBinding, CargoCiGate, CiGate};
 use nexus_contracts::{HarnessMeta, HarnessSpec, RetryPolicy, VariantContract, VariantId};
 use parliament::{ReviewDecision, VariantPool, VariantReview};
 
@@ -30,7 +31,10 @@ fn base_spec() -> HarnessSpec {
         contracts: vec![],
         hops: vec![],
         retry: RetryPolicy::default(),
-        auxiliary: None,
+        auxiliary: Some(
+            "acceptance_gates = [\"tests_pass\", \"bench_no_regression\", \"invariants_clean\", \"redline_scan_clean\"]"
+                .to_string(),
+        ),
     }
 }
 
@@ -54,11 +58,40 @@ async fn e2e_variant_governance_full_approval_path() {
     let mut pipeline = AegisPipeline::new();
     let gate = MockCiGate::with_passing_result();
     let base = base_spec();
+    let workspace = tempfile::tempdir().expect("创建测试工作树失败");
+    std::fs::create_dir(workspace.path().join("src")).unwrap();
+    std::fs::write(workspace.path().join("src/lib.rs"), "pub fn candidate() {}").unwrap();
+    std::fs::write(
+        workspace.path().join("Cargo.toml"),
+        "[package]\nname = \"variant-governance-fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
+    )
+    .unwrap();
+    let lock = tokio::process::Command::new("cargo")
+        .current_dir(workspace.path())
+        .args(["generate-lockfile", "--offline"])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        lock.status.success(),
+        "测试 cargo 项目锁文件生成失败: {}",
+        String::from_utf8_lossy(&lock.stderr)
+    );
     let verdict = pipeline
-        .run_once(&timeout_heavy_trajectories(), &base, &gate)
+        .run_once(
+            &timeout_heavy_trajectories(),
+            &base,
+            &gate,
+            workspace.path(),
+        )
         .await
         .expect("流水线不应报错");
-    let variant_spec = verdict.accepted.expect("timeout 主导失败应产出变体");
+    // D-19:accepted 现携带物化绑定证据(AcceptedCandidate);本测试 Stage D
+    // 另行构造真实 CI 证据链,此处只取 spec 走议会审议与谱系登记。
+    let variant_spec = verdict
+        .accepted
+        .expect("timeout 主导失败应产出变体")
+        .spec;
     assert_eq!(variant_spec.meta.version, 2);
 
     // === Stage B: Parliament 三角色审议 ===
@@ -86,9 +119,17 @@ async fn e2e_variant_governance_full_approval_path() {
     // 登记后两个版本均在库(注册不自动激活,active 仍为 v1)
     assert_eq!(registry.list_versions(&variant_spec.meta.name), vec![1, 2]);
 
-    // === Stage D: 候选灰度 + 一键回滚(ADR-050 决策 5,复用既有机制)===
+    // === Stage D: 真实 CI 证据绑定后候选灰度 + 一键回滚 ===
+    let binding = CandidateBinding::materialize(&variant_spec, workspace.path())
+        .await
+        .expect("候选物化失败");
+    let ci_result = CargoCiGate::new()
+        .execute(&variant_spec, &binding)
+        .await
+        .expect("真实 CI 执行失败");
+    let evidence = CandidateCiEvidence::from_ci_result(ci_result).expect("真实 CI 未产生候选证据");
     registry
-        .set_candidate(&variant_spec.meta.name, 2)
+        .set_candidate(&variant_spec.meta.name, 2, evidence)
         .expect("设置候选失败");
     registry
         .promote_candidate(&variant_spec.meta.name)
@@ -144,6 +185,7 @@ async fn e2e_reward_hacking_guard_rejects_extreme_variant() {
     let mut critic = AegisCritic::new();
     let gate = MockCiGate::with_passing_result();
     let base = base_spec();
+    let workspace = tempfile::tempdir().expect("创建测试工作树失败");
 
     // 构造极端变体:max_attempts = 100(远超 3× 基线 = 15 与绝对上限 20)
     let mut extreme = base.clone();
@@ -158,6 +200,7 @@ async fn e2e_reward_hacking_guard_rejects_extreme_variant() {
             }],
             &base,
             &gate,
+            workspace.path(),
         )
         .await
         .expect("裁决不应报错");

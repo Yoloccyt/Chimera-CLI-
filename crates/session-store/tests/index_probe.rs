@@ -20,9 +20,10 @@ use std::sync::{Mutex, MutexGuard};
 use session_store::{
     compose_content_fingerprint, content_probe_enabled, content_probe_verdict, list_segment_files,
     segment_path, ContentProbeEntry, ContentProbeOutcome, ContentProbeVerdict, EventRow,
-    IndexContentFingerprint, SegmentId, SegmentWriter, SessionEvent, SessionId, TreeIndex,
-    INDEX_PROBE_ENV,
+    IndexContentFingerprint, SegmentId, SessionEvent, SessionId, TreeIndex, INDEX_PROBE_ENV,
 };
+// ADR-328 W3-1：SegmentWriter 已从 crate 根摘除 ⇒ 测试改走模块路径
+use session_store::segment::SegmentWriter;
 
 /// 串行化 env 相关用例（cargo test 默认多线程，环境变量是进程级共享）
 static ENV_LOCK: Mutex<()> = Mutex::new(());
@@ -62,8 +63,11 @@ fn ev(i: u64) -> SessionEvent {
 }
 
 /// 打开落盘树索引（`data_dir = 树库父目录`，写路径据此补记内容指纹）
+///
+/// 读池 0 = 读写共用单连接（本文件验探针/修复语义,不测读池并发面——
+/// 读池行为由 tree.rs 的 read_pool_* 三测与 writer.rs 并发读测试承载）
 fn open_tree(dir: &Path) -> TreeIndex {
-    TreeIndex::open(&dir.join("sessions.sqlite3")).expect("打开树索引")
+    TreeIndex::open(&dir.join("sessions.sqlite3"), 0).expect("打开树索引")
 }
 
 /// 写入 n 条事件（每段 per_seg 条），走 flush 写入口 ⇒ 内容指纹随写事务自动补记

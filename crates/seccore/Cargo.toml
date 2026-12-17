@@ -6,12 +6,10 @@ license.workspace = true
 
 [features]
 # 默认构建:仅进程级隔离(tokio::process::Command),零额外依赖,契合单机 CLI 零依赖部署。
+# ADR-330 W-A（2026-11-21）:wasm-sandbox feature 随 sandbox_wasm.rs 死面退役——
+# SandboxBackend 声称的 audit_and_execute 分发从未兑现（sandbox.rs 零 backend 引用）,
+# wasmtime PoC 退役记录见 ADR-035 修订节。
 default = []
-# WASM 沙箱 PoC(ADR-035 决策 2):启用 wasmtime 后端,为高风险场景提供 VM 级隔离。
-# 启用方式:`cargo check -p seccore --features wasm-sandbox`。
-# WHY feature gate:wasmtime 编译时间约 5+ 分钟,体积大;默认构建不应承担此成本。
-#     ADR-035 明确"Windows 仅作 PoC 验证可编译性,不强制启用"。
-wasm-sandbox = ["dep:wasmtime"]
 
 [dependencies]
 # ADR-054 决策 3(P9-T4):AttackType/Command/CommandPolicy/CommandValidator 上提 L0,
@@ -24,9 +22,8 @@ sha2 = { workspace = true }
 hex = { workspace = true }
 # 错误签名模式匹配(§9.3 ErrorSignatureCollector,铁律7 结构化收集 + 哈希去重聚类)
 regex = { workspace = true }
-# Paddock-Sandbox 解耦(§9.1 SandboxRuntime trait 异步执行,铁律10)
-async-trait = { workspace = true }
 # 库层错误类型标准(§4.1:库层用自定义 thiserror enum)
+# ADR-330 W-A: async-trait 随 paddock_sandbox.rs 死面退役（唯一使用点）
 thiserror = { workspace = true }
 # 领域类型序列化(审计块持久化、跨进程传输)
 serde = { workspace = true, features = ["derive"] }
@@ -44,18 +41,9 @@ serde_json = { workspace = true }
 event-bus = { workspace = true }
 # ADR-322:L0-B 事件目录(NexusEvent + payloads + EventTopic);直连此处,不再经 event-bus 的 compat-2x re-export
 nexus-events = { workspace = true }
-# WASM 沙箱后端(ADR-035 决策 2,可选):仅在 `wasm-sandbox` feature 启用时引入。
-# WHY 直接版本声明而非 workspace 级:ADR-035 决策 3 明确要求避免 workspace 级孤儿声明,
-#     由 seccore 自身显式声明,避免再次孤儿化(根 Cargo.toml L60 的孤儿声明已在 P1 阶段清理)。
-# WHY optional:默认构建不引入 wasmtime(编译时间与体积成本),仅 PoC 与高风险场景启用。
-# WHY 不设 default-features = false:wasmtime 默认 features 含 "runtime"(提供 Engine/Store/Module/
-#      Instance/TypedFunc/Trap 等核心 safe API),禁用会导致类型不可用。cache 与 parallel-compilation
-#      对 PoC 性能有正面作用,保留默认值。
-# WHY 版本 47.0.2(2026-07-25 P3-W12.3.3 升级):原 22.0 含 16 个 RUSTSEC 漏洞(含 2 个 critical 沙箱
-#      逃逸 RUSTSEC-2026-0095/0096),升级到 47.0.2 修复全部已知漏洞。API 迁移:`Instance::new` →
-#      `Linker::new` + `linker.instantiate`(`Instance::new` 在 25.0+ 弃用);
-#      `get_typed_func` 签名调整;`set_fuel`/`get_fuel` 保持稳定。
-wasmtime = { version = "47.0.2", optional = true }
+# ADR-330 W-A（2026-11-21）:wasmtime(optional) 随 sandbox_wasm.rs 死面退役——
+# 唯一使用点消失;ADR-035 决策 2/3 的 PoC 定位与版本史实归档于该 ADR 修订节
+# （47.0.2 含 16 个 RUSTSEC 修复的版本史实保留在 git 历史,不再占用清单）。
 
 [dev-dependencies]
 # criterion 基准测试框架(ASA 审计延迟基准)

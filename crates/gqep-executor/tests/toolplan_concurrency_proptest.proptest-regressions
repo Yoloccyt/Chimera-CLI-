@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc cae8115ae7f3543811624ee271282c9ad244aec2fafbdaaa2e7b0cd738229124 # shrinks to n = 2, deps = [true, false, true, true, false, false]
+cc 396df62dc7e84f41a6049bf5c29d461b392b06d8eaa227e33cd9baf15244121c # shrinks to n = 2, concurrency = 1

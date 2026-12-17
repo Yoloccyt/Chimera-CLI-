@@ -117,7 +117,8 @@ async fn test_degraded_mode_rejected_e2e() {
     );
 
     // 步骤 3:验证 BudgetExceeded 事件已发布(Critical 级事件)
-    // WHY 两次 record_consumption 都会发布 BudgetExceeded(每次检测到溢出都发布)
+    // WHY BudgetExceeded 为边沿触发：首次跨越 overflow_degrade_ratio 与 Degraded 首次拒绝
+    // 各发布一次（此处两次 record_consumption 恰好各命中一个边沿），持续超支由 OverflowLatch 抑制，不重复刷 Critical
     let events = drain_events(&mut rx, 10).await;
     assert_has_event(&events, "BudgetExceeded");
 }

@@ -55,3 +55,16 @@
 #   content is not a style gate, it is a host-configuration detector —— the
 #   same reproducibility defect class as the CRLF shell scripts above.
 *.toml    text eol=lf
+
+# 2026-12-03 addition: Cargo.lock (L5 波次收口实测).
+#   `Cargo.lock` 无扩展名,故上面的 `*.toml` 规则不覆盖它;而它落在
+#   `core.autocrlf=true`(本机 Windows 宿主)的默认转换路径上 —— git 在 stat
+#   比对阶段无法确证工作树副本与 index blob 逐字节相同,于是把一个
+#   `git diff --quiet` 判定为 exit=0(内容完全相同)的文件长期挂在
+#   `git status` 的 ` M` 上,持续污染工作树卫生判据与提交分组。
+#   实测: 工作树 CRLF=0 / bare-LF=6848(纯 LF),index blob 亦为 LF,
+#   `git diff --quiet -- Cargo.lock` => exit=0 ⇒ 内容零差异,纯 stat 缓存
+#   与 autocrlf 判定交互所致。
+#   与上面的 `*.toml` 同构: 仓库内存 LF、检出亦 LF,只移除 smudge 转换。
+#   零重整风险: 该 blob 本就是 LF(i/lf),此行不会触发 renormalisation storm。
+Cargo.lock text eol=lf

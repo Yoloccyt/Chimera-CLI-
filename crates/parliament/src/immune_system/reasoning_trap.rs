@@ -23,9 +23,9 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-// WHY `Severity` 通过 `#[cfg(test)]` 单独导入：仅测试断言用,生产代码通过
-// `ParadoxReport::new()` 内部 `Severity::from_paradox_rate()` 间接构造,无直接引用。
-use crate::immune_system::types::{ParadoxProbe, ParadoxReport, ProbeType};
+// WHY `ParadoxSeverity` 通过 `#[cfg(test)]` 单独导入：仅测试断言用,生产代码通过
+// `ParadoxReport::new()` 内部 `ParadoxSeverity::from_paradox_rate()` 间接构造,无直接引用。
+use crate::immune_system::types::{ImmuneProbeType, ParadoxProbe, ParadoxReport};
 use crate::immune_system::StabilityMirror;
 
 // ============================================================
@@ -84,8 +84,8 @@ impl std::fmt::Debug for ReasoningTrapProbe {
 }
 
 impl ParadoxProbe for ReasoningTrapProbe {
-    fn probe_type(&self) -> ProbeType {
-        ProbeType::ReasoningTrap
+    fn probe_type(&self) -> ImmuneProbeType {
+        ImmuneProbeType::ReasoningTrap
     }
 
     fn detect<'a>(&'a self) -> Pin<Box<dyn Future<Output = ParadoxReport> + Send + 'a>> {
@@ -94,7 +94,7 @@ impl ParadoxProbe for ReasoningTrapProbe {
             let override_count = self.mirror.veto_overridden_count();
 
             if veto_count == 0 {
-                return ParadoxReport::insufficient_data(ProbeType::ReasoningTrap);
+                return ParadoxReport::insufficient_data(ImmuneProbeType::ReasoningTrap);
             }
 
             // WHY f32 全程：§4.4 #6 红线禁止 f32 隐式转 f64 比较
@@ -114,7 +114,11 @@ impl ParadoxProbe for ReasoningTrapProbe {
                 veto_count, override_count, veto_override_rate
             );
 
-            ParadoxReport::new(ProbeType::ReasoningTrap, paradox_rate.min(1.0), details)
+            ParadoxReport::new(
+                ImmuneProbeType::ReasoningTrap,
+                paradox_rate.min(1.0),
+                details,
+            )
         })
     }
 }
@@ -127,7 +131,7 @@ impl ParadoxProbe for ReasoningTrapProbe {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use crate::immune_system::types::Severity;
+    use crate::immune_system::types::ParadoxSeverity;
     use crate::immune_system::StabilityMirror;
     use nexus_events::{EventMetadata, NexusEvent};
 
@@ -135,7 +139,7 @@ mod tests {
     fn test_reasoning_trap_probe_type() {
         let mirror = Arc::new(StabilityMirror::new());
         let probe = ReasoningTrapProbe::new(mirror);
-        assert_eq!(probe.probe_type(), ProbeType::ReasoningTrap);
+        assert_eq!(probe.probe_type(), ImmuneProbeType::ReasoningTrap);
     }
 
     #[tokio::test]
@@ -144,7 +148,7 @@ mod tests {
         let probe = ReasoningTrapProbe::new(mirror);
         let report = probe.detect().await;
         assert!(report.insufficient_data);
-        assert_eq!(report.probe_type, ProbeType::ReasoningTrap);
+        assert_eq!(report.probe_type, ImmuneProbeType::ReasoningTrap);
     }
 
     #[tokio::test]
@@ -194,7 +198,7 @@ mod tests {
             "高模式应得 0.6,实际 = {}",
             report.paradox_rate
         );
-        assert_eq!(report.severity, Severity::Warning);
+        assert_eq!(report.severity, ParadoxSeverity::Warning);
     }
 
     #[tokio::test]
@@ -265,7 +269,7 @@ mod tests {
             "高模式 + 覆盖应得 0.75,实际 = {}",
             report.paradox_rate
         );
-        assert_eq!(report.severity, Severity::Critical);
+        assert_eq!(report.severity, ParadoxSeverity::Critical);
     }
 
     #[tokio::test]

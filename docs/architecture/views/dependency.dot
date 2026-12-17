@@ -100,7 +100,6 @@ digraph chimera {
   "cmt-tiering" -> "event-bus";
   "cmt-tiering" -> "nexus-contracts";
   "cmt-tiering" -> "nexus-core";
-  "cmt-tiering" -> "nexus-events";
   "csn-substitutor" -> "event-bus";
   "csn-substitutor" -> "nexus-contracts";
   "csn-substitutor" -> "nexus-core";
@@ -236,6 +235,7 @@ digraph chimera {
   "sesa-router" -> "nexus-core";
   "sesa-router" -> "nexus-events";
   "session-store" -> "nexus-contracts";
+  "session-store" -> "nexus-core";
   "ssra-fusion" -> "event-bus";
   "ssra-fusion" -> "nexus-contracts";
   "ssra-fusion" -> "nexus-events";

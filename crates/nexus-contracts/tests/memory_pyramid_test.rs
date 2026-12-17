@@ -53,10 +53,18 @@ fn archive_tier_serde_roundtrip() {
         let back: ArchiveTier = serde_json::from_str(&json).expect("JSON 反序列化失败");
         assert_eq!(back, tier);
     }
+    // ADR-328 D2b（2026-11-20）：规范线格式改为 PascalCase（与 L3 cmt-tiering
+    // 既有磁盘格式逐字节一致——`Tier` 落盘而 `ArchiveTier` 不落盘,方向不可反）;
+    // `alias` 兼容旧 snake_case 输入。本断言双方向锁死:出线 PascalCase、
+    // 入线接受两种形态（旧数据可读,新数据统一）。
     assert_eq!(
         serde_json::to_string(&ArchiveTier::Cold).expect("JSON 序列化失败"),
-        "\"cold\""
+        "\"Cold\""
     );
+    for legacy in ["\"Cold\"", "\"cold\""] {
+        let back: ArchiveTier = serde_json::from_str(legacy).expect("JSON 反序列化失败");
+        assert_eq!(back, ArchiveTier::Cold, "alias 兼容旧输入 {legacy}");
+    }
 }
 
 // ----------------------------------------------------------

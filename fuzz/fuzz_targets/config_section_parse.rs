@@ -38,7 +38,8 @@
 use chimera_fuzz::fuzz_target;
 #[cfg(not(windows))]
 use libfuzzer_sys::fuzz_target;
-use nexus_core::ChimeraConfig;
+// B3/ADR-313: ChimeraConfig 唯一归属 chimera-cli(nexus-core 侧 re-export 已退役)
+use chimera_cli::ChimeraConfig;
 
 fuzz_target!(|data: &[u8]| {
     // === 目标1:ChimeraConfig JSON 反序列化不 panic ===

@@ -69,6 +69,10 @@ const SUBSTANTIVE_LOGIC_MODULES: &[&str] = &[
     "tool_effects",
     // W4（L2 方案 §6.2）：类型化执行结果纯函数族，与 lib.rs 登记表同批加入。
     "tool_result",
+    // A9：工具资源访问契约的 Windows 路径规范化、前缀冲突与 Unknown 保守判定。
+    "tool_access",
+    // A1：知识检索契约的强类型构造与端口声明。
+    "knowledge",
 ];
 
 /// W3 子模块化后的 10 个组模块（结构锁，防回退平铺）。

@@ -27,7 +27,6 @@ mod setup;
 use std::path::Path;
 
 use event_bus::EventBus;
-use scc_cache::WalTrait;
 use tempfile::TempDir;
 
 // ============================================================
@@ -258,7 +257,7 @@ fn test_week6_multimodal_evolution() {
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime 创建失败");
     rt.block_on(async {
         // 复用 Week7 管线(含 NMC/SSRA/GSOE/CHTC/LSCT 5 个 crate)
-        // WHY mut:GSOE 的 handle_consensus_reached/evolve_once 需要可变借用
+        // WHY mut:GSOE 的 handle_consensus_reached/evolve_once_guarded 需要可变借用
         let mut pipeline = setup::setup_week7_pipeline().expect("Week7 管线装配失败");
 
         // L2 Memory:NMC 多模态编码
@@ -277,9 +276,11 @@ fn test_week6_multimodal_evolution() {
 
         // L5 Knowledge:GSOE 在线进化
         pipeline.evolution.handle_consensus_reached();
+        let collector = setup::AllSatisfiedEvidenceCollector;
+        let mut breaker = decay_engine::ShadowModeCircuitBreaker::new();
         let evo = pipeline
             .evolution
-            .evolve_once()
+            .evolve_once_guarded(&collector, &mut breaker, Some(&pipeline.bus))
             .await
             .expect("GSOE 进化失败");
         assert_eq!(evo.generation, 1, "GSOE 首次进化世代应为 1");
@@ -296,12 +297,9 @@ fn test_week6_multimodal_evolution() {
             .await
             .expect("CHTC execute 失败");
         assert!(exec.success, "CHTC execute 应成功");
-
-        // L3 Storage:LSCT 任务感知能力分层(注册能力验证)
-        pipeline
-            .coordinator
-            .register_capability("cap-text-fusion", cmt_tiering::lsct::Tier::Warm);
-        // LSCT 注册成功即证明 L3 Storage 可用
+        // L3 Storage:LSCT 任务感知能力分层 —— 已随 ADR-328 W2-1 退场（四层机器零生产者），
+        // 故本验收项改为「L3 经验卡片持久化面可用性」由 chimera-cli 侧的
+        // `experience_loop_closure_e2e` 覆盖；此处不再重复断言已退场的子系统。
     });
 }
 
@@ -350,20 +348,13 @@ fn test_week7_mesh_monitoring() {
 
 #[test]
 fn test_week8_production() {
-    // 1. L3 Storage:scc-cache WAL 接口可用
-    let wal = scc_cache::InMemoryWal::new();
-    // WHY WalEntry::new:WalEntry 不允许 struct literal 构造(timestamp 自动生成),
-    // 必须用 ::new(entry_id, operation, context_id, payload) 构造
-    let entry = scc_cache::WalEntry::new(
-        "wal-w8-1",
-        scc_cache::WalOperation::Insert,
-        scc_cache::ContextId::new("ctx-wal"),
-        vec![],
-    );
-    // WHY &entry:WalTrait::write_ahead_log 接受 &WalEntry(借用,不转移所有权)
-    wal.write_ahead_log(&entry).expect("WAL 写入失败");
-    // WAL 写入成功即证明 L3 Storage 持久化接口可用
-    let _ = wal;
+    // 1. L3 Storage:scc-cache 缓存接口可用
+    // WHY（ADR-328 W2-3）：本项原验的是 scc-cache 的 WAL 接口（SqliteWal/WalTrait），
+    // 该面（1,105 行）已实测零生产消费者并整体退场 ⇒ 断言随之改为「精确缓存面可用」，
+    // 保证「L3 Storage 持久化接口可用」这层验收语义不被悄悄丢掉。
+    let scc = scc_cache::SccCache::new(scc_cache::SccConfig::default(), EventBus::new());
+    scc.insert(scc_cache::ContextEntry::new("ctx-w8-1", "content-w8"));
+    assert_eq!(scc.len(), 1, "精确缓存面应可写入");
 
     // 2. L4 Security:OWASP Top 10 渗透测试文件存在
     let owasp_path = Path::new("tests/security/owasp_top10.rs");

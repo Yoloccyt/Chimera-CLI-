@@ -185,7 +185,7 @@ impl ParliamentLearnerHolder {
     /// # 设计
     ///
     /// - 写入 `RwLock`(独占写锁,~10ns)
-    /// - 不返回错误: 任何异常(如 PoisonError)静默 fallback 到 Static(Full)
+    /// - 不返回错误: `RwLock` 中毒(`PoisonError`)时通过 `into_inner()` 恢复锁并写入新策略
     ///
     /// # C4 合规
     ///
@@ -207,14 +207,9 @@ impl ParliamentLearnerHolder {
     /// assert_eq!(holder.strategy(), ActivationStrategy::Simplified);
     /// ```
     pub fn update_policy(&self, policy: ParliamentPolicy) {
-        // WHY unwrap_or_else: RwLock poison 时 fallback 到 Static(Full)
-        // 避免调用方处理 PoisonError(C4 合规:本地 fallback,无错误传播)
-        let mut guard = self.policy.write().unwrap_or_else(|p| {
-            // PoisonError 时恢复锁并写入 fallback
-            let mut guard = p.into_inner();
-            *guard = ParliamentPolicy::fallback();
-            guard
-        });
+        // WHY unwrap_or_else: RwLock poison 时经 into_inner() 恢复被毒化锁内的策略值,
+        // 随后统一写入调用方下发的 policy,避免调用方处理 PoisonError(C4 合规:本地恢复,无错误传播)
+        let mut guard = self.policy.write().unwrap_or_else(|p| p.into_inner());
         *guard = policy;
     }
 
@@ -406,6 +401,22 @@ mod tests {
             assert_eq!(holder.version(), Some(version as u64 + 1));
             assert_eq!(holder.strategy(), *strategy);
         }
+    }
+
+    #[test]
+    fn update_policy_recovers_poisoned_lock_and_applies_caller_policy() {
+        let holder = std::sync::Arc::new(ParliamentLearnerHolder::new());
+        let poisoned = std::sync::Arc::clone(&holder);
+        let join = std::thread::spawn(move || {
+            let _guard = poisoned.policy.write().unwrap();
+            panic!("故意持有写锁 panic 以毒化 RwLock");
+        });
+        assert!(join.join().is_err(), "毒化线程应 panic");
+
+        holder.update_policy(ParliamentPolicy::learned(9, ActivationStrategy::Simplified));
+        assert!(holder.is_learned());
+        assert_eq!(holder.version(), Some(9));
+        assert_eq!(holder.strategy(), ActivationStrategy::Simplified);
     }
 
     #[test]

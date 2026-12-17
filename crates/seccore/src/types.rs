@@ -156,6 +156,43 @@ pub struct ExecutionResult {
     pub duration: Duration,
     /// 执行结果摘要(SHA-256 十六进制)
     pub audit_hash: String,
+    /// 子进程 PID(W-V8 前置 ⑥)。
+    ///
+    /// # WHY
+    ///
+    /// 进程树回收链此前只能拿到 `exit_code`,`taskkill /PID <pid> /T /F` 与
+    /// `kill -KILL -<pid>` 都无法构造 ⇒ 超时/取消后的进程树回收断裂。
+    /// `None` 表示执行路径未暴露子进程句柄(gVisor 路径 A 由 `GvisorRuntime::spawn`
+    /// 内部托管,不返回 `Child`),此时调用方不得假定可按 PID 回收。
+    #[serde(default)]
+    pub pid: Option<u32>,
+    /// 标准输出**原始字节**(新增真值源,W-V8 前置 ⑥)。
+    ///
+    /// # WHY
+    ///
+    /// `stdout: String` 经 `String::from_utf8_lossy` 解码,非 UTF-8 字节会被 U+FFFD
+    /// 替换 ⇒ `git ls-files -z` 这类依赖 NUL 分隔原始字节的调用被静默破坏
+    /// (非 UTF-8 路径变成错路径,候选绑定完整性 `tree_digest` 被削弱)。
+    /// 本字段与 `stdout` **同源**(同一次有界读取的结果),`stdout` 保留为既有
+    /// 消费方零改动的兼容视图。
+    #[serde(default)]
+    pub stdout_bytes: Vec<u8>,
+    /// 标准错误**原始字节**(新增真值源,语义同 `stdout_bytes`)。
+    #[serde(default)]
+    pub stderr_bytes: Vec<u8>,
+    /// 输出是否被 `MAX_OUTPUT_BYTES` 上限截断(W-V8 前置 ①)。
+    ///
+    /// # WHY
+    ///
+    /// 执行路径此前用 `read_to_end` **无界**收集 ⇒ 1 MiB 级输出上限保护缺失,
+    /// 恶意/失控命令可把宿主内存吃满(F-002 同族的 DoS 面)。改为有界读取后,
+    /// 超限部分**继续 drain 后丢弃**(不读会让子进程卡在满管道上直到超时),
+    /// 并置本标记为 `true` —— **显式标记而非静默丢弃**:调用方必须能区分
+    /// 「输出完整」与「输出被截断」。
+    ///
+    /// `stdout` / `stdout_bytes` / `stderr` / `stderr_bytes` 四者**都是截断后**的内容。
+    #[serde(default)]
+    pub output_truncated: bool,
 }
 
 /// gVisor 运行时配置 — 为 gVisor 集成做准备(Task 10)。

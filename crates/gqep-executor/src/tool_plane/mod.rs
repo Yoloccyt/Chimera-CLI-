@@ -5,17 +5,26 @@
 //! MCP/Hook/SubAgent crates: providers are injected as `Arc<dyn ToolProvider>`
 //! by the L10 composition root, keeping the dependency direction L10 → L7.
 
+pub mod access_gate;
+pub mod budget;
 pub mod metrics;
+pub mod rate_limit;
 pub mod registry;
 pub mod runtime;
 pub mod scheduler;
 pub mod types;
 
+pub use budget::{
+    ArbiterPermit, ArbiterSnapshot, BudgetArbiter, BudgetLayer, BudgetMode, BudgetSaturated,
+};
 pub use metrics::{ToolMetrics, ToolMetricsSnapshot};
+pub use nexus_contracts::spec::tool_access::ToolClass;
 pub use registry::ToolRegistry;
-pub use runtime::{ToolRuntime, ToolRuntimeConfig};
-pub use scheduler::{BoundedToolScheduler, SchedSnapshot, ToolPermit, ToolScheduler};
+pub use runtime::{CleanupBarrier, ToolRuntime, ToolRuntimeConfig};
+pub use scheduler::{
+    BoundedToolScheduler, SchedSnapshot, SchedulerLimits, ToolPermit, ToolScheduler,
+};
 pub use types::{
-    ToolDescriptor, ToolError, ToolInvocation, ToolOrigin, ToolOutcome, ToolPriority, ToolProvider,
-    ToolStatus,
+    tool_outcome_to_exec_result, CleanupState, ToolDescriptor, ToolError, ToolInvocation,
+    ToolOrigin, ToolOutcome, ToolPriority, ToolProvider, ToolStatus,
 };

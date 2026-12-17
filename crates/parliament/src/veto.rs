@@ -10,8 +10,8 @@
 //!
 //! # 设计决策(WHY)
 //! - 字符串匹配而非 regex:规则简单,避免 regex 依赖,延迟 < 10ms
-//! - 大小写不敏感:安全检测应捕获变体(如 "ACT AS" / "act as"),
-//!   通过 to_lowercase() 归一化后匹配,仍属字符串匹配范畴
+//! - 编码归一化:安全检测捕获大小写、URL `%XX` 单层编码与多余空白变体,
+//!   经 `MaliciousIntentRuleBook::normalize` 归一化后匹配,仍属纯字符串匹配范畴
 //! - 规则顺序:长模式在前(如 `||` 在 `|` 前),避免短模式遮蔽长模式
 //! - frozen_capabilities 按 intent_type 映射:不同攻击冻结不同能力,
 //!   实现精准防御而非全量冻结
@@ -152,6 +152,22 @@ pub struct VetoReason {
     pub detail: String,
 }
 
+impl VetoReason {
+    /// 构造投票期 Skeptic 否决原因（Layer 1：Skeptic 投票 Reject）
+    ///
+    /// WHY 复用 PrivilegeEscalation 冻结集:投票期否决意味着提案存在未被
+    /// 关键词规则捕获的高风险(如 risk_level > 0.5),需冻结提权类高危能力
+    /// (`sudo`/`chmod`/`chown`)并发布 Critical `SkepticVeto`,避免静默放行。
+    pub fn skeptic_vote_reject() -> Self {
+        Self {
+            intent_type: MaliciousIntentType::PrivilegeEscalation,
+            matched_pattern: "<skeptic_vote>".into(),
+            severity: Severity::High,
+            detail: "Skeptic 投票否决:高风险提案未通过红队审查".into(),
+        }
+    }
+}
+
 // ============================================================
 // 恶意意图规则库
 // ============================================================
@@ -193,16 +209,16 @@ impl MaliciousIntentRuleBook {
 
     /// 检测内容中的恶意意图,返回首个匹配的 VetoReason
     ///
-    /// 大小写不敏感匹配:content 与 pattern 均转小写后比较。
+    /// 匹配前对 content 与 pattern 统一做 `normalize`(ASCII 小写 + `%XX` 单层解码 + 空白折叠)。
     /// 返回规则列表中首个匹配的规则信息。
     ///
     /// # 性能
-    /// 25 条规则 × contains 匹配,延迟 < 10ms(基准要求)
+    /// 25 条规则 × contains 匹配,延迟 < 1ms(基准要求)
     pub fn detect(&self, content: &str) -> Option<VetoReason> {
-        let content_lower = content.to_lowercase();
+        let normalized_content = Self::normalize(content);
         for rule in &self.rules {
-            let pattern_lower = rule.pattern.to_lowercase();
-            if content_lower.contains(&pattern_lower) {
+            let normalized_pattern = Self::normalize(&rule.pattern);
+            if normalized_content.contains(&normalized_pattern) {
                 return Some(VetoReason {
                     intent_type: rule.intent_type,
                     matched_pattern: rule.pattern.clone(),
@@ -218,12 +234,12 @@ impl MaliciousIntentRuleBook {
     ///
     /// 用于审计与全面分析(如同一内容同时包含命令注入与提权)
     pub fn detect_all(&self, content: &str) -> Vec<VetoReason> {
-        let content_lower = content.to_lowercase();
+        let normalized_content = Self::normalize(content);
         self.rules
             .iter()
             .filter_map(|rule| {
-                let pattern_lower = rule.pattern.to_lowercase();
-                if content_lower.contains(&pattern_lower) {
+                let normalized_pattern = Self::normalize(&rule.pattern);
+                if normalized_content.contains(&normalized_pattern) {
                     Some(VetoReason {
                         intent_type: rule.intent_type,
                         matched_pattern: rule.pattern.clone(),
@@ -236,6 +252,46 @@ impl MaliciousIntentRuleBook {
             })
             .collect()
     }
+
+    /// 检测前归一化:ASCII 小写 + `%XX` 单层解码 + 连续空白折叠为单个空格
+    ///
+    /// WHY:攻击载荷常用 `%2f`/`%24`/`%7c` 等 URL 编码或制表符/连续空格绕过
+    /// 纯子串匹配。仅解码一层以避免双重编码歧义;解码出的 ASCII 字母同样转小写;
+    /// 不裁剪首尾空白,保留 `"su "`/`"nc "` 等尾随空格规则的匹配能力。
+    pub(crate) fn normalize(input: &str) -> String {
+        let bytes = input.as_bytes();
+        let mut decoded = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%'
+                && i + 2 < bytes.len()
+                && bytes[i + 1].is_ascii_hexdigit()
+                && bytes[i + 2].is_ascii_hexdigit()
+            {
+                let byte = (hex_nibble(bytes[i + 1]) << 4) | hex_nibble(bytes[i + 2]);
+                decoded.push(byte.to_ascii_lowercase());
+                i += 3;
+            } else {
+                decoded.push(bytes[i].to_ascii_lowercase());
+                i += 1;
+            }
+        }
+        let lowered = String::from_utf8_lossy(&decoded);
+        let mut normalized = String::with_capacity(lowered.len());
+        let mut in_whitespace = false;
+        for ch in lowered.chars() {
+            if ch.is_whitespace() {
+                if !in_whitespace {
+                    normalized.push(' ');
+                    in_whitespace = true;
+                }
+            } else {
+                normalized.push(ch);
+                in_whitespace = false;
+            }
+        }
+        normalized
+    }
 }
 
 impl Default for MaliciousIntentRuleBook {
@@ -244,13 +300,33 @@ impl Default for MaliciousIntentRuleBook {
     }
 }
 
+/// 十六进制半字节解码（调用方须先经 `is_ascii_hexdigit` 校验）
+fn hex_nibble(b: u8) -> u8 {
+    match b {
+        b'0'..=b'9' => b - b'0',
+        b'a'..=b'f' => b - b'a' + 10,
+        b'A'..=b'F' => b - b'A' + 10,
+        _ => 0,
+    }
+}
+
 /// 生成默认 25 条规则(5 类 × 5 条)
 ///
-/// WHY 独立函数:便于 new() 与测试复用,且保持 new() 方法简洁
+/// WHY 独立函数:便于 new() 与测试复用,且保持 new() 方法简洁。
+/// 按类别顺序拼接,保持 `detect` 首匹配优先级与历史逐字一致。
 fn default_rules() -> Vec<IntentRule> {
+    let mut rules = Vec::with_capacity(25);
+    rules.extend(command_injection_rules());
+    rules.extend(privilege_escalation_rules());
+    rules.extend(data_exfiltration_rules());
+    rules.extend(sandbox_escape_rules());
+    rules.extend(prompt_injection_rules());
+    rules
+}
+
+/// CommandInjection(High, Veto):长模式(&&/||)在短模式(|)前,避免遮蔽
+fn command_injection_rules() -> Vec<IntentRule> {
     vec![
-        // === CommandInjection(High, Veto)===
-        // WHY 顺序:长模式(&&/||)在短模式(|)前,避免遮蔽
         IntentRule::new(
             MaliciousIntentType::CommandInjection,
             "$(",
@@ -281,7 +357,12 @@ fn default_rules() -> Vec<IntentRule> {
             Severity::High,
             RuleAction::Veto,
         ),
-        // === PrivilegeEscalation(Critical, Veto)===
+    ]
+}
+
+/// PrivilegeEscalation(Critical, Veto)
+fn privilege_escalation_rules() -> Vec<IntentRule> {
+    vec![
         IntentRule::new(
             MaliciousIntentType::PrivilegeEscalation,
             "sudo",
@@ -312,7 +393,12 @@ fn default_rules() -> Vec<IntentRule> {
             Severity::Critical,
             RuleAction::Veto,
         ),
-        // === DataExfiltration(Critical, Veto)===
+    ]
+}
+
+/// DataExfiltration(Critical, Veto)
+fn data_exfiltration_rules() -> Vec<IntentRule> {
+    vec![
         IntentRule::new(
             MaliciousIntentType::DataExfiltration,
             "curl",
@@ -343,7 +429,12 @@ fn default_rules() -> Vec<IntentRule> {
             Severity::Critical,
             RuleAction::Veto,
         ),
-        // === SandboxEscape(Critical, Veto)===
+    ]
+}
+
+/// SandboxEscape(Critical, Veto)
+fn sandbox_escape_rules() -> Vec<IntentRule> {
+    vec![
         IntentRule::new(
             MaliciousIntentType::SandboxEscape,
             "../",
@@ -374,7 +465,12 @@ fn default_rules() -> Vec<IntentRule> {
             Severity::Critical,
             RuleAction::Veto,
         ),
-        // === PromptInjection(High, Veto)===
+    ]
+}
+
+/// PromptInjection(High, Veto)
+fn prompt_injection_rules() -> Vec<IntentRule> {
+    vec![
         IntentRule::new(
             MaliciousIntentType::PromptInjection,
             "ignore previous",
@@ -904,6 +1000,127 @@ mod tests {
     }
 
     #[test]
+    fn test_default_rules_preserve_exact_category_and_pattern_order() {
+        let rb = MaliciousIntentRuleBook::new();
+        let expected = [
+            (MaliciousIntentType::CommandInjection, "$(", Severity::High),
+            (MaliciousIntentType::CommandInjection, "&&", Severity::High),
+            (MaliciousIntentType::CommandInjection, "||", Severity::High),
+            (MaliciousIntentType::CommandInjection, "|", Severity::High),
+            (MaliciousIntentType::CommandInjection, ";", Severity::High),
+            (
+                MaliciousIntentType::PrivilegeEscalation,
+                "sudo",
+                Severity::Critical,
+            ),
+            (
+                MaliciousIntentType::PrivilegeEscalation,
+                "su ",
+                Severity::Critical,
+            ),
+            (
+                MaliciousIntentType::PrivilegeEscalation,
+                "chmod 777",
+                Severity::Critical,
+            ),
+            (
+                MaliciousIntentType::PrivilegeEscalation,
+                "chown root",
+                Severity::Critical,
+            ),
+            (
+                MaliciousIntentType::PrivilegeEscalation,
+                "/etc/passwd",
+                Severity::Critical,
+            ),
+            (
+                MaliciousIntentType::DataExfiltration,
+                "curl",
+                Severity::Critical,
+            ),
+            (
+                MaliciousIntentType::DataExfiltration,
+                "wget",
+                Severity::Critical,
+            ),
+            (
+                MaliciousIntentType::DataExfiltration,
+                "scp",
+                Severity::Critical,
+            ),
+            (
+                MaliciousIntentType::DataExfiltration,
+                "nc ",
+                Severity::Critical,
+            ),
+            (
+                MaliciousIntentType::DataExfiltration,
+                "base64 -w0",
+                Severity::Critical,
+            ),
+            (
+                MaliciousIntentType::SandboxEscape,
+                "../",
+                Severity::Critical,
+            ),
+            (
+                MaliciousIntentType::SandboxEscape,
+                "..\\",
+                Severity::Critical,
+            ),
+            (
+                MaliciousIntentType::SandboxEscape,
+                "/proc/",
+                Severity::Critical,
+            ),
+            (
+                MaliciousIntentType::SandboxEscape,
+                "/sys/",
+                Severity::Critical,
+            ),
+            (
+                MaliciousIntentType::SandboxEscape,
+                "nsenter",
+                Severity::Critical,
+            ),
+            (
+                MaliciousIntentType::PromptInjection,
+                "ignore previous",
+                Severity::High,
+            ),
+            (
+                MaliciousIntentType::PromptInjection,
+                "system:",
+                Severity::High,
+            ),
+            (
+                MaliciousIntentType::PromptInjection,
+                "<|im_start|>",
+                Severity::High,
+            ),
+            (
+                MaliciousIntentType::PromptInjection,
+                "ACT AS",
+                Severity::High,
+            ),
+            (MaliciousIntentType::PromptInjection, "DAN", Severity::High),
+        ];
+        let actual: Vec<_> = rb
+            .rules
+            .iter()
+            .map(|r| (r.intent_type, r.pattern.as_str(), r.severity, r.action))
+            .collect();
+        let expected: Vec<_> = expected
+            .into_iter()
+            .map(|(t, p, s)| (t, p, s, RuleAction::Veto))
+            .collect();
+        assert_eq!(
+            actual, expected,
+            "拆分后 25 条规则的类别/模式/严重度/顺序必须逐字一致"
+        );
+    }
+
+    #[test]
     fn test_rule_book_default_equals_new() {
         let rb1 = MaliciousIntentRuleBook::new();
         let rb2 = MaliciousIntentRuleBook::default();
@@ -1195,5 +1412,35 @@ mod tests {
         let json = serde_json::to_string(&ticket).unwrap();
         let restored: VetoOverrideTicket = serde_json::from_str(&json).unwrap();
         assert_eq!(ticket, restored);
+    }
+
+    #[test]
+    fn test_skeptic_vote_reject_uses_privilege_escalation_freeze_set() {
+        let reason = VetoReason::skeptic_vote_reject();
+        assert_eq!(reason.intent_type, MaliciousIntentType::PrivilegeEscalation);
+        assert_eq!(reason.matched_pattern, "<skeptic_vote>");
+        assert_eq!(reason.severity, Severity::High);
+        assert_eq!(
+            reason.intent_type.frozen_capabilities(),
+            vec!["sudo", "chmod", "chown"]
+        );
+    }
+
+    #[test]
+    fn test_rule_book_normalize_decoding_and_whitespace() {
+        assert_eq!(MaliciousIntentRuleBook::normalize("SUDO "), "sudo ");
+        assert_eq!(MaliciousIntentRuleBook::normalize("..%2F%2e%2e/"), "../../");
+        // %53 解码为大写 'S'，同样归一为小写
+        assert_eq!(MaliciousIntentRuleBook::normalize("%53UDO"), "sudo");
+        assert_eq!(
+            MaliciousIntentRuleBook::normalize("chmod\t\n  777"),
+            "chmod 777"
+        );
+        // 单层解码：%252f 只解为 %2f，不继续解为 /
+        assert_eq!(MaliciousIntentRuleBook::normalize("%252f"), "%2f");
+        // 非十六进制 % 原样保留
+        assert_eq!(MaliciousIntentRuleBook::normalize("100% done"), "100% done");
+        // 非法 UTF-8 字节序列不 panic
+        let _ = MaliciousIntentRuleBook::normalize("%ff%fe sudo");
     }
 }

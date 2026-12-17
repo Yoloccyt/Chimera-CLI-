@@ -2,6 +2,9 @@
 # of <crate>::<dep> from [dependencies] + [build-dependencies] + target-specific
 # tables of nexus-compute / nexus-core / event-bus / nexus-events / nexus-telemetry. Workspace internal edges are
 # owned by G-125 and excluded here; dev-dependencies are excluded. Refresh with --emit.
+# ADR-328 D3/W5-1 登记的**新增外部依赖边**（唯一一处）：nexus-core::tokio
+#   ——IO 调度原语（io_dispatch）需要 spawn_blocking 与信号量背压；L0 契约层
+#   禁 tokio 依赖（ADR-033）⇒ 原语只能落 L1（L3→L1 向下合法，依赖铁律 §2.2）。
 event-bus::arc-swap
 event-bus::chrono
 event-bus::crossbeam-queue
@@ -15,6 +18,7 @@ event-bus::tokio
 event-bus::tracing
 event-bus::uuid
 nexus-compute::arc-swap
+nexus-compute::hnsw_rs  # A2/ADR-344: 通用 HNSW 实现迁入 L0-B
 nexus-compute::rand
 nexus-compute::rayon
 nexus-compute::thiserror
@@ -26,6 +30,7 @@ nexus-core::serde
 nexus-core::serde_json
 nexus-core::sha2
 nexus-core::thiserror
+nexus-core::tokio
 nexus-core::tracing
 nexus-events::chrono
 nexus-events::serde

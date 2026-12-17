@@ -19,6 +19,7 @@ BehaviorContract
 BlockedPattern
 BlueprintSource
 BlueprintStep
+BoxFuture  # x-23 Task 8 评审修复 R1: 端口/任务异步面统一 future 别名（计划 §3.2 权威形状），Task 9 内核接线中
 CalibrationSample
 
 CapabilityTokenStatus
@@ -38,6 +39,8 @@ ContractContext
 ContractExample
 ContractSpec
 Currency
+DagId  # x-23 Task 8: L0 工作流 DAG 契约（spec::workflow_contract），计划内消费者 Task 9 内核/Task 10 装配接线中
+DagSpec  # x-23 Task 8: 同上——L0 工作流 DAG 契约，Task 9/10 接线中
 DeclaimPayload
 DispatchFuture  # ADR-238 D1: 对象安全派发 future 的类型别名；随 DispatchError 同族，第二个生产消费者待接线
 DispatchRequestRef  # ADR-241 D2: 借用化派发请求视图（热路径零分配载体）；拥有型 DispatchRequest 的加性姊妹类型，第二生产消费者待接线
@@ -90,6 +93,8 @@ MonthlyEvalReport
 NamespaceQuota
 NamespaceQuotaV2
 NegotiationFidelity
+NodeId  # x-23 Task 8: L0 工作流 DAG 契约，Task 9/10 接线中
+NodeSpec  # x-23 Task 8: L0 工作流 DAG 契约，Task 9/10 接线中
 NormalizedThreeFactor
 OmniMessage
 OmniSparseMasks
@@ -118,6 +123,8 @@ RecallQuotaPolicy
 Recoverable
 RecoveryStrategy
 ReqId
+ResourceBudget  # x-23 Task 8: L0 工作流 DAG 契约，Task 9/10 接线中
+ResourceClass  # x-23 Task 8: L0 工作流 DAG 契约，Task 9/10 接线中
 RetentionPolicy
 RetryPolicy
 RewardLayer
@@ -159,4 +166,18 @@ VerificationMethod
 VerifiedWithStrength
 VerifierKind
 WeightedList
+# x-23 Task 8（L0 工作流 DAG 契约，关 C-05）：以下 12 个 workflow_* 定义为零消费者新契约，
+# 计划内消费者 = Task 9 共享 DAG 内核 + Task 10 L5 handler/装配；接线后按 only-shrink 纪律删行。
+WorkflowContext  # x-23 Task 8: L0 工作流 DAG 契约，Task 9/10 接线中
+WorkflowError  # x-23 Task 8: L0 工作流 DAG 契约，Task 9/10 接线中
+WorkflowKind  # x-23 Task 8: L0 工作流 DAG 契约，Task 9/10 接线中
+WorkflowNodeSnapshot  # x-23 Task 8: L0 工作流 DAG 契约，Task 9/10 接线中
+WorkflowNodeState  # x-23 Task 8: L0 工作流 DAG 契约，Task 9/10 接线中
+WorkflowOutput  # x-23 Task 8: L0 工作流 DAG 契约，Task 9/10 接线中
+WorkflowPort  # x-23 Task 8: L0 工作流 DAG 契约（对象安全端口），Task 9/10 接线中
+WorkflowRunId  # x-23 Task 8: L0 工作流 DAG 契约，Task 9/10 接线中
+WorkflowRunState  # x-23 Task 8: L0 工作流 DAG 契约，Task 9/10 接线中
+WorkflowSnapshot  # x-23 Task 8: L0 工作流 DAG 契约，Task 9/10 接线中
+WorkflowSubmission  # x-23 Task 8: L0 工作流 DAG 契约，Task 9/10 接线中
+WorkflowTask  # x-23 Task 8: L0 工作流 DAG 契约（对象安全执行体），Task 9/10 接线中
 WorkflowType

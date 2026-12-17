@@ -16,13 +16,19 @@ rl-client = ["dep:reqwest"]
 # 组合根装配代码。默认 off —— 无 feature 时默认 binary 零 MCA 符号/边,行为零变化。
 mca = ["dep:mca-gateway"]
 # R2 解冻阶段③ 前置:T3.1 进化编排器（feature gate,默认 off——降低风险）
-r2_unfreeze = ["dep:decay-engine", "dep:omega-learner"]
+# gsoe-evolution/r2_unfreeze:x-23 Task 10 进化评估 handler 随本链激活
+# （该 crate 默认构建零 workflow_adapter 符号）
+r2_unfreeze = ["dep:decay-engine", "dep:omega-learner", "gsoe-evolution/r2_unfreeze"]
 # Phase 2:冻结孤岛偿还 (P1-T1)
 r2_island_repayment = [
     "dep:mtpe-executor", "dep:ssra-fusion", "dep:sesa-router",
     "dep:csn-substitutor", "dep:chtc-bridge",
     "dep:nexus-hook"
 ]
+# W-H(ADR-327):Hook 审计链复活——L10 HookedToolProvider 装饰器接线。
+# 默认 off:默认构建零 nexus-hook 装配符号(config 数据段无条件存在,执行面
+# 仅在 enabled=true + 本 feature 下注册),零默认行为变化。
+hooks = ["dep:nexus-hook"]
 
 [dependencies]
 # nexus-core:L1 核心类型(配置类型定义,向下依赖符合 §2.2 铁律)
@@ -47,10 +53,9 @@ session-store = { workspace = true }
 # Task 1.1/1.2: chimera run / quest 命令真实接入 QuestEngine API
 quest-engine = { workspace = true }
 # §16.1 闭环装配(Phase 10 审计修复):组合根接线 L3 持久化 / L2 卡片消费 /
-# L6 算子回流 / L10 五维审计(均 L10→低层向下合规,跨层仅经 EventBus/卡片总线)
+# L5 算子回流 / L10 五维审计(均 L10→低层向下合规,跨层仅经 EventBus/卡片总线)
 cmt-tiering = { workspace = true }
 mlc-engine = { workspace = true }
-faae-router = { workspace = true }
 # §16.4 消费接线(Phase 10 Wave 4):variant_subscriber 注入 L5 三因子选择器,
 # ParentSelected 事件同步选择统计(L10→L5 向下允许,与 repo-wiki 同层先例)
 gsoe-evolution = { workspace = true }
@@ -157,8 +162,15 @@ human-panic = { workspace = true }
 # futures(Phase 5): `FuturesUnordered` 流式收集任务结果 —— §4.1 口径（优于 join_all），
 # 与 gqep-executor/chimera-mas 同一 crate 版本，Cargo.lock 无新增传递面。
 futures = { workspace = true }
+# prometheus-client（W-V7 D-17 / ADR-367）：组合根把 L5 指标注册进生产 Prometheus
+# Registry（`repo_wiki::metrics::registry::register_l5_metrics` 需要 `&mut Registry`）。
+# 外部基础库（非 workspace crate），不违反依赖铁律；workspace 早已声明同版本，
+# Cargo.lock 无新增包，仅新增一条 chimera-cli → 外部 crate 依赖边。
+prometheus-client = { workspace = true }
 
 [dev-dependencies]
+# A8 故障注入:测试内独立连接删除 L3 表,验证适配器不吞存储错误
+rusqlite = { workspace = true }
 # tempfile:集成测试中生成临时配置文件
 tempfile = { workspace = true }
 # proptest:属性测试框架,验证 CLI 参数解析的不变量(对应 E-MINOR-1)

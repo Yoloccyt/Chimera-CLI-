@@ -36,12 +36,14 @@ tokio = { workspace = true }
 nexus-core = { workspace = true }
 # 异步测试运行器(coordinator.rs 集成测试使用 #[tokio::test])
 tokio = { workspace = true }
-# 端到端测试(e2e.rs)需同时依赖 L2/L3/L6 多个 crate,验证完整数据流:
-# OSA(L6) → HCW(L2) → KVBSR(L6) → MLC(L2) → CMT(L3)
+# 端到端测试(e2e.rs)需同时依赖 L2/L6 多个 crate,验证完整数据流:
+# OSA(L6) → HCW(L2) → KVBSR(L6) → MLC(L2)
 # WHY:测试代码不属于生产依赖,通过 dev-dependencies 引入不违反 §2.2 依赖铁律
+# ADR-328 W-G G-8(2026-11-21):cmt-tiering dev-dep 摘除——CMT 四层机器已随
+# W2-1/W2-2 退场,全 crate 对其零代码引用(唯一提及是 e2e.rs:10 文档注释),
+# 该 dev-dep 属遗留死边;dep_edge_freeze 本就无此边(G-93/94 只管方向)。
 hcw-window = { workspace = true }
 mlc-engine = { workspace = true }
-cmt-tiering = { workspace = true }
 kvbsr-router = { workspace = true }
 # Task 2: S2 端到端集成测试(memory_s2_tests.rs)需用 S2StrategyAdapter
 # WHY dev-dependencies 可绕过依赖铁律(§2.2),仅限 tests/ 目录

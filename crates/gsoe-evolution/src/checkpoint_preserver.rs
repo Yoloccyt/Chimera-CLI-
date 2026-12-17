@@ -107,8 +107,25 @@ impl CheckpointPreserver {
     ///
     /// WHY 严格大于:相等分数替换会引入无意义抖动(metadata 反复覆盖),
     /// 严格比较保证最佳 checkpoint 稳定(Ω₉-Preserve)。
-    pub fn evaluate(&mut self, checkpoint: &Checkpoint) -> PreserveDecision {
-        match self.best_checkpoints.get(&checkpoint.task_type) {
+    ///
+    /// # 错误
+    /// - `GsoeError::ConfigError`:checkpoint 分数非有限(NaN/±∞)。
+    ///   D-14 数值边界:NaN 分数经 `partial_cmp` 语义会静默走 `KeepOldBest`
+    ///   分支(比较恒 false),把"评估了一个无效 checkpoint"伪装成"保留旧最佳",
+    ///   属静默回退,必须显式拒绝。
+    pub fn evaluate(
+        &mut self,
+        checkpoint: &Checkpoint,
+    ) -> Result<PreserveDecision, crate::error::GsoeError> {
+        if !checkpoint.score.is_finite() {
+            return Err(crate::error::GsoeError::ConfigError {
+                reason: format!(
+                    "checkpoint score={} 必须有限(NaN/∞ 不可比较,拒绝评估)",
+                    checkpoint.score
+                ),
+            });
+        }
+        let decision = match self.best_checkpoints.get(&checkpoint.task_type) {
             None => {
                 self.best_checkpoints
                     .insert(checkpoint.task_type.clone(), checkpoint.clone());
@@ -123,7 +140,8 @@ impl CheckpointPreserver {
                     PreserveDecision::KeepOldBest
                 }
             }
-        }
+        };
+        Ok(decision)
     }
 
     /// 停止策略裁决:判断是否继续搜索(文档 §10.3.3)

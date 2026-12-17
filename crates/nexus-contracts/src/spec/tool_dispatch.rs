@@ -10,9 +10,9 @@
 //! 纯度约束（G-99）：仅依赖 `std`（`fmt` / `future::Future` / `pin::Pin`），
 //! **不引入 `futures`**——L0 外部依赖白名单只有 serde / chrono / uuid / thiserror。
 //!
-//! 与 `streaming_dispatch` 的区别：流式派发面向增量解析与副作用上报
-//! （`SideEffect`），本层只表达「一次工具调用」的请求/结果，且必须能作为
-//! `Arc<dyn ToolDispatcher>` 的对象安全接口被装饰器链持有。
+//! 与原 `streaming_dispatch` 流式面（已随 S4 退役）的区别曾在于：流式派发面向
+//! 增量解析与副作用上报（`SideEffect`）；本层只表达「一次工具调用」的请求/结果，
+//! 且必须能作为 `Arc<dyn ToolDispatcher>` 的对象安全接口被装饰器链持有。
 
 use std::fmt;
 use std::future::Future;
@@ -85,6 +85,11 @@ impl<'a> DispatchRequestRef<'a> {
 pub struct DispatchOutcome {
     /// 工具输出（JSON 字符串）
     pub content_json: String,
+    /// 输出在执行器侧被载荷上界截断 —— W4b（ADR-325 D6）加性字段：传输面
+    /// 透传执行器的截断标志，层间熔断据此恢复细粒度判定（W2 登记的熔断点
+    /// 后移问题，`exec_plan_truncation` 测试 prescribed 的翻回路径）。
+    /// 桥接层无法感知截断时置 `false`（保守：不谎报截断）。
+    pub truncated: bool,
 }
 
 /// 派发错误 — 按装饰器层归因

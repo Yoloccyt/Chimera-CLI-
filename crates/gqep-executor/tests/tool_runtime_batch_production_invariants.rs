@@ -5,7 +5,7 @@
 //! `tool_runtime_batch_proptest.rs` 覆盖：输入序逐位等价（invariant 1）、
 //! 四段守恒与不丢槽位（invariant 2）、显式填充（invariant 6）。
 //!
-//! 本文件覆盖**尚缺**的三条，且是**生产接线级**（用真实 `ToolRuntime` +
+//! 本文件覆盖**尚缺**的三条，且是**生产接线级**（用真实 `SandBoxedDispatchChain` +
 //! 可计数执行器，非测试替身）：
 //!
 //! | 不变量 | 内容 | 本文件 |
@@ -32,7 +32,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use gqep_executor::tool_runtime::{BatchLimits, DispatchError, DispatchRequest, ToolRuntime};
+use gqep_executor::tool_runtime::{
+    BatchLimits, DispatchError, DispatchRequest, SandBoxedDispatchChain,
+};
 use gqep_executor::ToolExecutor;
 use seccore::execpolicy::{ExecPolicy, ExecPolicyRule, PolicyAction, RulePattern};
 
@@ -85,8 +87,8 @@ fn echo_only_policy() -> Arc<ExecPolicy> {
     }))
 }
 
-fn runtime_with(exec: Arc<CountingExecutor>, policy: Arc<ExecPolicy>) -> ToolRuntime {
-    ToolRuntime::new(exec, policy).expect("四环齐备的装配应成功")
+fn runtime_with(exec: Arc<CountingExecutor>, policy: Arc<ExecPolicy>) -> SandBoxedDispatchChain {
+    SandBoxedDispatchChain::new(exec, policy).expect("四环齐备的装配应成功")
 }
 
 fn request(tool_name: &str, i: usize) -> DispatchRequest {

@@ -97,7 +97,8 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p coverage
-          cargo llvm-cov --workspace --no-cfg-coverage --json --output-path coverage/coverage.json \
+          # A14：hooks 装饰器与有界 Post 审计队列随 feature 进入覆盖率分母。
+          cargo llvm-cov --workspace --features hooks --no-cfg-coverage --json --output-path coverage/coverage.json \
             --ignore-filename-regex '(/tests/|/benches/|^tests/|^benches/)' \
             2>&1 | tee coverage/llvm-cov.log
 

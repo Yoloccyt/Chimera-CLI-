@@ -78,7 +78,7 @@
 //! | `DensityPolicy` / `DensityTier` | 新建（P4-W13.2 S1 接缝） | L2 hcw-window / L6 omega-learner |
 //! | `MemoryStrategy` / `MemoryStrategyPolicy` | 新建（P4-W14.1 S2 接缝） | L2 mlc-engine / L6 omega-learner |
 //! | `MemoryTaskPhase` / `MemoryStrategyProvider` | 新建（Task 2 OSA S2 桥接） | L6 osa-coordinator / L6 omega-learner |
-//! | `PrefetchStrategy` / `PrefetchPolicy` | 新建（P4-W14.2 S3 接缝） | L3 scc-cache / L6 omega-learner |
+//! | `PrefetchStrategy` | 迁入 rl_types（P4-W14.2 S3 接缝;ADR-329 W-B,PrefetchPolicy 随 scc 预取面退役） | L6 omega-learner（RLAction::Prefetch 载荷） |
 //! | `ActivationStrategy` / `ParliamentPolicy` | 新建（P4-W14.3 S5 接缝） | L8 parliament / L6 omega-learner |
 //! | `DecayProfile` / `DecayPolicy` | 新建（P4-W14.4 S6 接缝） | L4 decay-engine / L6 omega-learner |
 //! | `RecallQuota` / `RecallQuotaPolicy` | 新建（P4-W16.2.2 S7 接缝） | L6 omega-learner / L9 编排器 |
@@ -196,6 +196,8 @@ pub use nexus_contracts_mca::mca;
 // 与两条外部路径逐字不变（34 个消费 crate 零改动）。
 pub use nexus_contracts_memory::memory;
 pub mod protocol;
+/// 知识检索跨层契约 — 条目、查询、端口与强类型标识。
+pub use spec::knowledge;
 // L0-A sibling（ADR-222 D2）：core re-export 保持 `crate::safety::<leaf>`
 // 与两条外部路径逐字不变（34 个消费 crate 零改动）。
 pub use nexus_contracts_safety::safety;
@@ -251,9 +253,6 @@ pub use seams::strategy;
 /// OSA memory 维度自适应记忆策略契约 — S2 桥接层（Task 2）
 pub use seams::memory_strategy;
 
-/// 预取策略契约 — S3 接缝（scc-cache 预取策略选择，P4-W14.2）
-pub use seams::prefetch;
-
 /// Parliament 激活策略契约 — S5 接缝（Parliament 激活策略选择，P4-W14.3）
 pub use seams::parliament_policy;
 
@@ -287,6 +286,9 @@ pub use spec::tool_dispatch;
 /// 批派发准入契约 — BatchPlan/BatchReport 四段守恒（P-A，ADR-新-3）
 pub use spec::tool_admission;
 
+/// 工具资源访问契约 — Windows 路径前缀规范化与保守冲突判定（A9）。
+pub use spec::tool_access;
+
 /// 工具名解析契约 — 双 MCP 命名格式单一解析入口（W1 / L2 工具层重构方案 §6.1）；
 /// 与 tool_plan/tool_dispatch/tool_admission 同为工具族根面叶子，
 /// root_reexport_freeze 同批显式登记（P-A 先例）。
@@ -302,6 +304,12 @@ pub use spec::tool_result;
 
 /// 调度契约 — mas-sched 控制面类型先移 L0（P3-T2 补,ADR-033 先例）
 pub use spec::scheduler_contract;
+
+/// 工作流 DAG 契约 — L5 领域工作流 × 共享 DAG 内核的 L0 类型接缝
+/// （x-23 Task 8，关 C-05；值级面有意不进 `l0_surface!` 宏——`RetryPolicy` 与
+/// harness_spec 族同名不同形：本侧为 initial/max 双界 Duration 模型（计划 §3.2
+/// 权威），harness 侧为 backoff_ms + exponential 开关，沿根模块面发布避免歧义）
+pub use spec::workflow_contract;
 
 /// 事件元数据契约 — L0 共享的事件追踪元信息(Task 3.10,ADR-033 扩展)
 pub use core_domain::event_metadata;
@@ -489,6 +497,10 @@ pub const ADR_033_EXCEPTION_MODULES: &[&str] = &[
     // W4（L2 方案 §6.2）：类型化执行结果纯函数族（from_legacy_err 前缀解析
     // 脚手架 / error_text 重构 / ok 构造）达 G-119 派生逻辑检阈；同批加入。
     "tool_result",
+    // A9：工具资源访问契约的 Windows 路径规范化、前缀冲突与 Unknown 保守判定。
+    "tool_access",
+    // A1：知识检索契约的 ID/Limit/Embedding 校验与对象安全端口。
+    "knowledge",
 ];
 
 // ============================================================
@@ -522,8 +534,6 @@ crate::facade_surface::l0_surface! {
     parliament_policy prelude { ActivationStrategy, ParliamentPolicy }
     // P4-W14.4: 衰减参数策略（DecayProfile + DecayPolicy，S6 接缝）
     decay_profile prelude { DecayPolicy, DecayProfile }
-    // P4-W14.2: 预取策略（PrefetchStrategy + PrefetchPolicy，S3 接缝）
-    prefetch prelude { PrefetchPolicy, PrefetchStrategy }
     strategy prelude { MemoryStrategy, MemoryStrategyPolicy }
     // Task 2: OSA memory 维度 S2 桥接契约（MemoryTaskPhase + MemoryStrategyProvider trait）
     memory_strategy prelude { MemoryStrategyProvider, MemoryTaskPhase }
@@ -538,8 +548,10 @@ crate::facade_surface::l0_surface! {
     blueprint top { BlueprintSource, BlueprintStep, PlanViolation, ProceduralBlueprint }
     // P2-W7.3: 向量存储契约（VectorStore trait + VectorHit + 扩展 trait）
     vector prelude { VectorBackend, VectorHit, VectorStore, VectorStoreExt, VectorStoreStats }
+    // A1：知识契约只进顶层，避免 glob prelude 引入 Query/Limit 等泛用名。
+    knowledge top { EmbeddingError, EmbeddingSpec, EncoderId, IdempotencyKey, KnowledgeError, KnowledgeHit, KnowledgeQuery, KnowledgeSearchPort, QueryEmbedding, SearchLimit, TextEmbeddingPort, WikiEntry, WikiEntryId }
     // T6-2: 形式化属性定义框架（FormalVerifier L4 骨架基础类型）
-    formal_props prelude { EmptyFormalProvider, FormalProperty, FormalResultProvider, InvariantSpec, PropertyCategory, VerificationMethod, VerificationResult, VerifiedWithStrength }
+    formal_props prelude { FormalProperty, InvariantSpec, PropertyCategory, VerificationMethod, VerificationResult, VerifiedWithStrength }
     // P3-T8: 工具计划契约（WI-16 ToolPlan DSL）— 有意取舍：ToolOp/PlanEdge 等泛用名只进顶层
     tool_plan top { guards, PlanEdge, PlanError, SideEffectDecl, ToolNode, ToolOp, ToolPlan }
     // P3-T2 补: 调度契约（WI-29 mas-sched 类型先移 L0）— Quota/Priority 泛用名只进顶层
@@ -561,7 +573,7 @@ crate::facade_surface::l0_surface! {
     // ADR-054 决策 6:事件载荷契约(EventSeverity/TaskPriority/AgentStatus 下沉,P9-T7 Task 2)
     event_payload prelude { AgentStatus, EventSeverity, TaskPriority }
     // ADR-049 修订: RL 共享类型补齐（RLState/RLAction/RLExperience）
-    rl_types prelude { MemPiAction, RLAction, RLExperience, RLState }
+    rl_types prelude { MemPiAction, PrefetchStrategy, RLAction, RLExperience, RLState }
     // P0-2 修复: INV-8 归档单调性独立公共 API（ArchiveTier + 判定函数 + 错误类型）
     archive_monotonicity prelude { assert_archive_monotonicity, ArchiveTier, InvariantViolation }
     // 设计文档 §5.3.1: 六维控制面契约（MemoHarness D1-D6 融合）+ §5.6 扩展

@@ -5,7 +5,7 @@
 //!
 //! # 不可进化面清单（决策 9 附录 C）
 //! - `ParadoxProbe` trait 签名
-//! - `ProbeType` enum 变体集（`#[non_exhaustive]`）
+//! - `ImmuneProbeType` enum 变体集（`#[non_exhaustive]`）
 //! - `ParadoxReport` 数据结构
 //! - `ParadoxRiskReport` 数据结构
 //! - `ImmuneSystemError` enum
@@ -18,7 +18,7 @@
 use thiserror::Error;
 
 // ============================================================
-// ProbeType — 探针类型枚举（不可进化面,决策 9）
+// ImmuneProbeType — 探针类型枚举（不可进化面,决策 9）
 // ============================================================
 
 /// 探针类型 — 固定 3 变体（ADR-046 决策 9）
@@ -28,7 +28,7 @@ use thiserror::Error;
 /// - 新增探针需 ADR + major 版本（决策 9）
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
-pub enum ProbeType {
+pub enum ImmuneProbeType {
     /// 记忆悖论探针（TemporalFilter + INV-8 单调归档,§8.2）
     MemoryParadox,
     /// 推理悖论探针（Fast Path 80% 跳过 + 自白通道,§8.2）
@@ -37,7 +37,11 @@ pub enum ProbeType {
     EvolutionHack,
 }
 
-impl ProbeType {
+/// 已废弃别名 — 旧名 `ProbeType` 指向 [`ImmuneProbeType`]（下一 major 移除）
+#[deprecated(note = "renamed to ImmuneProbeType; old alias removed in next major")]
+pub type ProbeType = ImmuneProbeType;
+
+impl ImmuneProbeType {
     /// 返回字符串标识（用于日志与序列化）
     pub fn as_str(&self) -> &'static str {
         match self {
@@ -48,7 +52,7 @@ impl ProbeType {
     }
 
     /// 返回所有探针类型（固定顺序,用于遍历）
-    pub fn all() -> [ProbeType; 3] {
+    pub fn all() -> [ImmuneProbeType; 3] {
         [
             Self::MemoryParadox,
             Self::ReasoningTrap,
@@ -57,14 +61,14 @@ impl ProbeType {
     }
 }
 
-impl std::fmt::Display for ProbeType {
+impl std::fmt::Display for ImmuneProbeType {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.as_str())
     }
 }
 
 // ============================================================
-// Severity — 严重级别（与 §6.3 四档对齐）
+// ParadoxSeverity — 严重级别（与 §6.3 四档对齐）
 // ============================================================
 
 /// 探针报告严重级别（ADR-046 决策 2-4 阈值映射）
@@ -74,7 +78,7 @@ impl std::fmt::Display for ProbeType {
 /// - `paradox_rate > 0.7` → `Critical`
 /// - 其他 → `Normal`
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Severity {
+pub enum ParadoxSeverity {
     /// 正常（paradox_rate <= 0.3）
     Normal,
     /// 告警（0.3 < paradox_rate <= 0.7）
@@ -83,7 +87,11 @@ pub enum Severity {
     Critical,
 }
 
-impl Severity {
+/// 已废弃别名 — 旧名 `Severity` 指向 [`ParadoxSeverity`]（下一 major 移除）
+#[deprecated(note = "renamed to ParadoxSeverity; old alias removed in next major")]
+pub type Severity = ParadoxSeverity;
+
+impl ParadoxSeverity {
     /// 根据 paradox_rate 推断严重级别（可进化面）
     pub fn from_paradox_rate(rate: f32) -> Self {
         // WHY f32 全程：§4.4 #6 红线禁止 f32 隐式转 f64 比较
@@ -121,11 +129,11 @@ impl Severity {
 #[derive(Debug, Clone)]
 pub struct ParadoxReport {
     /// 探针类型
-    pub probe_type: ProbeType,
+    pub probe_type: ImmuneProbeType,
     /// 悖论率 [0.0, 1.0]
     pub paradox_rate: f32,
     /// 严重级别
-    pub severity: Severity,
+    pub severity: ParadoxSeverity,
     /// 人类可读详情
     pub details: String,
     /// 数据不足标记（事件未扩展时为 true,ADR-046 决策 2）
@@ -134,23 +142,23 @@ pub struct ParadoxReport {
 
 impl ParadoxReport {
     /// 创建数据不足的报告（ADR-046 决策 2:`temporal_meta` 未扩展时返回）
-    pub fn insufficient_data(probe_type: ProbeType) -> Self {
+    pub fn insufficient_data(probe_type: ImmuneProbeType) -> Self {
         Self {
             probe_type,
             paradox_rate: 0.0,
-            severity: Severity::Normal,
+            severity: ParadoxSeverity::Normal,
             details: "insufficient data: event variants not extended".to_string(),
             insufficient_data: true,
         }
     }
 
     /// 创建正常报告
-    pub fn new(probe_type: ProbeType, paradox_rate: f32, details: impl Into<String>) -> Self {
+    pub fn new(probe_type: ImmuneProbeType, paradox_rate: f32, details: impl Into<String>) -> Self {
         let rate_clamped = paradox_rate.clamp(0.0, 1.0);
         Self {
             probe_type,
             paradox_rate: rate_clamped,
-            severity: Severity::from_paradox_rate(rate_clamped),
+            severity: ParadoxSeverity::from_paradox_rate(rate_clamped),
             details: details.into(),
             insufficient_data: false,
         }
@@ -193,7 +201,7 @@ impl ParadoxRiskReport {
     pub fn has_critical(&self) -> bool {
         self.reports
             .iter()
-            .any(|r| r.severity == Severity::Critical)
+            .any(|r| r.severity == ParadoxSeverity::Critical)
     }
 }
 
@@ -213,7 +221,7 @@ impl ParadoxRiskReport {
 /// - 实现数量固定为 3（INV-10）
 pub trait ParadoxProbe: Send + Sync {
     /// 返回探针类型
-    fn probe_type(&self) -> ProbeType;
+    fn probe_type(&self) -> ImmuneProbeType;
 
     /// 执行检测,返回报告
     fn detect<'a>(
@@ -264,75 +272,115 @@ mod tests {
     use super::*;
 
     #[test]
+    #[allow(deprecated)]
+    fn deprecated_alias_probe_type_resolves_to_immune_probe_type() {
+        let legacy: ProbeType = ImmuneProbeType::MemoryParadox;
+        assert_eq!(legacy, ImmuneProbeType::MemoryParadox);
+        assert_eq!(
+            std::mem::size_of::<ProbeType>(),
+            std::mem::size_of::<ImmuneProbeType>()
+        );
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn deprecated_alias_severity_resolves_to_paradox_severity() {
+        let legacy: Severity = ParadoxSeverity::Warning;
+        assert_eq!(legacy, ParadoxSeverity::Warning);
+        assert_eq!(
+            std::mem::size_of::<Severity>(),
+            std::mem::size_of::<ParadoxSeverity>()
+        );
+    }
+
+    #[test]
     fn test_probe_type_all_returns_three() {
-        let all = ProbeType::all();
+        let all = ImmuneProbeType::all();
         assert_eq!(all.len(), 3);
-        assert_eq!(all[0], ProbeType::MemoryParadox);
-        assert_eq!(all[1], ProbeType::ReasoningTrap);
-        assert_eq!(all[2], ProbeType::EvolutionHack);
+        assert_eq!(all[0], ImmuneProbeType::MemoryParadox);
+        assert_eq!(all[1], ImmuneProbeType::ReasoningTrap);
+        assert_eq!(all[2], ImmuneProbeType::EvolutionHack);
     }
 
     #[test]
     fn test_probe_type_as_str() {
-        assert_eq!(ProbeType::MemoryParadox.as_str(), "memory_paradox");
-        assert_eq!(ProbeType::ReasoningTrap.as_str(), "reasoning_trap");
-        assert_eq!(ProbeType::EvolutionHack.as_str(), "evolution_hack");
+        assert_eq!(ImmuneProbeType::MemoryParadox.as_str(), "memory_paradox");
+        assert_eq!(ImmuneProbeType::ReasoningTrap.as_str(), "reasoning_trap");
+        assert_eq!(ImmuneProbeType::EvolutionHack.as_str(), "evolution_hack");
     }
 
     #[test]
     fn test_probe_type_display() {
-        assert_eq!(ProbeType::MemoryParadox.to_string(), "memory_paradox");
+        assert_eq!(ImmuneProbeType::MemoryParadox.to_string(), "memory_paradox");
     }
 
     #[test]
     fn test_severity_from_paradox_rate_normal() {
-        assert_eq!(Severity::from_paradox_rate(0.0), Severity::Normal);
-        assert_eq!(Severity::from_paradox_rate(0.3), Severity::Normal);
+        assert_eq!(
+            ParadoxSeverity::from_paradox_rate(0.0),
+            ParadoxSeverity::Normal
+        );
+        assert_eq!(
+            ParadoxSeverity::from_paradox_rate(0.3),
+            ParadoxSeverity::Normal
+        );
     }
 
     #[test]
     fn test_severity_from_paradox_rate_warning() {
-        assert_eq!(Severity::from_paradox_rate(0.31), Severity::Warning);
-        assert_eq!(Severity::from_paradox_rate(0.7), Severity::Warning);
+        assert_eq!(
+            ParadoxSeverity::from_paradox_rate(0.31),
+            ParadoxSeverity::Warning
+        );
+        assert_eq!(
+            ParadoxSeverity::from_paradox_rate(0.7),
+            ParadoxSeverity::Warning
+        );
     }
 
     #[test]
     fn test_severity_from_paradox_rate_critical() {
-        assert_eq!(Severity::from_paradox_rate(0.71), Severity::Critical);
-        assert_eq!(Severity::from_paradox_rate(1.0), Severity::Critical);
+        assert_eq!(
+            ParadoxSeverity::from_paradox_rate(0.71),
+            ParadoxSeverity::Critical
+        );
+        assert_eq!(
+            ParadoxSeverity::from_paradox_rate(1.0),
+            ParadoxSeverity::Critical
+        );
     }
 
     #[test]
     fn test_paradox_report_insufficient_data() {
-        let r = ParadoxReport::insufficient_data(ProbeType::MemoryParadox);
-        assert_eq!(r.probe_type, ProbeType::MemoryParadox);
+        let r = ParadoxReport::insufficient_data(ImmuneProbeType::MemoryParadox);
+        assert_eq!(r.probe_type, ImmuneProbeType::MemoryParadox);
         assert!(r.insufficient_data);
         assert!(r.paradox_rate.abs() < 1e-6);
-        assert_eq!(r.severity, Severity::Normal);
+        assert_eq!(r.severity, ParadoxSeverity::Normal);
     }
 
     #[test]
     fn test_paradox_report_new_clamps_rate() {
-        let r = ParadoxReport::new(ProbeType::ReasoningTrap, 1.5, "overflow");
+        let r = ParadoxReport::new(ImmuneProbeType::ReasoningTrap, 1.5, "overflow");
         assert!((r.paradox_rate - 1.0).abs() < 1e-6, "应 clamp 到 1.0");
-        assert_eq!(r.severity, Severity::Critical);
+        assert_eq!(r.severity, ParadoxSeverity::Critical);
         assert!(!r.insufficient_data);
     }
 
     #[test]
     fn test_paradox_report_new_negative_rate_clamped() {
-        let r = ParadoxReport::new(ProbeType::EvolutionHack, -0.5, "negative");
+        let r = ParadoxReport::new(ImmuneProbeType::EvolutionHack, -0.5, "negative");
         assert!(r.paradox_rate.abs() < 1e-6, "应 clamp 到 0.0");
-        assert_eq!(r.severity, Severity::Normal);
+        assert_eq!(r.severity, ParadoxSeverity::Normal);
     }
 
     #[test]
     fn test_paradox_risk_report_max_paradox_rate() {
         let report = ParadoxRiskReport {
             reports: [
-                ParadoxReport::new(ProbeType::MemoryParadox, 0.2, "a"),
-                ParadoxReport::new(ProbeType::ReasoningTrap, 0.6, "b"),
-                ParadoxReport::new(ProbeType::EvolutionHack, 0.4, "c"),
+                ParadoxReport::new(ImmuneProbeType::MemoryParadox, 0.2, "a"),
+                ParadoxReport::new(ImmuneProbeType::ReasoningTrap, 0.6, "b"),
+                ParadoxReport::new(ImmuneProbeType::EvolutionHack, 0.4, "c"),
             ],
             cascade_risk: 0.5,
             membrane_thickness: 3,
@@ -345,9 +393,9 @@ mod tests {
     fn test_paradox_risk_report_has_critical() {
         let report = ParadoxRiskReport {
             reports: [
-                ParadoxReport::new(ProbeType::MemoryParadox, 0.2, "a"),
-                ParadoxReport::new(ProbeType::ReasoningTrap, 0.8, "b"),
-                ParadoxReport::new(ProbeType::EvolutionHack, 0.4, "c"),
+                ParadoxReport::new(ImmuneProbeType::MemoryParadox, 0.2, "a"),
+                ParadoxReport::new(ImmuneProbeType::ReasoningTrap, 0.8, "b"),
+                ParadoxReport::new(ImmuneProbeType::EvolutionHack, 0.4, "c"),
             ],
             cascade_risk: 0.5,
             membrane_thickness: 3,
@@ -360,9 +408,9 @@ mod tests {
     fn test_paradox_risk_report_no_critical() {
         let report = ParadoxRiskReport {
             reports: [
-                ParadoxReport::new(ProbeType::MemoryParadox, 0.2, "a"),
-                ParadoxReport::new(ProbeType::ReasoningTrap, 0.4, "b"),
-                ParadoxReport::new(ProbeType::EvolutionHack, 0.3, "c"),
+                ParadoxReport::new(ImmuneProbeType::MemoryParadox, 0.2, "a"),
+                ParadoxReport::new(ImmuneProbeType::ReasoningTrap, 0.4, "b"),
+                ParadoxReport::new(ImmuneProbeType::EvolutionHack, 0.3, "c"),
             ],
             cascade_risk: 0.5,
             membrane_thickness: 3,

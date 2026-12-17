@@ -580,6 +580,16 @@ impl DelegationExecutor {
     /// - `agent_id_infix`:agent_id 中缀("sub" 普通委托 / "batch" 切块批量),
     ///   拼为 `{parent_id}::{infix}::{task_id}`,供审计追溯区分来源
     /// - `err_label`:JoinError 日志/错误文案前缀(保持与原两方法一致)
+    ///
+    /// # 取消语义核对(ADR-333 D4)
+    ///
+    /// 自管超时的取消路径无孤儿/资源泄漏:timeout 触发即 drop runner future,
+    /// 但 spawn 任务本身仍以「超时失败」TaskResult 收尾——JoinHandle 必经
+    /// `FuturesUnordered` 收集循环,不存在 detached task;Semaphore 许可
+    /// `_permit` 随 `execute_single_task` 返回按作用域释放(成功/失败/超时
+    /// 三条终态路径全覆盖)。调用方整体取消(丢弃本 future)时,在飞 spawn
+    /// 任务因各自持有独立有效超时而必然终止(≤ 4× default_timeout),
+    /// 事件照常发布,与 §6.1「零孤儿」口径一致。
     async fn run_delegation_batch(
         &self,
         parent_id: &str,
@@ -847,9 +857,22 @@ async fn execute_single_task(
     let start = std::time::Instant::now();
 
     // tokio::time::timeout 包装执行(零孤儿调用,§6.1 红线)
-    // WHY tokio::time::timeout 而非 gqep_executor:
-    // gqep_executor::gather() 返回 GatherResult(仅统计,不保留独立结果),
-    // 语义不匹配 DelegationExecutor 需返回 Vec<TaskResult> 的需求(SubTask 13.4 决策)
+    // WHY tokio::time::timeout 而非 gqep_executor(ADR-333 D4 / A4 负面裁决,
+    // 第三波 V3 注释的代码级落实):委托归因有 gqep 无法表达的不变量——
+    // 1. per-call 值归因:需回传 per-task TaskResult(summary/success/duration)
+    //    供 GEA 回填 + 结果组装;gather_cancellable 是 stats-only(丢值),
+    //    gather_collected 无调用方取消,均不构成归因等价;
+    // 2. per-task 超时多样性:effective_timeout 按 TaskComplexity 四档缩放
+    //    再经 acceptable_latency 钳制,同批异限时 gqep 单一
+    //    config.default_timeout_ms 均匀单操作超时无法表达;
+    // 3. 失败继续 vs 放弃同路径:本处单任务超时转失败结果、批次继续;
+    //    gqep 取消语义是「放弃同路径」(在飞 drop + backlog 记 not_started),
+    //    方向相反,误迁会把可归因的失败吞成统计口径;
+    // 4. spawn 层 + JoinError 合成:JoinError 须合成失败结果不丢批次(Phase 5),
+    //    gqep 收现成 future 无 spawn 层;per-task from/to 路由的
+    //    AgentTaskCompleted/AgentTaskFailed(Critical mpsc)事件面亦不可由
+    //    GatherCompleted/OrphanCallDetected 替代。
+    // 故选择自管超时(SubTask 13.4 决策)
     let outcome = tokio::time::timeout(timeout, runner(task)).await;
 
     let duration = start.elapsed();
@@ -1085,6 +1108,48 @@ mod tests {
         assert!(
             (rate - 0.0).abs() < 1e-6,
             "失败后成功率应为 0.0, got {rate}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_execute_delegation_records_gea_outcome_on_timeout() {
+        // ADR-333 D4:超时是归因第三态——同样按激活清单回填 GEA 失败反馈
+        // (Ω-Evolve 负通道,confidence 下降)。该 per-call 超时归因正是 A4 负面
+        // 裁决保留自管超时的理由之一:stats-only 的 gather_cancellable 丢值,
+        // 无法承载 per-task 超时结果(见 execute_single_task 的 WHY 注释)。
+        let gea = crate::gea_bridge::build_mas_activator(
+            crate::gea_bridge::mas_gea_config(),
+            EventBus::new(),
+        )
+        .expect("装配应成功");
+        // 慢 runner:睡 5s > Simple 有效超时(默认 100ms / 2 = 50ms)
+        let runner: TaskRunner = Arc::new(|_task: AgentTask| {
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                Ok("should-not-reach".to_string())
+            })
+        });
+        let executor =
+            DelegationExecutor::with_runner(EventBus::new(), Duration::from_millis(100), runner)
+                .with_gea(Arc::clone(&gea));
+        let task = make_test_task(TaskComplexity::Simple, Duration::ZERO)
+            .with_activated_experts(vec!["E03".to_string()]);
+        let results = executor
+            .execute_delegation("p-1", vec![task])
+            .await
+            .expect("委托执行框架应成功(超时在结果层)");
+        assert!(!results[0].success, "超时应标记失败");
+        assert!(
+            results[0].summary.contains("超时"),
+            "失败摘要应注明超时, got {}",
+            results[0].summary
+        );
+        let rate = gea
+            .expert_success_rate(&gea_activator::ExpertId::new("E03"))
+            .expect("E03 应按超时态回填");
+        assert!(
+            (rate - 0.0).abs() < 1e-6,
+            "超时后成功率应为 0.0, got {rate}"
         );
     }
 

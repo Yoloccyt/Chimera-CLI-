@@ -22,6 +22,7 @@ fn owned_verdict(program: &str, args: &[String], policy: &CommandPolicy) -> Stri
         program: program.to_string(),
         args: args.to_vec(),
         env: std::collections::HashMap::new(),
+        cwd: None,
     };
     match validate_command(&cmd, policy) {
         Ok(_) => "OK".to_string(),

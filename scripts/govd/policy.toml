@@ -31,6 +31,13 @@ mutating_prefixes = ["tmp/", "target/"]
 # 显式 false 即整体回滚到「只靠文件锁隐式等待」的旧行为。
 cargo_semaphore = true
 
+# A-25 资源类全局并发配额（与 jobs worker 槽正交：worker 限总并发，资源类限同类并发）
+[resources]
+cpu = 1
+io = 4
+net = 2
+cargo = 1
+
 [roles.local-dev]
 profiles = ["pr", "nightly", "release", "local"]
 

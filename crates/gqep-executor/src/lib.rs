@@ -1,10 +1,10 @@
-﻿//! CRATE-CONTRACT BEGIN
+//! CRATE-CONTRACT BEGIN
 //! LAYER:    L7
 //! ROLE:     聚集查询执行协议 — 并发异步操作的聚集汇聚与超时治理
 //! BACKEND:  memory
 //! PRODUCERS: 4 GatherCompleted,GatherTimedOut,OperationTimedOut,OrphanCallDetected
 //! CONSUMERS: 1 chimera-cli
-//! MATURITY: NOT-IMPL-CN|SIMPLIFIED-CN
+//! MATURITY: SIMPLIFIED-CN
 //! CRATE-CONTRACT END
 //! 聚集查询执行协议 — 并发异步操作的聚集汇聚与超时治理
 //!
@@ -74,24 +74,22 @@ use std::sync::atomic::Ordering;
 
 pub mod batch;
 pub mod config;
-/// P2-T11: 神经符号一致性守护（v4.0 WI-27）
-///
-/// Invariant trait + ProjectCompilesInvariant（写文件后 cargo check,大仓库
-/// 降级局部 check）;奖励信号映射（+3.0/−1.0）供 WI-30 Shadow 消费。
-pub mod consistency_guardian;
+// ADR-331 W-L4-3: consistency_guardian 已退役——ProjectCompilesInvariant 全仓
+// 零消费者（WI-30 Shadow 奖励消费从未接线）,且其 cargo check 子进程 spawn 面
+// 不该保留在零调用模块里
 pub mod error;
 /// P4-T3: ToolExecutor × execpolicy 审批流水线接线（WI-16 安全不变量兑现）
 pub mod exec_tool_executor;
 pub mod gatherer;
-/// P3-T7: 流式期间启动工具（v4.0 WI-17,增量解析 + 闭合即启动）
-pub mod streaming_dispatch;
 pub mod timeout;
-/// T2-3/T2-4: 工具运行时执行面 — 强制沙箱四环派发链（policy→sandbox→route→transport）
-pub mod tool_runtime;
 /// Tool execution plane（L7）— 合并自 feat/toolplane-execution（ADR-233 追加节九）：
 /// 统一 ToolRuntime / Provider / Scheduler / Registry。与本 crate 根的 `tool_runtime`
-/// **并存不互替**：同名类型 `ToolRuntime` 分处两个模块路径，根命名空间只保留既有那个。
+/// **并存不互替**：S3 改名消歧后，`ToolRuntime` 短名全仓只剩 `tool_plane` 这一侧；
+/// 四环链成品装配在 `tool_runtime` 侧，类型名 `SandBoxedDispatchChain`。
 pub mod tool_plane;
+/// T2-3/T2-4: 四环派发链执行面（S3 改名后类型为 `SandBoxedDispatchChain`）
+/// — 强制沙箱四环派发链（policy→sandbox→route→transport）
+pub mod tool_runtime;
 /// P3-T8: 声明式 ToolPlan 解释执行（v4.0 WI-16,PTC 计划批编排）
 pub mod toolplan_runner;
 pub mod types;
@@ -102,27 +100,24 @@ pub use config::{GqepConfig, MAX_GATHER_FANOUT};
 pub use error::GqepError;
 pub use gatherer::GqepExecutor;
 pub use timeout::with_timeout;
-// P3-T7: 流式派发公开 API（WI-17）
-pub use streaming_dispatch::{DispatchOutcome, DispatchedCall, SideEffect, StreamingDispatcher};
 // P3-T8: PTC 计划批编排公开 API（WI-16）
 pub use toolplan_runner::{
     PlanGuards, PlanRunError, PlanRunOptions, PlanRunner, PlanSummary, ToolExecutor,
+    WriteWindowPolicy,
 };
 // P4-T3: execpolicy 接线公开 API
 pub use exec_tool_executor::ExecPolicyToolExecutor;
-// T2-3/T2-4: 强制沙箱派发链公开 API（T1-2 追加生产接线 ToolRuntime/InProcDispatcher）
-// WHY 不重导出 `tool_runtime::DispatchOutcome`：根命名空间已被
-// `streaming_dispatch::DispatchOutcome` 占用，同名会造成 E0252；
-// 需要执行面结果请走 `tool_runtime::DispatchOutcome` 全路径。
+// T2-3/T2-4: 强制沙箱派发链公开 API（T1-2 追加生产接线 SandBoxedDispatchChain/InProcDispatcher）
+// WHY 不重导出 `tool_runtime::DispatchOutcome`：保留全路径引用面（四环链结果的
+// 消费方本就经 `tool_runtime::DispatchOutcome` 全路径取用，根上不新增同名导出）。
 pub use tool_runtime::{
     AllowAllSandboxGate, DispatchError, DispatchFuture, DispatchRequest, DispatcherBuilder,
-    InProcDispatcher, SandboxGate, SandboxedDispatcher, SeccoreSandboxGate, ToolDispatcher,
-    ToolRuntime,
+    InProcDispatcher, SandBoxedDispatchChain, SandboxGate, SandboxedDispatcher, SeccoreSandboxGate,
+    ToolDispatcher,
 };
-// Tool execution plane 公开 API — **刻意排除 `ToolRuntime`**：与上方
-// `tool_runtime::ToolRuntime` 同名不同物，根上同时导出即 E0252。
-// 对侧代码经 `use gqep_executor::tool_plane::{…}` 全路径引用（已核验 llm/tool_loop.rs），
-// 故根上不导出该名字不破坏任何调用方。
+// Tool execution plane 公开 API — `ToolRuntime` 短名即本侧类型（S3 改名消歧后
+// 全仓唯一）：四环链侧已改名 `SandBoxedDispatchChain`，根上无同名冲突。
+// 对侧代码经 `use gqep_executor::tool_plane::{…}` 全路径引用（已核验 llm/tool_loop.rs）。
 pub use tool_plane::{
     BoundedToolScheduler, SchedSnapshot, ToolDescriptor, ToolError, ToolInvocation, ToolMetrics,
     ToolMetricsSnapshot, ToolOrigin, ToolOutcome, ToolPriority, ToolProvider, ToolRegistry,

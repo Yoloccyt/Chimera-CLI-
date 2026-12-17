@@ -6,6 +6,7 @@
 //! imperative single-call carrier used by schedulers, providers and the LLM
 //! tool loop.
 
+use nexus_contracts::spec::tool_access::{AccessSet, ToolClass};
 use nexus_contracts::tool_plan::SideEffectDecl;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
@@ -107,6 +108,19 @@ impl ToolStatus {
     }
 }
 
+/// Provider 清理确认状态。远程或无法观测的 provider 必须保持 `Unknown`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CleanupState {
+    /// 没有启动需要清理的 provider 工作。
+    #[default]
+    NotRequired,
+    /// provider 已明确确认清理完成。
+    Completed,
+    /// 已尝试清理，但无法确认远端/进程状态。
+    Unknown,
+}
+
 /// Result of one tool call.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolOutcome {
@@ -130,6 +144,9 @@ pub struct ToolOutcome {
     pub attempts: u8,
     /// Whether the payload was truncated to the runtime budget.
     pub truncated: bool,
+    /// 取消/超时后的 provider 清理确认状态。
+    #[serde(default)]
+    pub cleanup: CleanupState,
 }
 
 impl ToolOutcome {
@@ -150,6 +167,7 @@ impl ToolOutcome {
             duration_ms,
             attempts: 1,
             truncated,
+            cleanup: CleanupState::NotRequired,
         }
     }
 
@@ -170,8 +188,13 @@ impl ToolOutcome {
             duration_ms,
             attempts: 1,
             truncated: false,
+            cleanup: CleanupState::NotRequired,
         }
     }
+}
+
+fn default_unknown_access() -> AccessSet {
+    AccessSet::unknown()
 }
 
 /// Static descriptor registered by a provider.
@@ -187,15 +210,27 @@ pub struct ToolDescriptor {
     pub side_effect: SideEffectDecl,
     /// Default timeout (ms; `0` = runtime default).
     pub timeout_ms: u64,
-    /// `NOT-ENFORCED` —— 这个声明值在全库没有任何读取方：per-provider 的并发额度
-    /// 只来自 `ToolRuntimeConfig::max_provider_inflight`（见 `scheduler.rs` 的
-    /// `provider_semaphore`，它以 provider id 作键、以 config 值作容量）。
-    /// WHY 把它写成机器可见的标记而不是"提示"：文档-代码偏差只会诱使后来者以为
-    /// 声明即生效（写 provider 的人尤其容易这么假设）。阳性对照锁见
-    /// `tests/tool_descriptor_concurrency_not_enforced.rs`；启用它属**收紧**
-    /// （实测声明值 echo=8 / mcp=4 / proc=2，均 ≤ 现额度 8），须经 ADR-234 D4
-    /// 的治理裁决，并显式改写那条对照测试 —— 不允许让它静默腐烂。
+    /// per-provider 并发上限声明值（**已生效**，ADR-234 D4 治理裁决 + W5a 落地）：
+    /// 调度器以 `min(config::max_provider_inflight, 本声明值)` 作为该 provider
+    /// 的信号量容量（`scheduler.rs` 的 `provider_semaphore`，`declared_cap`
+    /// 读取点在 :157-159）。`0` = 不声明，回落纯 config 值。
+    /// WHY 保留机器锁：本值经历「声明即生效(设计) → 全库无读取方(NOT-ENFORCED
+    /// 实测) → W5a 翻转为已强制(c61ce4d4)」三阶段，行为锁
+    /// `tests/tool_descriptor_concurrency_not_enforced.rs`（文件名保留历史锁名，
+    /// 内容已是生效断言）防止它静默腐烂回任何一侧。
     pub max_concurrency: usize,
+    /// Provider request-rate limit; `0` disables rate limiting.
+    #[serde(default)]
+    pub max_rps: u32,
+    /// Provider token-bucket burst; `0` disables rate limiting.
+    #[serde(default)]
+    pub max_burst: u32,
+    /// Scheduling/resource class for this tool.
+    #[serde(default)]
+    pub tool_class: ToolClass,
+    /// Declared resources. Unknown remains conservative for existing providers.
+    #[serde(default = "default_unknown_access")]
+    pub access: AccessSet,
     /// Optional JSON-schema text for the input.
     #[serde(default)]
     pub input_schema: Option<String>,
@@ -254,4 +289,107 @@ pub trait ToolProvider: Send + Sync {
         inv: &ToolInvocation,
         cancel: CancellationToken,
     ) -> Result<String, ToolError>;
+
+    /// 在 provider future 已 abort/drain 后执行清理。
+    ///
+    /// 默认 `Unknown`：仅取消 token 或丢弃本地 future 不能证明远端副作用已停止。
+    /// 能确认清理完成的 provider 必须显式返回 `Completed`。
+    async fn cleanup(&self, _inv: &ToolInvocation, _cancel: CancellationToken) -> CleanupState {
+        CleanupState::Unknown
+    }
+}
+
+/// [`ToolOutcome`] 终态 → L0 类型化结果 —— **单一映射真值**（W4b / ADR-325 D6）。
+///
+/// L7 持有 [`ToolOutcome`]（tool_plane 执行的终态），L0 持有
+/// `ToolExecResult`（执行器边界的 typed 终点）；本函数是两者之间唯一的
+/// 变体映射：`truncated` / `call_id` 直传（零解析损失——层间熔断细粒度
+/// 判定的数据面），`AskRequired` 的审批文案在此定形（归 Policy 层）。
+///
+/// WHY 放 L7 而非 L0：[`ToolOutcome`] 是 L7 类型，L0 不得上探（依赖铁律）；
+/// WHY `pub`：chimera-cli 统一适配器（L10）同源复用——两份映射迟早漂移。
+pub fn tool_outcome_to_exec_result(
+    outcome: ToolOutcome,
+    call_id: &str,
+) -> nexus_contracts::tool_result::ToolExecResult {
+    use nexus_contracts::tool_result::ToolExecStatus;
+    let (status, payload) = match outcome.status {
+        ToolStatus::Ok => (ToolExecStatus::Ok, outcome.payload),
+        ToolStatus::NotFound => (
+            ToolExecStatus::Routed(nexus_contracts::tool_dispatch::DispatchError::Route(
+                format!("tool not found: {}", outcome.tool),
+            )),
+            None,
+        ),
+        ToolStatus::InvalidArgs => (
+            ToolExecStatus::InvalidArgs {
+                tool: outcome.tool.clone(),
+                reason: outcome.error.clone().unwrap_or_default(),
+            },
+            None,
+        ),
+        ToolStatus::Denied => (
+            ToolExecStatus::Denied(nexus_contracts::tool_dispatch::DispatchError::Policy(
+                outcome.error.clone().unwrap_or_default(),
+            )),
+            None,
+        ),
+        ToolStatus::AskRequired => (
+            ToolExecStatus::Denied(nexus_contracts::tool_dispatch::DispatchError::Policy(
+                // WHY 保留 outcome.error 而非代换通用文案：error 是 runtime/
+                // provider 自算的拦截原因（policy 层 `ask_required: execpolicy…` /
+                // provider 层 `mcp tool requires explicit approval`）——代换会把
+                // 真归因丢在映射边界（V11 教训，run_plan_invocation 实测红）。
+                // error 缺席时才回退通用文案（fail-closed 方向不变）。
+                outcome.error.clone().unwrap_or_else(|| {
+                    format!(
+                        "approval required for {} (write-class or undeclared MCP tool)",
+                        outcome.tool
+                    )
+                }),
+            )),
+            None,
+        ),
+        ToolStatus::Timeout => (
+            ToolExecStatus::Timeout {
+                tool: outcome.tool.clone(),
+                deadline_ms: outcome.duration_ms,
+            },
+            None,
+        ),
+        ToolStatus::Cancelled => (
+            ToolExecStatus::Cancelled {
+                tool: outcome.tool.clone(),
+            },
+            None,
+        ),
+        ToolStatus::Overloaded => (
+            ToolExecStatus::Routed(nexus_contracts::tool_dispatch::DispatchError::Route(
+                format!(
+                    "overloaded for {}: {}",
+                    outcome.tool,
+                    outcome.error.unwrap_or_default()
+                ),
+            )),
+            None,
+        ),
+        ToolStatus::Skipped => (
+            ToolExecStatus::Routed(nexus_contracts::tool_dispatch::DispatchError::Route(
+                format!("tool call skipped: {}", outcome.tool),
+            )),
+            None,
+        ),
+        ToolStatus::ProviderError => (
+            ToolExecStatus::Provider(nexus_contracts::tool_dispatch::DispatchError::Transport(
+                outcome.error.clone().unwrap_or_default(),
+            )),
+            None,
+        ),
+    };
+    if let ToolExecStatus::Ok = status {
+        nexus_contracts::tool_result::ToolExecResult::ok(call_id, payload.unwrap_or_default())
+            .with_truncated(outcome.truncated)
+    } else {
+        nexus_contracts::tool_result::ToolExecResult::failed(call_id, status)
+    }
 }

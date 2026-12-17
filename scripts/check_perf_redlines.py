@@ -14,7 +14,8 @@
   redline     Part 2b: 实跑 [[redline_exec]] 的 bench 条目并按 assert_ns 断言
   ignored     #[ignore] 测试归属登记门 (slo-blocking/slo-daily/unignore/manual-only)
   emit-ignored 打印尚未登记的 #[ignore] 测试行（供登记表增量维护）
-  emit-slo-filter 从归属清单生成 slo-blocking 集的 nextest -E 过滤器表达式
+  emit-slo-filter 从归属清单生成 slo-blocking 集(A1 阻塞门)的 nextest -E 过滤器表达式
+  emit-slo-daily-filter 从归属清单生成 slo-daily 集(A2 每日观测门)的同一形式表达式
   all         lint + inventory + invariants + ignored (= --static-only, CI 阻塞门用)
   --selftest  夹具注入: 证明门"有牙齿"(未登记必红 / 幽灵登记必红 / 干净集必绿)
 
@@ -1299,14 +1300,15 @@ def mode_slo(redlines):
     """实跑 criterion bench, 解析 'time: [lo est up unit]' 并对 80% 红线断言。
 
     与退役中的 .ps1 Part 2 语义一致, 但单位解析改走 UNIT_TO_SEC 表
-    (消除 .sh 侧只认 'us' 的 1000 倍误判)。
+    (消除 .sh 侧只认 'us' 的 1000 倍误判)。Criterion 的 time 点估计是 median；SLO 条目可用 statistic 字段显式登记口径，输出必须原样展示，禁止把 median 称为 p95。
     """
     import subprocess
 
     print("=== Part 2: SLO bench assertions (80% of SLO as CI redline) ===")
     fails = skipped = 0
     for slo in redlines.get("slo", []):
-        print(f"\n  [SLO] {slo['name']} (target < {slo['slo_display']}, "
+        statistic = slo.get("statistic", "criterion point estimate")
+        print(f"\n  [SLO] {slo['name']} (statistic={statistic}, target < {slo['slo_display']}, "
               f"redline {slo['redline_display']})")
         cmd = ["cargo", "bench", "--package", slo["crate"], "--bench",
                slo["bench_file"], "--", "--noplot", "--quick", slo["filter"]]
@@ -1326,7 +1328,7 @@ def mode_slo(redlines):
             print(f"    [SKIP] unknown unit {unit!r} - extend UNIT_TO_SEC deliberately")
             continue
         est_sec = estimate * UNIT_TO_SEC[unit]
-        print(f"    measured: {estimate:g} {unit} = {est_sec:.9f} s")
+        print(f"    measured ({statistic}): {estimate:g} {unit} = {est_sec:.9f} s")
         # 80% 红线是**门**，不是标签：文件头部与 mode_slo docstring 都如此声明。
         # 旧实现把「redline < measured <= SLO」也打印 PASS，等于把 80% 线降级成注释；
         # 若某条在 80% 处不稳定，正确做法是登记 [[excluded]]（owner+expiry），
@@ -1707,6 +1709,39 @@ def mode_selftest():
                ("ps" in UNIT_TO_SEC,
                 parse_criterion_time("500.0 ps 600.0 ps 700.0 ps")),
                (True, (600.0, "ps")))
+
+        # 断言 25：A13 性能门契约（真实文件对拍，失败即 RED）
+        formal_bench = _read_text(os.path.join(ROOT, "crates/gsoe-evolution/benches/formal_gate_eval.rs"))
+        formal_kws = real_td["path_keywords"]["formal_gate"]
+        expect("selftest-26a formal gate keyword tracks /7 bench",
+               ("formal_gate/evaluate/7" in formal_kws and "/256" not in formal_kws
+                and "formal_gate/evaluate/7" in formal_bench), True)
+
+        rl04 = next(e for e in real_rl["redline"] if e["id"] == "RL-04")
+        rl04_text = _read_text(os.path.join(ROOT, rl04["file"]))
+        expect("selftest-26b RL-04 has a real 1K bench",
+               ("const LARGE_SIZE: usize = 1_000;" in rl04_text
+                and "fn single_thread_knn_latency" in rl04_text), True)
+
+        wiki_slo = next(e for e in real_rl["slo"] if e["bench_file"] == "wiki_knn_slo")
+        wiki_bench = _read_text(os.path.join(ROOT, "crates/repo-wiki/benches/wiki_knn_slo.rs"))
+        expect("selftest-26c wiki KNN outer gate is explicitly median",
+               (wiki_slo["name"], wiki_slo.get("statistic"), wiki_slo["filter"],
+                "median_latency" in wiki_bench),
+               ("wiki_knn_100k_median", "median", "wiki_knn_100k_slo/median_latency", True))
+
+        bench_wf = _read_text(BENCH_WORKFLOW_PATH)
+        expect("selftest-26d CI threshold gate uses strict",
+               "thresholds --strict" in bench_wf, True)
+        expect("selftest-26e bench PR paths cover repo-wiki and gsoe src",
+               all(path in bench_wf for path in (
+                   "crates/repo-wiki/src/**", "crates/gsoe-evolution/src/**")), True)
+
+        build_script = os.path.join(ROOT, "scripts/measure_build_time.py")
+        build_text = _read_text(build_script) if os.path.exists(build_script) else ""
+        expect("selftest-26f build-time baseline script is executable and records provenance",
+               all(token in build_text for token in (
+                   "wall_seconds", "cargo", "check", "--output", "commit", "dirty")), True)
 
         # 断言 9：真实表必绿（防止自测只测红路径而把真表测挂）
         rc = _capture(lambda: mode_lint(real_rl),)
@@ -2174,7 +2209,8 @@ def main(argv):
               "[--selftest|--static-only|MODE] [--json] [--strict] "
               "[--criterion-dir D] [--legacy-out F] [--emit-verdict-json F]")
         print("  MODE = all|static|lint|inventory|invariants|thresholds|compare|"
-              "slo|redline|ignored|emit-ignored|emit-slo-filter|emit-overlaps")
+              "slo|redline|ignored|emit-ignored|emit-slo-filter|"
+              "emit-slo-daily-filter|emit-overlaps")
         print(f"[UNDECIDABLE] 未知旗标: {' '.join(unknown)} —— 未执行任何判据；"
               "不把拼错的旗标降级成「跑默认模式」")
         return 2
@@ -2263,32 +2299,55 @@ def main(argv):
         print("\n".join(missing) if missing else "# registry already covers every ignored test")
         print(f"# unregistered: {len(missing)}")
         return 1 if missing else 0
-    if mode == "emit-slo-filter":
-        # 从归属清单生成 slo-blocking 集的 nextest -E 表达式，让 CI 工文件不再
-        # 手写第二份真值源（写死列表 = 清单与 workflow 必漂）。
+    if mode in ("emit-slo-filter", "emit-slo-daily-filter"):
+        # 从归属清单生成 nextest -E 表达式，让 CI 工文件不再手写第二份真值源
+        # （写死列表 = 清单与 workflow 必漂）。
         #
         # 两个实测约束（nextest 0.9.143，2026-08-31）:
         #   ① `binary(^name$)` 与 `binary(^pkg::name$)` 都零匹配（锚定式跟显示名不同形），
         #      而 `binary(name)` 可匹配；同理只有 `test(<name>)` 不锚定时生效。
         #   ② 因此改用**测试粒度 + 不锚定**，并靠下面的子串碰撞自证保证精确性：
-        #      若某 A1 测试名是其他 ignored 测试名的子串，一个算子会多选→必须拒绝生成。
+        #      若某目标测试名是其他 ignored 测试名的子串，一个算子会多选→必须拒绝生成。
+        #
+        # 两个 mode 的唯一差别是**取哪一态**（同一份代码 ⇒ 两门不会各自漂）:
+        #   emit-slo-filter       → slo-blocking（A1 集：release 阻塞门）
+        #   emit-slo-daily-filter → slo-daily  （A2 集：每日观测门）
+        # WHY A2 必须是**显式包含** slo-daily 集而不是 `not(A1)`:
+        #   `not(A1)` 会把 manual-only 一并选中（manual-only 的语义是「刻意不接入
+        #   自动通道」），与登记表 wired 字段自相矛盾；显式包含后 manual-only 不再
+        #   被每日 job 拉起（其中含需 >=8 GiB 内存的 100K 档，本就会超时）。
+        state = "slo-blocking" if mode == "emit-slo-filter" else "slo-daily"
         registry = read_pipe_table(IGNORED_FREEZE_PATH)
-        targets = sorted(
-            fn for (_crate, key), (state, _r) in registry.items() if state == "slo-blocking"
-            for _crate2, fn in [key.split("#")]
-        )
+        # WHY 去重（2026-12-04）:同一函数名可能出现在多个 crate 的登记表行里
+        # （nextest 的 `test()` 算子按**测试名**匹配，跨 binary 同名即同一个算子），
+        # 保留重复会让表达式里出现同一个算子两次 —— 语义无害但读起来像 bug。
+        targets = sorted({
+            fn for (_crate, key), (st, _r) in registry.items()
+            if st == state and "#" in key
+            for fn in [key.split("#")[1]]
+        })
         if not targets:
-            print("[FAIL] no slo-blocking entries in registry", file=sys.stderr)
+            print(f"[FAIL] no {state} entries in registry", file=sys.stderr)
             return 1
         all_names = sorted(
             fn for (_c, key), _v in registry.items() if "#" in key for fn in [key.split("#")[1]]
         )
+        # WHY 只与「非目标」名比对（2026-12-04 订正）:
+        #   `test()` 算子是不锚定子串匹配 —— 目标名 a 若为另一 ignored 名 b 的子串，
+        #   算子会连 b 一起选中。只有当 **b 不在本 target 集内**时这才是过选；
+        #   若 a、b 同属本集（例：test_is_active_hashset_o1_performance 与
+        #   test_is_active_hashset_o1_performance_hit 同为 slo-daily），选中两者
+        #   恰是本意 —— 旧口径会把这种合法同集前缀误判为碰撞并拒绝生成。
+        target_set = set(targets)
         collisions = [
-            (a, b) for a in targets for b in all_names if a != b and a in b
+            (a, b)
+            for a in targets
+            for b in all_names
+            if a != b and a in b and b not in target_set
         ]
         if collisions:
             for a, b in collisions:
-                print(f"[FAIL] slo-blocking name {a!r} is a substring of {b!r} "
+                print(f"[FAIL] {state} name {a!r} is a substring of non-target {b!r} "
                       "- `test()` filter is unanchored, so it would over-select", file=sys.stderr)
             return 1
         print(" | ".join(f"test({t})" for t in targets))

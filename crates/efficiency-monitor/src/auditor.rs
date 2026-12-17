@@ -43,6 +43,8 @@
 //!   AuditFindingRaised / HarnessReportGenerated(EventBus)
 //! ```
 
+use std::collections::BTreeMap;
+
 use dashmap::DashMap;
 use decb_governor::DecbGovernor;
 use event_bus::EventBus;
@@ -138,6 +140,19 @@ pub struct Finding {
     pub evidence: EvidenceKind,
     /// 修复建议(无需动作时为描述性文本)
     pub fix_hint: String,
+}
+
+/// RuntimeAuditor 只读快照。
+///
+/// 计数为各 DashMap 分片的弱一致视图,不发布事件、不改变审计状态。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AuditorSnapshot {
+    /// 事件类型到累计次数的有序映射。
+    pub event_counts: BTreeMap<&'static str, u64>,
+    /// 能力到累计使用次数的有序映射。
+    pub capability_uses: BTreeMap<String, u64>,
+    /// 已登记能力数量。
+    pub registered_capabilities: usize,
 }
 
 /// 五维度 Harness 报告(Qoder Better Harness 评估体系)
@@ -337,6 +352,23 @@ impl RuntimeAuditor {
         *self.capability_uses.entry(name.into()).or_insert(0) += 1;
     }
 
+    /// 返回只读计数快照,不发布 Finding/Report 事件。
+    pub fn snapshot(&self) -> AuditorSnapshot {
+        AuditorSnapshot {
+            event_counts: self
+                .event_counts
+                .iter()
+                .map(|entry| (*entry.key(), *entry.value()))
+                .collect(),
+            capability_uses: self
+                .capability_uses
+                .iter()
+                .map(|entry| (entry.key().clone(), *entry.value()))
+                .collect(),
+            registered_capabilities: self.registered_capabilities.len(),
+        }
+    }
+
     /// 审计单个能力:静态配置是否真正生效
     ///
     /// # 判定规则(证据纪律)
@@ -395,6 +427,10 @@ impl RuntimeAuditor {
     ///
     /// 五维度全部为事件计数启发式(可实测、可复现),findings 为全量能力审计结果。
     pub fn generate_report(&self) -> HarnessReport {
+        // 口径：这是**本进程内观察计数**——只统计经本进程 EventBus 投递并被订阅回调
+        // 观察到的事件，不聚合其他进程的同名事件，也不代表跨进程总量。
+        // 跨进程缺口的可复现证据与三条待裁决路径（severity 升级 / 通用落盘 sink /
+        // metrics 端点）见 ADR-359 DEC-L5-28 与 `auditor_cross_process_gap.rs`。
         let count = |name: &str| -> f32 {
             self.event_counts
                 .get(name)
@@ -478,14 +514,14 @@ impl RuntimeAuditor {
     /// 无观测既不给满分也不给零分,与五维同口径)。
     ///
     /// WHY 零消耗也取中性值(C-78/M58):利用率 0 有**两种**成因——「真的没花
-    /// 预算」与「根本没人记账」。实测生产侧 `record_consumption` 的调用数
-    /// **为 0**(`DecbCostCallback::record_cost` 无生产构造点),故生产利用率
-    /// 恒为 0;此时返回 1.0 等于把「无观测」记成「满分」,与五维的证据纪律相反。
-    /// 无观测一律给 NEUTRAL_SCORE;接上写侧(T-19)后本分支自然消失。
+    /// 预算」与「根本没人记账」。A-12 起生产侧由 `decb_governor::spawn_cost_subscriber`
+    /// 订阅 `StreamSessionCompleted` 调 `record_consumption`（CostCallback 仍无生产构造点）；
+    /// 无成本事件时仍为 0；此时返回 1.0 等于把「无观测」记成「满分」,与五维的证据纪律相反。
+    /// 无观测一律给 NEUTRAL_SCORE;写侧接通后仅在确实无成本事件时命中本分支。
     ///
-    /// ADR-276 D5：本维当前是**无载体**状态，不是「已评估且中性」——
+    /// ADR-276 D5（A-12 后状态更新）：写侧已由 cost_subscriber 接线；无成本事件时仍为中性——
     /// DECB 写侧（`DecbCostCallback::record_cost` / `record_consumption`）在生产
-    /// 零构造点，故 `total_consumption` 恒 0。NEUTRAL 在此的含义是「没有证据」，
+    /// 接线（A-12）；`total_consumption` 仅在无 `StreamSessionCompleted` 成本事件时为 0。NEUTRAL 在此的含义是「没有证据」，
     /// 不得被读成「预算纪律合格」。
     fn budget_discipline(&self) -> f32 {
         match self.decb.as_ref() {

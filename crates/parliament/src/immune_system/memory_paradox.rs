@@ -21,7 +21,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use crate::immune_system::types::{ParadoxProbe, ParadoxReport, ProbeType};
+use crate::immune_system::types::{ImmuneProbeType, ParadoxProbe, ParadoxReport};
 use crate::immune_system::StabilityMirror;
 
 // ============================================================
@@ -73,21 +73,16 @@ impl std::fmt::Debug for MemoryParadoxProbe {
 }
 
 impl ParadoxProbe for MemoryParadoxProbe {
-    fn probe_type(&self) -> ProbeType {
-        ProbeType::MemoryParadox
+    fn probe_type(&self) -> ImmuneProbeType {
+        ImmuneProbeType::MemoryParadox
     }
 
     fn detect<'a>(&'a self) -> Pin<Box<dyn Future<Output = ParadoxReport> + Send + 'a>> {
         Box::pin(async move {
             let degradation = self.mirror.degradation_level();
-            // WHY 使用 mirror.last_update_ts() 而非 SystemTime::now()：
-            //   探针需与事件时间戳保持同一时间坐标系。若用 SystemTime::now()（约 1.7e12 ms）
-            //   会导致测试注入的事件时间戳（如 1000ms）远小于当前时间,使滑动窗口
-            //   budget_exceeded_recent_count 始终返回 0（事件全部落在窗口外）。
-            //   镜像无事件时 last_update_ts() = 0,触发 insufficient_data 分支。
-            //   生产环境事件由 event-bus 后台任务推入镜像,时间戳取自事件接收时刻,
-            //   与 last_update_ts() 同源,无时间漂移问题。
-            let now_ms = self.mirror.last_update_ts();
+            // now_ms() 与事件到达时间戳同源：生产取单调 elapsed（无新事件时窗口仍推进过期），
+            // 独立单测取最后到达时间戳（合成时间戳无需真实等待）。
+            let now_ms = self.mirror.now_ms();
             let budget_recent = self
                 .mirror
                 .budget_exceeded_recent_count(BUDGET_EXCEEDED_WINDOW_MS, now_ms);
@@ -95,7 +90,7 @@ impl ParadoxProbe for MemoryParadoxProbe {
             // WHY 工程偏差：ContextRetrieved/AgentArchived 事件未扩展,
             //   使用 degradation_level + budget_exceeded 作为代理信号
             if degradation == 0 && budget_recent == 0 {
-                return ParadoxReport::insufficient_data(ProbeType::MemoryParadox);
+                return ParadoxReport::insufficient_data(ImmuneProbeType::MemoryParadox);
             }
 
             // WHY f32 全程：§4.4 #6 红线禁止 f32 隐式转 f64 比较
@@ -107,7 +102,7 @@ impl ParadoxProbe for MemoryParadoxProbe {
                 degradation, budget_recent
             );
 
-            ParadoxReport::new(ProbeType::MemoryParadox, rate.min(1.0), details)
+            ParadoxReport::new(ImmuneProbeType::MemoryParadox, rate.min(1.0), details)
         })
     }
 }
@@ -127,7 +122,7 @@ mod tests {
     fn test_memory_paradox_probe_type() {
         let mirror = Arc::new(StabilityMirror::new());
         let probe = MemoryParadoxProbe::new(mirror);
-        assert_eq!(probe.probe_type(), ProbeType::MemoryParadox);
+        assert_eq!(probe.probe_type(), ImmuneProbeType::MemoryParadox);
     }
 
     #[tokio::test]
@@ -136,7 +131,7 @@ mod tests {
         let probe = MemoryParadoxProbe::new(mirror);
         let report = probe.detect().await;
         assert!(report.insufficient_data);
-        assert_eq!(report.probe_type, ProbeType::MemoryParadox);
+        assert_eq!(report.probe_type, ImmuneProbeType::MemoryParadox);
         assert!(report.paradox_rate.abs() < 1e-6);
     }
 
@@ -144,7 +139,7 @@ mod tests {
     async fn test_memory_paradox_probe_detects_degradation() {
         let mirror = Arc::new(StabilityMirror::new());
         // 模拟降级触发（degradation=3 使 paradox_rate=0.45 明确落在 Warning 区间）
-        // WHY degradation=2 会使 paradox_rate=0.3（f32 边界值）,而 Severity::from_paradox_rate
+        // WHY degradation=2 会使 paradox_rate=0.3（f32 边界值）,而 ParadoxSeverity::from_paradox_rate
         //   用 `> 0.3` 严格大于判断,0.3 → Normal（非 Warning）。改为 3 使 0.45 > 0.3 → Warning。
         let event = NexusEvent::CsnSubstitutionTriggered {
             metadata: EventMetadata::new("csn-substitutor"),
@@ -166,7 +161,7 @@ mod tests {
         );
         assert_eq!(
             report.severity,
-            crate::immune_system::types::Severity::Warning
+            crate::immune_system::types::ParadoxSeverity::Warning
         );
     }
 
@@ -250,7 +245,7 @@ mod tests {
         );
         assert_eq!(
             report.severity,
-            crate::immune_system::types::Severity::Critical
+            crate::immune_system::types::ParadoxSeverity::Critical
         );
     }
 
@@ -261,5 +256,59 @@ mod tests {
         let probe2 = probe1.clone();
         // 共享同一 Arc
         assert!(Arc::ptr_eq(probe1.mirror(), probe2.mirror()));
+    }
+
+    #[tokio::test]
+    async fn test_memory_paradox_probe_monotonic_window_expires_without_new_events() {
+        // 固定原点 + 前向偏移：不依赖主机已运行时长，fresh-boot（<120s）同样真实执行断言。
+        let origin = std::time::Instant::now();
+        let event_offset_ms = (origin + std::time::Duration::from_secs(120))
+            .duration_since(origin)
+            .as_millis() as u64;
+        let query_offset_ms = (origin + std::time::Duration::from_secs(300))
+            .duration_since(origin)
+            .as_millis() as u64;
+        let exceeded = NexusEvent::BudgetExceeded {
+            metadata: EventMetadata::new("decb-governor"),
+            budget_type: "token".into(),
+            current: 1000,
+            limit: 1000,
+        };
+
+        // 生产单调原点路径：origin+120s 在 60s 窗口内，origin+300s 已滑出窗口。
+        let monotonic = Arc::new(StabilityMirror::with_monotonic_origin(origin));
+        monotonic.update_from_event(&exceeded, event_offset_ms);
+        assert_eq!(
+            monotonic.budget_exceeded_recent_count(BUDGET_EXCEEDED_WINDOW_MS, event_offset_ms),
+            1
+        );
+        assert_eq!(
+            monotonic.budget_exceeded_recent_count(BUDGET_EXCEEDED_WINDOW_MS, query_offset_ms),
+            0,
+            "origin+300s 时 origin+120s 的超支事件必须滑出 60s 窗口"
+        );
+
+        // 探针 detect() 路径：以非超支事件推进评估时钟至 query_offset_ms（期间无新超支事件）。
+        let mirror = Arc::new(StabilityMirror::new());
+        mirror.update_from_event(&exceeded, event_offset_ms);
+        let probe = MemoryParadoxProbe::new(Arc::clone(&mirror));
+        assert!(!probe.detect().await.insufficient_data);
+
+        mirror.update_from_event(
+            &NexusEvent::AgentTaskCompleted {
+                metadata: EventMetadata::new("test"),
+                from: "agent-1".into(),
+                to: "agent-0".into(),
+                task_id: "t-1".into(),
+                result_summary: "done".into(),
+            },
+            query_offset_ms,
+        );
+        assert_eq!(mirror.last_update_ts(), query_offset_ms);
+        let report = probe.detect().await;
+        assert!(
+            report.insufficient_data,
+            "无新超支事件推进至 origin+300s 后，旧超支必须滑出 60s 窗口，实际 = {report:?}"
+        );
     }
 }

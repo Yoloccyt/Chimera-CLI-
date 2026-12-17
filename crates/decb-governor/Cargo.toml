@@ -12,7 +12,6 @@ event-bus = { workspace = true }
 nexus-events = { workspace = true }
 tokio = { workspace = true, features = ["sync", "time", "rt"] }
 serde = { workspace = true, features = ["derive"] }
-serde_json = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 chrono = { workspace = true }
@@ -20,6 +19,7 @@ chrono = { workspace = true }
 [dev-dependencies]
 criterion = { workspace = true }
 proptest = { workspace = true }
+serde_json = { workspace = true }
 
 # criterion 基准测试目标 — 对应 SubTask 34.6
 [[bench]]

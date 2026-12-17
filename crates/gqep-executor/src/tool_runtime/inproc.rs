@@ -1,28 +1,43 @@
 //! 进程内派发器 — `ToolExecutor` 到 `ToolDispatcher` 的适配（T1-2）
 //!
-//! 传输环的最小落地形态：把「一次派发请求」翻译为一次 `ToolExecutor::execute`，
-//! 执行成功回填 `DispatchOutcome`，执行失败归因为
-//! [`DispatchError::Transport`]（传输层/实际执行失败，策略与沙箱的拒绝在读
-//! 到本层之前已由链上前置层归因完毕）。
+//! 传输环的最小落地形态：把「一次派发请求」翻译为一次执行器调用。W4b
+//! （ADR-325 D6）起走 [`ToolExecutor::execute_typed`] **typed 终点**：
+//! - 成功：回填 `DispatchOutcome`（**截断标志透传**——层间熔断细粒度判定）；
+//! - 失败：按 L0 `ToolExecStatus` 四层归因映射回 `DispatchError` **原生变体**
+//!   （legacy 实现经默认桥接 + `from_legacy_err` 前缀解析，逐字回环 proptest
+//!   已锁——四层文案不再被一刀切盖成 Transport 双前缀）。
+//!
+//! 策略与沙箱的拒绝在读到本层之前已由链上前置层归因完毕（`chain.rs` 顺序
+//! 不变量），本层映射只影响传输环之后到达的错误。
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+
+use nexus_contracts::tool_result::ToolExecStatus;
 
 use super::dispatch::{
     DispatchError, DispatchFuture, DispatchOutcome, DispatchRequest, ToolDispatcher,
 };
-use crate::toolplan_runner::ToolExecutor;
+use crate::toolplan_runner::{NodeExecCtx, PlanExecCtx, ToolExecutor};
 
 /// 进程内派发器 — 持有注入的工具执行器
 pub struct InProcDispatcher {
     /// 实际执行者（生产路径为 `ExecPolicyToolExecutor`，见 [`super::runtime`]）
     executor: Arc<dyn ToolExecutor>,
+    /// 派发序号 —— 合成 `call_id` 的唯一性来源（`{plan_id}-{node_id}` =
+    /// `dispatch-{seq}`）。WHY 需要唯一：适配器用它关联执行审计，非唯一
+    /// call_id 是 W2 登记过的 legacy 缺陷，本层不得复刻。
+    seq: AtomicU64,
 }
 
 impl InProcDispatcher {
     /// 新建 — 注入工具执行器
     #[must_use]
     pub fn new(executor: Arc<dyn ToolExecutor>) -> Self {
-        Self { executor }
+        Self {
+            executor,
+            seq: AtomicU64::new(0),
+        }
     }
 }
 
@@ -32,13 +47,56 @@ impl ToolDispatcher for InProcDispatcher {
         // 不克隆请求体 —— 派发是热路径，克隆 `args_json` 没有收益。
         let tool = req.tool_name.as_str();
         let args = req.args_json.as_str();
-        Box::pin(async move {
-            self.executor
-                .execute(tool, args)
-                .await
-                .map(|content_json| DispatchOutcome { content_json })
-                .map_err(DispatchError::Transport)
-        })
+        if self.executor.typed_terminal() {
+            // typed 快径（W4b / ADR-325 D6）：原生 typed 执行器——截断标志与
+            // 四层归因透传（成本与 legacy 同量级，且信息不丢）。
+            Box::pin(async move {
+                // 合成 dispatch 级节点上下文：派发面没有计划身份，`approve_writes=false`
+                // + `side_effect=None` 与 legacy `execute` 路径的审批口径逐位一致
+                // （fail-closed）；取消令牌缺省由执行器自决。
+                let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+                let node_id = seq.to_string();
+                let ctx = NodeExecCtx {
+                    plan: PlanExecCtx {
+                        plan_id: "dispatch",
+                        approve_writes: false,
+                        cancel: None,
+                    },
+                    node_id: &node_id,
+                    side_effect: None,
+                };
+                let result = self.executor.execute_typed(&ctx, tool, args).await;
+                match result.status {
+                    ToolExecStatus::Ok => Ok(DispatchOutcome {
+                        content_json: result.payload.unwrap_or_default(),
+                        truncated: result.truncated,
+                    }),
+                    // 四层归因原生变体（typed 实现零解析）——层归属不再被盖成 Transport
+                    ToolExecStatus::Denied(err)
+                    | ToolExecStatus::SandboxBlocked(err)
+                    | ToolExecStatus::Routed(err)
+                    | ToolExecStatus::Provider(err) => Err(err),
+                    // 精确执行态（超时/取消/参数错）在四环契约里没有专属环
+                    // （超时归 OpTimeoutExecutor 层、取消归调用方）——归 Transport
+                    // 并保留 Display 原文（文案自包含，不冒充别的层）。
+                    other => Err(DispatchError::Transport(other.to_string())),
+                }
+            })
+        } else {
+            // legacy 快径：未覆盖 typed 的执行器保持 legacy `execute` 直连——
+            // 分配数与 W4b 前逐位一致（R4-1 分配棘轮实测口径不变）。
+            #[allow(deprecated)]
+            Box::pin(async move {
+                self.executor
+                    .execute(tool, args)
+                    .await
+                    .map(|content_json| DispatchOutcome {
+                        content_json,
+                        truncated: false,
+                    })
+                    .map_err(DispatchError::Transport)
+            })
+        }
     }
 }
 

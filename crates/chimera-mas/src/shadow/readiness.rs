@@ -8,7 +8,7 @@
 //!
 //! 将解冻六要素组合为**单一可执行就绪判定**（供编排器/CLI 在解冻决策点调用）：
 //! 1. 熔断器 Armed（decay-engine ShadowModeCircuitBreaker，未跳闸）
-//! 2. 解冻范围 Allowed（gsoe UnfreezeGovernor，fail-closed 白名单含目标）
+//! 2. 解冻范围 Allowed（decay-engine UnfreezeGovernor，fail-closed 白名单含目标）
 //! 3. 阶段③ 前置齐备（chimera-mas Stage3Prerequisites，ADR-053 rev4）
 //! 4. 影子期 ≥ 14 天（ADR-043 硬约束）
 //! 5. r2_freeze_violation_e2e 绿（治理批准移除前的最后验证）
@@ -21,11 +21,11 @@
 //!
 //! # 依赖铁律
 //!
-//! L9 chimera-mas → L5 gsoe-evolution / L4 decay-engine（向下依赖合规，§2.2）。
+//! L9 chimera-mas → L4 decay-engine（验证器与 R2 治理 owner，向下依赖合规）。
 
+use decay_engine::r2_governance::unfreeze_governor::{UnfreezeDecision, UnfreezeGovernor};
+use decay_engine::r2_governance::unfreeze_scope::RlUpdateTarget;
 use decay_engine::shadow_breaker::{BreakerState, ShadowModeCircuitBreaker};
-use gsoe_evolution::unfreeze_governor::{UnfreezeDecision, UnfreezeGovernor};
-use gsoe_evolution::unfreeze_scope::RlUpdateTarget;
 
 use crate::shadow::orchestrator::Stage3Prerequisites;
 
@@ -48,7 +48,7 @@ pub struct R2UnfreezeReadinessInput {
 pub struct R2UnfreezeReadiness {
     /// 熔断器（decay-engine；Tripped = fail-closed 永久拒绝）
     pub breaker: ShadowModeCircuitBreaker,
-    /// 解冻范围治理器（gsoe；fail-closed 白名单）
+    /// 解冻范围治理器（L4 decay-engine；fail-closed 白名单）
     pub governor: UnfreezeGovernor,
     /// ADR-053 rev4 阶段③ 前置（chimera-mas）
     pub stage3: Stage3Prerequisites,
@@ -147,14 +147,14 @@ impl R2UnfreezeReadiness {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use decay_engine::r2_governance::unfreeze_scope::UnfreezeScope;
 
     #[test]
     fn ready_assembly_has_all_elements() {
         let readiness = R2UnfreezeReadiness::new(
             ShadowModeCircuitBreaker::new(),
             UnfreezeGovernor::new(
-                gsoe_evolution::unfreeze_scope::UnfreezeScope::frozen()
-                    .with_target(RlUpdateTarget::GsoeVariantSelection),
+                UnfreezeScope::frozen().with_target(RlUpdateTarget::GsoeVariantSelection),
             ),
             Stage3Prerequisites {
                 alpha_composite_calibrated: true,

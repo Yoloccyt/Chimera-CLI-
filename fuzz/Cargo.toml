@@ -64,6 +64,10 @@ gsoe-evolution = { path = "../crates/gsoe-evolution" }
 nexus-contracts = { path = "../crates/nexus-contracts" }
 # MCA M0 PR-6: sse_parse fuzz target(SSE 归一器,最热路径模糊防线,ADR-065)
 mca-gateway = { path = "../crates/mca-gateway" }
+# B3/ADR-313: ChimeraConfig 等 CLI 域配置类型唯一归属 chimera-cli(config.rs),
+# nexus-core 不再 re-export;config_section_parse target 的 ChimeraConfig 导入
+# 随宿主迁移(chimera-cli 拉入全树,故 Windows stub check 首跑编译较久)
+chimera-cli = { path = "../crates/chimera-cli" }
 
 # 序列化依赖(直接指定版本,fuzz crate 不在 workspace 内无法用 workspace = true)
 # W8 清理: serde 移除——各 target 仅直接使用 serde_json/rmp_serde,serde 为传递依赖

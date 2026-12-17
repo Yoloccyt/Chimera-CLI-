@@ -28,8 +28,9 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use gqep_executor::tool_plane::{
-    BoundedToolScheduler, ToolDescriptor, ToolError, ToolInvocation, ToolOrigin, ToolPriority,
-    ToolProvider, ToolRegistry, ToolRuntime, ToolRuntimeConfig, ToolScheduler, ToolStatus,
+    BoundedToolScheduler, SchedulerLimits, ToolDescriptor, ToolError, ToolInvocation, ToolOrigin,
+    ToolPriority, ToolProvider, ToolRegistry, ToolRuntime, ToolRuntimeConfig, ToolScheduler,
+    ToolStatus,
 };
 use nexus_contracts::tool_plan::SideEffectDecl;
 use proptest::prelude::*;
@@ -137,6 +138,11 @@ fn desc(name: &str, provider: &str, max_concurrency: usize) -> ToolDescriptor {
         side_effect: SideEffectDecl::ReadOnly,
         timeout_ms: 5_000,
         max_concurrency,
+        max_rps: 0,
+        max_burst: 0,
+        tool_class: nexus_contracts::spec::tool_access::ToolClass::Io,
+        // 乱序完成属性只依赖 provider 延迟，不依赖资源冲突。
+        access: nexus_contracts::spec::tool_access::AccessSet::default(),
         input_schema: None,
     }
 }
@@ -155,18 +161,24 @@ fn invocation(tool: &str, call_id: &str, args_json: &str) -> ToolInvocation {
     }
 }
 
-fn runtime_with(providers: Vec<Arc<dyn ToolProvider>>, cfg: ToolRuntimeConfig) -> Arc<ToolRuntime> {
+fn runtime_with(
+    providers: Vec<Arc<dyn ToolProvider>>,
+    limits: SchedulerLimits,
+    cfg: ToolRuntimeConfig,
+) -> Arc<ToolRuntime> {
     let mut registry = ToolRegistry::new();
     for provider in providers {
         registry.register(provider).expect("register provider");
     }
-    let scheduler: Arc<dyn ToolScheduler> = Arc::new(BoundedToolScheduler::new(
-        cfg.interactive_inflight,
-        cfg.background_inflight,
-        cfg.max_waiters,
-        cfg.max_provider_inflight,
-    ));
-    Arc::new(ToolRuntime::new(Arc::new(registry), None, scheduler, cfg))
+    let scheduler: Arc<dyn ToolScheduler> = Arc::new(BoundedToolScheduler::from_limits(limits));
+    Arc::new(ToolRuntime::new(
+        Arc::new(registry),
+        Arc::new(seccore::execpolicy::ExecPolicy::with_default_action(
+            seccore::execpolicy::PolicyAction::Allow,
+        )),
+        scheduler,
+        cfg,
+    ))
 }
 
 /// Current-thread runtime: the yield-scheduling in property 2 is only
@@ -192,7 +204,7 @@ proptest! {
         cap in 0usize..48,
     ) {
         let cfg = ToolRuntimeConfig { max_payload_bytes: cap, ..Default::default() };
-        let runtime = runtime_with(vec![Arc::new(EchoProvider)], cfg);
+        let runtime = runtime_with(vec![Arc::new(EchoProvider)], SchedulerLimits::default(), cfg);
         let invocation = invocation("echo.echo", "c-1", &payload);
 
         let outcome = block_on(runtime.invoke(invocation, &CancellationToken::new()));
@@ -229,13 +241,18 @@ proptest! {
             calls: Arc::clone(&calls),
         });
         let cfg = ToolRuntimeConfig {
-            interactive_inflight: YIELDS,
-            background_inflight: YIELDS,
-            max_provider_inflight: YIELDS,
-            max_waiters: YIELDS * 4,
             ..Default::default()
         };
-        let runtime = runtime_with(vec![provider], cfg);
+        let runtime = runtime_with(
+            vec![provider],
+            SchedulerLimits {
+                interactive_inflight: YIELDS,
+                background_inflight: YIELDS,
+                max_provider_inflight: YIELDS,
+                max_waiters: YIELDS * 4,
+            },
+            cfg,
+        );
         let invocations = (0..n)
             .map(|i| invocation("inv.inv", &format!("c-{i}"), &i.to_string()))
             .collect();

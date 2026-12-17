@@ -596,10 +596,15 @@ impl MasError {
     ///
     /// ## 使用示例
     ///
-    /// ```ignore
-    /// match err {
-    ///     e if e.is_recoverable() => retry_or_fallback(e),
-    ///     e => escalate(e), // 不可恢复:终止或上报治理层
+    /// ```
+    /// use chimera_mas::error::MasError;
+    ///
+    /// fn handle(err: MasError) {
+    ///     if err.is_recoverable() {
+    ///         // 调用方实施重试或降级
+    ///     } else {
+    ///         // 不可恢复:终止或上报治理层
+    ///     }
     /// }
     /// ```
     pub fn is_recoverable(&self) -> bool {

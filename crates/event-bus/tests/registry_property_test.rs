@@ -15,7 +15,7 @@
 //! 2. **序列化往返恒等**:MessagePack(ADR-004 权威线格式)与 JSON 双格式
 //!    往返必须恒等 —— serde 线格式零变更的机器可执行证明。
 //!
-//! 全量 145 变体的计数/分布/Critical 双清单互锁由
+//! 全量 150 变体的计数/分布/Critical 双清单互锁由
 //! tests/variant_count_test.rs 守护(原样通过,本文件不改其检测手段);
 //! 本文件代表性变体集横跨全部 10 类 topic × 3 级 severity,并逐变体
 //! 钉死 (type_name, severity, topic) 三元组 —— 捕获"两个 Normal 变体
@@ -84,11 +84,8 @@ fn representative_events() -> Vec<NexusEvent> {
             veto_reason: "r".into(),
             frozen_capabilities: vec![],
         },
-        NexusEvent::ErrorSignatureMatched {
-            metadata: meta(),
-            error_hash: "h".into(),
-            matched_card_ids: vec![],
-        },
+        // ADR-333 前批 U3(2026-11-22,用户书面授权): ErrorSignatureMatched 已退役,
+        // 代表性样本随删(原序数 142 空洞;Critical/Security 三元组钉死行同步移除)。
         // ---- Execution ----
         NexusEvent::OperationProduced {
             metadata: meta(),
@@ -216,11 +213,7 @@ fn test_representative_classification_pinned() {
             EventTopic::Security,
         ),
         ("SkepticVeto", EventSeverity::Critical, EventTopic::Security),
-        (
-            "ErrorSignatureMatched",
-            EventSeverity::Critical,
-            EventTopic::Security,
-        ),
+        // ADR-333 前批 U3:"ErrorSignatureMatched" 定级行已随变体退役。
         (
             "OperationProduced",
             EventSeverity::Normal,
