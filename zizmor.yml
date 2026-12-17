@@ -6,9 +6,9 @@
 #       pull_request_target 误配置等)保持默认严重度。若未来引入 renovate,
 #       应移除本 remap 并启用 hash pinning。
 rules:
-  unpinned-uses:
-    remap:
-      severity: low
+  # (2026-12-17) 已移除 unpinned-uses 的 remap：全量 action 引用已按 SHA 钉定
+  # （每个 workflow 的 uses 行尾保留原 tag 注释，便于阅读与 dependabot 升级），
+  # 该规则须以默认严重度真实拦截未钉 SHA 的引用，而不是被降级成 low。
   excessive-permissions:
     ignore:
       # release.yml:20 —— 创建 GitHub Release 的必要权限(softprops/action-gh-release 需 contents: write)
