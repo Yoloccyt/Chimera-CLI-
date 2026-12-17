@@ -27,7 +27,7 @@ L6  kvbsr-router           BACKEND=memory   PROD=2   CONS=1   MATURITY=TRUE  :: 
 L6  omega-learner          BACKEND=memory   PROD=1   CONS=0   MATURITY=TRUE  :: NEXUS-OMEGA L6 学习层 — omega-learner Bandit 六接缝
 L6  osa-coordinator        BACKEND=memory   PROD=1   CONS=2   MATURITY=TRUE  :: 全维稀疏协调器 — 工具/上下文/记忆/审计/预算五维度稀疏化调度
 L6  sesa-router            BACKEND=memory   PROD=1   CONS=0   MATURITY=TRUE  :: SESA 子专家稀疏激活 — 对专家子集进行稀疏化激活以降低计算开销
-L7  gqep-executor          BACKEND=memory   PROD=4   CONS=1   MATURITY=NOT-IMPL-CN|SIMPLIFIED-CN :: 聚集查询执行协议 — 并发异步操作的聚集汇聚与超时治理
+L7  gqep-executor          BACKEND=memory   PROD=4   CONS=1   MATURITY=SIMPLIFIED-CN :: 聚集查询执行协议 — 并发异步操作的聚集汇聚与超时治理
 L7  mtpe-executor          BACKEND=memory   PROD=3   CONS=0   MATURITY=DEFERRED|PLACEHOLDER-CN|PSEUDO|SIMPLIFIED-CN :: 多步预测执行 — 多 Token 预测的执行器,加速推理吞吐
 L7  nexus-subagent         BACKEND=memory   PROD=0   CONS=1   MATURITY=TRUE  :: nexus-subagent — 类型化 SubAgent 运行时 + Task Auction 市场（P3-T9，v4.0 WI-25）
 L7  pvl-layer              BACKEND=memory   PROD=3   CONS=2   MATURITY=PLACEHOLDER-CN|SIMPLIFIED-CN :: 生产验证闭环 — 并行流式生成与验证的 Producer-Verifier 循环

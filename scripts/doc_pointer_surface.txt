@@ -8,4 +8,7 @@ agents.md  # root agent instruction file (always loaded)
 .claude/CLAUDE.md  # project commands + release checklist
 .trae/rules/nuxus规则.md  # 速查规则, cited by the two files above
 docs/architecture/CODE_WIKI.md  # architecture authority source
-docs/architecture/CHIMERA_架构减法与职责重组设计方案_v2.30.md  # current batch deliverable
+# (2026-12-17) 移除 docs/architecture/CHIMERA_架构减法与职责重组设计方案_v2.30.md：
+# 该文档按仓库 .gitignore 的 *.md 策略只在本地保留、不入远程仓库，干净克隆里不存在，
+# 而本门只对**仓内可读**的文档判锚点 ⇒ 登记一个仓内不存在的路径只会让门崩成
+# 「不可判定」（ValueError: surface doc missing），从而停止审查其余 6 份文档。

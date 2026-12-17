@@ -191,11 +191,11 @@ def scan_tables(rel_doc):
     what scripts/retired_crate_residue.txt had to be designed around.
 
     WHY it matters: the truncation is invisible in raw text and only shows when
-    the table renders, and these seven files are the instruction surface humans
+    the table renders, and these six files are the instruction surface humans
     and agents read before touching the code.
 
     KNOWN BOUNDARY: only triple-backtick fences are recognised. The tilde fence
-    dialect measures 0 occurrences across the seven surface docs (2026-09-24), so
+    dialect measures 0 occurrences across the six surface docs (2026-09-24), so
     handling it would be code for a case that cannot happen here; if a `~~~`
     block is ever introduced, a `|---|` inside it would read as a table header.
     """
