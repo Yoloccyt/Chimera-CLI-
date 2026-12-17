@@ -2300,3 +2300,17 @@ concurrency = 4
 resource = "io"
 exclusive = ""
 note = "发布门序守卫：docker.needs ⊇ [build,test] 且 release.needs ⊇ [build,test,docker,dual-build]；--selftest 旧样式负例必红（rc=1 双发现），不可解析退 2 不判绿"
+
+[[gate]]
+id = "G-175"
+spec_ref = "L8 重构 spec deep-refactor-l8-parliament-round2/round3（ADR-394~397/ADR-399，C1~C5 治理不变量守卫）"
+cmd = "{python} scripts/check_l8_governance_invariants.py"
+expect = 0
+kind = "light"
+timeout_s = 300
+test_kind = "cross_crate"
+group = "governance"
+concurrency = 4
+resource = "io"
+exclusive = ""
+note = "L8 治理不变量五条判据：C1 governor.rs switch_tier 冷却 early-return 前必须经 is_critical_escalation 守卫（紧急降级不被滞后吞掉）/ C2 types.rs 定义 BudgetConsumption::from_session_micro 除以 MICRO_PER_CENT 且仅 cost_subscriber 调用、全 crate 禁 context_load_count: ttft_ms 与已删 DecbCostCallback/cost_callback 重引入（cost_callback.rs 缺失为预期态，存在即违规） / C3 debate/pipeline.rs run_deliberation 投票期 Consensus::Vetoed 分支必须调用 publish_skeptic_veto_event 且 mod.rs 前置否决发布在位 / C4 parliament src/** 禁 async_trait 且 Cargo.toml 全段禁 async-trait 键 / C5 ImmuneSystem 禁自持 membrane_thickness 字段、膜厚唯一真值源为 MembraneController；复用 check_l0_purity 词法屏蔽注释/字符串/#[cfg(test)]，锚点或文件缺失退 2"

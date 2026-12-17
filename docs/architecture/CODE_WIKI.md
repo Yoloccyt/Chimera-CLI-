@@ -635,9 +635,9 @@ L1   Core ─────── nexus-core · event-bus · nexus-events · nexus
 | **架构层** | L8 Parliament |
 | **核心职责** | 动态紧急预算治理器(DECB)，预算超限检测、溢出处理、紧急预算调整 |
 | **关键文件** | [lib.rs](file:///d:/Chimera%20CLI/crates/decb-governor/src/lib.rs) · [governor.rs](file:///d:/Chimera%20CLI/crates/decb-governor/src/governor.rs) · [overflow.rs](file:///d:/Chimera%20CLI/crates/decb-governor/src/overflow.rs) |
-| **关键类型** | `DecbGovernor` · `OverflowDetector` · `DecbCostCallback` |
+| **关键类型** | `DecbGovernor` · `OverflowDetector` · `BudgetConsumption`（`DecbCostCallback` 已按 Q-R2-4 删除；成本记账唯一入口 `spawn_cost_subscriber` + `from_session_micro`） |
 | **关键方法** | `DecbGovernor::compute_budget()` · `DecbGovernor::current_tier()` · `DecbGovernor::determine_tier()` |
-| **主要依赖** | tokio · serde · serde_json · thiserror · chrono · tracing · event-bus · nexus-contracts · nexus-events |
+| **主要依赖** | tokio · serde · thiserror · chrono · tracing · event-bus · nexus-contracts · nexus-events（dev：serde_json · criterion · proptest） |
 
 > **🔴 红线**: `BudgetExceeded` 事件的 `severity()` 必须返回 `EventSeverity::Critical`，强制走mpsc通道确保送达。
 
@@ -666,6 +666,21 @@ L1   Core ─────── nexus-core · event-bus · nexus-events · nexus
 | **长函数拆分与门禁转正（ADR-394~397 / G-175）** | T9（`f7a3c0e7`）拆分 `generate_opinion`/`run_deliberation`/`default_rules` 并补纳 `deliberate_with_policy`(130→97)/`deliberate_with_override`(167→92)，生产面 **>100 行函数 = 0**；G-175 `check_l8_governance_invariants.py` C1~C5 真树 rc=0、selftest **35/35**（C2 非 UTF-8 显式退 2，C3 排除 helper 定义误判）；T0~T8 评审 Minor 全清零 |
 | **终态测试（2026-12-17 实测）** | `parliament` **807 passed / 0 failed / 5 ignored**（lib 635 + 集成 163 + doctest 9）；`decb-governor` **133 passed / 0 failed / 3 ignored**；根 E2E `week5_event_flow` **4/4**；clippy `-D warnings` / fmt / manifest schema(172) / 依赖铁律 / 外内环棘轮(5=5) 全 rc=0；`parliament` 成熟度计数不变（`NOT-IMPL-CN=3`、`PLACEHOLDER-CN=10`） |
 | **未提交与待办边界** | `scripts/gate_manifest.toml` 的 G-175 块因含 L7 未提交 G-173 块保留工作树未提交；`CHANGELOG.md` 按仓规仅落盘不入库；Q-R2-1~5、TUI `ratio=` 硬编码标签、Critical mpsc+broadcast 双通道镜像计数留待后续批次 |
+
+#### L8 Parliament Round 3 收口（2026-12-17 · ADR-398/399）
+
+> 纯追加；完整追踪矩阵与 bench 对照见 `docs/reports/l8-round3-closure-report.md`。
+
+| 项 | 说明 |
+|---|---|
+| **死 API 减法与门禁（ADR-399 D1/D5）** | 删除零生产构造的 `DecbCostCallback`/`cost_callback.rs`（BREAKING，Q-R2-4）；成本记账唯一入口 `spawn_cost_subscriber` → `BudgetConsumption::from_session_micro`（`÷ MICRO_PER_CENT=10_000`）；`serde_json` 移至 dev-deps；对拍测试改写为 `tests/cost_accounting.rs`；G-175 C2 改为「单路径 + 禁重引入」（`cost_callback.rs` 缺失为预期态，重现或生产码残留即 rc=1），selftest 35/35 |
+| **Critical 双通道去重（ADR-399 D2）** | `ImmuneSystem` 双通道消费任务共享 `EventIdDedup`（容量 4096 对齐 `CRITICAL_CHANNEL_CAPACITY`，按 `EventMetadata.event_id` 去重），同一 Critical 事件经 mpsc+broadcast 只记一次；`StabilityMirror::update_from_event` 独立语义不变 |
+| **非规范 position 熵桶（ADR-399 D3）** | `VoteCounter::compute_quality` 对非弃权意见按 `position > 0.5` 分侧入熵桶（0.25/0.75 不再漏出，canonical `{0,0.5,1}` 不变，NaN 落 w0 fail-closed） |
+| **公开类型消歧（ADR-399 D4）** | `ImmuneProbeType` / `ParadoxSeverity` / `ParadoxDashboardReport`；旧名 `ProbeType` / `Severity` / `ParadoxRiskReport` 仅作模块内 deprecated 类型别名保留（下一 major 移除），根导出不变，枚举变体集/`#[non_exhaustive]` 不变 |
+| **边界契约（ADR-398）** | 固定 L8 职责/非职责与 L0/L1 依赖边界；Q-R2-1/2/3、T-15 研究面、事件契约与 v3.4.0 历史蓝图处置逐条裁决（跨层本轮不改） |
+| **终态测试（2026-12-17 实测）** | `parliament` **814 passed / 0 failed / 5 ignored**（lib 642 + 集成 163 + doctest 9）；`decb-governor` **132 passed / 0 failed / 3 ignored**（lib 107 + 集成 24 + doctest 1）；`chimera-mas immune_system_facade_test` 7/7；clippy `-D warnings` / fmt / G-175 / 依赖铁律 / manifest schema 全 rc=0 |
+| **bench（单轮 pre/post，待校准）** | `l8-r3-pre` → `l8-r3-post`：`debate` 最高 27.704 µs（`deliberate_concurrent_10`）< 100 µs CI 门；`deliberate_low_risk +2.34%`；`full_50tasks -2.62%`；`deliberate_veto_path +13.85%`、`compute_budget/urgent +5.15%` 等标 `[待校准]`（单轮跨时段，非交错 A/B，未改阈值/冻结表） |
+| **待办** | Q-R3-1 bench 升格（待 L6/L7 收口）、Q-R3-2 跨层 Q-R2-1/2/3、Q-R3-3 auditor 注释、`budget_compute`/`variant_route` 仍 dev-only |
 
 ***
 
