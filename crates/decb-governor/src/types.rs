@@ -132,7 +132,7 @@ impl BudgetConsumption {
         }
     }
 
-    /// 从会话微元成本构造消耗记录（callback 与 subscriber 共用的唯一换算入口）
+    /// 从会话微元成本构造消耗记录（`spawn_cost_subscriber` 的单一换算入口）
     ///
     /// 按 `MICRO_PER_CENT`（1 美分 = 10,000 微元）折算为美分；
     /// 首 Token 延迟属于时延指标而非上下文加载，不计入 `context_load_count`。

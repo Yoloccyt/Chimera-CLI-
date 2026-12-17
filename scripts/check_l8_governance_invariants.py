@@ -6,7 +6,9 @@
 #   L8 Parliament Round 2 修复的五类缺陷都能通过编译与既有单测，单靠 reviewer
 #   肉眼无法防止回潮：
 #     C1  DECB 冷却期一刀切 early-return，把紧急降级/关键升级一并吞掉；
-#     C2  成本回算双路径各自手搓 BudgetConsumption（微元未换算、ttft_ms 冒充上下文加载）；
+#     C2  成本记账双路径手搓/残留已删 DecbCostCallback（微元未换算、ttft_ms 冒充上下文加载）；
+#         现单路径：from_session_micro（÷MICRO_PER_CENT）仅 cost_subscriber 调用，
+#         cost_callback.rs 已删（Q-R2-4），重现或标识符残留即违规；
 #     C3  投票期 Consensus::Vetoed 只改返回值、不发 SkepticVeto（前置否决有发、投票否决静默）；
 #     C4  parliament 残留 async-trait 宏依赖（原生 async fn in trait 已可替代）；
 #     C5  ImmuneSystem 自持 membrane_thickness: AtomicU8，与 MembraneController 双真值源。
@@ -41,6 +43,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 GOVERNOR_RS = "crates/decb-governor/src/governor.rs"
 TYPES_RS = "crates/decb-governor/src/types.rs"
+# Q-R2-4（ADR-399）：DecbCostCallback 已删除；该文件缺失是预期态，存在即违规（非必需文件）
 COST_CALLBACK_RS = "crates/decb-governor/src/cost_callback.rs"
 COST_SUBSCRIBER_RS = "crates/decb-governor/src/cost_subscriber.rs"
 DECB_SRC = "crates/decb-governor/src"
@@ -207,7 +210,7 @@ def check_c1(root):
 def check_c2(root):
     findings = []
     undecidable = False
-    for rel in (TYPES_RS, COST_CALLBACK_RS, COST_SUBSCRIBER_RS):
+    for rel in (TYPES_RS, COST_SUBSCRIBER_RS):
         if not (Path(root) / rel).is_file():
             findings.append("[C2] UNDECIDABLE: %s 不存在" % rel)
             undecidable = True
@@ -217,6 +220,13 @@ def check_c2(root):
         undecidable = True
     if undecidable:
         return 2, findings
+
+    # Q-R2-4（ADR-399）：cost_callback.rs 缺失是预期态，不判 2；重现即违规
+    if (Path(root) / COST_CALLBACK_RS).exists():
+        findings.append(
+            "[C2] %s 重新出现：DecbCostCallback 已删除（Q-R2-4），成本记账唯一入口为 cost_subscriber"
+            % COST_CALLBACK_RS
+        )
 
     types_code, err = _read_prod(root, TYPES_RS)
     if err:
@@ -243,19 +253,18 @@ def check_c2(root):
                 % (TYPES_RS, _line_of(types_code, impl_open + fn_span[1]))
             )
 
-    for rel in (COST_CALLBACK_RS, COST_SUBSCRIBER_RS):
-        cb_code, err = _read_prod(root, rel)
-        if err:
-            findings.append("[C2] " + err)
-            undecidable = True
-            continue
-        if not re.search(r"\bBudgetConsumption::from_session_micro\s*\(", cb_code):
-            findings.append(
-                "[C2] %s 未调用 BudgetConsumption::from_session_micro（成本回算双路径未共用同一换算入口）"
-                % rel
-            )
+    sub_code, err = _read_prod(root, COST_SUBSCRIBER_RS)
+    if err:
+        findings.append("[C2] " + err)
+        undecidable = True
+    elif not re.search(r"\bBudgetConsumption::from_session_micro\s*\(", sub_code):
+        findings.append(
+            "[C2] %s 未调用 BudgetConsumption::from_session_micro（成本记账单路径缺少统一换算入口）"
+            % COST_SUBSCRIBER_RS
+        )
 
     assign_re = re.compile(r"\bcontext_load_count\s*:\s*ttft_ms\b")
+    forbidden_re = re.compile(r"\b(?:DecbCostCallback|cost_callback)\b")
     for path in src_files:
         rel = path.relative_to(Path(root)).as_posix()
         fcode, err = _read_prod(root, rel)
@@ -266,6 +275,11 @@ def check_c2(root):
         for m in assign_re.finditer(fcode):
             findings.append(
                 "[C2] %s:%d 将 ttft_ms 赋给 context_load_count（首 Token 延迟不是上下文加载次数）"
+                % (rel, _line_of(fcode, m.start()))
+            )
+        for m in forbidden_re.finditer(fcode):
+            findings.append(
+                "[C2] %s:%d 残留已删除的 DecbCostCallback/cost_callback 标识符（Q-R2-4 禁止重引入）"
                 % (rel, _line_of(fcode, m.start()))
             )
     if undecidable:
@@ -512,7 +526,7 @@ def check_c5(root):
 def run_all(root):
     checks = (
         ("C1", "DECB 关键升级豁免冷却 (ADR-394)", check_c1),
-        ("C2", "DECB 成本换算与上下文计数统一 (ADR-394)", check_c2),
+        ("C2", "DECB 成本单路径与禁重引入 (ADR-394/ADR-399)", check_c2),
         ("C3", "投票否决发布 SkepticVeto (ADR-395)", check_c3),
         ("C4", "parliament 零 async-trait 残留 (ADR-397)", check_c4),
         ("C5", "膜厚单一真值源 MembraneController (ADR-396)", check_c5),
@@ -609,20 +623,10 @@ impl BudgetConsumption {
 }
 """
 
-_CALLBACK_FIXED = """\
-use crate::types::BudgetConsumption;
+_CALLBACK_FORBIDDEN = """\
+pub struct DecbCostCallback;
 impl DecbCostCallback {
-    pub fn record_cost(&self, route_key: &str, cost_micro: u64, _ttft_ms: u32) {
-        // 旧写法 context_load_count: ttft_ms as u64 已废弃（注释不得误报）
-        let consumption = BudgetConsumption::from_session_micro(cost_micro);
-        let _ = self.governor.record_consumption(&consumption);
-    }
-}
-#[cfg(test)]
-mod tests {
-    fn legacy_fixture_only_in_test() {
-        let _ = BudgetConsumption { token_count: 0, tool_call_count: 0, context_load_count: ttft_ms, total_cost: 0.0 };
-    }
+    pub fn record_cost(&self, _route_key: &str, _cost_micro: u64, _ttft_ms: u32) {}
 }
 """
 
@@ -727,7 +731,6 @@ def _write_fixture(root, overrides=None):
     files = {
         GOVERNOR_RS: _GOVERNOR_FIXED,
         TYPES_RS: _TYPES_FIXED,
-        COST_CALLBACK_RS: _CALLBACK_FIXED,
         COST_SUBSCRIBER_RS: _SUBSCRIBER_FIXED,
         DECB_SRC + "/overflow.rs": "pub struct OverflowDetector;\n",
         PIPELINE_RS: _PIPELINE_FIXED,
@@ -795,11 +798,8 @@ def selftest():
              1, {TYPES_RS: _TYPES_FIXED.replace("from_session_micro", "from_legacy")}, "[C2]")
     run_case("C2 负例: from_session_micro 未除以 MICRO_PER_CENT → rc=1",
              1, {TYPES_RS: _TYPES_FIXED.replace("/ MICRO_PER_CENT", "/ 1_000_000.0")}, "[C2]")
-    run_case("C2 负例: cost_callback.rs 仍手搓 struct 且 ttft_ms as u64 → rc=1",
-             1, {COST_CALLBACK_RS: _CALLBACK_FIXED.replace(
-                 "let consumption = BudgetConsumption::from_session_micro(cost_micro);",
-                 "let consumption = BudgetConsumption { token_count: 0, tool_call_count: 0, context_load_count: ttft_ms as u64, total_cost: cost_micro as f64 };"
-             )}, "[C2]")
+    run_case("C2 负例: 重现 cost_callback.rs（Q-R2-4 禁止重引入）→ rc=1",
+             1, {COST_CALLBACK_RS: _CALLBACK_FORBIDDEN}, "[C2]")
     run_case("C2 负例: cost_subscriber.rs 未走 from_session_micro → rc=1",
              1, {COST_SUBSCRIBER_RS: _SUBSCRIBER_FIXED.replace(
                  "BudgetConsumption::from_session_micro(cost_actual_micro)",
@@ -814,8 +814,8 @@ def selftest():
              2, {COST_SUBSCRIBER_RS: None}, "UNDECIDABLE")
     run_case("C2 不可判定: types.rs 非 UTF-8 字节 → rc=2 显式返回而非 TypeError",
              2, {TYPES_RS: b"\xff\xfe\x80"}, "UNDECIDABLE")
-    run_case("C2 不可判定: cost_callback.rs 非 UTF-8 字节 → rc=2 显式返回而非 TypeError",
-             2, {COST_CALLBACK_RS: b"\xff\xfe\x80"}, "UNDECIDABLE")
+    run_case("C2 负例: 生产码残留 DecbCostCallback 标识符（#[cfg(test)] 提及不豁免）→ rc=1",
+             1, {DECB_SRC + "/lib.rs": "pub use crate::DecbCostCallback;\n#[cfg(test)]\nmod tests { fn t() { let _ = DecbCostCallback; } }\n"}, "[C2]")
 
     # 3) C3 负例与 match 臂变体
     run_case("C3 负例: pipeline.rs 无投票否决分支 → rc=1",

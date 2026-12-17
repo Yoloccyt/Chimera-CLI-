@@ -43,8 +43,6 @@
 #![warn(missing_docs, clippy::all)]
 
 pub mod config;
-/// DECB 成本回算 — 将实际成本回写到 decb-governor 的预算核算
-pub mod cost_callback;
 /// DECB 成本事件订阅器（消费 StreamSessionCompleted）
 pub mod cost_subscriber;
 pub mod error;
@@ -54,7 +52,6 @@ pub mod types;
 
 // === 关键类型重导出,简化外部导入 ===
 pub use config::DecbConfig;
-pub use cost_callback::DecbCostCallback;
 pub use cost_subscriber::{spawn_cost_subscriber, MICRO_PER_CENT};
 pub use error::{DecbError, DecbErrorKind};
 pub use governor::DecbGovernor;
