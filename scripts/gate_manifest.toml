@@ -1461,7 +1461,7 @@ test_kind = "cross_crate"
 group = "l0-contract"
 concurrency = 8
 resource = "io"
-note = "L0 ImmutableSurface（harness_spec.rs）与 event-bus bus.rs::is_critical_mpsc_event 的双向集合对拍。为什么需要：ADR-212 §7.1 把 ImmutableSurface Critical 覆盖抬到 17（= 16 mpsc 旁路 + CheckpointSaved），但 bus 侧五把锁全部活在 event-bus 域内——新增一个 mpsc-Critical 变体时 bus 侧判红而 L0 侧静默，spec 对一条通道保障事件的「不可进化」承诺可在无人注意下失效（B-P1-5 修的正是同类洞）。判据两向皆红：MISSING（mpsc 变体不在 ImmutableSurface）/ EXTRA（L0 覆盖既非 mpsc 又无 broadcast-only 登记行——任何此类新增都是刻意动作，须付出带理由的登记行成本，同提交）。解析同源：注释/字符串经 G-99 同一 blank_rust 词法器剔除（注释里出现 NexusEvent::GhostVariant { .. } 不算数、RedlineCriticalEventMpsc 因不以 Critical 开头天然排除）；bus 侧解析出的臂集与同文件 CRITICAL_MPSC_VARIANTS 计数常量互锁（不一致即红）。退码：0 对拍 / 1 MISSING·EXTRA·计数漂移 / 2 不可判定（输入缺失·锚点查无·解析数低于地板 10/10·allowlist 行理由<24 字符）——盲解析不得报「对拍通过」。现取实况（2026-10-25，C-13/M09 ShadowBreakerTripped 升入旁路后）：mpsc=17、Critical=18=17+CheckpointSaved，双向零缺口。三处实现缺陷（变体正则缺 re.MULTILINE、CRLF 未归一、断言串与消息格式错位）全部由自带 selftest 在接线前咬出。"
+note = "L0 ImmutableSurface（harness_spec.rs）与 event-bus bus/mod.rs::is_critical_mpsc_event 的双向集合对拍。为什么需要：ADR-212 §7.1 把 ImmutableSurface Critical 覆盖抬到 17（= 16 mpsc 旁路 + CheckpointSaved），但 bus 侧五把锁全部活在 event-bus 域内——新增一个 mpsc-Critical 变体时 bus 侧判红而 L0 侧静默，spec 对一条通道保障事件的「不可进化」承诺可在无人注意下失效（B-P1-5 修的正是同类洞）。判据两向皆红：MISSING（mpsc 变体不在 ImmutableSurface）/ EXTRA（L0 覆盖既非 mpsc 又无 broadcast-only 登记行——任何此类新增都是刻意动作，须付出带理由的登记行成本，同提交）。解析同源：注释/字符串经 G-99 同一 blank_rust 词法器剔除（注释里出现 NexusEvent::GhostVariant { .. } 不算数、RedlineCriticalEventMpsc 因不以 Critical 开头天然排除）；bus 侧解析出的臂集与同文件 CRITICAL_MPSC_VARIANTS 计数常量互锁（不一致即红）。退码：0 对拍 / 1 MISSING·EXTRA·计数漂移 / 2 不可判定（输入缺失·锚点查无·解析数低于地板 10/10·allowlist 行理由<24 字符）——盲解析不得报「对拍通过」。现取实况（2026-10-25，C-13/M09 ShadowBreakerTripped 升入旁路后）：mpsc=17、Critical=18=17+CheckpointSaved，双向零缺口。三处实现缺陷（变体正则缺 re.MULTILINE、CRLF 未归一、断言串与消息格式错位）全部由自带 selftest 在接线前咬出。"
 
 [[gate]]
 id = "G-118"
@@ -2059,8 +2059,8 @@ note = "夹具证明 E1/E2 双向：use anyhow 必红且点名行号 / 缺 #[non
 ci_exempt = "纯静态只读门（零编译、零 cargo）；本次波次未接 CI workflow，收口时由 run_gate_manifest.py 承载（run_gate_manifest 覆盖本清单全部门）"
 
 [[gate]]
-id = "G-169"
-spec_ref = "ADR-326 `2（分支治理：可恢复性 / 可持续性两条判据）"
+id = "G-176"
+spec_ref = "ADR-326 §2（分支治理：可恢复性 / 可持续性两条判据）"
 cmd = "{python} scripts/check_branch_hygiene.py"
 expect = 0
 kind = "light"
@@ -2068,5 +2068,5 @@ test_kind = "cross_crate"
 group = "governance"
 concurrency = 1
 resource = "io"
-note = "分支治理门（只读本地 git 事实，零网络零编译）：J1 有独立提交却无同 SHA 远端副本 ⇒ 红（豁免逐条登记在 scripts/branch_hygiene_freeze.txt 的 [no-remote-copy]，必须给理由）；J2 僵尸分支（已并入 trunk 却仍留在本地）数量超上限 ⇒ 红（上限在 [merged-zombie-ceiling]，只减不增）；J3 拿不到分支列表 / 找不到 trunk 引用 / 缺登记册 ⇒ 退 2 不判绿"
-ci_exempt = "维护者侧门：判据读本机 git 分支列表，而 CI 检出为 detached HEAD 且无本地分支 ⇒ 扫描面必然塌（退 2），故不进 CI 阻塞面；由维护者在合入前本地跑（与 G-160 同为独立执行通道）"
+note = "分支治理门（只读本地 git 事实）：J1 有独立提交却无同 SHA 远端副本 ⇒ 红（远端用 git ls-remote 实问，不读陈旧跟踪引用；豁免逐条登记在 scripts/branch_hygiene_freeze.txt 的 [no-remote-copy]，理由必须含日期与出处，缺项/已失效均判红）；J2 僵尸分支（已并入 trunk 却仍留在本地）数量超上限 ⇒ 红（上限在 [merged-zombie-ceiling]，只减不增，抬高即判 J2-RAISE）；J3 拿不到分支列表 / 找不到 trunk / 缺登记册 ⇒ 退 2 不判绿"
+ci_exempt = "维护者侧门：判据读本机 git 分支列表，而 CI 检出为 detached HEAD 且无本地分支 ⇒ 扫描面必然塌（退 2），故不进 CI 阻塞面；由维护者在合入前本地跑（与 G-160 同为独立执行通道）。可复现参数：--repo <path> --freeze <file> --json"

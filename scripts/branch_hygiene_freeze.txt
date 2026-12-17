@@ -1,21 +1,23 @@
-# branch_hygiene_freeze.txt -- 分支治理门（G-169）的登记册
+# branch_hygiene_freeze.txt -- 分支治理门（G-176）的登记册
 #
 # [no-remote-copy]         允许「有独立提交但没有远端副本」的本地分支。
-#                          逐条给理由（— 之后）；无理由行按失真处理。
-#                          语义：这些分支的远端副本已被删除，本地是唯一副本，
-#                          删掉本地分支即永久丢失 ⇒ 豁免可恢复性判据。
+#                          每行必须给理由（— 之后），且理由必须同时含：
+#                            · 日期 YYYY-MM-DD（判断是否过期）
+#                            · 出处（PR#n / ADR-x / 提交号 / issue#n）
+#                          缺任一项 ⇒ 门判 [J1-EXEMPT] 红（豁免不得静默放行）。
+#                          对应分支已出现远端副本 ⇒ 豁免失效，登记行应删除。
 # [merged-zombie-ceiling]  僵尸分支（已并入 trunk 却仍留在本地）的数量上限，只减不增。
+#                          上限相对 HEAD 版只许下调；抬高即判 [J2-RAISE] 红。
 #                          WHY 用数量而不是名单：分支集合是本机事实，别的克隆没有
 #                          这些分支，逐条名单会在他人机器上误判；数量上限可移植。
-#                          清理掉僵尸分支后请把上限下调（棘轮只减不增）。
 
 [no-remote-copy]
-backup/remote-Yoloccyt-patch-1 — PR #3 关闭未合，远端分支已删；本地是唯一副本
-backup/remote-Yoloccyt-patch-2 — PR #4 的早期版本，远端分支已删；本地是唯一副本
-backup/remote-Yoloccyt-patch-3 — PR #5（Add LICENSE file）的前身，远端分支已删；本地是唯一副本
-backup/remote-copilot/rewrite-readme-and-docs — PR #2（draft）关闭未合，远端分支已删；本地是唯一副本
-backup/remote-docs-structure-refactor — 远端分支已删；本地保留为唯一副本
-backup/remote-feat/phase1-w1-w8 — PR #6 的远端分支已删；本地保留为唯一副本
+backup/remote-Yoloccyt-patch-1 — 2026-12-17 PR#3 关闭未合，远端分支已删；本地是唯一副本
+backup/remote-Yoloccyt-patch-2 — 2026-12-17 PR#4 的早期版本，远端分支已删；本地是唯一副本
+backup/remote-Yoloccyt-patch-3 — 2026-12-17 PR#5（Add LICENSE file）的前身，远端分支已删；本地是唯一副本
+backup/remote-copilot/rewrite-readme-and-docs — 2026-12-17 PR#2（draft）关闭未合，远端分支已删；本地是唯一副本
+backup/remote-docs-structure-refactor — 2026-12-17 远端分支已删（无 PR 记录，以分支头提交 f25294d47db9 为出处）；本地保留为唯一副本
+backup/remote-feat/phase1-w1-w8 — 2026-12-17 PR#6 的远端分支已删；本地保留为唯一副本
 
 [merged-zombie-ceiling]
 29
