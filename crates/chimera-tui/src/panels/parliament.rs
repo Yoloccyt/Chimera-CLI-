@@ -370,8 +370,10 @@ impl Panel for ParliamentPanel {
                     Style::default().add_modifier(Modifier::BOLD),
                 ),
                 Span::raw(format!(
-                    " ratio={:.2}, threshold={:.2}, severity={:?}",
-                    snapshot.risk_ratio, snapshot.threshold, snapshot.severity
+                    " ratio={:.2}, threshold={:.2}, severity={}",
+                    snapshot.risk_ratio,
+                    snapshot.threshold,
+                    snapshot.severity.as_str()
                 )),
             ])
         } else {

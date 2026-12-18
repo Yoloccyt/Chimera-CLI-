@@ -1374,17 +1374,25 @@ fn compute_audit_hash(exit_code: i32, stdout: &str, stderr: &str, duration: Dura
 /// Windows 用 `taskkill /T`(终止进程树);Unix 直接 kill(目标命令为单进程)。
 #[cfg(windows)]
 async fn taskkill_process_tree(pid: u32) -> Result<(), SecCoreError> {
-    let status = TokioCommand::new("taskkill")
+    let output = TokioCommand::new("taskkill")
         .args(["/PID", &pid.to_string(), "/T", "/F"])
-        .status()
+        .output()
         .await
         .map_err(|e| SecCoreError::SandboxError(format!("taskkill 失败: {e}")))?;
-    if !status.success() {
-        return Err(SecCoreError::SandboxError(format!(
-            "taskkill /PID {pid} /T /F 未成功"
-        )));
+    // taskkill returns 128 when the PID no longer exists (already exited or
+    // killed concurrently). Process-tree termination is already satisfied in
+    // that case; treating it as failure turns an otherwise clean cancellation
+    // into CleanupState::Unknown (Windows-only race, deterministic when the
+    // child exits before cleanup's taskkill).
+    if output.status.success() || output.status.code() == Some(128) {
+        return Ok(());
     }
-    Ok(())
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    Err(SecCoreError::SandboxError(format!(
+        "taskkill /PID {pid} /T /F 未成功 (code={:?}): {}",
+        output.status.code(),
+        stderr.trim()
+    )))
 }
 
 #[cfg(windows)]

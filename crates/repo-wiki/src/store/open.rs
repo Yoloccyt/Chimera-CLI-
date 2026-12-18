@@ -1,6 +1,7 @@
 use std::path::Path;
 use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
 use event_bus::EventBus;
 use rusqlite::{Connection, OptionalExtension};
@@ -51,6 +52,9 @@ impl WikiStore {
         }
 
         let mut writer_conn = Connection::open(&config.db_path)?;
+        // WAL 读并发不阻塞，但 checkpoint/写锁切换时仍需短暂等待；未设
+        // busy_timeout 会让 SQLITE_BUSY 立即上抛（覆盖率/慢盘下可复现）。
+        writer_conn.busy_timeout(Duration::from_secs(5))?;
 
         // 启用 WAL 模式(若配置允许)并应用一致的并发调优 PRAGMA。
         // WHY:WAL(Write-Ahead Logging)模式允许读写并发;
@@ -110,6 +114,7 @@ impl WikiStore {
         let mut read_conns = Vec::with_capacity(pool_size);
         for _ in 0..pool_size {
             let conn = Connection::open(&config.db_path)?;
+            conn.busy_timeout(Duration::from_secs(5))?;
             // 每个读连接也要显式启用 WAL 并应用相同 PRAGMA,
             // 确保读写连接看到的 journal_mode 一致,WAL 文件自动检查点行为相同。
             if config.wal_enabled {

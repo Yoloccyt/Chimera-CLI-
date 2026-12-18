@@ -1341,6 +1341,18 @@ pub enum ParliamentAlertSeverity {
     Critical,
 }
 
+impl ParliamentAlertSeverity {
+    /// 用户可见的稳定小写文本（替代 `{:?}` Debug 串，满足 US-01 文案红线）。
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Clear => "clear",
+            Self::Warning => "warning",
+            Self::Critical => "critical",
+        }
+    }
+}
+
 /// 免疫/悖论风险的事件派生快照。
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ImmuneProbeSnapshot {
