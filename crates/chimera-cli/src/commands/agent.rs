@@ -268,7 +268,7 @@ async fn spawn_agent(
         spawned_count: handles.len(),
         agents: &agents,
     };
-    output::emit(json, &payload, || {
+    let emit_result = output::emit(json, &payload, || {
         output::print_success(&format!(
             "Agent 创建成功: {} 个 Agent(象限: {}, 任务: {})",
             handles.len(),
@@ -282,7 +282,12 @@ async fn spawn_agent(
             );
         }
         Ok(())
-    })
+    });
+    // 一次性 spawn：输出后释放账本预留与工厂注册，避免长驻累计耗尽预算
+    for handle in &handles {
+        orchestrator.release_agent(&handle.agent_id);
+    }
+    emit_result
 }
 
 /// `agent inspect` 的 JSON 载荷（typed）。

@@ -128,10 +128,13 @@ pub struct QuestConfig {
     pub max_tasks_per_quest: u32,
     /// 默认截止时间(小时)
     pub default_deadline_hours: u32,
-    /// 检查点间隔(操作次数)
+    /// 检查点间隔(操作次数，legacy：引擎不直接消费)
     pub checkpoint_interval_ops: u32,
-    /// 检查点间隔(分钟)
+    /// 检查点间隔(分钟，legacy：供宿主节流)
     pub checkpoint_interval_minutes: u32,
+    /// 检查点间隔（任务数，显式映射到 quest-engine；None=引擎默认 3）
+    #[serde(default)]
+    pub checkpoint_interval_tasks: Option<u32>,
 }
 
 impl Default for QuestConfig {
@@ -142,6 +145,40 @@ impl Default for QuestConfig {
             default_deadline_hours: 168,
             checkpoint_interval_ops: 100,
             checkpoint_interval_minutes: 10,
+            checkpoint_interval_tasks: None,
+        }
+    }
+}
+
+impl QuestConfig {
+    /// 将 CLI 配置显式映射为 L9 引擎配置；legacy 字段非默认时告警（不静默 no-op）。
+    #[must_use]
+    pub fn to_engine(&self) -> quest_engine::QuestConfig {
+        let defaults = Self::default();
+        if self.checkpoint_interval_ops != defaults.checkpoint_interval_ops {
+            tracing::warn!(
+                value = self.checkpoint_interval_ops,
+                "quest.checkpoint_interval_ops 为 legacy 字段，已被 checkpoint_interval_tasks 取代，未生效"
+            );
+        }
+        if self.default_deadline_hours != defaults.default_deadline_hours {
+            tracing::warn!(
+                value = self.default_deadline_hours,
+                "quest.default_deadline_hours 未接入 L9 引擎（保留解析）"
+            );
+        }
+        if self.checkpoint_interval_minutes != defaults.checkpoint_interval_minutes {
+            tracing::warn!(
+                value = self.checkpoint_interval_minutes,
+                "quest.checkpoint_interval_minutes 仅作宿主节流建议，不写入引擎"
+            );
+        }
+        let default_interval = quest_engine::QuestConfig::default().checkpoint_interval;
+        quest_engine::QuestConfig {
+            max_tasks_per_quest: self.max_tasks_per_quest.clamp(1, 64),
+            auto_decompose: self.auto_decompose,
+            checkpoint_interval: self.checkpoint_interval_tasks.unwrap_or(default_interval),
+            ..quest_engine::QuestConfig::default()
         }
     }
 }

@@ -8,6 +8,7 @@ quest:
   default_deadline_hours: 168
   checkpoint_interval_ops: 100
   checkpoint_interval_minutes: 10
+  checkpoint_interval_tasks: 3
 
 thinking_toggle:
   default_mode: "Auto"  # NonThinking / Lite / Deep / Max / Auto

@@ -948,7 +948,9 @@ async fn test_monitor_suppress_empty_metrics_render_safe() {
 async fn test_monitor_suppress_start_subscriber_without_bus() {
     // 攻击:无 EventBus 时启动订阅,试图触发 panic
     // 防御:start_event_subscriber 返回 MonitorError::Config
-    let monitor = efficiency_monitor::EfficiencyMonitor::new(MonitorConfig::default());
+    let monitor = std::sync::Arc::new(efficiency_monitor::EfficiencyMonitor::new(
+        MonitorConfig::default(),
+    ));
     let start = Instant::now();
 
     let result = monitor.start_event_subscriber();

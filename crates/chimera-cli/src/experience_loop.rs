@@ -124,6 +124,8 @@ pub struct ExperienceLoopHandles {
     pub feedback: Arc<std::sync::Mutex<EvolutionFeedbackState>>,
     /// 后台任务句柄(生命周期管理)
     pub join_handles: Vec<JoinHandle<()>>,
+    /// EfficiencyMonitor 订阅任务句柄（持有至宿主退出，Drop 不自动取消）
+    pub monitor: Option<efficiency_monitor::MonitorHandle>,
 }
 
 /// 经验卡片 SQLite 路径:`~/.chimera/experience_cards.db`
@@ -243,7 +245,7 @@ pub async fn spawn_experience_loop_with_l5_metrics(
     // 5. 并行汇合:storage 打开 ↔ 订阅器群装配(任一失败即整装配失败)。
     let (storage_res, bus_side) = tokio::join!(storage_fut, bus_side_fut);
     let storage = storage_res?;
-    let (auditor, bus_handles) = bus_side?;
+    let (auditor, bus_handles, monitor) = bus_side?;
     join_handles.extend(bus_handles);
 
     // Task 7:向组合根共享路由器注入 L2 合成器与 L3 卡片查询(短临界区,
@@ -276,6 +278,7 @@ pub async fn spawn_experience_loop_with_l5_metrics(
         evolution,
         storage,
         join_handles,
+        monitor,
     ))
 }
 
@@ -288,7 +291,11 @@ async fn spawn_bus_sidecars(
     feedback_state: Arc<std::sync::Mutex<EvolutionFeedbackState>>,
     // W-V8 P5 / ADR-372：L5 指标 registry 只读句柄（落盘导出追加编码用）。
     l5_source: Option<crate::composition::L5RegistrySource>,
-) -> anyhow::Result<(Arc<efficiency_monitor::RuntimeAuditor>, Vec<JoinHandle<()>>)> {
+) -> anyhow::Result<(
+    Arc<efficiency_monitor::RuntimeAuditor>,
+    Vec<JoinHandle<()>>,
+    Option<efficiency_monitor::MonitorHandle>,
+)> {
     let mut handles: Vec<JoinHandle<()>> = Vec::new();
 
     let decb = Arc::new(
@@ -323,7 +330,7 @@ async fn spawn_bus_sidecars(
         }
     }));
 
-    attach_observability(&nexus_bus, l5_source, &mut handles);
+    let monitor = attach_observability(&nexus_bus, l5_source, &mut handles);
     handles.push(quest_engine::spawn_metrics_subscriber(
         Arc::clone(&engine),
         &nexus_bus,
@@ -357,7 +364,7 @@ async fn spawn_bus_sidecars(
     ));
     handles.push(event_bus::attribution::spawn_attribution_tap(&nexus_bus).into_task());
 
-    Ok((auditor, handles))
+    Ok((auditor, handles, monitor))
 }
 
 /// Task 7(D-08):反馈指标镜像与观测 reporter。
@@ -424,6 +431,7 @@ fn build_handles(
     evolution: crate::composition::EvolutionFeedbackPlane,
     storage: Arc<ExperienceCardStorage>,
     join_handles: Vec<JoinHandle<()>>,
+    monitor: Option<efficiency_monitor::MonitorHandle>,
 ) -> ExperienceLoopHandles {
     ExperienceLoopHandles {
         card_bus,
@@ -433,6 +441,7 @@ fn build_handles(
         storage,
         feedback: evolution.state,
         join_handles,
+        monitor,
     }
 }
 
@@ -596,24 +605,23 @@ fn attach_observability(
     nexus_bus: &EventBus,
     l5_source: Option<crate::composition::L5RegistrySource>,
     join_handles: &mut Vec<JoinHandle<()>>,
-) {
-    // 5b. EfficiencyMonitor:闭合 ADR-191 D3 —— 周期采样 Critical 旁路丢弃计数,
-    //     计数增加时发布 `CriticalEventDropped`(metric_name=CRITICAL_DROPPED_METRIC_NAME),
-    //     由 TUI `CriticalDroppedSync` 消费。start_event_subscriber 内部先同步 subscribe
-    //     (broadcast + Critical mpsc 双通道)再 spawn(§4.4-3 红线)且克隆所需状态入后台
-    //     任务,故局部 monitor 可在启动后安全 drop。默认配置仅在有真实丢弃时告警⇒零常态行为变化。
-    {
-        let monitor = efficiency_monitor::EfficiencyMonitor::with_event_bus(
-            efficiency_monitor::MonitorConfig::default(),
-            nexus_bus.clone(),
-        );
-        if let Err(e) = monitor.start_event_subscriber() {
+) -> Option<efficiency_monitor::MonitorHandle> {
+    // 5b. EfficiencyMonitor:受管后台订阅 + 标准保守告警规则（仅告警不阻断）
+    let monitor = std::sync::Arc::new(efficiency_monitor::EfficiencyMonitor::with_event_bus(
+        efficiency_monitor::MonitorConfig::default(),
+        nexus_bus.clone(),
+    ));
+    monitor.install_standard_rules();
+    let monitor_handle = match monitor.start_event_subscriber() {
+        Ok(handle) => Some(handle),
+        Err(e) => {
             tracing::warn!(
                 error = ?e,
                 "EfficiencyMonitor 事件订阅启动失败(Critical 丢弃告警链未闭合)"
             );
+            None
         }
-    }
+    };
 
     // 5c. O-1(ADR-191 D1 后半) + W-V8 P5(ADR-372)：可选 Prometheus 文本指标落盘导出。
     //     设 CHIMERA_METRICS_DUMP_PATH 则周期(5s)把 **L5 registry + BusLogger** 两段
@@ -635,6 +643,8 @@ fn attach_observability(
             }
         }));
     }
+
+    monitor_handle
 }
 
 /// L7 卡片生成触发器 — PredictionVerified → ExperienceCard 投递(§16.1 源头接线)
@@ -739,6 +749,10 @@ mod tests {
         assert!(Arc::strong_count(&handles.auditor) >= 1);
         assert!(Arc::strong_count(&handles.storage) >= 1);
         assert!(handles.join_handles.len() >= 4, "至少 4 个后台任务");
+        assert!(
+            handles.monitor.is_some(),
+            "EfficiencyMonitor 订阅句柄必须由宿主持有"
+        );
 
         // 发布一张高分卡(>0.8 走 Critical 通道)→ 双流持久化应消费
         let card = make_card("card-1", 0.95);

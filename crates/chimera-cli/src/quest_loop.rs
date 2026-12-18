@@ -47,7 +47,7 @@ use quest_engine::{
     QuestEngine, QuestError, SatelliteState, SearchTreeManager, StepResult, TaskMapRef,
 };
 use tokio::task::JoinHandle;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 /// 每 Quest 的桥接状态(任务地图 + 搜索树 + 引用)
 struct QuestBridgeState {
@@ -151,6 +151,7 @@ pub fn spawn_quest_lifecycle_bridge(bus: EventBus, engine: Arc<QuestEngine>) -> 
                                         t.status,
                                         nexus_contracts::task::TaskStatus::Completed
                                             | nexus_contracts::task::TaskStatus::Failed
+                                            | nexus_contracts::task::TaskStatus::Cancelled
                                     )
                                 });
                                 if !all_terminal {
@@ -236,16 +237,19 @@ pub fn spawn_quest_lifecycle_bridge(bus: EventBus, engine: Arc<QuestEngine>) -> 
                         .map(|(i, r)| CreditStep::new(format!("step_{i}"), i as u64 * 1000, *r))
                         .collect();
                     let credits = assigner.assign_discounted_return(&credit_steps, terminal_reward);
-                    let trajectory =
-                        assigner.export_rl_trajectory(&quest_id, &credit_steps, &credits);
-                    // 铁律6 导出闭环:v4.0 训练数据面预留——当前无下游消费,
-                    // 诚实记日志(不伪造投递);RL 闸门开启后经 RLClient 接线。
-                    info!(
-                        quest_id,
-                        steps = trajectory.states.len(),
-                        terminal_reward,
-                        "Quest 长时程信用分配完成,RLTrajectory 已导出(v4.0 预留)"
-                    );
+                    match assigner.try_export_rl_trajectory(&quest_id, &credit_steps, &credits) {
+                        Ok(trajectory) => info!(
+                            quest_id,
+                            steps = trajectory.states.len(),
+                            terminal_reward,
+                            "Quest 长时程信用分配完成,RLTrajectory 已导出(v4.0 预留)"
+                        ),
+                        Err(error) => warn!(
+                            quest_id,
+                            error = %error,
+                            "RLTrajectory 导出失败（长度不一致/轨迹异常），跳过本 Quest 轨迹"
+                        ),
+                    }
                     // §16.4 变体审议/停止裁决事件化 + O-4 trace 继承:逻辑抽入
                     // adjudicate_terminal_and_publish(行为与原实现逐字一致;
                     // 守 fn-length 棘轮——派生发布点不增长桥接 fn)。
@@ -257,6 +261,15 @@ pub fn spawn_quest_lifecycle_bridge(bus: EventBus, engine: Arc<QuestEngine>) -> 
                         &metadata,
                     )
                     .await;
+                }
+                NexusEvent::QuestCancelled { quest_id, .. } => {
+                    let removed = states
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&quest_id);
+                    if removed.is_some() {
+                        debug!(quest_id, "QuestCancelled:已清理桥接态(终局无完成轨迹)");
+                    }
                 }
                 _ => {}
             }
@@ -358,10 +371,10 @@ fn rebuild_bridge_from_satellite(
     let map_ref = if map.node_count() == 0 {
         map.create_map(quest)
     } else {
-        TaskMapRef {
+        map.current_map_ref().unwrap_or_else(|| TaskMapRef {
             map_id: format!("restored-{quest_id}"),
             root_id: "root".to_string(),
-        }
+        })
     };
     // 空树防御:同上极端时序下补根,对齐 QuestCreated 语义
     if tree.get_stats().total_nodes == 0 {

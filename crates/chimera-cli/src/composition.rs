@@ -1204,7 +1204,7 @@ pub struct AppContext {
     /// r2_island_repayment feature 门控——nexus-hook 为 GATED 轨道 optional 依赖,
     /// 默认构建零符号/零边,可达性棘轮 38 不变。触发实例经 trigger_from_audit
     /// + register 挂载,消费方 get/serialize 拉取）。
-    #[cfg(feature = "r2_island_repayment")]
+    #[cfg(any(feature = "hooks", feature = "r2_island_repayment"))]
     pub hook_registry: std::sync::Arc<event_bus::DynamicEventRegistry>,
     /// WI-D1：跨厂商辩论激活输入。`None`=未启用（默认，主干恒绿）；
     /// `Some(names)`=组合根从 `config.model_router` 解析出的去重 provider 通道名，
@@ -1428,7 +1428,7 @@ pub fn build_with_sharding(
     // 默认未设 = Linear = 历史行为（分解器线性链 + run --execute 单批派发，逐字节等价）。
     // WHY 走 env 而非 ChimeraConfig：后者受 G-69 十五字段对拍门锁定，实验性开关
     // 不值得为此扩 config schema——与 CHIMERA_SCHED_CLAIM（composition.rs:332）同惯例。
-    let mut quest_config = quest_engine::QuestConfig::default();
+    let mut quest_config = config.quest.to_engine();
     if let Ok(mode) = std::env::var("CHIMERA_QUEST_DEPENDENCY_MODE") {
         if mode.trim().eq_ignore_ascii_case("heuristic-dag") {
             quest_config.dependency_mode = quest_engine::decompose::DependencyMode::HeuristicDag;
@@ -1530,7 +1530,7 @@ pub fn build_with_sharding(
     // 不占 154 变体数）。r2_island_repayment feature 门控（nexus-hook 为
     // GATED 轨道 optional 依赖——默认构建零符号/零边，可达性棘轮 38 不变）。
     // 同步构造 + 同步注册，无 spawn ⇒ subscribe-before-spawn 纪律天然成立。
-    #[cfg(feature = "r2_island_repayment")]
+    #[cfg(any(feature = "hooks", feature = "r2_island_repayment"))]
     let hook_registry = {
         let registry = std::sync::Arc::new(event_bus::DynamicEventRegistry::new());
         nexus_hook::event_bridge::HookEventBridge::register_all(&registry);
@@ -1614,7 +1614,8 @@ pub fn build_with_sharding(
     // WHY 传组合根这唯一 bus 实例（clone 共享同一 broadcast 通道）：wiki 写线程
     // 据此真实投递 `WikiUpdated`，auditor 的经验沉淀率分子才有真值
     // （ADR-357 DEC-L5-17）。禁止在此新建第二个 bus。
-    let workflow_bus = bus.clone(); let (strategy_cap, background_tasks) = build_strategy_cap_guard(config, &bus);
+    let workflow_bus = bus.clone();
+    let (strategy_cap, background_tasks) = build_strategy_cap_guard(config, &bus);
     Ok(AppContext {
         bus,
         engine,
@@ -1624,7 +1625,7 @@ pub fn build_with_sharding(
         sched: Arc::new(sched),
         scc,
         subagent_engine,
-        #[cfg(feature = "r2_island_repayment")]
+        #[cfg(any(feature = "hooks", feature = "r2_island_repayment"))]
         hook_registry,
         tool_runtime: Arc::new(tool_runtime),
         tool_plane: Arc::clone(shared_plane.runtime()),
@@ -1639,7 +1640,8 @@ pub fn build_with_sharding(
         evolution_orchestrator,
         #[cfg(not(feature = "r2_unfreeze"))]
         _evolution_orchestrator_placeholder: std::marker::PhantomData,
-        strategy_cap, background_tasks,
+        strategy_cap,
+        background_tasks,
     })
 }
 
@@ -2005,11 +2007,40 @@ pub fn build_checkpoint_engine(
     bus: &EventBus,
     checkpoint_dir: std::path::PathBuf,
 ) -> Arc<QuestEngine> {
-    Arc::new(QuestEngine::with_checkpoints(
+    let policy = quest_engine::CheckpointPolicy {
+        max_keep: 5,
+        wal_enabled: true,
+        fsync: true,
+        max_checkpoint_bytes: 64 * 1024 * 1024,
+    };
+    let manager = match quest_engine::CheckpointManager::with_policy(&checkpoint_dir, policy) {
+        Ok(manager) => Some(manager),
+        Err(error) => {
+            tracing::warn!(
+                error = %error,
+                dir = %checkpoint_dir.display(),
+                "WAL 检查点管理器打开失败，回退为无 WAL 检查点"
+            );
+            Some(quest_engine::CheckpointManager::new(checkpoint_dir))
+        }
+    };
+    let ttg =
+        quest_engine::TtgGovernor::with_event_bus(quest_engine::TtgConfig::default(), bus.clone());
+    match quest_engine::QuestEngine::try_with_parts(
         bus.clone(),
         quest_engine::QuestConfig::default(),
-        checkpoint_dir,
-    ))
+        manager,
+        Some(ttg),
+    ) {
+        Ok(engine) => Arc::new(engine),
+        Err(error) => {
+            tracing::warn!(error = %error, "检查点/TTG 装配失败，回退基础引擎");
+            Arc::new(QuestEngine::with_config(
+                bus.clone(),
+                quest_engine::QuestConfig::default(),
+            ))
+        }
+    }
 }
 
 /// MCP 网格的唯一合法派生构造点（当前唯一调用方：doctor 的 MCP 探针）。
