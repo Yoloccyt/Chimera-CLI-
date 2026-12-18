@@ -50,10 +50,10 @@ pub mod gating;
 pub mod types;
 
 // === 关键类型重导出,简化外部导入 ===
-pub use activator::GeaActivator;
+pub use activator::{GeaActivator, GeaObservability};
 pub use config::GeaConfig;
 pub use conflict::{resolve_conflicts, Candidate};
-pub use error::GeaError;
+pub use error::{GeaError, GeaErrorKind};
 pub use gating::{compute_gate_value, compute_gate_value_with_norms};
 pub use types::{ActivationResult, ExpertId, ExpertProfile, GateValue, TaskProfile};
 

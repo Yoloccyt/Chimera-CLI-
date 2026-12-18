@@ -40,6 +40,27 @@ fn compute_evict_sample_size(capacity: usize) -> usize {
     sample.clamp(4, 32)
 }
 
+/// GEA 可观测快照（原子计数只读）
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GeaObservability {
+    /// 激活尝试总数（命中+未命中）
+    pub activations: u64,
+    /// 缓存命中数
+    pub cache_hits: u64,
+    /// 缓存未命中数
+    pub cache_misses: u64,
+    /// 缓存驱逐数
+    pub cache_evictions: u64,
+    /// 被冲突消解抑制的专家累计数
+    pub conflict_suppressed: u64,
+    /// 事件发布失败数
+    pub event_publish_failures: u64,
+    /// 阈值实际调整次数
+    pub threshold_adjustments: u64,
+    /// 激活拒绝/错误次数
+    pub rejections: u64,
+}
+
 /// 缓存统计计数器(原子,线程安全)
 #[derive(Debug, Default)]
 struct CacheStats {
@@ -47,6 +68,16 @@ struct CacheStats {
     total: AtomicU64,
     /// 缓存命中次数
     hits: AtomicU64,
+    /// 缓存驱逐次数
+    evictions: AtomicU64,
+    /// 被冲突消解抑制的专家累计数
+    suppressed: AtomicU64,
+    /// 事件发布失败数
+    publish_failures: AtomicU64,
+    /// 阈值实际调整次数
+    threshold_adjustments: AtomicU64,
+    /// 激活错误/拒绝次数
+    rejections: AtomicU64,
 }
 
 impl CacheStats {
@@ -241,9 +272,18 @@ impl GeaActivator {
 
             // 步骤 4:冲突消解(复用同一读锁 + 预计算范数,避免二次加锁与重算)
             let resolved =
-                resolve_conflicts_with_norms(candidates, &registry, &norms, &self.config)?;
+                match resolve_conflicts_with_norms(candidates, &registry, &norms, &self.config) {
+                    Ok(resolved) => resolved,
+                    Err(error) => {
+                        self.cache_stats.rejections.fetch_add(1, Ordering::Relaxed);
+                        return Err(error);
+                    }
+                };
             (resolved, load_factor, threshold)
         }; // 读锁在此释放,后续 await 不持锁
+        self.cache_stats
+            .suppressed
+            .fetch_add(result.suppressed.len() as u64, Ordering::Relaxed);
 
         // 步骤 5:写缓存(LRU 驱逐),key 为 TaskProfile 克隆(零序列化)
         self.write_cache(task.clone(), result.clone());
@@ -345,6 +385,7 @@ impl GeaActivator {
         if let Some(key) = oldest_key {
             // key 是 owned TaskProfile,remove 仅借用不移走所有权,debug 可直接读 key.task_type
             self.activation_cache.remove(&key);
+            self.cache_stats.evictions.fetch_add(1, Ordering::Relaxed);
             debug!("GEA cache evicted task_type={}", key.task_type);
         }
     }
@@ -359,6 +400,9 @@ impl GeaActivator {
         };
 
         if let Err(e) = self.event_bus.publish(event).await {
+            self.cache_stats
+                .publish_failures
+                .fetch_add(1, Ordering::Relaxed);
             warn!("Failed to publish ExpertActivated event: {e}");
         }
     }
@@ -374,6 +418,9 @@ impl GeaActivator {
             };
 
             if let Err(e) = self.event_bus.publish(event).await {
+                self.cache_stats
+                    .publish_failures
+                    .fetch_add(1, Ordering::Relaxed);
                 warn!("Failed to publish ActivationCacheStats event: {e}");
             }
         }
@@ -391,6 +438,9 @@ impl GeaActivator {
             .last_applied_threshold
             .swap(new_bits, Ordering::Relaxed);
         if old_bits != new_bits {
+            self.cache_stats
+                .threshold_adjustments
+                .fetch_add(1, Ordering::Relaxed);
             let event = NexusEvent::ActivationThresholdAdjusted {
                 metadata: EventMetadata::new("gea-activator"),
                 old_threshold: f32::from_bits(old_bits),
@@ -398,6 +448,9 @@ impl GeaActivator {
                 load_factor,
             };
             if let Err(e) = self.event_bus.publish(event).await {
+                self.cache_stats
+                    .publish_failures
+                    .fetch_add(1, Ordering::Relaxed);
                 warn!("Failed to publish ActivationThresholdAdjusted event: {e}");
             }
         }
@@ -411,6 +464,26 @@ impl GeaActivator {
     /// 获取当前缓存条目数(测试与监控用)
     pub fn cache_len(&self) -> usize {
         self.activation_cache.len()
+    }
+
+    /// 可观测快照（原子计数，只读）
+    #[must_use]
+    pub fn observability(&self) -> GeaObservability {
+        let total = self.cache_stats.total.load(Ordering::Relaxed);
+        let hits = self.cache_stats.hits.load(Ordering::Relaxed);
+        GeaObservability {
+            activations: total,
+            cache_hits: hits,
+            cache_misses: total.saturating_sub(hits),
+            cache_evictions: self.cache_stats.evictions.load(Ordering::Relaxed),
+            conflict_suppressed: self.cache_stats.suppressed.load(Ordering::Relaxed),
+            event_publish_failures: self.cache_stats.publish_failures.load(Ordering::Relaxed),
+            threshold_adjustments: self
+                .cache_stats
+                .threshold_adjustments
+                .load(Ordering::Relaxed),
+            rejections: self.cache_stats.rejections.load(Ordering::Relaxed),
+        }
     }
 
     /// 获取当前注册专家数(测试与监控用)
