@@ -321,7 +321,13 @@ fn bench_task_delegation(c: &mut Criterion) {
                 |task| {
                     rt.block_on(async {
                         let handles = orchestrator.delegate(task).await.expect("委托成功");
-                        criterion::black_box(handles);
+                        let count = handles.len();
+                        criterion::black_box(&handles);
+                        // 委托生命周期闭环：释放账本预留与工厂注册，避免反复基准迭代累积到内存准入上限
+                        for handle in &handles {
+                            orchestrator.release_agent(&handle.agent_id);
+                        }
+                        criterion::black_box(count);
                     });
                 },
                 criterion::BatchSize::SmallInput,

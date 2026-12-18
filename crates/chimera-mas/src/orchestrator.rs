@@ -30,7 +30,9 @@
 
 use crate::agent::factory::AgentFactory;
 use crate::agent::meta::AgentType;
+use crate::context::budget_model::{ContextTier, MemoryBudgetModel};
 use crate::delegation::{AgentTask, TaskComplexity};
+use crate::delegation_ledger::{DelegationLedger, LedgerAdmission};
 use crate::error::{MasError, Result};
 use crate::quadrant::QuadrantPlan;
 use crate::stability::{StabilityGuard, TerminalState};
@@ -39,6 +41,7 @@ use event_bus::{EventBus, EventBusError};
 use nexus_events::{EventTopic, NexusEvent};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use tracing::{debug, warn};
@@ -74,6 +77,33 @@ pub struct AgentHandle {
     pub depth: usize,
     /// 当前关联的任务 ID(委托时设置,Agent 空闲后置 None)
     pub current_task_id: Option<String>,
+}
+
+/// RootOrchestrator 可观测快照
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MasOrchestratorObservability {
+    /// 委托请求数
+    pub delegate_requests: u64,
+    /// 委托成功数
+    pub delegate_successes: u64,
+    /// 委托失败数
+    pub delegate_failures: u64,
+    /// GEA 激活失败降级次数
+    pub gea_fallback_activations: u64,
+    /// 内存准入拒绝次数
+    pub admission_denials: u64,
+    /// 委托环拒绝次数
+    pub cycle_denials: u64,
+}
+
+#[derive(Debug, Default)]
+struct OrchestratorCounters {
+    delegate_requests: AtomicU64,
+    delegate_successes: AtomicU64,
+    delegate_failures: AtomicU64,
+    gea_fallback_activations: AtomicU64,
+    admission_denials: AtomicU64,
+    cycle_denials: AtomicU64,
 }
 
 // ============================================================
@@ -180,6 +210,10 @@ pub struct RootOrchestrator {
     /// 接线时 delegate() 在委托决策点做门控激活并把 Top-K 专家盖章进
     /// AgentTask.activated_experts,供执行层回填能力画像。
     gea: Option<Arc<gea_activator::GeaActivator>>,
+    /// 委托内存/环不变量账本（默认 117MB，可注入）
+    ledger: Arc<DelegationLedger>,
+    /// 观测计数（Clone 共享）
+    counters: Arc<OrchestratorCounters>,
 }
 
 impl RootOrchestrator {
@@ -210,6 +244,51 @@ impl RootOrchestrator {
             stability_guard: Arc::new(StabilityGuard::new()),
             // M12:默认未接线——RootOrchestrator::new 行为与接线前完全一致
             gea: None,
+            ledger: Arc::new(DelegationLedger::new()),
+            counters: Arc::new(OrchestratorCounters::default()),
+        }
+    }
+
+    /// 注入自定义委托账本（测试或小预算装配）
+    #[must_use]
+    pub fn with_delegation_ledger(mut self, ledger: Arc<DelegationLedger>) -> Self {
+        self.ledger = ledger;
+        self
+    }
+
+    /// 当前委托账本引用
+    #[must_use]
+    pub fn delegation_ledger(&self) -> &DelegationLedger {
+        &self.ledger
+    }
+
+    /// 可观测快照
+    #[must_use]
+    pub fn observability(&self) -> MasOrchestratorObservability {
+        MasOrchestratorObservability {
+            delegate_requests: self.counters.delegate_requests.load(Ordering::Relaxed),
+            delegate_successes: self.counters.delegate_successes.load(Ordering::Relaxed),
+            delegate_failures: self.counters.delegate_failures.load(Ordering::Relaxed),
+            gea_fallback_activations: self
+                .counters
+                .gea_fallback_activations
+                .load(Ordering::Relaxed),
+            admission_denials: self.counters.admission_denials.load(Ordering::Relaxed),
+            cycle_denials: self.counters.cycle_denials.load(Ordering::Relaxed),
+        }
+    }
+
+    /// 释放子 Agent（账本预留 + 工厂注册，幂等）
+    pub fn release_agent(&self, agent_id: &str) -> bool {
+        let released = self.ledger.release(agent_id);
+        let removed = self.factory.unregister_agent(agent_id);
+        released || removed
+    }
+
+    fn compensate_agents(&self, handles: &[AgentHandle]) {
+        for handle in handles.iter().rev() {
+            self.ledger.release(&handle.agent_id);
+            self.factory.unregister_agent(&handle.agent_id);
         }
     }
 
@@ -303,14 +382,19 @@ impl RootOrchestrator {
     /// - `MasError::AgentAlreadyExists`: agent_id 重复(不应发生,delegate 生成唯一 ID)
     /// - `MasError::AgentCreationFailed`: AgentContext 初始化或事件发布失败
     pub async fn delegate(&self, mut task: AgentTask) -> Result<Vec<AgentHandle>> {
-        // 1. 深度检查(spec SubTask 12.4)
-        self.check_depth(task.delegation_depth)?;
+        self.counters
+            .delegate_requests
+            .fetch_add(1, Ordering::Relaxed);
 
-        // M12 / ADR-185 D1:委托前 GEA 门控激活(仅接线时;未接线整块跳过,
-        // 行为与接线前完全一致)。激活的 Top-K 专家盖章进任务
-        // (activated_experts),随执行结果由 DelegationExecutor 回填 gea
-        // 能力画像;ExpertActivated 事件经共享总线广播(gea 内部发布)。
-        // 激活失败仅记 warn,委托主流程零影响(优雅降级)。
+        // 1. 深度检查(spec SubTask 12.4)
+        if let Err(error) = self.check_depth(task.delegation_depth) {
+            self.counters
+                .delegate_failures
+                .fetch_add(1, Ordering::Relaxed);
+            return Err(error);
+        }
+
+        // M12 / ADR-185 D1:委托前 GEA 门控激活(失败仅降级计数)
         if let Some(gea) = &self.gea {
             let profile = crate::gea_bridge::task_profile_from_agent_task(&task);
             match gea.activate(&profile).await {
@@ -325,6 +409,9 @@ impl RootOrchestrator {
                     );
                 }
                 Err(e) => {
+                    self.counters
+                        .gea_fallback_activations
+                        .fetch_add(1, Ordering::Relaxed);
                     warn!(
                         task_id = %task.inner.task_id,
                         error = %e,
@@ -334,22 +421,72 @@ impl RootOrchestrator {
             }
         }
 
-        // 2. 根据 complexity 决定子 Agent 数量
+        // 2. 构建委托计划（不创建任何资源）
         let count = sub_agent_count(task.complexity);
-
-        // 3. 子 Agent depth = parent.delegation_depth + 1
         let child_depth = task.delegation_depth + 1;
-
-        // 4. 创建子 Agent,收集 AgentHandle
         let task_id = task.inner.task_id.clone();
-        let mut handles = Vec::with_capacity(count);
+        let parent_id = task
+            .parent_agent_id
+            .clone()
+            .unwrap_or_else(|| "root".to_string());
+        let bytes_per_tok = MemoryBudgetModel::default_model().bytes_per_tok;
+        let mut plans = Vec::with_capacity(count);
         for index in 0..count {
             let agent_type = pick_agent_type(&task, child_depth, index);
-            // WHY agent_id 格式 `{task_id}-sub-{index}`:保证同任务内子 Agent ID 唯一,
-            // 且可从 handle.agent_id 反推所属任务(便于调试与日志关联)
             let agent_id = format!("{task_id}-sub-{index}");
-            // create_agent 是 sync 方法,内部用 publish_blocking 发布事件(§4.4 反模式 8)
-            let _agent = self.factory.create_agent(agent_type.clone(), &agent_id)?;
+            let tier = tier_for_depth(child_depth);
+            plans.push((agent_id, agent_type, tier));
+        }
+
+        // 3. 两阶段预检：INV-7 累计内存 + INV-9 委托边无环（零副作用）
+        let admissions: Vec<LedgerAdmission> = plans
+            .iter()
+            .map(|(agent_id, _, tier)| LedgerAdmission {
+                parent_id: Some(parent_id.clone()),
+                agent_id: agent_id.clone(),
+                tier: *tier,
+                bytes_per_tok,
+            })
+            .collect();
+        if let Err(error) = self.ledger.check_batch(&admissions) {
+            match &error {
+                MasError::AdmissionGateDenied { .. } => {
+                    self.counters
+                        .admission_denials
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                MasError::DelegationCycleDetected { .. } => {
+                    self.counters.cycle_denials.fetch_add(1, Ordering::Relaxed);
+                }
+                _ => {}
+            }
+            self.counters
+                .delegate_failures
+                .fetch_add(1, Ordering::Relaxed);
+            return Err(error);
+        }
+
+        // 4. 逐个创建并登记；任一步失败逆序补偿
+        let mut handles = Vec::with_capacity(count);
+        for (agent_id, agent_type, tier) in plans {
+            if let Err(error) = self.factory.create_agent(agent_type.clone(), &agent_id) {
+                self.compensate_agents(&handles);
+                self.counters
+                    .delegate_failures
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(error);
+            }
+            if let Err(error) =
+                self.ledger
+                    .register(&agent_id, Some(&parent_id), tier, bytes_per_tok)
+            {
+                self.factory.unregister_agent(&agent_id);
+                self.compensate_agents(&handles);
+                self.counters
+                    .delegate_failures
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(error);
+            }
             handles.push(AgentHandle {
                 agent_id,
                 agent_type,
@@ -358,6 +495,9 @@ impl RootOrchestrator {
             });
         }
 
+        self.counters
+            .delegate_successes
+            .fetch_add(1, Ordering::Relaxed);
         debug!(
             task_id = %task_id,
             complexity = ?task.complexity,
@@ -641,6 +781,16 @@ fn sub_agent_count(complexity: TaskComplexity) -> usize {
         TaskComplexity::Medium => 2,
         TaskComplexity::Complex => 3,
         TaskComplexity::VeryComplex => 5,
+    }
+}
+
+/// 深度→上下文层级保守映射（越深上下文越小）
+fn tier_for_depth(child_depth: usize) -> ContextTier {
+    match child_depth {
+        0 | 1 => ContextTier::L3,
+        2 => ContextTier::L2,
+        3 => ContextTier::L1,
+        _ => ContextTier::L0,
     }
 }
 

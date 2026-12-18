@@ -97,6 +97,11 @@ impl AgentFactory {
         &self.event_bus
     }
 
+    /// 注销 agent_id（供委托失败补偿/终态释放；幂等）
+    pub(crate) fn unregister_agent(&self, agent_id: &str) -> bool {
+        self.registry.remove(agent_id).is_some()
+    }
+
     /// 创建 Agent 实例并发布 `AgentTaskDelegated` 事件
     ///
     /// ## 参数
@@ -155,11 +160,13 @@ impl AgentFactory {
             deadline: Utc::now() + chrono::Duration::hours(1),
             priority: TaskPriority::Medium,
         };
-        self.event_bus
-            .publish_blocking(event)
-            .map_err(|e| MasError::AgentCreationFailed {
+        if let Err(e) = self.event_bus.publish_blocking(event) {
+            // 发布失败必须回滚注册，避免留下无事件对应的幽灵 agent_id
+            self.registry.remove(agent_id);
+            return Err(MasError::AgentCreationFailed {
                 reason: format!("AgentTaskDelegated 事件发布失败: {e}"),
-            })?;
+            });
+        }
 
         Ok(agent)
     }

@@ -63,6 +63,7 @@ pub mod archive;
 pub mod chunker;
 pub mod context;
 pub mod delegation;
+pub mod delegation_ledger;
 pub mod error;
 pub mod experts;
 pub mod feedback;
@@ -91,7 +92,8 @@ pub use context::{
 pub use delegation::{
     AgentTask, DelegationExecutor, QualityLevel, TaskComplexity, TaskResult, TaskRunner,
 };
-pub use error::{MasError, Result};
+pub use delegation_ledger::{DelegationLedger, LedgerAdmission, DEFAULT_MAX_MEMORY_MB};
+pub use error::{MasError, MasErrorKind, Result};
 pub use experts::{ExpertProfile, ExpertRegistry, PermissionTier, ToolPermission};
 pub use feedback::{ExpertFeedbackEntry, ExpertFeedbackRegistry, ExpertPriorityAdjustment};
 // MAS→GEA 桥接(M12 / ADR-185 D2):适度导出装配入口与纯函数;
@@ -105,7 +107,9 @@ pub use invariants::{
     ArchiveTier, DelegationEdge, InvariantChecker, MEMORY_BUDGET_MB, MEMORY_BUDGET_UTILIZATION,
 };
 pub use knowledge::{ConsultSla, ExpertConsultant, KnowledgeChain, MutualInquirer, WikiRetriever};
-pub use orchestrator::{AgentHandle, HeartbeatInfo, RootOrchestrator, MAX_AGENT_DEPTH};
+pub use orchestrator::{
+    AgentHandle, HeartbeatInfo, MasOrchestratorObservability, RootOrchestrator, MAX_AGENT_DEPTH,
+};
 pub use pdca::{
     AlertThresholds, PdcaAdjustments, PdcaAlert, PdcaAlertSeverity, PdcaLoop, PdcaMetrics,
     PlanReflux, TierDistribution, ALERT_CONSULT_TIMEOUT_RATE_WARNING, ALERT_MEMORY_CRITICAL_MB,

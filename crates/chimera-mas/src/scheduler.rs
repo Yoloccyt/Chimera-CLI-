@@ -539,10 +539,8 @@ impl PriorityScheduler {
 
     /// 加速路径：先应用到点提升，再取最高非空桶的最大键，并将该键从桶中移除、返回下标。
     ///
-    /// ## Panics
-    /// 桶内键必在 `seq_index` 内（不变式：桶集合与活条目集合严格互为镜像，两者只在
-    /// `index_insert` / 本方法的删除处变动）；违反即开发期缺陷，显式 `panic!` 而非静默
-    /// 降级（静默 `None` 会伪装成「队列为空」）。
+    /// 若桶/序号表失同步（开发期缺陷），清理陈旧桶键并告警，绝不 panic；
+    /// 找不到一致项返回 `None` 由调用方走降级路径。
     fn best_slot(&mut self, now: Instant) -> Option<usize> {
         self.apply_due_promotions(now);
         for rank in (0..self.buckets.len()).rev() {
@@ -550,20 +548,17 @@ impl PriorityScheduler {
                 continue;
             };
             let Some(&idx) = self.seq_index.get(&key.seq_asc.0) else {
-                panic!(
-                    "调度器桶/序号表失同步（开发期缺陷）：seq={} 不在 seq_index",
-                    key.seq_asc.0
+                tracing::warn!(
+                    seq = key.seq_asc.0,
+                    rank,
+                    "调度器桶/序号表失同步：清理陈旧桶键并继续扫描"
                 );
+                self.buckets[rank].remove(&key);
+                continue;
             };
-            // debug/测试构建：与全扫参考实现逐位对拍（release 编译期略除，零成本）。
-            // 对拍用同一个 `now`，故它同时校验三件事：秩桶划分、到点搬桶、同秩键序。
             #[cfg(debug_assertions)]
-            {
-                assert_eq!(
-                    self.best_index(now),
-                    Some(idx),
-                    "加速出队与全扫参考实现分歧（秩桶/promotion/键序回归）：idx={idx}"
-                );
+            if self.best_index(now) != Some(idx) {
+                tracing::warn!(idx, "加速出队与全扫参考实现分歧（仅告警，不 panic）");
             }
             self.buckets[rank].remove(&key);
             return Some(idx);

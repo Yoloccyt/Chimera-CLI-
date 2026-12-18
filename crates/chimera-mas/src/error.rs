@@ -24,12 +24,45 @@
 
 use thiserror::Error;
 
+/// MAS 错误分类 — 供上层按类别处理，不依赖字符串匹配
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum MasErrorKind {
+    /// 输入/参数校验失败
+    Validation,
+    /// 目标不存在
+    NotFound,
+    /// 委托深度超限
+    Depth,
+    /// 上下文预算/压缩/隔离问题
+    Context,
+    /// 委托执行/通信瞬时失败
+    Delegation,
+    /// Agent 生命周期错误
+    Lifecycle,
+    /// 不变量违反
+    Invariant,
+    /// 配置非法
+    Config,
+    /// 序列化/反序列化失败
+    Serialization,
+    /// IO 失败
+    Io,
+    /// 影子/回滚治理失败
+    Shadow,
+    /// R2 冻结等治理红线
+    Governance,
+    /// 内部不可恢复错误
+    Internal,
+}
+
 /// MAS 子系统错误类型
 ///
 /// 变体清单以本文件 `MasError` 定义为准（覆盖 MAS 特有错误场景，含 ADR-042
 /// R2FreezeViolation 与 ADR-053 影子模式两变体）。
 /// 所有变体均通过 `#[error("...")]` 提供人类可读的 Display 实现。
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum MasError {
     // === 上下文隔离相关(3 个)===
     /// 上下文隔离违规 — Agent 试图访问其他 Agent 的上下文
@@ -576,6 +609,62 @@ pub enum MasError {
 }
 
 impl MasError {
+    /// 稳定错误分类
+    #[must_use]
+    pub fn kind(&self) -> MasErrorKind {
+        match self {
+            Self::ContextIsolationViolation { .. }
+            | Self::TokenBudgetExceeded { .. }
+            | Self::ContextCompressionFailed { .. }
+            | Self::ChunkingFailed { .. } => MasErrorKind::Context,
+            Self::MaxDepthExceeded { .. } => MasErrorKind::Depth,
+            Self::DelegationFailed { .. }
+            | Self::NoAvailableSubAgent { .. }
+            | Self::TaskTimeout { .. }
+            | Self::TaskFailed { .. }
+            | Self::ConsultationFailed { .. }
+            | Self::MessageSendFailed { .. }
+            | Self::MessageTimeout { .. } => MasErrorKind::Delegation,
+            Self::QuadrantFanoutExceeded { .. }
+            | Self::QuadrantConflict { .. }
+            | Self::ArchiveMonotonicityViolated { .. }
+            | Self::DelegationCycleDetected { .. }
+            | Self::AdmissionGateDenied { .. } => MasErrorKind::Invariant,
+            Self::ArchiveTierInvalid { .. } | Self::ProviderAlreadyRegistered { .. } => {
+                MasErrorKind::Validation
+            }
+            Self::AgentNotFound { .. }
+            | Self::TaskNotFound { .. }
+            | Self::ExpertUnavailable { .. } => MasErrorKind::NotFound,
+            Self::InvalidAgentState { .. }
+            | Self::AgentAlreadyExists { .. }
+            | Self::AgentCreationFailed { .. }
+            | Self::AgentStartupFailed { .. }
+            | Self::AgentShutdownFailed { .. }
+            | Self::TaskAlreadyCompleted { .. } => MasErrorKind::Lifecycle,
+            Self::InvalidConfig { .. } | Self::ShadowGovernanceConfigInvalid { .. } => {
+                MasErrorKind::Config
+            }
+            Self::SerializationFailed(_)
+            | Self::MessagePackFailed(_)
+            | Self::MessagePackDecodeFailed(_) => MasErrorKind::Serialization,
+            Self::IoError(_) => MasErrorKind::Io,
+            Self::R1ShadowRollbackFailed { .. } | Self::ShadowGateRejected { .. } => {
+                MasErrorKind::Shadow
+            }
+            Self::R2FreezeViolation { .. } => MasErrorKind::Governance,
+            Self::CircuitBreakerOpen { .. }
+            | Self::KnowledgeRetrievalFailed { .. }
+            | Self::Internal(_) => MasErrorKind::Internal,
+        }
+    }
+
+    /// 是否可重试：仅 IO 与委托执行/通信瞬时错误可重试
+    #[must_use]
+    pub fn is_retryable(&self) -> bool {
+        matches!(self.kind(), MasErrorKind::Io | MasErrorKind::Delegation)
+    }
+
     /// 判断错误是否可恢复(可重试/降级/转交)— 恢复策略辅助(专家 Agent 优化 2026-08-11)
     ///
     /// ## 恢复语义
