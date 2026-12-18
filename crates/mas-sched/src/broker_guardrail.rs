@@ -40,9 +40,12 @@ impl ClaimRateGovernor {
     /// 某 agent 在 `now_ms` 尝试认领一次：返回 `true`=放行，`false`=超频拒绝（防轮询风暴）。
     ///
     /// 时间由调用方注入（不内部读时钟），故可确定性测试且无忙等。
+    /// 每次调用先清理早于当前窗口的旧条目（peer_id 长尾不会导致 `state` 无界增长；
+    /// 同窗口内活跃 peer 保留，`tracked_agents` 语义为"当前/未来窗口被跟踪的 peer 数"）。
     #[must_use]
     pub fn try_admit(&mut self, agent: &str, now_ms: u64) -> bool {
         let idx = now_ms / self.window_ms;
+        self.state.retain(|_, window| window.idx >= idx);
         let e = self
             .state
             .entry(agent.to_string())
@@ -105,5 +108,23 @@ mod tests {
         let mut g = ClaimRateGovernor::new(1, 0); // window_ms→1
         assert!(g.try_admit("a", 0));
         assert!(g.try_admit("a", 5)); // 新窗口
+    }
+
+    #[test]
+    fn window_advance_evicts_stale_peer_entries() {
+        let mut g = ClaimRateGovernor::new(2, 1000);
+        assert!(g.try_admit("a", 0));
+        assert!(g.try_admit("b", 100));
+        assert_eq!(g.tracked_agents(), 2);
+        // 进入窗口 1：旧窗口的 a/b 条目被清理，只保留当前窗口的 c
+        assert!(g.try_admit("c", 1000));
+        assert_eq!(
+            g.tracked_agents(),
+            1,
+            "旧窗口 peer 条目应被清理，避免 peer_id 长尾导致无界增长"
+        );
+        // 同窗口计数语义不受清理影响
+        assert!(g.try_admit("c", 1200));
+        assert!(!g.try_admit("c", 1300));
     }
 }
