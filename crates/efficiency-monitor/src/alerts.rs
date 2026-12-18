@@ -11,6 +11,7 @@
 //! 规则列表与触发时间戳基于 `Arc<DashMap>`,`Clone` 廉价,可在多任务间共享。
 
 use chrono::{DateTime, Utc};
+use dashmap::mapref::entry::Entry;
 use dashmap::DashMap;
 use std::sync::Arc;
 
@@ -101,17 +102,31 @@ impl AlertRuleEngine {
                     continue;
                 }
 
-                // 检查 cooldown:若上次触发距今不足 cooldown_secs,跳过
-                if self.is_in_cooldown(&rule.rule_id, now, rule.cooldown_secs) {
+                // 原子冷却检查与占位：同一规则并发 check 只有一个能成功触发
+                let should_trigger = match self.last_triggered.entry(rule.rule_id.clone()) {
+                    Entry::Occupied(mut entry) => {
+                        let last = *entry.get();
+                        let elapsed = now.signed_duration_since(last).num_seconds();
+                        let in_cooldown = elapsed >= 0 && (elapsed as u64) < rule.cooldown_secs;
+                        if in_cooldown {
+                            false
+                        } else {
+                            entry.insert(now);
+                            true
+                        }
+                    }
+                    Entry::Vacant(entry) => {
+                        entry.insert(now);
+                        true
+                    }
+                };
+                if !should_trigger {
                     continue;
                 }
 
-                // 触发告警
+                // 触发告警（时间戳占位与 event 产生在同一临界区语义内）
                 let event = AlertEvent::new(rule.rule_id.clone(), sample.value, rule.threshold);
                 triggered.push(event);
-
-                // 更新触发时间戳
-                self.last_triggered.insert(rule.rule_id.clone(), now);
                 break; // 一条规则只匹配一个样本,跳出内层循环
             }
         }
@@ -119,9 +134,10 @@ impl AlertRuleEngine {
         triggered
     }
 
-    /// 判断指定规则是否在 cooldown 期内
+    /// 判断指定规则是否在 cooldown 期内（测试辅助）
     ///
     /// 返回 true 表示在 cooldown 期内(应跳过触发)。
+    #[cfg(test)]
     fn is_in_cooldown(&self, rule_id: &str, now: DateTime<Utc>, cooldown_secs: u64) -> bool {
         if let Some(last) = self.last_triggered.get(rule_id) {
             let elapsed = now.signed_duration_since(*last).num_seconds();

@@ -14,9 +14,11 @@ use crate::collectors::{EventMetricCollector, MetricCollector};
 use crate::config::MonitorConfig;
 use crate::error::MonitorError;
 use crate::oscillation_detector::{OscillationConfig, PolicyOscillationDetector};
-use crate::types::{AlertEvent, AlertRule, AlertSeverity};
-use event_bus::EventBus;
+use crate::types::{AlertEvent, AlertRule, AlertSeverity, Comparison};
+use event_bus::{EventBus, EventBusError};
 use nexus_events::{EventMetadata, NexusEvent};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 use tracing::warn;
 
@@ -142,6 +144,76 @@ fn append_paradox_jsonl_at(
     }
 }
 
+/// 后台订阅任务句柄（可取消并等待退出）
+#[derive(Debug)]
+pub struct MonitorHandle {
+    join: tokio::task::JoinHandle<()>,
+    abort: tokio::task::AbortHandle,
+}
+
+impl MonitorHandle {
+    /// 取消并等待任务退出；返回是否非 panic 结束（取消也算正常终止）
+    pub async fn shutdown(self) -> bool {
+        self.abort.abort();
+        match self.join.await {
+            Ok(()) => true,
+            Err(e) => e.is_cancelled(),
+        }
+    }
+
+    /// 放弃取消句柄，返回 JoinHandle（兼容既有 JoinHandle 收集路径）
+    #[must_use]
+    pub fn into_join_handle(self) -> tokio::task::JoinHandle<()> {
+        self.join
+    }
+
+    /// 后台任务是否已结束
+    #[must_use]
+    pub fn is_finished(&self) -> bool {
+        self.join.is_finished()
+    }
+}
+
+/// 监控运行时可观测快照
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MonitorObservability {
+    /// 已消费（broadcast 或直接记录）的事件数
+    pub events_consumed: u64,
+    /// Critical 告警成功发布数
+    pub critical_alerts_published: u64,
+    /// 观测到的 Critical 旁路丢弃数（累计增量）
+    pub critical_drops_observed: u64,
+    /// 订阅者 Lag 次数
+    pub subscriber_lag_events: u64,
+    /// 规则告警触发次数
+    pub rule_triggers: u64,
+    /// 告警事件发布失败次数
+    pub alert_publish_failures: u64,
+    /// 当前已安装规则数
+    pub rules_installed: usize,
+    /// 后台订阅任务是否运行中
+    pub subscriber_running: bool,
+}
+
+#[derive(Debug, Default)]
+struct MonitorCounters {
+    events_consumed: AtomicU64,
+    critical_alerts_published: AtomicU64,
+    critical_drops_observed: AtomicU64,
+    subscriber_lag_events: AtomicU64,
+    rule_triggers: AtomicU64,
+    alert_publish_failures: AtomicU64,
+    subscriber_running: AtomicBool,
+}
+
+struct RunningGuard(Arc<MonitorCounters>);
+
+impl Drop for RunningGuard {
+    fn drop(&mut self) {
+        self.0.subscriber_running.store(false, Ordering::Release);
+    }
+}
+
 /// 效率监控器 — 整合采集器、告警引擎与事件总线
 ///
 /// 持有五个核心组件：
@@ -171,6 +243,8 @@ pub struct EfficiencyMonitor {
     affinity_metrics: AffinityMetrics,
     /// 可选事件总线（订阅事件 + 发布告警）
     event_bus: Option<EventBus>,
+    /// 可观测计数（Arc 共享给后台任务）
+    counters: Arc<MonitorCounters>,
 }
 
 impl EfficiencyMonitor {
@@ -204,6 +278,7 @@ impl EfficiencyMonitor {
             oscillation_detector,
             affinity_metrics: AffinityMetrics::new(),
             event_bus: None,
+            counters: Arc::new(MonitorCounters::default()),
         }
     }
 
@@ -228,6 +303,7 @@ impl EfficiencyMonitor {
             oscillation_detector,
             affinity_metrics: AffinityMetrics::new(),
             event_bus: Some(bus),
+            counters: Arc::new(MonitorCounters::default()),
         }
     }
 
@@ -253,15 +329,7 @@ impl EfficiencyMonitor {
     /// MCA 亲和事件(StreamSessionCompleted/AffinityCapabilityNegotiated/
     /// ProviderDegraded)同时喂入 affinity_metrics 采集器,更新每通道体验度量。
     pub fn record_event(&self, event: &NexusEvent) {
-        // 记录事件指标
-        self.collectors.record_event(event);
-
-        // P2-14: 将事件喂入策略抖振检测器
-        // WHY 在 record_event 中调用:这是所有事件的统一入口点,确保不遗漏
-        self.oscillation_detector.record_event(event);
-
-        // MCA 亲和事件:喂入 affinity_metrics 采集器
-        self.affinity_metrics.handle_mca_event(event);
+        self.record_common(event);
 
         // Critical 事件立即告警（绕过规则引擎，直接触发）
         if self.config.critical_instant_alert && is_critical_alert_event(event) {
@@ -270,13 +338,19 @@ impl EfficiencyMonitor {
             self.publish_critical_alert(event);
         }
 
-        // P2-1 后续增强:推理悖论风险告警
-        // WHY 在 record_event 中处理:CoordinationRatioReported 由 quest-engine
-        // 通过 publish_blocking 发布;本方法非订阅消费入口(订阅循环走
-        // handle_broadcast_event,不经过此处),悖论告警与 JSONL 落盘仅当
-        // 事件经本方法直喂时才触发。
-        // 当 ratio > threshold(is_paradox_risk=true) 时触发 Warning 级告警,
-        // 供 TUI 事件流面板展示(三重悖论推理悖论红线度量闭环)。
+        self.handle_paradox_event(event);
+    }
+
+    fn record_common(&self, event: &NexusEvent) {
+        self.collectors.record_event(event);
+        self.oscillation_detector.record_event(event);
+        self.affinity_metrics.handle_mca_event(event);
+        self.counters
+            .events_consumed
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn handle_paradox_event(&self, event: &NexusEvent) {
         if let NexusEvent::CoordinationRatioReported {
             is_paradox_risk,
             ratio,
@@ -291,7 +365,6 @@ impl EfficiencyMonitor {
                 self.collectors
                     .record_alert(AlertSeverity::Warning.as_str());
                 self.publish_paradox_risk_alert(*ratio, *threshold);
-                // 方向 E:通知之外的可检索 JSONL 落盘(append-only,失败仅 warn)
                 append_paradox_jsonl(
                     *ratio,
                     *cost_index,
@@ -301,6 +374,80 @@ impl EfficiencyMonitor {
                 );
             }
         }
+    }
+
+    /// 后台 broadcast 事件处理：记录指标与悖论告警，不触发 Critical 告警（由 mpsc 唯一触发）
+    fn handle_broadcast_event(&self, event: &NexusEvent) {
+        self.record_common(event);
+        self.handle_paradox_event(event);
+    }
+
+    /// 后台 mpsc Critical 事件处理：仅触发 Critical 告警，不重复记录事件指标
+    fn handle_critical_event(&self, event: &NexusEvent) {
+        if self.config.critical_instant_alert {
+            self.collectors
+                .record_alert(AlertSeverity::Critical.as_str());
+            self.publish_critical_alert(event);
+        }
+    }
+
+    /// 可观测快照（原子计数，只读）
+    #[must_use]
+    pub fn observability(&self) -> MonitorObservability {
+        MonitorObservability {
+            events_consumed: self.counters.events_consumed.load(Ordering::Relaxed),
+            critical_alerts_published: self
+                .counters
+                .critical_alerts_published
+                .load(Ordering::Relaxed),
+            critical_drops_observed: self
+                .counters
+                .critical_drops_observed
+                .load(Ordering::Relaxed),
+            subscriber_lag_events: self.counters.subscriber_lag_events.load(Ordering::Relaxed),
+            rule_triggers: self.counters.rule_triggers.load(Ordering::Relaxed),
+            alert_publish_failures: self.counters.alert_publish_failures.load(Ordering::Relaxed),
+            rules_installed: self.alert_engine.rule_count(),
+            subscriber_running: self.counters.subscriber_running.load(Ordering::Acquire),
+        }
+    }
+
+    /// 安装标准保守告警规则（幂等；阈值待基线校准 TBD-CAL，仅告警不阻断）
+    pub fn install_standard_rules(&self) -> Vec<String> {
+        let standard = [
+            (
+                "standard-critical-dropped",
+                CRITICAL_DROPPED_METRIC_NAME,
+                0.0,
+                Comparison::GreaterThan,
+            ),
+            (
+                "standard-critical-event-volume",
+                "nexus_critical_event_total",
+                1_000.0,
+                Comparison::GreaterThan,
+            ),
+            (
+                "standard-alert-volume",
+                "nexus_alert_triggered_total",
+                1_000.0,
+                Comparison::GreaterThan,
+            ),
+        ];
+        let mut ids = Vec::with_capacity(standard.len());
+        for (rule_id, metric, threshold, comparison) in standard {
+            let rule = AlertRule::new(
+                rule_id,
+                metric,
+                threshold,
+                comparison,
+                AlertSeverity::Warning,
+            )
+            .with_cooldown(60);
+            self.alert_engine.add_rule(rule);
+            ids.push(rule_id.to_string());
+        }
+        ids
     }
 
     /// 添加一条告警规则
@@ -324,6 +471,7 @@ impl EfficiencyMonitor {
 
         // 对每个触发的告警，记录计数并发布事件
         for alert in &alerts {
+            self.counters.rule_triggers.fetch_add(1, Ordering::Relaxed);
             if let Some((metric_name, severity)) = self.alert_engine.get_rule_info(&alert.rule_id) {
                 self.collectors.record_alert(severity.as_str());
                 self.publish_rule_alert(
@@ -379,122 +527,82 @@ impl EfficiencyMonitor {
     ///
     /// # 注意
     /// 调用方必须在 tokio runtime 上下文中调用此方法。
-    pub fn start_event_subscriber(&self) -> Result<(), MonitorError> {
+    pub fn start_event_subscriber(self: &Arc<Self>) -> Result<MonitorHandle, MonitorError> {
         let bus = self.event_bus.clone().ok_or_else(|| MonitorError::Config {
             reason: "未绑定 EventBus，无法启动事件订阅".into(),
         })?;
 
-        let collectors = self.collectors.clone();
-        let bus_for_alerts = bus.clone();
-        let critical_enabled = self.config.critical_instant_alert;
-        // P1-W2.2：周期性采样 Critical 旁路通道丢弃事件数的间隔
-        // 复用 collect_interval_ms（默认 1s），平衡监控实时性与系统开销
-        let collect_interval_ms = self.config.collect_interval_ms;
-
-        // P2-14: 共享抖振检测器引用,在后台订阅中记录 TTG/GSOE 事件
-        // WHY Arc::clone:PolicyOscillationDetector 内部用 Mutex<VecDeque>,
-        // 通过 Arc 共享同一实例,后台任务与主线程记录到同一滑动窗口。
-        let oscillation_detector = std::sync::Arc::clone(&self.oscillation_detector);
-
-        // 共享亲和指标采集器,后台订阅中消费 MCA 事件
-        let affinity_metrics = self.affinity_metrics.clone();
-
         // 在 spawn 之前同步订阅两个通道，确保不会错过后续发布的事件
-        // WHY: tokio::broadcast 仅投递给发布时已存在的 receiver；
-        // 若在 spawn 的 async block 内 subscribe，后台任务调度时机不确定，
-        // 可能晚于 publish 导致事件静默丢失（broadcast 不缓存历史消息给新订阅者）
-        // WHY mpsc 旁路同步订阅：§4.4 反模式 3，与 broadcast 同理；
-        // Critical 安全告警事件必须确保投递，不能因 spawn 时序丢失
         let mut rx = bus.subscribe();
         let mut critical_rx = bus.subscribe_critical_events();
+        let collect_interval_ms = self.config.collect_interval_ms;
+        let monitor = Arc::clone(self);
+        self.counters
+            .subscriber_running
+            .store(true, Ordering::Release);
 
-        // WHY fire-and-forget（B-Min-2 评估）：事件订阅器为应用生命周期任务，
-        // 随进程退出自动终止。panic 时 tokio 运行时回收资源，不影响监控数据完整性
-        // （collectors 为 Arc 共享，下一轮订阅周期会重新记录）。
-        tokio::spawn(async move {
-            // P1-W2.2：周期性采样 Critical 旁路通道丢弃事件数
-            // WHY tokio::time::interval：与事件接收并行，不阻塞 broadcast/mpsc 消费。
-            // interval 第一次 tick 立即返回（采样初始值，通常为 0，无害），后续按
-            // collect_interval_ms 周期触发。select! 随机选择就绪分支，即使错过
-            // 一次 tick，下次仍会采样到正确的累计值（单调递增，非增量）。
+        let handle = tokio::spawn(async move {
+            let _running_guard = RunningGuard(Arc::clone(&monitor.counters));
             let mut sample_interval =
                 tokio::time::interval(Duration::from_millis(collect_interval_ms));
-            // 上次采样的累计丢弃数，用于检测是否有新增丢弃
             let mut last_dropped_count: u64 = 0;
-            // E-3: 上一 tick 的 broadcast 累计 lagged 丢弃数，用于检测背压增量
             let mut last_lagged: u64 = 0;
 
-            // 双通道消费循环：broadcast 主流 + mpsc 旁路兜底 + 周期采样
-            // WHY tokio::select!：同时 await broadcast recv、mpsc recv 与 interval tick，
-            // 哪个先就绪就处理哪个。select! 是 tokio 标准模式，无需额外依赖。
-            // WHY mpsc 旁路处理：即使在 broadcast Lagged 场景下，Critical 事件
-            // 仍需触发告警记录与 EfficiencyAlertTriggered 发布，确保运维感知
             loop {
                 tokio::select! {
-                    // mpsc 旁路：Critical 安全告警事件（broadcast Lagged 兜底）
                     Some(critical_event) = critical_rx.recv() => {
-                        handle_critical_event(
-                            &collectors,
-                            &bus_for_alerts,
-                            critical_enabled,
-                            &critical_event,
-                        );
+                        monitor.handle_critical_event(&critical_event);
                     }
-                    // broadcast 主流：全部事件（含 Critical，向后兼容）
                     result = rx.recv() => {
                         match result {
-                            Ok(event) => {
-                                handle_broadcast_event(
-                                    &collectors,
-                                    &bus_for_alerts,
-                                    critical_enabled,
-                                    &oscillation_detector,
-                                    &affinity_metrics,
-                                    &event,
-                                );
+                            Ok(event) => monitor.handle_broadcast_event(&event),
+                            Err(EventBusError::SlowConsumerDropped { lag, .. }) => {
+                                monitor
+                                    .counters
+                                    .subscriber_lag_events
+                                    .fetch_add(1, Ordering::Relaxed);
+                                warn!(lag, "监控订阅者 Lag，跳过丢失事件并继续");
                             }
+                            Err(EventBusError::ChannelClosed) => break,
                             Err(e) => {
-                                // SlowConsumerDropped/RecvTimeout：继续循环等新事件
-                                // ChannelClosed：所有 Sender 已 drop，退出循环
-                                if matches!(e, event_bus::EventBusError::ChannelClosed) {
-                                    break;
-                                }
+                                warn!(error = %e, "监控订阅者接收错误，继续等待");
                             }
                         }
                     }
-                    // P1-W2.2：周期性采样 Critical 旁路通道丢弃事件数
-                    // WHY 独立分支：采样不依赖事件到达，即使无事件也需周期刷新指标，
-                    // 确保 /metrics 端点与 TUI 告警显示反映最新的丢弃累计值。
                     _ = sample_interval.tick() => {
-                        let current = bus_for_alerts.critical_dropped_count();
-                        collectors.record_critical_dropped(current);
-                        // 仅当累计丢弃数增加时发布告警事件，避免每 tick 重复发布
-                        // WHY 比较 > 而非 !=：EventBus 计数单调递增，> 涵盖所有增长场景
+                        let current = bus.critical_dropped_count();
+                        monitor.collectors.record_critical_dropped(current);
                         if current > last_dropped_count {
-                            publish_critical_dropped_alert(&bus_for_alerts, current);
+                            monitor
+                                .counters
+                                .critical_drops_observed
+                                .fetch_add(current - last_dropped_count, Ordering::Relaxed);
+                            monitor.publish_critical_dropped_alert(current);
                             last_dropped_count = current;
                         }
-                        // E-3(四维深审): 闭合 `backpressure_stats()` 生产零消费者——
-                        // 周期拉取背压统计,lagged 增量时发布 `SlowConsumerDropped` 告警
-                        // (复用现有变体,不新增事件 ⇒ 不触 NexusEvent 双清单红线)。lagged
-                        // 仅因真实慢消费者增长,本 publish 不会再增 lagged ⇒ 无自反馈。
-                        // publish_blocking 为同步广播 send(best-effort,失败仅忽略不阻断采集)。
-                        let (lagged, _bp_warnings) = bus_for_alerts.backpressure_stats();
+                        let (lagged, _bp_warnings) = bus.backpressure_stats();
                         if lagged > last_lagged {
-                            let _ = bus_for_alerts.publish_blocking(NexusEvent::SlowConsumerDropped {
-                                metadata: EventMetadata::new("efficiency-monitor"),
+                            let _ = bus.publish_blocking(NexusEvent::SlowConsumerDropped {
+                                metadata: EventMetadata::new(MONITOR_SOURCE),
                                 subscriber_id: "broadcast-collective".to_string(),
                                 lag: lagged - last_lagged,
                                 dropped_count: lagged,
                             });
                             last_lagged = lagged;
                         }
+                        // 仅安装规则后执行周期检查；无规则时零行为变化
+                        if monitor.alert_engine.rule_count() > 0 {
+                            let _ = monitor.check_alerts();
+                        }
                     }
                 }
             }
         });
-
-        Ok(())
+        let abort = handle.abort_handle();
+        Ok(MonitorHandle {
+            join: handle,
+            abort,
+        })
     }
 
     /// 获取配置引用
@@ -595,7 +703,14 @@ impl EfficiencyMonitor {
         };
 
         if let Err(e) = bus.publish_blocking(alert_event) {
+            self.counters
+                .alert_publish_failures
+                .fetch_add(1, Ordering::Relaxed);
             warn!(error = %e, event_type = type_name, "发布 Critical 告警事件失败");
+        } else {
+            self.counters
+                .critical_alerts_published
+                .fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -623,6 +738,9 @@ impl EfficiencyMonitor {
         };
 
         if let Err(e) = bus.publish_blocking(alert_event) {
+            self.counters
+                .alert_publish_failures
+                .fetch_add(1, Ordering::Relaxed);
             warn!(error = %e, rule_id = rule_id, "发布规则告警事件失败");
         }
     }
@@ -650,7 +768,33 @@ impl EfficiencyMonitor {
         };
 
         if let Err(e) = bus.publish_blocking(alert_event) {
+            self.counters
+                .alert_publish_failures
+                .fetch_add(1, Ordering::Relaxed);
             warn!(error = %e, ratio, threshold, "发布推理悖论风险告警事件失败");
+        }
+    }
+
+    fn publish_critical_dropped_alert(&self, dropped_count: u64) {
+        let Some(bus) = &self.event_bus else {
+            return;
+        };
+        let alert_event = NexusEvent::EfficiencyAlertTriggered {
+            metadata: EventMetadata::new(MONITOR_SOURCE),
+            rule_id: "critical-event-dropped".into(),
+            metric_name: CRITICAL_DROPPED_METRIC_NAME.to_string(),
+            triggered_value: dropped_count as f64,
+            threshold: 0.0,
+        };
+        if let Err(e) = bus.publish_blocking(alert_event) {
+            self.counters
+                .alert_publish_failures
+                .fetch_add(1, Ordering::Relaxed);
+            warn!(
+                error = %e,
+                dropped_count,
+                "后台任务发布 Critical 丢弃告警事件失败"
+            );
         }
     }
 }
@@ -658,114 +802,6 @@ impl EfficiencyMonitor {
 impl Default for EfficiencyMonitor {
     fn default() -> Self {
         Self::new(MonitorConfig::default())
-    }
-}
-
-/// 在后台任务中处理 broadcast 主流事件（全部事件）
-///
-/// 记录事件指标（所有事件，含 Critical）。**不触发告警** — Critical 告警
-/// 逻辑委托给 [`handle_critical_event`] 通过 mpsc 旁路处理，避免同一
-/// Critical 事件被 double-count（broadcast + mpsc 旁路双投递）。
-///
-/// P2-14 新增:同时将事件喂入策略抖振检测器,记录 TTG/GSOE 事件到滑动窗口。
-///
-/// MCA 亲和事件(StreamSessionCompleted/AffinityCapabilityNegotiated/
-/// ProviderDegraded)同时喂入 affinity_metrics 采集器,更新每通道体验度量。
-///
-/// WHY 拆分职责：broadcast 主流负责事件指标记录（所有事件），
-/// mpsc 旁路负责 Critical 告警触发（仅 4 类事件）。两条通道职责互斥，
-/// 即使 broadcast Lagged 导致事件指标缺失，Critical 告警仍由 mpsc 旁路
-/// 确保触发（§6.2 红线：Critical 安全事件必须确保送达）。
-fn handle_broadcast_event(
-    collectors: &EventMetricCollector,
-    _bus: &EventBus,
-    _critical_enabled: bool,
-    oscillation_detector: &PolicyOscillationDetector,
-    affinity_metrics: &AffinityMetrics,
-    event: &NexusEvent,
-) {
-    // 仅记录事件指标，告警逻辑委托给 handle_critical_event（mpsc 旁路）
-    collectors.record_event(event);
-    // P2-14: 将事件喂入抖振检测器
-    // WHY 在 broadcast 路径记录:与 event 指标记录同路径,确保不遗漏
-    oscillation_detector.record_event(event);
-    // MCA 亲和事件:喂入 affinity_metrics 采集器
-    // WHY 在 broadcast 路径记录:与 event 指标记录同路径,确保不遗漏
-    affinity_metrics.handle_mca_event(event);
-}
-
-/// 在后台任务中处理 mpsc 旁路 Critical 事件（Critical 告警触发）
-///
-/// §6.2 红线：Critical 安全告警事件通过 mpsc 旁路确保投递。此函数是
-/// Critical 告警的**唯一触发点** — broadcast 主流不再触发告警，
-/// 避免同一事件被 double-count。mpsc 旁路 Unbounded 不会 Lagged，
-/// 确保 broadcast 丢弃时 Critical 告警仍能触发。
-///
-/// WHY 不调用 record_event：event 指标已由 broadcast 主流的
-/// `handle_broadcast_event` 记录（若未 Lagged）；若 broadcast Lagged，
-/// event 指标缺失但告警仍触发（可接受取舍：告警优先于指标）。
-fn handle_critical_event(
-    collectors: &EventMetricCollector,
-    bus: &EventBus,
-    critical_enabled: bool,
-    event: &NexusEvent,
-) {
-    // mpsc 旁路投递的是 bus.rs 侧 CRITICAL_MPSC_VARIANTS 全集（现取 18 类，不是 4 类）；本处对到达旁路的**每一个** Critical 事件都记一次 critical 告警并即时发布
-    // （C-64b 起 `SandboxViolation` 也在此列——沙箱拦截必须可观测，见 ADR-225 M49）。
-    // WHY 不调用 record_event：避免与 broadcast 主流 double-count event 指标
-    if critical_enabled {
-        collectors.record_alert(AlertSeverity::Critical.as_str());
-        publish_critical_alert_blocking(bus, event);
-    }
-}
-
-/// 在后台任务中发布 Critical 事件立即告警（异步上下文，使用 publish_blocking）
-///
-/// WHY 使用 publish_blocking：后台订阅循环中不便 await（会影响后续事件接收），
-/// publish_blocking 是同步发送，不会阻塞事件循环。
-fn publish_critical_alert_blocking(bus: &EventBus, event: &NexusEvent) {
-    let type_name = event.type_name();
-    let alert_event = NexusEvent::EfficiencyAlertTriggered {
-        metadata: EventMetadata::new(MONITOR_SOURCE),
-        rule_id: format!("critical-{type_name}"),
-        metric_name: type_name.to_string(),
-        triggered_value: 1.0,
-        threshold: 1.0,
-    };
-
-    if let Err(e) = bus.publish_blocking(alert_event) {
-        warn!(error = %e, event_type = type_name, "后台任务发布 Critical 告警事件失败");
-    }
-}
-
-/// 发布 Critical 旁路通道丢弃事件数告警（P1-W2.2 新增）
-///
-/// 当 `EventBus::critical_dropped_count()` 检测到累计丢弃数增加时，构造
-/// `EfficiencyAlertTriggered` 事件并通过 `publish_blocking` 发布。
-/// TUI 的 `CriticalDroppedSync` 同步器通过 `metric_name ==
-/// CRITICAL_DROPPED_METRIC_NAME` 识别此事件，更新告警显示。
-///
-/// WHY 使用 publish_blocking：与 `publish_critical_alert_blocking` 一致，
-/// 后台订阅循环中不便 await，publish_blocking 是同步发送，不阻塞事件循环。
-///
-/// WHY triggered_value 为累计值而非增量：TUI 需要显示累计丢弃总数，
-/// 传递累计值避免 TUI 端维护额外的累加状态。`threshold` 设为 0 表示
-/// 任何丢弃都应告警（> 0 即触发）。
-fn publish_critical_dropped_alert(bus: &EventBus, dropped_count: u64) {
-    let alert_event = NexusEvent::EfficiencyAlertTriggered {
-        metadata: EventMetadata::new(MONITOR_SOURCE),
-        rule_id: "critical-event-dropped".into(),
-        metric_name: CRITICAL_DROPPED_METRIC_NAME.to_string(),
-        triggered_value: dropped_count as f64,
-        threshold: 0.0,
-    };
-
-    if let Err(e) = bus.publish_blocking(alert_event) {
-        warn!(
-            error = %e,
-            dropped_count,
-            "后台任务发布 Critical 丢弃告警事件失败"
-        );
     }
 }
 
@@ -1042,7 +1078,7 @@ mod tests {
 
     #[test]
     fn test_start_event_subscriber_without_bus_returns_error() {
-        let monitor = EfficiencyMonitor::new(MonitorConfig::default());
+        let monitor = Arc::new(EfficiencyMonitor::new(MonitorConfig::default()));
         let result = monitor.start_event_subscriber();
         assert!(matches!(result, Err(MonitorError::Config { .. })));
     }
@@ -1109,7 +1145,10 @@ mod tests {
     #[tokio::test]
     async fn test_start_event_subscriber_receives_events() {
         let bus = EventBus::new();
-        let monitor = EfficiencyMonitor::with_event_bus(MonitorConfig::default(), bus.clone());
+        let monitor = Arc::new(EfficiencyMonitor::with_event_bus(
+            MonitorConfig::default(),
+            bus.clone(),
+        ));
 
         // 启动后台订阅
         monitor.start_event_subscriber().expect("启动订阅失败");
@@ -1130,7 +1169,10 @@ mod tests {
     #[tokio::test]
     async fn test_start_event_subscriber_critical_alert() {
         let bus = EventBus::new();
-        let monitor = EfficiencyMonitor::with_event_bus(MonitorConfig::default(), bus.clone());
+        let monitor = Arc::new(EfficiencyMonitor::with_event_bus(
+            MonitorConfig::default(),
+            bus.clone(),
+        ));
 
         // 启动后台订阅
         monitor.start_event_subscriber().expect("启动订阅失败");
@@ -1241,7 +1283,7 @@ mod tests {
             collect_interval_ms: 10,
             ..MonitorConfig::default()
         };
-        let monitor = EfficiencyMonitor::with_event_bus(config, bus.clone());
+        let monitor = Arc::new(EfficiencyMonitor::with_event_bus(config, bus.clone()));
         monitor.start_event_subscriber().expect("启动订阅失败");
 
         // 给后台任务时间启动
@@ -1389,7 +1431,10 @@ mod tests {
     async fn test_background_subscriber_feeds_oscillation_detector() {
         // 后台订阅路径应将事件喂入抖振检测器
         let bus = EventBus::new();
-        let monitor = EfficiencyMonitor::with_event_bus(MonitorConfig::default(), bus.clone());
+        let monitor = Arc::new(EfficiencyMonitor::with_event_bus(
+            MonitorConfig::default(),
+            bus.clone(),
+        ));
 
         // 启动后台订阅
         monitor.start_event_subscriber().expect("启动订阅失败");
@@ -1534,7 +1579,10 @@ mod tests {
     async fn test_background_subscriber_feeds_affinity_metrics() {
         // 后台订阅路径应将 MCA 事件喂入 affinity_metrics 采集器
         let bus = EventBus::new();
-        let monitor = EfficiencyMonitor::with_event_bus(MonitorConfig::default(), bus.clone());
+        let monitor = Arc::new(EfficiencyMonitor::with_event_bus(
+            MonitorConfig::default(),
+            bus.clone(),
+        ));
 
         // 启动后台订阅
         monitor.start_event_subscriber().expect("启动订阅失败");

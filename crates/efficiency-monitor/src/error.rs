@@ -5,10 +5,27 @@
 
 use thiserror::Error;
 
+/// 监控错误分类
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum MonitorErrorKind {
+    /// 配置/依赖缺失
+    Config,
+    /// 事件总线发布/订阅错误
+    EventBus,
+    /// 后台订阅任务生命周期错误
+    Subscription,
+    /// 告警规则/发布错误
+    Alert,
+    /// 内部不可恢复错误
+    Internal,
+}
+
 /// 监控器错误枚举
 ///
 /// 每个变体对应一种监控失败模式。
 #[derive(Debug, Clone, Error)]
+#[non_exhaustive]
 pub enum MonitorError {
     /// 事件总线错误:订阅或发布失败
     ///
@@ -24,6 +41,23 @@ pub enum MonitorError {
         /// 错误原因(人类可读描述)
         reason: String,
     },
+}
+
+impl MonitorError {
+    /// 稳定错误分类
+    #[must_use]
+    pub fn kind(&self) -> MonitorErrorKind {
+        match self {
+            Self::EventBus(_) => MonitorErrorKind::EventBus,
+            Self::Config { .. } => MonitorErrorKind::Config,
+        }
+    }
+
+    /// 总线/订阅类错误可重试，配置错误不可重试
+    #[must_use]
+    pub fn is_retryable(&self) -> bool {
+        matches!(self.kind(), MonitorErrorKind::EventBus)
+    }
 }
 
 #[cfg(test)]

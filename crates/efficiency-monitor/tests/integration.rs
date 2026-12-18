@@ -17,6 +17,7 @@
 
 use efficiency_monitor::{AlertRule, AlertSeverity, Comparison, EfficiencyMonitor, MonitorConfig};
 use event_bus::{EventBus, EventMetadata, NexusEvent};
+use std::sync::Arc;
 use std::time::Duration;
 
 // ============================================================
@@ -213,7 +214,10 @@ fn test_all_four_critical_events_covered() {
 #[tokio::test]
 async fn test_background_subscriber_full_chain() {
     let bus = EventBus::new();
-    let monitor = EfficiencyMonitor::with_event_bus(MonitorConfig::default(), bus.clone());
+    let monitor = Arc::new(EfficiencyMonitor::with_event_bus(
+        MonitorConfig::default(),
+        bus.clone(),
+    ));
 
     // 启动后台订阅
     monitor.start_event_subscriber().expect("启动订阅失败");
@@ -271,7 +275,10 @@ async fn test_background_subscriber_full_chain() {
 #[tokio::test]
 async fn test_background_subscriber_normal_event_no_alert() {
     let bus = EventBus::new();
-    let monitor = EfficiencyMonitor::with_event_bus(MonitorConfig::default(), bus.clone());
+    let monitor = Arc::new(EfficiencyMonitor::with_event_bus(
+        MonitorConfig::default(),
+        bus.clone(),
+    ));
 
     monitor.start_event_subscriber().expect("启动订阅失败");
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -545,7 +552,10 @@ async fn test_disabled_critical_instant_alert() {
 #[tokio::test]
 async fn test_mixed_critical_and_normal_events() {
     let bus = EventBus::new();
-    let monitor = EfficiencyMonitor::with_event_bus(MonitorConfig::default(), bus.clone());
+    let monitor = Arc::new(EfficiencyMonitor::with_event_bus(
+        MonitorConfig::default(),
+        bus.clone(),
+    ));
 
     monitor.start_event_subscriber().expect("启动订阅失败");
     tokio::time::sleep(Duration::from_millis(50)).await;
