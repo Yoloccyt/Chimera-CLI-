@@ -10,6 +10,9 @@
 //!   （实现 [`DynamicEvent`]）,消费方经 registry `get` 拉取或直接持有实例;
 //! - **144 内置枚举分毫不动**——hook 事件全程走轨二。
 //!
+//! 注：`HookExecutor` 当前只产生 `HookAudit`，不会自动发布 `HookTriggerEvent`；
+//! 该类型是外部消费/审计描述符，动态事件发布接线需另行 ADR 决策。
+//!
 //! # 依赖
 //! event-bus 的 DynamicEventRegistry 与 nexus-contracts 的 DynamicEvent 契约
 //! （nexus-hook 已依赖二者,零新增依赖）。

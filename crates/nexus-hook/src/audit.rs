@@ -5,7 +5,12 @@
 //! 审计条目记录:事件/命令/退出码/耗时/中断标志;可接 session-store
 //! （预留:审计为 append-only,与"model-visible means logged"不变量对齐）。
 
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+
+/// Hook 审计默认容量（环形覆盖）
+pub const DEFAULT_AUDIT_CAPACITY: usize = 4096;
 
 /// 单条审计记录
 #[derive(Debug, Clone, PartialEq)]
@@ -24,26 +29,49 @@ pub struct HookAuditEntry {
     pub sandbox_denied: bool,
 }
 
-/// Hook 审计 — append-only 记录（线程安全）
-#[derive(Debug, Default)]
+/// Hook 审计 — 有界环形记录（线程安全，超限丢最旧并计数）
+#[derive(Debug)]
 pub struct HookAudit {
-    /// 审计条目
-    entries: std::sync::Mutex<Vec<HookAuditEntry>>,
+    /// 环形审计条目
+    entries: std::sync::Mutex<VecDeque<HookAuditEntry>>,
+    /// 容量上限（>=1）
+    capacity: usize,
+    /// 累计因容量被挤出的条目数
+    dropped_total: AtomicU64,
+}
+
+impl Default for HookAudit {
+    fn default() -> Self {
+        Self::with_capacity(DEFAULT_AUDIT_CAPACITY)
+    }
 }
 
 impl HookAudit {
-    /// 新建审计
+    /// 新建默认容量（4096）审计
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// 追加条目
+    /// 新建自定义容量审计（0 钳制为 1）
+    #[must_use]
+    pub fn with_capacity(capacity: usize) -> Self {
+        let capacity = capacity.max(1);
+        Self {
+            entries: std::sync::Mutex::new(VecDeque::with_capacity(capacity)),
+            capacity,
+            dropped_total: AtomicU64::new(0),
+        }
+    }
+
+    /// 追加条目（超容量丢弃最旧并计数）
     pub fn push(&self, entry: HookAuditEntry) {
-        self.entries
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .push(entry);
+        let mut entries = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+        if entries.len() >= self.capacity {
+            entries.pop_front();
+            self.dropped_total.fetch_add(1, Ordering::Relaxed);
+        }
+        entries.push_back(entry);
     }
 
     /// 条目数（诊断）
@@ -58,13 +86,27 @@ impl HookAudit {
         self.len() == 0
     }
 
-    /// 快照（审计导出/接 session-store）
+    /// 容量上限
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// 因容量被丢弃的累计条目数
+    #[must_use]
+    pub fn dropped_count(&self) -> u64 {
+        self.dropped_total.load(Ordering::Relaxed)
+    }
+
+    /// 快照（按时间序；最多 capacity 条）
     #[must_use]
     pub fn snapshot(&self) -> Vec<HookAuditEntry> {
         self.entries
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .clone()
+            .iter()
+            .cloned()
+            .collect()
     }
 
     /// 中断次数（诊断）

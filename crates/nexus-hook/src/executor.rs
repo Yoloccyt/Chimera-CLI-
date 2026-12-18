@@ -12,6 +12,7 @@
 //!    （调用方据此拒否该次工具调用）;
 //! 5. **审计**:全量记录进 [`HookAudit`]。
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -60,8 +61,29 @@ impl Default for HookTriggerOpts {
     }
 }
 
+/// Hook 错误分类
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum HookErrorKind {
+    /// 配置错误
+    Config,
+    /// 信任级别拒绝
+    TrustDenied,
+    /// 沙箱拒绝
+    SandboxDenied,
+    /// 启动失败
+    Spawn,
+    /// 超时
+    Timeout,
+    /// 审计错误
+    Audit,
+    /// 内部错误
+    Internal,
+}
+
 /// 执行错误 — 库层 thiserror（§4.1）
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum HookError {
     /// 沙箱拒绝（逃逸检测失败）
     #[error("hook sandbox denied: {0}")]
@@ -69,6 +91,54 @@ pub enum HookError {
     /// 命令启动失败
     #[error("hook spawn failed: {0}")]
     Spawn(String),
+}
+
+impl HookError {
+    /// 稳定错误分类
+    #[must_use]
+    pub fn kind(&self) -> HookErrorKind {
+        match self {
+            Self::SandboxDenied(_) => HookErrorKind::SandboxDenied,
+            Self::Spawn(_) => HookErrorKind::Spawn,
+        }
+    }
+
+    /// 启动/超时类瞬时错误可重试，沙箱拒绝不可重试
+    #[must_use]
+    pub fn is_retryable(&self) -> bool {
+        matches!(self.kind(), HookErrorKind::Spawn)
+    }
+}
+
+/// Hook 执行可观测快照
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HookObservability {
+    /// 触发调用次数（每次 trigger 计 1）
+    pub triggers: u64,
+    /// 产出结果条数
+    pub results: u64,
+    /// 信任拒绝条数
+    pub trust_denials: u64,
+    /// 沙箱拒绝条数
+    pub sandbox_denials: u64,
+    /// 超时条数
+    pub timeouts: u64,
+    /// 启动失败条数
+    pub spawn_failures: u64,
+    /// 当前审计条目数
+    pub audit_entries: usize,
+    /// 审计因容量丢弃累计数
+    pub audit_dropped: u64,
+}
+
+#[derive(Debug, Default)]
+struct HookCounters {
+    triggers: AtomicU64,
+    results: AtomicU64,
+    trust_denials: AtomicU64,
+    sandbox_denials: AtomicU64,
+    timeouts: AtomicU64,
+    spawn_failures: AtomicU64,
 }
 
 /// Hook 执行器 — 配置 + 沙箱 + 审计
@@ -84,6 +154,8 @@ pub struct HookExecutor {
     audit: Arc<HookAudit>,
     /// 审计汇出（session-store 注入点;默认 Noop = 纯内存审计）
     sink: Arc<dyn AuditSink>,
+    /// 可观测计数
+    counters: HookCounters,
 }
 
 impl std::fmt::Debug for HookExecutor {
@@ -105,6 +177,7 @@ impl HookExecutor {
             fence: std::sync::Mutex::new(fence),
             audit,
             sink: Arc::new(NoopAuditSink),
+            counters: HookCounters::default(),
         }
     }
 
@@ -151,6 +224,27 @@ impl HookExecutor {
     }
 
     /// 带选项的触发入口（Phase 5）：Pre 串行、Post 可并行、整批总预算。
+    /// 可观测快照
+    #[must_use]
+    pub fn observability(&self) -> HookObservability {
+        HookObservability {
+            triggers: self.counters.triggers.load(Ordering::Relaxed),
+            results: self.counters.results.load(Ordering::Relaxed),
+            trust_denials: self.counters.trust_denials.load(Ordering::Relaxed),
+            sandbox_denials: self.counters.sandbox_denials.load(Ordering::Relaxed),
+            timeouts: self.counters.timeouts.load(Ordering::Relaxed),
+            spawn_failures: self.counters.spawn_failures.load(Ordering::Relaxed),
+            audit_entries: self.audit.len(),
+            audit_dropped: self.audit.dropped_count(),
+        }
+    }
+
+    fn record_audit(&self, entry: crate::audit::HookAuditEntry) {
+        self.audit.push(entry.clone());
+        self.sink.push_audit(&entry);
+    }
+
+    /// 带选项的触发入口（Pre 串行、Post 可并行、整批总预算；拒绝/超时均留审计）
     pub async fn trigger_with(
         &self,
         event: LifecycleEvent,
@@ -159,26 +253,51 @@ impl HookExecutor {
         goal_id: Option<&str>,
         opts: HookTriggerOpts,
     ) -> Vec<HookResult> {
+        self.counters.triggers.fetch_add(1, Ordering::Relaxed);
         let specs = self.config.specs_for(event);
-        // 信任检查（fail-closed:非 Trusted 一律拒否,不执行不审计）
+        // 信任检查（fail-closed:非 Trusted 一律拒否；拒绝同样留审计）
         if !self.config.trust.allows_execution() {
-            return specs
+            let results: Vec<HookResult> = specs
                 .iter()
-                .map(|spec| HookResult {
-                    command: spec.command.clone(),
-                    exit_code: None,
-                    interrupted: false,
-                    sandbox_denied: true,
+                .map(|spec| {
+                    // ADR-327 D2: 未授信 = hook 不执行，不构成工具拒否信号（与沙箱/超时不同）
+                    let interrupted = false;
+                    self.counters.trust_denials.fetch_add(1, Ordering::Relaxed);
+                    self.record_audit(make_entry(
+                        event,
+                        &spec.command,
+                        None,
+                        Duration::ZERO,
+                        interrupted,
+                        true,
+                    ));
+                    HookResult {
+                        command: spec.command.clone(),
+                        exit_code: None,
+                        interrupted,
+                        sandbox_denied: true,
+                    }
                 })
                 .collect();
+            self.counters
+                .results
+                .fetch_add(results.len() as u64, Ordering::Relaxed);
+            return results;
         }
-        if opts.parallel_post && matches!(event, LifecycleEvent::PostToolUse) && specs.len() > 1 {
-            return self
-                .run_post_parallel(event, specs, tool_name, session_id, goal_id, opts)
-                .await;
-        }
-        self.run_serial(event, specs, tool_name, session_id, goal_id, opts)
-            .await
+        let results = if opts.parallel_post
+            && matches!(event, LifecycleEvent::PostToolUse)
+            && specs.len() > 1
+        {
+            self.run_post_parallel(event, specs, tool_name, session_id, goal_id, opts)
+                .await
+        } else {
+            self.run_serial(event, specs, tool_name, session_id, goal_id, opts)
+                .await
+        };
+        self.counters
+            .results
+            .fetch_add(results.len() as u64, Ordering::Relaxed);
+        results
     }
 
     async fn run_serial(
@@ -201,13 +320,24 @@ impl HookExecutor {
             .await
             {
                 Ok(result) => results.push(result),
-                Err(_) => results.push(HookResult {
-                    command: spec.command.clone(),
-                    exit_code: None,
-                    // Pre 类超时 fail-closed；Post/观测类只记录。
-                    interrupted: event.interruptible(),
-                    sandbox_denied: false,
-                }),
+                Err(_) => {
+                    let interrupted = event.interruptible();
+                    self.counters.timeouts.fetch_add(1, Ordering::Relaxed);
+                    self.record_audit(make_entry(
+                        event,
+                        &spec.command,
+                        None,
+                        Duration::ZERO,
+                        interrupted,
+                        false,
+                    ));
+                    results.push(HookResult {
+                        command: spec.command.clone(),
+                        exit_code: None,
+                        interrupted,
+                        sandbox_denied: false,
+                    });
+                }
             }
         }
         results
@@ -257,11 +387,23 @@ impl HookExecutor {
             .into_iter()
             .enumerate()
             .map(|(index, result)| {
-                result.unwrap_or_else(|| HookResult {
-                    command: specs[index].command.clone(),
-                    exit_code: None,
-                    interrupted: false,
-                    sandbox_denied: false,
+                result.unwrap_or_else(|| {
+                    let interrupted = event.interruptible();
+                    self.counters.timeouts.fetch_add(1, Ordering::Relaxed);
+                    self.record_audit(make_entry(
+                        event,
+                        &specs[index].command,
+                        None,
+                        Duration::ZERO,
+                        interrupted,
+                        false,
+                    ));
+                    HookResult {
+                        command: specs[index].command.clone(),
+                        exit_code: None,
+                        interrupted,
+                        sandbox_denied: false,
+                    }
                 })
             })
             .collect()
@@ -297,10 +439,21 @@ impl HookExecutor {
         // 1. 命令解析（空白拆分:首个 token = program,其余 = args）
         let tokens: Vec<&str> = spec.command.split_whitespace().collect();
         if tokens.is_empty() {
+            self.counters
+                .sandbox_denials
+                .fetch_add(1, Ordering::Relaxed);
+            self.record_audit(make_entry(
+                event,
+                &spec.command,
+                None,
+                started.elapsed(),
+                event.interruptible(),
+                true,
+            ));
             return HookResult {
                 command: spec.command.clone(),
                 exit_code: None,
-                interrupted: false,
+                interrupted: event.interruptible(),
                 sandbox_denied: true,
             };
         }
@@ -310,13 +463,23 @@ impl HookExecutor {
         {
             let mut fence = self.fence.lock().unwrap_or_else(|p| p.into_inner());
             if let Err(_e) = fence.check(program, &args) {
-                let entry = make_entry(event, &spec.command, None, started.elapsed(), false, true);
-                self.audit.push(entry.clone());
-                self.sink.push_audit(&entry);
+                self.counters
+                    .sandbox_denials
+                    .fetch_add(1, Ordering::Relaxed);
+                let interrupted = event.interruptible();
+                let entry = make_entry(
+                    event,
+                    &spec.command,
+                    None,
+                    started.elapsed(),
+                    interrupted,
+                    true,
+                );
+                self.record_audit(entry);
                 return HookResult {
                     command: spec.command.clone(),
                     exit_code: None,
-                    interrupted: false,
+                    interrupted,
                     sandbox_denied: true,
                 };
             }
@@ -341,28 +504,44 @@ impl HookExecutor {
         let output = match tokio::time::timeout(timeout, cmd.output()).await {
             Ok(Ok(out)) => out,
             Ok(Err(e)) => {
-                // 启动失败:记录审计（不 panic,不阻主流程）
-                let entry = make_entry(event, &spec.command, None, started.elapsed(), false, false);
-                self.audit.push(entry.clone());
-                self.sink.push_audit(&entry);
+                // 启动失败:记录审计并 fail-closed（Pre 拒否）
+                self.counters.spawn_failures.fetch_add(1, Ordering::Relaxed);
+                let interrupted = event.interruptible();
+                let entry = make_entry(
+                    event,
+                    &spec.command,
+                    None,
+                    started.elapsed(),
+                    interrupted,
+                    false,
+                );
+                self.record_audit(entry);
                 tracing::warn!(command = %spec.command, error = %e, "hook spawn failed");
                 return HookResult {
                     command: spec.command.clone(),
                     exit_code: None,
-                    interrupted: false,
+                    interrupted,
                     sandbox_denied: false,
                 };
             }
             Err(_) => {
-                // 超时熔断:kill 子进程,记录审计（不阻主流程）
-                let entry = make_entry(event, &spec.command, None, started.elapsed(), false, false);
-                self.audit.push(entry.clone());
-                self.sink.push_audit(&entry);
+                // 超时熔断:kill 子进程,记录审计（Pre fail-closed）
+                self.counters.timeouts.fetch_add(1, Ordering::Relaxed);
+                let interrupted = event.interruptible();
+                let entry = make_entry(
+                    event,
+                    &spec.command,
+                    None,
+                    started.elapsed(),
+                    interrupted,
+                    false,
+                );
+                self.record_audit(entry);
                 tracing::warn!(command = %spec.command, timeout_ms = spec.timeout_ms, "hook timed out");
                 return HookResult {
                     command: spec.command.clone(),
                     exit_code: None,
-                    interrupted: false,
+                    interrupted,
                     sandbox_denied: false,
                 };
             }
@@ -379,8 +558,7 @@ impl HookExecutor {
             interrupted,
             false,
         );
-        self.audit.push(entry.clone());
-        self.sink.push_audit(&entry);
+        self.record_audit(entry);
         HookResult {
             command: spec.command.clone(),
             exit_code,
@@ -466,7 +644,8 @@ mod tests {
             .await;
         assert_eq!(results.len(), 1);
         assert!(results[0].sandbox_denied, "Untrusted 必须 fail-closed 拒否");
-        assert!(ex.audit().is_empty(), "拒否不审计（未执行）");
+        assert_eq!(ex.audit().len(), 1, "信任拒绝同样必须留审计");
+        assert_eq!(ex.observability().trust_denials, 1);
     }
 
     /// 正常执行 — 退出码 0,审计记录
@@ -685,7 +864,8 @@ mod tests {
             .await;
         assert_eq!(results.len(), 1);
         assert!(results[0].sandbox_denied, "Ask 必须 fail-closed 拒否");
-        assert!(ex.audit().is_empty(), "未执行不审计");
+        assert_eq!(ex.audit().len(), 1, "Ask 拒绝同样必须留审计");
+        assert_eq!(ex.observability().trust_denials, 1);
     }
 
     /// PostToolUse 有界并行 — 8 条 0.5s hook,cap=4 ⇒ 两波而非八波

@@ -36,9 +36,11 @@ pub mod event_bridge;
 pub mod executor;
 pub mod lifecycle;
 
-pub use audit::{AuditSink, HookAudit, HookAuditEntry, NoopAuditSink};
+pub use audit::{AuditSink, HookAudit, HookAuditEntry, NoopAuditSink, DEFAULT_AUDIT_CAPACITY};
 pub use config::{HookConfig, HookSpec, TrustLevel};
-pub use executor::{HookError, HookExecutor, HookResult, HookTriggerOpts};
+pub use executor::{
+    HookError, HookErrorKind, HookExecutor, HookObservability, HookResult, HookTriggerOpts,
+};
 pub use lifecycle::LifecycleEvent;
 
 /// 预导入模块 — 提供最常用类型
