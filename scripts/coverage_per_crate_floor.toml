@@ -17,9 +17,9 @@
 #   无据可抬，仍停在首版兜底值。不得用估算或编造值填表（那正是本批在消除的假账形状）。
 #   出数地点：coverage.yml nightly（schedule + workflow_dispatch）产出 llvm-cov JSON 后，
 #   由 `coverage_gate.py --check` 的逐 crate 读数抬升（只升不降，下调需 ADR）。
-#   **本地不可代跑**：本机 rustc（stable-x86_64-pc-windows-gnu 1.97.1）缺 profiler runtime，
-#   `cargo llvm-cov` 在插桩构建阶段即 E0463（实测于 2026-10-10；与 2026-09-04
-#   phaseR-wave1 所记同因，至今未变）。详总账 §9 W6-7 行与 v3.5 执行报告 §32。
+#   本地代跑（2026-12-18 起）：Windows GNU 宿主可经 `scripts/run_local_coverage_gnu.sh`
+#   组装本地 profiler_builtins + rust-lld（--no-gc-sections）后运行 `cargo llvm-cov`；
+#   该脚本只解决本地可测定性，逐 crate floor 的权威回填仍以 CI coverage.yml 产物为准。
 
 [defaults]
 floor = 45

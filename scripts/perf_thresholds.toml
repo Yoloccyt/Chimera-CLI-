@@ -64,6 +64,9 @@ l2_recall = 5000000
 compress = 50000
 compute_masks = 1500000
 delegation = 40000000
+# 2026-12-18 本地复测注：ADR-295 D8（DEFAULT_MAX_CONCURRENT_DELEGATION=8）后，
+# 64 子任务在 Windows 默认 ~15.6ms 定时器粒度下为 8 波 ≈104ms（本地判红）；
+# 本阈值按 CI Linux（8 波 ≈8ms + 开销）保留，不因 Windows 本地粒度放宽。
 # ===== 工具链并行化重构（ADR-239）新增 =====
 # 数据来源：本机 Windows GNU 全量实测 median（2026-11-06，criterion sample_size
 # 50/30/20 视 bench 而定）。余量按本表既有分级原则：ns 级 ×10、us 级 ×3-8、

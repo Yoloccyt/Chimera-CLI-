@@ -39,3 +39,7 @@ RouterId                     # CODE_WIKI:390  router-traits   RETIRED-CRATE-ADR-
 SparseMaskError              # CODE_WIKI:390  router-traits   RETIRED-CRATE-ADR-193
 # --- omega-learner 旧设计名（RENAMED-IN-DOC; 2026-10-07 W4-0 增录）---
 OmegaLearner                 # CODE_WIKI:446  omega-learner   RENAMED-IN-DOC->S1..S9 Learner 族/RecallQuotaLearner
+# --- decb-governor 删名回声（RETIRED-SYMBOL; 2026-12-19 增录）---
+# 来源：ADR-399 D1（Q-R2-4）删除 DecbCostCallback 后，CODE_WIKI:638 仍以反引号
+# 披露该退役名；属基线既有未登记红，按「披露而非删文」登记为可见债。
+DecbCostCallback            # CODE_WIKI:638  decb-governor  RETIRED-SYMBOL-ADR-399

@@ -777,6 +777,17 @@ L1   Core ─────── nexus-core · event-bus · nexus-events · nexus
 | **ADR 来源** | ADR-146(层归属 D-P4 定案);对应 v4.0 WI-24、九源手册 W16、Phase 3 T3 |
 | **装配态（v3.5 C-48 订正，2026-10-10）** | 上表能力面**已在 crate 内实装并有测**，但**生产宿主零构造**：除自身外的 `crates/*/src` 对 `nexus_hook` 全库 **0 引用**（A 级现取），`gated_wiring_baseline.txt` 在册 DECORATIVE，仅在 `chimera-cli` 以 optional 依赖声明一条 GATED 边 ⇒ **PreToolUse 拒否链与审计链在今天的生产路径上不可达**。ADR-188 决策 3 曾把"真接线"写作既定动作，已按其 §5 追加更正**撤回为未排期规划项**（接线需新 ADR 定宿主与生命周期语义，不得为让主张成立而造构造点） |
 
+**2026-12-18 L9 深度重构收口（ADR-400）**
+
+- 终态契约：`QuestEngine` 单写者/幂等完成、`QuestRuntimePhase`、`QuestEngineObservability`；Failed/Cancelled 终态检查点与 `checkpoint_id` 回写；事件提交矩阵（`create_quest` 失败回滚，其余状态权威+计数）。
+- 持久化：`CheckpointWal` 以进程内互斥/默认 16MiB 且可注入记录上限/损坏备份/`compact` 重做；`CheckpointPolicy` + `with_policy` 默认 WAL，WAL 上限按 `2 × max_checkpoint_bytes + 64KiB` 派生；检查点 `.tmp + sync_all + rename`、大小上限、同 Quest 串行锁与 `recover_pending`。旧检查点与 WAL 格式保持可读。
+- 组件与订阅：`SlowConsumerDropped` 计数后继续；Ambient 恢复失败保留跟踪；SearchTree 单根/拒绝重复自环；LongTaskMap 单地图/`try_record_step`；Shapley 时间权重；Scorecard 低分 `Defer`。
+- 委托/调度：`DelegationLedger`（117MiB/INV-7/INV-9）+ 两阶段失败补偿；`PeerSchedulerPreview` 只读预览；`ShadowScheduler` 独立影子状态机；`max_renewals`。
+- 监控/Hook：`MonitorHandle`/标准规则/冷却原子化/`MonitorObservability`；`HookAudit` 4096 环形；信任拒绝留审计但不置 `interrupted`（ADR-327 D2），Pre 沙箱/超时 fail-closed 全路径审计、`HookObservability`；Windows `taskkill` 128（PID 已不存在）按已终止处理。
+- L10 装配：CLI `QuestConfig::to_engine`；`build_checkpoint_engine` 装配 WAL+TTG；`experience_loop` 持有 `MonitorHandle`；`quest_loop` 清理 `QuestCancelled` 并改用 `try_export_rl_trajectory`；Hook 注册/执行面统一既有 feature 门控。
+- 验证：六 crate 全量 **1644 passed / 0 failed / 15 ignored**；L10 定向与 feature 组合检查通过；clippy/fmt、依赖/组合根/配置 parity/Hook wiring 门禁通过（事件账本与 crate_contract 仅有既有非 L9 红项）。本地覆盖率可经 `scripts/run_local_coverage_gnu.sh` 采集（全 workspace `coverage_gate.py --check coverage` AGG=92.46% / 49 crates 全 OK；六 crate 实测 93.33%）；受影响的 criterion 基准已重跑并记录于报告。详见 `docs/reports/l9-quest-refactor-2026-12-18.md` 与 ADR-400。
+- 旧表中“nexus-hook 生产宿主零构造”等描述为历史时点记录，现势以本段与 ADR-400 为准；v3.4.0 历史蓝图原文按 ADR-398 D8 不改。
+
 ***
 
 ### 3.10 L10 Interface (7 crates,v2.28 新增 nexus-app-server)
