@@ -2,7 +2,7 @@
 //! LAYER:    L9
 //! ROLE:     长期任务引擎 — Quest 分解、检查点持久化与思考模式治理
 //! BACKEND:  fs
-//! PRODUCERS: 12 CheckpointLoaded,CheckpointSaved,CoordinationRatioReported,ExecutionCompleted,NexusStateChanged…
+//! PRODUCERS: 13 CheckpointLoaded,CheckpointSaved,CoordinationRatioReported,ExecutionCompleted,NexusStateChanged…
 //! CONSUMERS: 2 chimera-cli,nexus-app-server
 //! MATURITY: TRUE
 //! CRATE-CONTRACT END
@@ -13,11 +13,11 @@
 //!
 //! # 核心职责
 //! - 从 `UserIntent` 分解任务图(DAG),校验无环后创建 Quest
-//! - 维护 Task 状态机(Pending→Running→Completed/Failed),广播进度事件
+//! - 维护 Task 状态机(Pending→Running→Completed/Failed/Cancelled),广播进度事件
 //! - TTG 自动思考模式治理:基于 Quest 复杂度与 DECB 预算档位自动选择 Fast/Standard/Deep
 //! - 模式切换通过 EventBus 发布 ThinkingModeSwitched 事件,供 Parliament 等下游订阅
-//! - 完成 Quest 时广播 ExecutionCompleted 事件
-//! - LHQP 检查点持久化:Quest 状态序列化为 MessagePack 落盘,崩溃后可恢复
+//! - 完成 Quest 时广播 ExecutionCompleted 与 QuestCompleted 终态事件(双写兼容期)
+//! - LHQP 检查点持久化:Quest 状态序列化为 MessagePack 落盘,崩溃后可恢复;保存后回写 `checkpoint_id`
 //!
 //! # 快速示例
 //! ```

@@ -7,8 +7,8 @@
 //! - 从 `UserIntent` 分解任务图(DAG),校验无环后创建 Quest
 //! - 维护 Task 状态机(Pending→Running→Completed/Failed),广播进度事件
 //! - 切换思考模式(TTG),广播模式切换事件供 Parliament 调整预算
-//! - 完成 Quest 时广播 ExecutionCompleted 事件
-//! - LHQP 检查点持久化:Task 完成达阈值自动保存,支持崩溃恢复
+//! - 完成 Quest 时广播 ExecutionCompleted 与 QuestCompleted 终态事件(双写兼容期)
+//! - LHQP 检查点持久化:Task 完成达阈值自动保存,支持崩溃恢复;保存后回写 `checkpoint_id`
 //!
 //! # 线程安全
 //! 基于 `DashMap<String, Quest>`,支持并发 create/update/get。
@@ -26,7 +26,7 @@ use std::time::Instant;
 use dashmap::DashMap;
 use event_bus::EventBus;
 use nexus_contracts::BudgetTier;
-use nexus_events::{EventMetadata, NexusEvent};
+use nexus_events::{EventMetadata, NexusEvent, QuestStatus};
 // B4a/ADR-311: 领域类型直连 L0（nexus-core 仅保留 NexusState/StateChangeListener 面）
 use nexus_contracts::{Checkpoint, Quest, Task, TaskStatus, ThinkingMode, UserIntent};
 use tracing::{debug, info, warn};
@@ -298,6 +298,12 @@ impl QuestEngine {
     /// 卫星态配对错位;由引擎统一携带注册表快照,Quest 快照与卫星态同刻捕获,
     /// 配对天然一致。**durability 语义不变**:同步/后台分支、事件发布、错误
     /// 处理路径逐字保留(engine.rs durability 注释锁),仅落盘内容多一个 sidecar。
+    ///
+    /// 检查点 ID 回写:落盘成功后以短临界区把 `checkpoint_id` 写回注册表中的
+    /// Quest(单调递增保护:自动后台保存与显式保存并发时,旧 ID 不覆盖新 ID)。
+    /// 回写发生在发布 `CheckpointSaved` 之前——事件失败不影响磁盘真源与最新 ID。
+    /// 注意:序列化快照生成于新 ID 之前,故快照内的 `checkpoint_id` 可能滞后一代;
+    /// `restore_from_checkpoint` 会以实际加载的检查点 ID 回填。
     pub async fn save_checkpoint(&self, quest_id: &str) -> Result<Checkpoint, QuestError> {
         let cm = self
             .checkpoint_manager
@@ -314,6 +320,20 @@ impl QuestEngine {
         let checkpoint = cm
             .save_with_satellite(Arc::new(quest), satellite.as_ref())
             .await?;
+
+        // 单调回写注册表中的最近检查点 ID(短临界区,无 await)。
+        // WHY 单调:UUIDv7 生成的 `cp-*` ID 字典序即时间序,后台保存与显式保存
+        // 交错完成时,只允许更大的 ID 覆盖,防止旧快照 ID 回退最新指针。
+        // 前提:同进程/时钟不回拨;跨进程时钟回拨与事件顺序单调由 S4 持久化 v2 处理。
+        if let Some(mut entry) = self.quests.get_mut(quest_id) {
+            let should_update = entry
+                .checkpoint_id
+                .as_deref()
+                .is_none_or(|current| checkpoint.checkpoint_id.as_str() > current);
+            if should_update {
+                entry.checkpoint_id = Some(checkpoint.checkpoint_id.clone());
+            }
+        }
 
         // 发布 CheckpointSaved 事件(Critical,EventBus 据此优先投递)
         let event = NexusEvent::CheckpointSaved {
@@ -350,10 +370,16 @@ impl QuestEngine {
             .checkpoint_manager
             .as_ref()
             .ok_or_else(|| QuestError::CheckpointNotFound("checkpoints disabled".into()))?;
-        let (checkpoint, registry_quest, quest, satellite) =
+        let (checkpoint, mut registry_quest, mut quest, satellite) =
             cm.load_latest_full(quest_id).await?.ok_or_else(|| {
                 QuestError::CheckpointNotFound(format!("no checkpoint for {quest_id}"))
             })?;
+
+        // 用实际加载的检查点 ID 回填两个 Quest 副本:落盘快照的序列化早于
+        // 新 checkpoint_id 生成,快照内字段可能滞后一代(见 save_checkpoint 注释)。
+        let loaded_checkpoint_id = checkpoint.checkpoint_id.clone();
+        registry_quest.checkpoint_id = Some(loaded_checkpoint_id.clone());
+        quest.checkpoint_id = Some(loaded_checkpoint_id);
 
         // 存入注册表(若已存在则覆盖,模拟"崩溃后重启"场景)
         // WHY 无 clone:注册表副本已在阻塞池内克隆完毕(见 load_latest_full),
@@ -540,15 +566,16 @@ impl QuestEngine {
 
     /// 更新任务状态 — 校验状态转换合法性并广播 QuestProgressUpdated 事件
     ///
-    /// 合法转换:Pending→Running、Running→Completed、Running→Failed
-    /// 非法转换(如 Running→Pending、Completed→Running)返回 `InvalidStatus`
+    /// 合法转换:Pending→Running/Failed/Cancelled、Running→Completed/Failed/Cancelled,
+    /// 以及同状态幂等转换;非法转换(如 Running→Pending、Completed→Running)返回 `InvalidStatus`。
     ///
     /// 自动检查点:若 Task 转为 Completed 且 `checkpoint_interval > 0`,
     /// 且累计完成数是 interval 的整数倍,触发 save_checkpoint。
     /// WHY:先 drop(entry) 释放 DashMap 写锁,再调用 save_checkpoint,
     /// 避免持锁 await 导致死锁(save_checkpoint 内部 get_quest 重入获取读锁)
     ///
-    /// 若所有 Task 达终态(Completed/Failed),自动调用 `complete_quest`
+    /// 若本次更新使所有 Task 达终态(Completed/Failed/Cancelled),自动调用
+    /// `complete_quest`;同状态幂等重复更新不重复触发终态事件。
     pub async fn update_task_status(
         &self,
         quest_id: &str,
@@ -578,6 +605,8 @@ impl QuestEngine {
 
         // 4. 更新状态
         task.status = status;
+        // 幂等守卫:`Pending→Pending`/`Completed→Completed` 等合法同态转换不得重复触发终态事件。
+        let transitioned = old_status != status;
         let quest_id_owned = quest_id.to_string();
         let total = entry.tasks.len() as u32;
         let completed = entry
@@ -585,10 +614,12 @@ impl QuestEngine {
             .iter()
             .filter(|t| t.status == TaskStatus::Completed)
             .count() as u32;
-        let all_terminal = entry
-            .tasks
-            .iter()
-            .all(|t| t.status == TaskStatus::Completed || t.status == TaskStatus::Failed);
+        let all_terminal = entry.tasks.iter().all(|t| {
+            matches!(
+                t.status,
+                TaskStatus::Completed | TaskStatus::Failed | TaskStatus::Cancelled
+            )
+        });
         // 释放 entry 锁,避免持锁发布事件(防止死锁与长时间持锁)
         drop(entry);
 
@@ -614,7 +645,7 @@ impl QuestEngine {
         //    WP-C2/ADR-286:checkpoint_async=true(默认)时后台 spawn 保存,
         //    把 ~4ms 磁盘固定开销移出状态更新关键路径;终态转换(all_terminal)
         //    前的最后一次检查点**恒同步**(durability 关键点:complete_quest
-        //    发布 ExecutionCompleted 后上层可能立即销毁 Quest,后台任务来不及
+        //    发布终态事件后上层可能立即销毁 Quest,后台任务来不及
         //    快照就丢终态)。checkpoint_async=false 回滚为内联 await(历史行为)。
         if status == TaskStatus::Completed
             && self.config.checkpoint_interval > 0
@@ -647,21 +678,34 @@ impl QuestEngine {
             }
         }
 
-        // 7. 若所有 Task 达终态,完成 Quest
-        if all_terminal {
+        // 7. 若本次确实推进到所有 Task 终态,完成 Quest(同态幂等更新不重复触发)
+        if all_terminal && transitioned {
             self.complete_quest(&quest_id_owned).await?;
         }
 
         Ok(())
     }
 
-    /// 完成 Quest — 发布 ExecutionCompleted 事件
+    /// 完成 Quest — 发布 ExecutionCompleted 与 QuestCompleted 终态事件
+    ///
+    /// 事件契约(2026-12 S1 修复):
+    /// - `ExecutionCompleted` 保留既有语义与发布顺序(先发),兼容既有订阅者与度量口径;
+    /// - `QuestCompleted` 仅在 Quest 仍存在于注册表时发布,`status` 由
+    ///   [`derive_quest_status`] 按任务终态派生;Quest 缺失(如已取消)不伪造终态事件;
+    /// - `QuestCompleted` 发布失败仅告警不回滚:状态已提交且旧事件已发,返回 `Err`
+    ///   会诱导调用方重试并重复发布 `ExecutionCompleted`(单写者/幂等/outbox 由后续状态机任务承接)。
     ///
     /// WHY:result_hash 使用 Quest 标题的简单哈希作为占位,
     /// 后续阶段由 GQEP 执行器提供真实产出哈希
     pub async fn complete_quest(&self, quest_id: &str) -> Result<(), QuestError> {
         // P2-1: 测量 Event Bus 发布延迟(协调成本的核心组成部分)
         let publish_start = Instant::now();
+
+        // 发布前以短读锁派生终态(锁不跨 await):Quest 不在注册表 → None。
+        let terminal_status = self
+            .quests
+            .get(quest_id)
+            .map(|quest| derive_quest_status(&quest.tasks));
 
         let result_hash = simple_hash(quest_id);
         let event = NexusEvent::ExecutionCompleted {
@@ -671,6 +715,24 @@ impl QuestEngine {
         };
         self.event_bus.publish(event).await?;
         let event_bus_latency_ms = publish_start.elapsed().as_secs_f64() * 1000.0;
+
+        // 终态契约双写:排在 ExecutionCompleted 之后,既有订阅者(按旧顺序消费)零破坏。
+        // 发布失败只告警:状态已提交且旧事件已发,不回滚、不返回 Err(见方法文档)。
+        if let Some(status) = terminal_status {
+            let event = NexusEvent::QuestCompleted {
+                metadata: EventMetadata::new("quest-engine"),
+                quest_id: quest_id.to_string(),
+                status,
+            };
+            if let Err(e) = self.event_bus.publish(event).await {
+                warn!(
+                    quest_id = %quest_id,
+                    ?status,
+                    error = %e,
+                    "QuestCompleted 事件发布失败(状态已提交,不回滚;避免返回 Err 诱发重复发布 ExecutionCompleted)"
+                );
+            }
+        }
 
         // P2-1: 记录协调成本/推理增益比值(若 Quest 存在于注册表)
         // WHY 仅在 Quest 存在时记录:complete_quest 是 pub 方法,可能被外部直接调用,
@@ -1028,9 +1090,31 @@ impl QuestEngine {
     }
 }
 
-/// 校验状态转换合法性 — 单向流转:Pending→Running→Completed/Failed
+/// 根据任务终态派生 Quest 终态状态。
 ///
-/// 终态(Completed/Failed)不可再转换;Running 不可回退到 Pending
+/// 判定优先级(与 `QuestStatus` 三态契约一致):
+/// 1. 任一任务 `Failed` → `Failed`(失败优先,不掩盖);
+/// 2. 否则任一任务 `Cancelled` → `Cancelled`;
+/// 3. 否则非空且全部任务 `Completed` → `Completed`;
+/// 4. 其余(空任务集合,或含 `Pending`/`Running`/`Paused` 等未终态——仅
+///    `complete_quest` 被直接调用时可见) → `Failed`,避免把未完成工作虚报为成功交付。
+fn derive_quest_status(tasks: &[Task]) -> QuestStatus {
+    use TaskStatus::*;
+    if tasks.iter().any(|t| t.status == Failed) {
+        QuestStatus::Failed
+    } else if tasks.iter().any(|t| t.status == Cancelled) {
+        QuestStatus::Cancelled
+    } else if !tasks.is_empty() && tasks.iter().all(|t| t.status == Completed) {
+        QuestStatus::Completed
+    } else {
+        QuestStatus::Failed
+    }
+}
+
+/// 校验状态转换合法性 — 允许 Pending→Running/Failed/Cancelled、Running→Completed/Failed/Cancelled
+///
+/// 终态(Completed/Failed/Cancelled)不可再转换(同态幂等由 `is_valid_transition` 放行);
+/// Running 不可回退到 Pending
 fn is_valid_transition(from: TaskStatus, to: TaskStatus) -> bool {
     use TaskStatus::*;
     matches!(
@@ -1179,6 +1263,75 @@ mod tests {
         use TaskStatus::*;
         assert!(is_valid_transition(Pending, Pending));
         assert!(is_valid_transition(Completed, Completed));
+    }
+
+    /// 单调回写守卫:若注册表已有更大的未来 checkpoint_id,旧保存不得回退指针。
+    #[tokio::test]
+    async fn save_checkpoint_does_not_regress_newer_checkpoint_id() {
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = QuestEngine::with_checkpoints(
+            EventBus::new(),
+            QuestConfig::default(),
+            tmp.path().to_path_buf(),
+        );
+        let quest = engine.create_quest(make_intent("单任务。")).await.unwrap();
+        let future_id = "cp-ffffffff-ffff-7fff-ffff-ffffffffffff".to_string();
+        let mut stored = engine.get_quest(&quest.quest_id).unwrap();
+        stored.checkpoint_id = Some(future_id.clone());
+        engine.quests.insert(quest.quest_id.clone(), stored);
+
+        let saved = engine.save_checkpoint(&quest.quest_id).await.unwrap();
+        assert_ne!(saved.checkpoint_id, future_id);
+        assert_eq!(
+            engine.get_quest(&quest.quest_id).unwrap().checkpoint_id,
+            Some(future_id),
+            "旧检查点 ID 不得覆盖注册表中更新的 ID"
+        );
+    }
+
+    #[test]
+    fn test_derive_quest_status_priority_and_incomplete_fallback() {
+        use QuestStatus::{
+            Cancelled as QuestCancelled, Completed as QuestCompleted, Failed as QuestFailed,
+        };
+        let task = |status: TaskStatus| Task {
+            task_id: "t".to_string(),
+            description: "d".to_string(),
+            status,
+            dependencies: Vec::new(),
+        };
+
+        assert_eq!(
+            derive_quest_status(&[]),
+            QuestFailed,
+            "空任务集合不算成功交付"
+        );
+        assert_eq!(
+            derive_quest_status(&[task(TaskStatus::Completed), task(TaskStatus::Completed)]),
+            QuestCompleted
+        );
+        assert_eq!(
+            derive_quest_status(&[task(TaskStatus::Completed), task(TaskStatus::Failed)]),
+            QuestFailed
+        );
+        assert_eq!(
+            derive_quest_status(&[task(TaskStatus::Completed), task(TaskStatus::Cancelled)]),
+            QuestCancelled
+        );
+        assert_eq!(
+            derive_quest_status(&[task(TaskStatus::Cancelled), task(TaskStatus::Failed)]),
+            QuestFailed,
+            "Failed 优先于 Cancelled"
+        );
+        assert_eq!(
+            derive_quest_status(&[task(TaskStatus::Pending), task(TaskStatus::Completed)]),
+            QuestFailed,
+            "未终态任务不得虚报为成功交付"
+        );
+        assert_eq!(
+            derive_quest_status(&[task(TaskStatus::Running), task(TaskStatus::Paused)]),
+            QuestFailed
+        );
     }
 
     #[test]
