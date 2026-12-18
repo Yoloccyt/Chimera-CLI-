@@ -12,7 +12,7 @@
 //! 转正流程:影子日志周度报告供议会审阅（ADR-142 口径,永不自动转正）。
 
 use crate::error::SchedError;
-use crate::scheduler::PeerScheduler;
+use crate::scheduler::{PeerScheduler, PeerSchedulerPreview, SimplePeerScheduler};
 use crate::types::{
     ClaimOutcome, DenyReason, Lease, RenewOutcome, ShouldRunVerdict, TaskId, TodoClaim,
 };
@@ -268,19 +268,22 @@ impl ReplayReport {
 /// claim 返回 `DenyReason::ShadowReject`（影子期不真正授予——无租约状态变化）,
 /// 但日志记录内部真实决策（评估用）。
 #[derive(Debug)]
-pub struct ShadowScheduler<T: PeerScheduler> {
-    /// 内部真实调度器（决策引擎）
+pub struct ShadowScheduler<T: PeerScheduler + PeerSchedulerPreview> {
+    /// 内部真实调度器（仅用于只读预览，不得被本包装器修改）
     inner: T,
-    /// 决策日志（append-only）
+    /// 独立影子状态机（模拟累计 claim/renew/handoff，不污染 inner）
+    shadow: SimplePeerScheduler,
+    /// 决策日志（append-only 环形窗口）
     log: ShadowLog,
 }
 
-impl<T: PeerScheduler> ShadowScheduler<T> {
+impl<T: PeerScheduler + PeerSchedulerPreview> ShadowScheduler<T> {
     /// 新建影子调度器（构造参数开启,非 feature 标志——禁 feature 红线）
     #[must_use]
     pub fn new(inner: T) -> Self {
         Self {
             inner,
+            shadow: SimplePeerScheduler::new(),
             log: ShadowLog::new(),
         }
     }
@@ -290,31 +293,40 @@ impl<T: PeerScheduler> ShadowScheduler<T> {
     pub fn log(&self) -> &ShadowLog {
         &self.log
     }
+
+    /// 影子状态中的活跃租约数（诊断；对外 `lease_count` 恒 0）
+    #[doc(hidden)]
+    #[must_use]
+    pub fn shadow_active_count(&self) -> usize {
+        self.shadow.lease_count()
+    }
 }
 
-impl<T: PeerScheduler> PeerScheduler for ShadowScheduler<T> {
+impl<T: PeerScheduler + PeerSchedulerPreview> PeerScheduler for ShadowScheduler<T> {
     fn claim(&self, claim: &TodoClaim) -> ClaimOutcome {
-        let real = self.inner.claim(claim);
-        let shadow_outcome = match &real {
-            ClaimOutcome::Granted(l) => ShadowClaimOutcome::Granted {
-                duration_ms: l.duration_ms,
+        let inner_preview = self.inner.preview_claim(claim);
+        let outcome = match inner_preview {
+            ClaimOutcome::Denied(reason) => ShadowClaimOutcome::Denied(reason),
+            ClaimOutcome::Granted(_) => match self.shadow.claim(claim) {
+                ClaimOutcome::Granted(lease) => ShadowClaimOutcome::Granted {
+                    duration_ms: lease.duration_ms,
+                },
+                ClaimOutcome::Denied(reason) => ShadowClaimOutcome::Denied(reason),
             },
-            ClaimOutcome::Denied(r) => ShadowClaimOutcome::Denied(*r),
         };
         self.log.push(ShadowDecision::Claim {
             task_id: claim.task_id.clone(),
             peer_id: claim.peer_id.clone(),
-            outcome: shadow_outcome,
+            outcome: outcome.clone(),
         });
-        // 影子期:即使内部授予也对外 ShadowReject（只决策不执行）
-        match real {
-            ClaimOutcome::Granted(_) => ClaimOutcome::Denied(DenyReason::ShadowReject),
-            ClaimOutcome::Denied(r) => ClaimOutcome::Denied(r),
+        match outcome {
+            ShadowClaimOutcome::Granted { .. } => ClaimOutcome::Denied(DenyReason::ShadowReject),
+            ShadowClaimOutcome::Denied(reason) => ClaimOutcome::Denied(reason),
         }
     }
 
     fn renew_lease(&self, task_id: &str, peer_id: &str) -> Result<RenewOutcome, SchedError> {
-        let real = self.inner.renew_lease(task_id, peer_id);
+        let real = self.shadow.renew_lease(task_id, peer_id);
         let outcome = real.clone().unwrap_or(RenewOutcome::NotRenewable);
         self.log.push(ShadowDecision::Renew {
             task_id: TaskId::from(task_id),
@@ -324,7 +336,7 @@ impl<T: PeerScheduler> PeerScheduler for ShadowScheduler<T> {
     }
 
     fn handoff(&self, task_id: &str, to_peer: &str) -> Result<(), SchedError> {
-        let real = self.inner.handoff(task_id, to_peer);
+        let real = self.shadow.handoff(task_id, to_peer);
         let ok = real.is_ok();
         self.log.push(ShadowDecision::Handoff {
             task_id: TaskId::from(task_id),
@@ -335,7 +347,7 @@ impl<T: PeerScheduler> PeerScheduler for ShadowScheduler<T> {
     }
 
     fn should_run(&self, task_id: &str) -> ShouldRunVerdict {
-        let v = self.inner.should_run(task_id);
+        let v = self.shadow.should_run(task_id);
         self.log.push(ShadowDecision::ShouldRun {
             task_id: TaskId::from(task_id),
             verdict: v,
@@ -344,7 +356,7 @@ impl<T: PeerScheduler> PeerScheduler for ShadowScheduler<T> {
     }
 
     fn lease_count(&self) -> usize {
-        // 影子期不产生租约,恒 0（只决策不执行）
+        // 影子期不对外暴露真实租约（只决策不执行）
         0
     }
 }
