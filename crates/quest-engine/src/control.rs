@@ -111,6 +111,10 @@ pub fn spawn_control_subscriber(
                         error!(error = %e, "处理控制事件失败");
                     }
                 }
+                Err(event_bus::EventBusError::SlowConsumerDropped { lag, .. }) => {
+                    engine.note_subscriber_lag();
+                    tracing::warn!(lag, "控制订阅者 Lag，跳过丢失事件并继续");
+                }
                 Err(e) => {
                     error!(error = %e, "控制订阅者接收错误,退出");
                     break;
@@ -134,6 +138,10 @@ pub fn spawn_control_subscriber_with_receiver(
                     if let Err(e) = handle_control_event(&engine, event).await {
                         error!(error = %e, "处理控制事件失败");
                     }
+                }
+                Err(event_bus::EventBusError::SlowConsumerDropped { lag, .. }) => {
+                    engine.note_subscriber_lag();
+                    tracing::warn!(lag, "控制订阅者 Lag，跳过丢失事件并继续");
                 }
                 Err(e) => {
                     error!(error = %e, "控制订阅者接收错误,退出");

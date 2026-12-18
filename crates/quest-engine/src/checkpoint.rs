@@ -22,15 +22,19 @@
 //! - 所有 IO 错误包装为 QuestError,不泄漏底层 io::Error
 
 use std::fs;
+use std::fs::File;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
+use dashmap::DashMap;
 use nexus_contracts::{Checkpoint, Quest};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::error::QuestError;
+use crate::wal::CheckpointWal;
 
 /// 检查点卫星态 — 与 Quest 本体检查点关联持久化的组件状态快照（卫星态接线工作包）
 ///
@@ -53,6 +57,63 @@ pub struct SatelliteState {
     pub map: Vec<u8>,
 }
 
+/// 单条 WAL 信封的固定开销余量（entry_id/quest_id/timestamp/MessagePack 头与字段名）
+pub const WAL_RECORD_ENVELOPE_BYTES: usize = 64 * 1024;
+
+/// 检查点持久化策略 — 控制 WAL、fsync 与单文件大小上限
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CheckpointPolicy {
+    /// 每个 Quest 保留的最大检查点数
+    pub max_keep: usize,
+    /// 是否启用写前日志（`new`/`with_max_keep` 默认关闭以保持旧行为）
+    pub wal_enabled: bool,
+    /// 写主文件与卫星态临时文件后是否 fsync 再 rename
+    pub fsync: bool,
+    /// 单个检查点或卫星态文件允许的最大字节数
+    ///
+    /// WAL 单条记录同时承载主检查点与卫星态，因此 WAL 上限由
+    /// [`Self::wal_record_limit`] 自动派生，不再另设第二份上限。
+    pub max_checkpoint_bytes: usize,
+}
+
+impl CheckpointPolicy {
+    /// 由策略派生的 WAL 单条记录上限：`2 × max_checkpoint_bytes + 信封余量`，钳到 `u32::MAX`。
+    #[must_use]
+    pub const fn wal_record_limit(&self) -> usize {
+        let limit = self
+            .max_checkpoint_bytes
+            .saturating_mul(2)
+            .saturating_add(WAL_RECORD_ENVELOPE_BYTES);
+        if limit > u32::MAX as usize {
+            u32::MAX as usize
+        } else {
+            limit
+        }
+    }
+}
+
+impl Default for CheckpointPolicy {
+    fn default() -> Self {
+        Self {
+            max_keep: 5,
+            wal_enabled: true,
+            fsync: true,
+            max_checkpoint_bytes: 64 * 1024 * 1024,
+        }
+    }
+}
+
+/// WAL 重放恢复出的检查点结果
+#[derive(Debug, Clone)]
+pub struct RecoveredCheckpoint {
+    /// 恢复出的检查点
+    pub checkpoint: Checkpoint,
+    /// 与检查点同 id 的卫星态（若无则 None）
+    pub satellite: Option<SatelliteState>,
+    /// 是否来自 WAL 未提交条目重放
+    pub replayed_from_wal: bool,
+}
+
 /// 检查点管理器 — 负责 Quest 状态的持久化与恢复
 ///
 /// 文件结构:`~/.aether/checkpoints/<quest_id>/<checkpoint_id>.bin`
@@ -65,16 +126,28 @@ pub struct CheckpointManager {
     /// WHY derive Clone(ADR-257 D1):全部字段为路径/数目的值快照,Clone = 同一
     /// 检查点存储的两个句柄(磁盘为共享真源)——QuestEngine 浅 Clone 语义一致。
     checkpoint_dir: PathBuf,
-    /// 每个 Quest 保留的最大检查点数(超出删除最旧)
-    max_keep: usize,
+    /// 持久化策略（含保留上限、WAL、fsync 与大小上限）
+    policy: CheckpointPolicy,
+    /// 可选 WAL 句柄（`with_policy` 且 `wal_enabled` 时创建）
+    wal: Option<Arc<CheckpointWal>>,
+    /// 同 Quest 保存串行锁（锁在阻塞闭包内获取，不跨 await）
+    save_locks: Arc<DashMap<String, Arc<Mutex<()>>>>,
 }
 
 impl CheckpointManager {
     /// 创建检查点管理器,默认保留 5 个检查点
+    ///
+    /// 保持历史行为：不启用 WAL，避免旧路径突增文件。
     pub fn new(checkpoint_dir: PathBuf) -> Self {
         Self {
             checkpoint_dir,
-            max_keep: 5,
+            policy: CheckpointPolicy {
+                max_keep: 5,
+                wal_enabled: false,
+                ..CheckpointPolicy::default()
+            },
+            wal: None,
+            save_locks: Arc::new(DashMap::new()),
         }
     }
 
@@ -82,8 +155,54 @@ impl CheckpointManager {
     pub fn with_max_keep(checkpoint_dir: PathBuf, max_keep: usize) -> Self {
         Self {
             checkpoint_dir,
-            max_keep,
+            policy: CheckpointPolicy {
+                max_keep,
+                wal_enabled: false,
+                ..CheckpointPolicy::default()
+            },
+            wal: None,
+            save_locks: Arc::new(DashMap::new()),
         }
+    }
+
+    /// 按显式策略创建检查点管理器（L10 生产路径使用 WAL 时调用）
+    pub fn with_policy(
+        checkpoint_dir: impl Into<PathBuf>,
+        policy: CheckpointPolicy,
+    ) -> Result<Self, QuestError> {
+        let checkpoint_dir = checkpoint_dir.into();
+        fs::create_dir_all(&checkpoint_dir).map_err(|e| {
+            QuestError::CheckpointSaveFailed(format!(
+                "mkdir checkpoint dir {}: {e}",
+                checkpoint_dir.display()
+            ))
+        })?;
+        let wal = if policy.wal_enabled {
+            Some(Arc::new(CheckpointWal::with_max_record_bytes(
+                &checkpoint_dir,
+                policy.wal_record_limit(),
+            )?))
+        } else {
+            None
+        };
+        Ok(Self {
+            checkpoint_dir,
+            policy,
+            wal,
+            save_locks: Arc::new(DashMap::new()),
+        })
+    }
+
+    fn save_lock_for(&self, quest_id: &str) -> Arc<Mutex<()>> {
+        if let Some(existing) = self.save_locks.get(quest_id) {
+            return Arc::clone(existing.value());
+        }
+        Arc::clone(
+            self.save_locks
+                .entry(quest_id.to_string())
+                .or_insert_with(|| Arc::new(Mutex::new(())))
+                .value(),
+        )
     }
 
     /// 保存检查点 — 序列化 Quest 为 MessagePack,写入磁盘(异步)
@@ -122,22 +241,26 @@ impl CheckpointManager {
         quest: Arc<Quest>,
         satellite: Option<&SatelliteState>,
     ) -> Result<Checkpoint, QuestError> {
-        // UUIDv7 生成是 CPU-only 微开销操作,在 async 上下文中完成
-        let checkpoint_id = format!("cp-{}", Uuid::now_v7());
-
-        // 阻塞操作:Quest 编码 + SHA + 创建目录 + 写文件 + prune_old,全部收编进闭包
+        // 阻塞操作:Quest 编码 + SHA + WAL + 原子写 + prune_old,全部收编进闭包
         let dir = self.checkpoint_dir.clone();
-        let max_keep = self.max_keep;
+        let policy = self.policy;
+        let wal = self.wal.clone();
         // WHY clone 为 owned:spawn_blocking 闭包 'static,借用无法跨越;
         // 卫星态 bytes 为 KB 量级组件快照,克隆开销可忽略
         let satellite_owned = satellite.cloned();
+        let save_lock = self.save_lock_for(&quest.quest_id);
 
         tokio::task::spawn_blocking(move || {
+            // 同 Quest 串行在阻塞线程内获取（std guard 不跨 await）；
+            // checkpoint_id 在拿锁后生成，保证 ID/created_at 与落盘顺序一致。
+            let _guard = save_lock.lock().unwrap_or_else(|p| p.into_inner());
+            let checkpoint_id = format!("cp-{}", Uuid::now_v7());
             Self::encode_and_save(
                 &quest,
                 checkpoint_id,
                 &dir,
-                max_keep,
+                policy,
+                wal.as_deref(),
                 satellite_owned.as_ref(),
             )
         })
@@ -146,15 +269,12 @@ impl CheckpointManager {
     }
 
     /// Quest 编码 + Checkpoint 构造 + 落盘 — save 的 spawn_blocking 闭包体
-    ///
-    /// WHY 独立静态函数:与 save_blocking 同理由 — spawn_blocking 要求闭包
-    /// Send + 'static,显式传参避免捕获 `&self`;编码与落盘合入同一闭包,
-    /// 序列化 CPU 与磁盘 I/O 同批离开 async worker。
     fn encode_and_save(
         quest: &Quest,
         checkpoint_id: String,
         checkpoint_dir: &Path,
-        max_keep: usize,
+        policy: CheckpointPolicy,
+        wal: Option<&CheckpointWal>,
         satellite: Option<&SatelliteState>,
     ) -> Result<Checkpoint, QuestError> {
         // 具名 map 编码(ADR-213 R7):数组形态把字段顺序钉成 wire 契约,同类型字段换序会
@@ -171,39 +291,34 @@ impl CheckpointManager {
             serialized_state,
         );
 
-        Self::save_blocking(checkpoint, checkpoint_dir, max_keep, satellite)
+        Self::save_blocking(checkpoint, checkpoint_dir, policy, wal, satellite)
     }
 
-    /// 检查点保存的阻塞部分 — 磁盘写入 + 卫星态旁路写入 + 旧检查点清理
-    ///
-    /// WHY 独立静态函数:spawn_blocking 要求闭包 Send + 'static,
-    /// 将所需参数显式传入,避免捕获 `&self` 引发借用冲突。
+    /// 检查点保存的阻塞部分 — WAL 写前、原子写主/卫星文件、清理旧检查点
     fn save_blocking(
         checkpoint: Checkpoint,
         checkpoint_dir: &Path,
-        max_keep: usize,
+        policy: CheckpointPolicy,
+        wal: Option<&CheckpointWal>,
         satellite: Option<&SatelliteState>,
     ) -> Result<Checkpoint, QuestError> {
         let quest_id = checkpoint.quest_id.clone();
         let checkpoint_id_str = checkpoint.checkpoint_id.clone();
 
-        // 构造文件路径
         let file_path = checkpoint_dir
             .join(&quest_id)
             .join(format!("{checkpoint_id_str}.bin"));
 
-        if let Some(parent) = file_path.parent() {
-            fs::create_dir_all(parent).map_err(|e| {
-                QuestError::CheckpointSaveFailed(format!("mkdir {}: {e}", parent.display()))
-            })?;
-        }
-
-        // 序列化 Checkpoint 为 MessagePack 并写入磁盘(具名 map,理由见上;旧位置式文件仍可回读)
         let bytes = rmp_serde::to_vec_named(&checkpoint)
             .map_err(|e| QuestError::SerializationError(format!("msgpack encode cp: {e}")))?;
+        if bytes.len() > policy.max_checkpoint_bytes {
+            return Err(QuestError::CheckpointSaveFailed(format!(
+                "checkpoint {checkpoint_id_str} 大小 {} 超过上限 {}",
+                bytes.len(),
+                policy.max_checkpoint_bytes
+            )));
+        }
 
-        // v2.3 §(b.5): 检查点落盘前拦截私钥/凭证/令牌类硬载荷(R3-1 补入的核心 Checkpoint 写点)。
-        // Block-only:高熵/键名启发式设 Pass;benign 检查点(无硬标记)零影响;命中即拒绝保存。
         let scan_policy = nexus_contracts::sensitive::ScanPolicy {
             on_high_entropy: nexus_contracts::sensitive::SensitiveDisposition::Pass,
             on_secret_kv: nexus_contracts::sensitive::SensitiveDisposition::Pass,
@@ -217,21 +332,17 @@ impl CheckpointManager {
             )));
         }
 
-        fs::write(&file_path, bytes).map_err(|e| {
-            QuestError::CheckpointSaveFailed(format!("write {}: {e}", file_path.display()))
-        })?;
-
-        // 卫星态旁路文件(sidecar):`<checkpoint_id>.sat`,与主 .bin 同刻捕获同 id 配对。
-        // WHY 扩展名 .sat 而非 .sat.bin:list_checkpoints / load_latest_blocking /
-        // prune_old_blocking 均按 extension=="bin" 过滤枚举,`.sat` 保证旁路文件
-        // 不被误当作检查点主文件加载与排序(细节见 SatelliteState 文档)。
-        if let Some(sat) = satellite {
+        let sat_bytes = if let Some(sat) = satellite {
             let sat_bytes = rmp_serde::to_vec_named(sat).map_err(|e| {
                 QuestError::CheckpointSaveFailed(format!("msgpack encode satellite: {e}"))
             })?;
-            // R3-1 同边界扩展:sidecar 是检查点写边界的新产物,与主 .bin 同受
-            // 敏感硬载荷拦截(scan_policy 复用)—— 否则地图详情等自由文本字段
-            // 会成为绕过主检查点扫描的旁路
+            if sat_bytes.len() > policy.max_checkpoint_bytes {
+                return Err(QuestError::CheckpointSaveFailed(format!(
+                    "checkpoint {checkpoint_id_str} 卫星态大小 {} 超过上限 {}",
+                    sat_bytes.len(),
+                    policy.max_checkpoint_bytes
+                )));
+            }
             if nexus_contracts::sensitive::scan(&String::from_utf8_lossy(&sat_bytes), &scan_policy)
                 .is_blocked()
             {
@@ -239,20 +350,34 @@ impl CheckpointManager {
                     "checkpoint {checkpoint_id_str} 卫星态含敏感硬载荷(私钥/凭证/令牌),拒绝落盘"
                 )));
             }
-            let sat_path = file_path.with_extension("sat");
-            fs::write(&sat_path, sat_bytes).map_err(|e| {
-                // WHY 显式报错而非降级为 warn:主检查点已落盘仍可恢复(降级
-                // quest-only),但卫星态持久化失败若静默吞掉,恢复链路会在
-                // 无人察觉处无声断链——违背本工作包"跨会话记忆一致性"目标
-                QuestError::CheckpointSaveFailed(format!(
-                    "write satellite {}: {e}",
-                    sat_path.display()
-                ))
+            Some(sat_bytes)
+        } else {
+            None
+        };
+
+        if let Some(parent) = file_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| {
+                QuestError::CheckpointSaveFailed(format!("mkdir {}: {e}", parent.display()))
             })?;
         }
 
-        // 清理超出 max_keep 的旧检查点(失败不阻断保存,仅记录)
-        if let Err(e) = Self::prune_old_blocking(&quest_id, checkpoint_dir, max_keep) {
+        // WAL 写前：文件写失败时保留未提交条目，供 recover_pending 幂等重放。
+        if let Some(wal) = wal {
+            wal.append_with_satellite(&checkpoint_id_str, &quest_id, &bytes, sat_bytes.as_deref())?;
+        }
+
+        Self::write_atomic(&file_path, &bytes, policy.fsync)?;
+
+        if let Some(sat_bytes) = sat_bytes.as_deref() {
+            let sat_path = file_path.with_extension("sat");
+            Self::write_atomic(&sat_path, sat_bytes, policy.fsync)?;
+        }
+
+        if let Some(wal) = wal {
+            wal.commit(&checkpoint_id_str, &quest_id)?;
+        }
+
+        if let Err(e) = Self::prune_old_blocking(&quest_id, checkpoint_dir, policy.max_keep) {
             tracing::warn!(
                 quest_id = %quest_id,
                 error = %e,
@@ -269,6 +394,123 @@ impl CheckpointManager {
         Ok(checkpoint)
     }
 
+    /// 原子写：临时文件 → 可选 fsync → rename 覆盖目标。
+    fn write_atomic(path: &Path, data: &[u8], fsync: bool) -> Result<(), QuestError> {
+        let file_name = path.file_name().and_then(|s| s.to_str()).ok_or_else(|| {
+            QuestError::CheckpointSaveFailed(format!("invalid checkpoint path: {}", path.display()))
+        })?;
+        let tmp_path = path.with_file_name(format!("{file_name}.tmp"));
+        let write_result = (|| -> Result<(), QuestError> {
+            let mut f = File::create(&tmp_path).map_err(|e| {
+                QuestError::CheckpointSaveFailed(format!("create {}: {e}", tmp_path.display()))
+            })?;
+            f.write_all(data).map_err(|e| {
+                QuestError::CheckpointSaveFailed(format!("write {}: {e}", tmp_path.display()))
+            })?;
+            if fsync {
+                f.sync_all().map_err(|e| {
+                    QuestError::CheckpointSaveFailed(format!("fsync {}: {e}", tmp_path.display()))
+                })?;
+            }
+            drop(f);
+            fs::rename(&tmp_path, path).map_err(|e| {
+                QuestError::CheckpointSaveFailed(format!(
+                    "rename {} -> {}: {e}",
+                    tmp_path.display(),
+                    path.display()
+                ))
+            })
+        })();
+        if write_result.is_err() {
+            let _ = fs::remove_file(&tmp_path);
+        }
+        write_result
+    }
+
+    /// 重放 WAL 中未提交条目到检查点文件（幂等），并压缩已提交记录。
+    pub async fn recover_pending(&self) -> Result<Vec<RecoveredCheckpoint>, QuestError> {
+        let wal = match self.wal.clone() {
+            Some(wal) => wal,
+            None => return Ok(Vec::new()),
+        };
+        let dir = self.checkpoint_dir.clone();
+        let policy = self.policy;
+        let locks = Arc::clone(&self.save_locks);
+
+        tokio::task::spawn_blocking(move || {
+            let pending = wal.recover()?;
+            let mut recovered = Vec::with_capacity(pending.len());
+            for entry in &pending {
+                let lock = locks
+                    .entry(entry.quest_id.clone())
+                    .or_insert_with(|| Arc::new(Mutex::new(())))
+                    .value()
+                    .clone();
+                let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+                if entry.payload.len() > policy.max_checkpoint_bytes {
+                    return Err(QuestError::CheckpointSaveFailed(format!(
+                        "WAL 条目 {} 载荷 {} 超过上限 {}",
+                        entry.entry_id,
+                        entry.payload.len(),
+                        policy.max_checkpoint_bytes
+                    )));
+                }
+                let checkpoint: Checkpoint =
+                    rmp_serde::from_slice(&entry.payload).map_err(|e| {
+                        QuestError::CheckpointLoadFailed(format!(
+                            "WAL 条目 {} 解码失败: {e}",
+                            entry.entry_id
+                        ))
+                    })?;
+                let actual_hash = compute_sha256_hex(&checkpoint.serialized_state);
+                if actual_hash != checkpoint.memory_snapshot_hash {
+                    return Err(QuestError::CheckpointCorrupted);
+                }
+                let quest_dir = dir.join(&entry.quest_id);
+                fs::create_dir_all(&quest_dir).map_err(|e| {
+                    QuestError::CheckpointSaveFailed(format!("mkdir {}: {e}", quest_dir.display()))
+                })?;
+                let bin_path = quest_dir.join(format!("{}.bin", entry.entry_id));
+                Self::write_atomic(&bin_path, &entry.payload, policy.fsync)?;
+                let satellite = match entry.satellite_payload.as_deref() {
+                    Some(sat_bytes) => {
+                        if sat_bytes.len() > policy.max_checkpoint_bytes {
+                            return Err(QuestError::CheckpointSaveFailed(format!(
+                                "WAL 条目 {} 卫星态载荷 {} 超过上限 {}",
+                                entry.entry_id,
+                                sat_bytes.len(),
+                                policy.max_checkpoint_bytes
+                            )));
+                        }
+                        let sat: SatelliteState =
+                            rmp_serde::from_slice(sat_bytes).map_err(|e| {
+                                QuestError::CheckpointLoadFailed(format!(
+                                    "WAL 条目 {} 卫星态解码失败: {e}",
+                                    entry.entry_id
+                                ))
+                            })?;
+                        let sat_path = quest_dir.join(format!("{}.sat", entry.entry_id));
+                        Self::write_atomic(&sat_path, sat_bytes, policy.fsync)?;
+                        Some(sat)
+                    }
+                    None => None,
+                };
+                wal.commit(&entry.entry_id, &entry.quest_id)?;
+                recovered.push(RecoveredCheckpoint {
+                    checkpoint,
+                    satellite,
+                    replayed_from_wal: true,
+                });
+            }
+            if !pending.is_empty() {
+                wal.compact(0)?;
+            }
+            Ok(recovered)
+        })
+        .await
+        .map_err(|e| QuestError::CheckpointLoadFailed(format!("spawn_blocking join: {e}")))?
+    }
+
     /// 加载指定检查点 — 读取磁盘并校验完整性(异步)
     ///
     /// 内部通过 `spawn_blocking` 将磁盘读取 + MessagePack 反序列化 + SHA-256 校验
@@ -279,14 +521,28 @@ impl CheckpointManager {
         checkpoint_id: &str,
     ) -> Result<Checkpoint, QuestError> {
         let file_path = self.checkpoint_path(quest_id, checkpoint_id);
+        let max_bytes = self.policy.max_checkpoint_bytes;
 
-        tokio::task::spawn_blocking(move || Self::load_blocking(&file_path))
+        tokio::task::spawn_blocking(move || Self::load_blocking(&file_path, max_bytes))
             .await
-            .map_err(|e| QuestError::CheckpointSaveFailed(format!("spawn_blocking join: {e}")))?
+            .map_err(|e| QuestError::CheckpointLoadFailed(format!("spawn_blocking join: {e}")))?
     }
 
-    /// 检查点加载的阻塞部分 — 磁盘读取 + 反序列化 + 完整性校验
-    fn load_blocking(file_path: &Path) -> Result<Checkpoint, QuestError> {
+    /// 检查点加载的阻塞部分 — 读取大小上限校验 + 反序列化 + 完整性校验
+    fn load_blocking(file_path: &Path, max_bytes: usize) -> Result<Checkpoint, QuestError> {
+        let file_len = fs::metadata(file_path)
+            .map_err(|e| {
+                QuestError::CheckpointNotFound(format!("read {}: {e}", file_path.display()))
+            })?
+            .len();
+        if file_len > max_bytes as u64 {
+            return Err(QuestError::CheckpointLoadFailed(format!(
+                "checkpoint {} 大小 {} 超过上限 {}",
+                file_path.display(),
+                file_len,
+                max_bytes
+            )));
+        }
         let bytes = fs::read(file_path).map_err(|e| {
             QuestError::CheckpointNotFound(format!("read {}: {e}", file_path.display()))
         })?;
@@ -321,9 +577,10 @@ impl CheckpointManager {
     ) -> Result<Option<(Checkpoint, Quest, Quest, Option<SatelliteState>)>, QuestError> {
         let dir = self.checkpoint_dir.join(quest_id);
         let quest_id = quest_id.to_string();
+        let max_bytes = self.policy.max_checkpoint_bytes;
 
         tokio::task::spawn_blocking(move || {
-            let checkpoint = Self::load_latest_blocking(&dir, &quest_id)?;
+            let checkpoint = Self::load_latest_blocking(&dir, &quest_id, max_bytes)?;
             match checkpoint {
                 Some(cp) => {
                     let quest: Quest =
@@ -333,14 +590,15 @@ impl CheckpointManager {
                     // 双副本均在阻塞池内克隆(见方法 WHY),async 线程只做所有权移动
                     let registry_copy = quest.clone();
                     // 卫星态旁路读取:缺失/损坏 → None(降级语义,read_satellite_blocking 内部已记日志)
-                    let satellite = Self::read_satellite_blocking(&dir, &cp.checkpoint_id);
+                    let satellite =
+                        Self::read_satellite_blocking(&dir, &cp.checkpoint_id, max_bytes);
                     Ok(Some((cp, registry_copy, quest, satellite)))
                 }
                 None => Ok(None),
             }
         })
         .await
-        .map_err(|e| QuestError::CheckpointSaveFailed(format!("spawn_blocking join: {e}")))?
+        .map_err(|e| QuestError::CheckpointLoadFailed(format!("spawn_blocking join: {e}")))?
     }
 
     /// 读取检查点的卫星态旁路文件 — 缺失/损坏返回 None(降级语义,不报错)
@@ -349,8 +607,33 @@ impl CheckpointManager {
     /// 降级为"仅 Quest 本体"的现行为;损坏同理。主检查点本体已通过 SHA-256
     /// 完整性校验,卫星态丢失只损失任务地图/搜索树组件态,不阻断 Quest 恢复。
     /// NotFound(常态路径)静默 None,其余 IO 错误记 warn 后同样降级。
-    fn read_satellite_blocking(quest_dir: &Path, checkpoint_id: &str) -> Option<SatelliteState> {
+    fn read_satellite_blocking(
+        quest_dir: &Path,
+        checkpoint_id: &str,
+        max_bytes: usize,
+    ) -> Option<SatelliteState> {
         let sat_path = quest_dir.join(format!("{checkpoint_id}.sat"));
+        let file_len = match fs::metadata(&sat_path) {
+            Ok(meta) => meta.len(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(e) => {
+                tracing::warn!(
+                    checkpoint_id = %checkpoint_id,
+                    error = %e,
+                    "卫星态旁路文件元数据读取失败,降级为无卫星态恢复"
+                );
+                return None;
+            }
+        };
+        if file_len > max_bytes as u64 {
+            tracing::warn!(
+                checkpoint_id = %checkpoint_id,
+                size = file_len,
+                max = max_bytes,
+                "卫星态旁路文件超过大小上限,降级为无卫星态恢复"
+            );
+            return None;
+        }
         let bytes = match fs::read(&sat_path) {
             Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
@@ -387,16 +670,18 @@ impl CheckpointManager {
     pub async fn load_latest(&self, quest_id: &str) -> Result<Option<Checkpoint>, QuestError> {
         let dir = self.checkpoint_dir.join(quest_id);
         let quest_id = quest_id.to_string();
+        let max_bytes = self.policy.max_checkpoint_bytes;
 
-        tokio::task::spawn_blocking(move || Self::load_latest_blocking(&dir, &quest_id))
+        tokio::task::spawn_blocking(move || Self::load_latest_blocking(&dir, &quest_id, max_bytes))
             .await
-            .map_err(|e| QuestError::CheckpointSaveFailed(format!("spawn_blocking join: {e}")))?
+            .map_err(|e| QuestError::CheckpointLoadFailed(format!("spawn_blocking join: {e}")))?
     }
 
     /// 加载最新检查点的阻塞部分 — 列出 + 逐个加载 + 排序
     fn load_latest_blocking(
         quest_dir: &Path,
         quest_id: &str,
+        max_bytes: usize,
     ) -> Result<Option<Checkpoint>, QuestError> {
         // 列出所有 .bin 文件(等价于 list_checkpoints 的文件遍历部分)
         if !quest_dir.exists() {
@@ -424,7 +709,7 @@ impl CheckpointManager {
         let mut checkpoints: Vec<Checkpoint> = Vec::with_capacity(ids.len());
         for id in &ids {
             let file_path = quest_dir.join(format!("{id}.bin"));
-            match Self::load_blocking(&file_path) {
+            match Self::load_blocking(&file_path, max_bytes) {
                 Ok(cp) => checkpoints.push(cp),
                 Err(e) => {
                     tracing::warn!(
@@ -590,7 +875,7 @@ impl CheckpointManager {
 
     /// 当前保留上限
     pub fn max_keep(&self) -> usize {
-        self.max_keep
+        self.policy.max_keep
     }
 
     /// 从已加载的 Checkpoint 导出轨迹四元组(P4-W16.1.3 捕获点 2)
@@ -1245,5 +1530,71 @@ mod tests {
         for id in &remaining {
             assert!(quest_dir.join(format!("{id}.sat")).exists());
         }
+    }
+
+    /// WAL 重放必须恢复与检查点同 id 的卫星态文件（而非只恢复主检查点）。
+    #[tokio::test]
+    async fn test_recover_pending_restores_satellite() {
+        let tmp = tempdir().unwrap();
+        let quest = make_quest("q-wal-sat", 2);
+        let satellite = SatelliteState {
+            tree: vec![7, 8, 9],
+            map: vec![10, 11, 12],
+        };
+        let serialized_state = rmp_serde::to_vec_named(&quest).unwrap();
+        let hash = compute_sha256_hex(&serialized_state);
+        let cp = Checkpoint::new(
+            "q-wal-sat".to_string(),
+            "cp-wal-sat-1".to_string(),
+            hash,
+            serialized_state,
+        );
+        let cp_bytes = rmp_serde::to_vec_named(&cp).unwrap();
+        let sat_bytes = rmp_serde::to_vec_named(&satellite).unwrap();
+        let wal = CheckpointWal::new(tmp.path()).unwrap();
+        wal.append_with_satellite("cp-wal-sat-1", "q-wal-sat", &cp_bytes, Some(&sat_bytes))
+            .unwrap();
+
+        let cm =
+            CheckpointManager::with_policy(tmp.path().to_path_buf(), CheckpointPolicy::default())
+                .unwrap();
+        let recovered = cm.recover_pending().await.unwrap();
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(
+            recovered[0].satellite.as_ref().unwrap().tree,
+            satellite.tree
+        );
+
+        let (_cp, _registry, restored, loaded_sat) =
+            cm.load_latest_full("q-wal-sat").await.unwrap().unwrap();
+        assert_eq!(restored.quest_id, "q-wal-sat");
+        assert_eq!(loaded_sat.unwrap().map, satellite.map);
+        assert!(cm.recover_pending().await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_policy_derived_wal_record_limit_matches_policy() {
+        let policy = CheckpointPolicy {
+            max_checkpoint_bytes: 32,
+            ..CheckpointPolicy::default()
+        };
+        assert_eq!(
+            policy.wal_record_limit(),
+            64 + WAL_RECORD_ENVELOPE_BYTES,
+            "WAL 上限 = 2×单文件上限 + 信封余量"
+        );
+        let tmp = tempdir().unwrap();
+        let cm = CheckpointManager::with_policy(tmp.path().to_path_buf(), policy).unwrap();
+        assert_eq!(
+            cm.wal.as_ref().unwrap().max_record_bytes(),
+            policy.wal_record_limit(),
+            "with_policy 必须把派生上限注入 WAL，消除 16MiB 常量与策略上限的漂移"
+        );
+
+        let capped = CheckpointPolicy {
+            max_checkpoint_bytes: usize::MAX,
+            ..CheckpointPolicy::default()
+        };
+        assert_eq!(capped.wal_record_limit(), u32::MAX as usize);
     }
 }

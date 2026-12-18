@@ -192,6 +192,10 @@ pub fn spawn_metrics_subscriber_with_receiver(
             match rx.recv().await {
                 // ingest 为同步方法,无 handler 错误可传播
                 Ok(event) => engine.ingest_metrics_event(&event),
+                Err(event_bus::EventBusError::SlowConsumerDropped { lag, .. }) => {
+                    engine.note_subscriber_lag();
+                    tracing::warn!(lag, "协调度量订阅者 Lag，跳过丢失事件并继续");
+                }
                 Err(e) => {
                     error!(error = %e, "协调度量订阅者接收错误,退出");
                     break;

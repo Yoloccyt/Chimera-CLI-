@@ -5,8 +5,39 @@
 
 use thiserror::Error;
 
+/// Quest Engine 错误分类 — 供上层按类别决策（不依赖字符串匹配）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum QuestErrorKind {
+    /// 输入/图/字段校验失败
+    Validation,
+    /// 目标不存在（任务/Quest/检查点）
+    NotFound,
+    /// 非法状态转换
+    InvalidState,
+    /// 任务分解失败
+    Decomposition,
+    /// 事件总线瞬时失败
+    EventBus,
+    /// 编解码失败
+    Serialization,
+    /// 检查点/WAL 持久化 IO 失败
+    Persistence,
+    /// 完整性校验失败
+    Corrupted,
+    /// 配置非法
+    Config,
+    /// 预算/思考模式约束拒绝
+    Budget,
+    /// 轨迹导出失败
+    Trajectory,
+    /// 内部不可恢复错误
+    Internal,
+}
+
 /// Quest Engine 错误枚举 — 覆盖 DAG 校验、任务生命周期、检查点与事件总线
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum QuestError {
     /// 任务图存在循环依赖 — Kahn 算法检测到剩余节点无法消解
     #[error("cyclic dependency detected in task graph")]
@@ -28,6 +59,14 @@ pub enum QuestError {
     #[error("task decomposition failed: {0}")]
     DecompositionFailed(String),
 
+    /// 配置非法 — 引擎构造参数校验失败
+    #[error("invalid quest config: {0}")]
+    InvalidConfig(String),
+
+    /// 组件不变量违背（如 LongTaskMap 引用失效/越界）
+    #[error("task map invariant violated: {0}")]
+    TaskMapInvariant(String),
+
     /// 事件总线错误 — 发布或订阅失败时包装底层 EventBusError
     #[error("event bus error: {0}")]
     EventBusError(#[from] event_bus::EventBusError),
@@ -44,9 +83,22 @@ pub enum QuestError {
     #[error("checkpoint save failed: {0}")]
     CheckpointSaveFailed(String),
 
+    /// 检查点加载失败 — 读取/解码/阻塞池执行错误（不得伪装为保存失败）
+    #[error("checkpoint load failed: {0}")]
+    CheckpointLoadFailed(String),
+
     /// 检查点不存在 — 按 checkpoint_id 查找时未找到
     #[error("checkpoint not found: {0}")]
     CheckpointNotFound(String),
+
+    /// WAL 记录超长 — 长度前缀校验失败，拒绝分配
+    #[error("wal record too large: {size} > {max}")]
+    WalRecordTooLarge {
+        /// 记录声明/实际大小
+        size: usize,
+        /// 单条记录上限
+        max: usize,
+    },
 
     /// WAL(写前日志)错误 — append/commit/recover 失败(P2-W7.2.4)
     ///
@@ -78,6 +130,41 @@ pub enum QuestError {
     /// 触发场景:Checkpoint 序列化状态损坏、Quest 字段缺失等。
     #[error("trajectory export failed: {0}")]
     TrajectoryExportFailed(String),
+}
+
+impl QuestError {
+    /// 返回稳定错误分类，供上层分支处理而不解析 Display 文本。
+    #[must_use]
+    pub fn kind(&self) -> QuestErrorKind {
+        match self {
+            Self::CyclicDependency => QuestErrorKind::Validation,
+            Self::TaskNotFound(_) | Self::QuestNotFound(_) | Self::CheckpointNotFound(_) => {
+                QuestErrorKind::NotFound
+            }
+            Self::InvalidStatus(_) => QuestErrorKind::InvalidState,
+            Self::DecompositionFailed(_) => QuestErrorKind::Decomposition,
+            Self::InvalidConfig(_) => QuestErrorKind::Config,
+            Self::TaskMapInvariant(_) => QuestErrorKind::Validation,
+            Self::EventBusError(_) => QuestErrorKind::EventBus,
+            Self::SerializationError(_) => QuestErrorKind::Serialization,
+            Self::CheckpointCorrupted => QuestErrorKind::Corrupted,
+            Self::CheckpointSaveFailed(_)
+            | Self::CheckpointLoadFailed(_)
+            | Self::WalError(_)
+            | Self::WalRecordTooLarge { .. } => QuestErrorKind::Persistence,
+            Self::TtgOverrideRejected { .. } => QuestErrorKind::Budget,
+            Self::TrajectoryExportFailed(_) => QuestErrorKind::Trajectory,
+        }
+    }
+
+    /// 是否可重试：仅瞬时事件总线与 IO 持久化错误可重试。
+    #[must_use]
+    pub fn is_retryable(&self) -> bool {
+        matches!(
+            self.kind(),
+            QuestErrorKind::EventBus | QuestErrorKind::Persistence
+        )
+    }
 }
 
 /// 从 serde_json 错误转换 — 检查点序列化等场景

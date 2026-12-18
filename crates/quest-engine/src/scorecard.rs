@@ -5,7 +5,7 @@
 //!
 //! # 设计（v4.0 WI-32 规格）
 //! 终止决策显式化:三维打分——收敛分（Gate 满足度）× 边际收益（近 N 轮
-//! Evidence 增量）× 配额余量;低于阈值 → `AlreadyConverged` / `NoActionableWork`;
+//! Evidence 增量）× 配额余量;低于阈值 → `Defer` / `NoActionableWork`;
 //! 作为 ThreeFactorAdjudicator 第四因子输入（StopRulingIssued 已消费于
 //! control.rs,接入点已存在）。
 //!
@@ -111,7 +111,7 @@ impl LoopScorecard {
     /// 1. 已收敛:Gate 满足度达标 **且** 边际收益 < 阈值（收敛完成,无进一步增量）;
     /// 2. 无可行工作:未收敛但边际收益 < 阈值（无增量且未收敛）;
     /// 3. 延后:配额余量 < 0.2（下一周期再评）;
-    /// 4. 综合分 < 阈值:保守兜底停止;
+    /// 4. 综合分 < 阈值:信息不足/收益偏低，保守延后而非谎报已收敛;
     /// 5. 其余:Run。
     #[must_use]
     pub fn adjudicate(&self, input: &ScoreInput) -> ScoreVerdict {
@@ -126,7 +126,7 @@ impl LoopScorecard {
             return ScoreVerdict::Defer;
         }
         if s < self.stop_threshold {
-            return ScoreVerdict::AlreadyConverged;
+            return ScoreVerdict::Defer;
         }
         ScoreVerdict::Run
     }
@@ -183,6 +183,15 @@ mod tests {
     fn defer_on_low_quota() {
         let c = LoopScorecard::new();
         let input = ScoreInput::new(0.5, 0.5, 0.05);
+        assert_eq!(c.adjudicate(&input), ScoreVerdict::Defer);
+    }
+
+    /// 低综合分但未收敛 → 保守 Defer，不得误判 AlreadyConverged
+    #[test]
+    fn low_score_not_converged_is_defer() {
+        let c = LoopScorecard::new();
+        let input = ScoreInput::new(0.3, 0.2, 0.3);
+        assert!(c.score(&input) < c.stop_threshold);
         assert_eq!(c.adjudicate(&input), ScoreVerdict::Defer);
     }
 

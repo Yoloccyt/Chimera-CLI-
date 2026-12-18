@@ -131,8 +131,9 @@ impl LongTermCreditAssigner {
     /// Shapley 时间归因（规范 §14.4 SHARP 统计版精确方法）
     ///
     /// 将终局奖励视为"全体步骤协作"的总价值，按 Shapley 值分配各步骤的
-    /// 边际贡献。步骤子集的价值 `v(S)` 定义为子集内即时奖励之和按折扣
-    /// 累积后与终局奖励的加权（子集越接近完整轨迹，价值越接近终局）。
+    /// 边际贡献。步骤子集的价值 `v(S)` 按时间折扣权重累积即时奖励并归一化
+    /// 到终局奖励：越靠近终局的步骤权重 `γ^(n-1-i)` 越高；全零即时奖励时
+    /// 按步骤数均分。
     ///
     /// - `n > max_exact_shapley_steps` → `None`（指数爆炸保护，回退折扣）
     /// - 空轨迹 → `Some(空 Vec)`
@@ -158,8 +159,8 @@ impl LongTermCreditAssigner {
             g = steps[t].reward_signal + gamma * g;
             returns[t] = g;
         }
-        // 总信用 = 终局奖励，按各步 reward_signal 比例分配（加性博弈）。
-        // 效率公理：全体 Shapley 之和 = terminal_reward；对称公理：等 reward_signal 等信用。
+        // 总信用 = 终局奖励，按各步时间折扣 reward_signal 比例分配（加性博弈）。
+        // 效率公理：全体 Shapley 之和 = terminal_reward；全零 reward_signal 等权均分。
         let terminal_f64 = f64::from(terminal_reward);
         // 各步骤 Shapley 值（f64 中间精度）
         let mut shapley = vec![0.0f64; n];
@@ -173,10 +174,10 @@ impl LongTermCreditAssigner {
                         subset.push(j);
                     }
                 }
-                let v_without = coalition_value(&subset, steps, terminal_f64);
+                let v_without = coalition_value(&subset, steps, terminal_f64, f64::from(gamma));
                 let mut with = subset.clone();
                 with.push(i);
-                let v_with = coalition_value(&with, steps, terminal_f64);
+                let v_with = coalition_value(&with, steps, terminal_f64, f64::from(gamma));
                 let marginal = v_with - v_without;
                 let s = subset.len();
                 let weight = factorial(s) * factorial(n - s - 1) / fact_n;
@@ -196,15 +197,42 @@ impl LongTermCreditAssigner {
         )
     }
 
-    /// 导出 L0 RLTrajectory（铁律6）
+    /// 导出 L0 RLTrajectory（可失败版本，铁律6）
     ///
-    /// states 用 `RLStateVector::zeros()`（时间维度信用分配无空间状态观测），
-    /// actions 用 `RLActionVector::new("L9", step_index, vec![credit])`，
-    /// rewards 用折扣累积回报，timestamps 从步骤复制。
+    /// `steps` 与 `credits` 长度不一致返回 `TrajectoryExportFailed`，不 panic。
+    pub fn try_export_rl_trajectory(
+        &self,
+        episode_id: &str,
+        steps: &[CreditStep],
+        credits: &[CreditAssignment],
+    ) -> Result<RLTrajectory, crate::error::QuestError> {
+        if steps.len() != credits.len() {
+            return Err(crate::error::QuestError::TrajectoryExportFailed(format!(
+                "steps({}) 与 credits({}) 长度不一致",
+                steps.len(),
+                credits.len()
+            )));
+        }
+        let states: Vec<RLStateVector> = steps.iter().map(|_| RLStateVector::zeros()).collect();
+        let actions: Vec<RLActionVector> = credits
+            .iter()
+            .enumerate()
+            .map(|(idx, c)| RLActionVector::new("L9", idx as u32, vec![c.credit]))
+            .collect();
+        let rewards: Vec<f32> = credits.iter().map(|c| c.discounted_return).collect();
+        let timestamps: Vec<u64> = steps.iter().map(|s| s.timestamp_ms).collect();
+        Ok(RLTrajectory::new(
+            episode_id, states, actions, rewards, timestamps,
+        ))
+    }
+
+    /// 导出 L0 RLTrajectory（兼容旧签名）
     ///
     /// # Panics
     ///
-    /// `steps` 与 `credits` 长度不一致时 panic（RLTrajectory 四序列等长不变量）。
+    /// `steps` 与 `credits` 长度不一致时 panic；新代码请使用
+    /// [`Self::try_export_rl_trajectory`]。
+    #[deprecated(note = "use try_export_rl_trajectory to handle length mismatch without panic")]
     pub fn export_rl_trajectory(
         &self,
         episode_id: &str,
@@ -216,15 +244,10 @@ impl LongTermCreditAssigner {
             credits.len(),
             "export_rl_trajectory 不变量: steps 与 credits 必须等长"
         );
-        let states: Vec<RLStateVector> = steps.iter().map(|_| RLStateVector::zeros()).collect();
-        let actions: Vec<RLActionVector> = credits
-            .iter()
-            .enumerate()
-            .map(|(idx, c)| RLActionVector::new("L9", idx as u32, vec![c.credit]))
-            .collect();
-        let rewards: Vec<f32> = credits.iter().map(|c| c.discounted_return).collect();
-        let timestamps: Vec<u64> = steps.iter().map(|s| s.timestamp_ms).collect();
-        RLTrajectory::new(episode_id, states, actions, rewards, timestamps)
+        match self.try_export_rl_trajectory(episode_id, steps, credits) {
+            Ok(trajectory) => trajectory,
+            Err(err) => panic!("export_rl_trajectory 不变量违背: {err}"),
+        }
     }
 }
 
@@ -237,29 +260,44 @@ fn factorial(n: usize) -> f64 {
     r
 }
 
-/// 步骤子集的联盟价值 `v(S)`（时间维度 Shapley 的子集价值函数，加性比例模型）
+/// 步骤子集的联盟价值 `v(S)`（时间折扣加性模型）
 ///
-/// 总信用 = 终局奖励 `terminal_reward`，按各步 `reward_signal` 比例分配：
-/// - 空集恒 0；全集 = terminal_reward（效率公理：全体步骤分得全部终局信用）
-/// - 加性博弈：`v(S) = terminal_reward × sum_S(reward_signal) / sum_all(reward_signal)`，
-///   故步骤 i 的 Shapley 值 = `terminal_reward × reward_signal[i] / sum_all`
-/// - 全零 reward_signal 时终局奖励按步骤数均分（防御除零）
-fn coalition_value(subset: &[usize], steps: &[CreditStep], terminal_reward: f64) -> f64 {
+/// - 权重 `w_i = γ^(n-1-i)`，越靠近终局权重越高；
+/// - 全零 reward_signal：终局奖励按步骤数均分（防御除零）；
+/// - 折扣加权和为零但原始奖励不全零：回退原始比例，避免整条轨迹信用归零；
+/// - 空集恒 0；全集 = terminal_reward（效率公理）。
+fn coalition_value(
+    subset: &[usize],
+    steps: &[CreditStep],
+    terminal_reward: f64,
+    gamma: f64,
+) -> f64 {
     if subset.is_empty() {
         return 0.0;
     }
     let n = steps.len();
-    let sum_all: f64 = steps.iter().map(|s| f64::from(s.reward_signal)).sum();
-    if sum_all.abs() < 1e-9 {
-        // 全零 reward_signal: 终局奖励按步骤数均分（加性）
+    let raw_all: f64 = steps.iter().map(|s| f64::from(s.reward_signal)).sum();
+    if raw_all.abs() < 1e-9 {
         return terminal_reward * subset.len() as f64 / n as f64;
     }
-    // 按 reward_signal 比例分配终局奖励（加性博弈）
-    let subset_sum: f64 = subset
+    let weights: Vec<f64> = (0..n).map(|i| gamma.powi((n - 1 - i) as i32)).collect();
+    let weighted_all: f64 = steps
         .iter()
-        .map(|&i| f64::from(steps[i].reward_signal))
+        .enumerate()
+        .map(|(i, s)| f64::from(s.reward_signal) * weights[i])
         .sum();
-    terminal_reward * subset_sum / sum_all
+    if weighted_all.abs() < 1e-9 {
+        let subset_raw: f64 = subset
+            .iter()
+            .map(|&i| f64::from(steps[i].reward_signal))
+            .sum();
+        return terminal_reward * subset_raw / raw_all;
+    }
+    let subset_weighted: f64 = subset
+        .iter()
+        .map(|&i| f64::from(steps[i].reward_signal) * weights[i])
+        .sum();
+    terminal_reward * subset_weighted / weighted_all
 }
 
 // ============================================================
@@ -267,7 +305,7 @@ fn coalition_value(subset: &[usize], steps: &[CreditStep], terminal_reward: f64)
 // ============================================================
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[allow(clippy::unwrap_used, clippy::expect_used, deprecated)]
 mod tests {
     use super::*;
 
@@ -394,5 +432,50 @@ mod tests {
         assert_eq!(assigner.discount_gamma, 1.0);
         let assigner2 = LongTermCreditAssigner::new(-0.5, 8);
         assert_eq!(assigner2.discount_gamma, 0.0);
+    }
+
+    #[test]
+    fn shapley_temporal_time_weight_biases_late_steps() {
+        // γ<1 时越靠近终局的步骤权重越高（γ^(n-1-i)）
+        let assigner = LongTermCreditAssigner::new(0.5, 8);
+        let credits = assigner
+            .assign_shapley_temporal(&steps(&[1.0, 1.0, 1.0]), 6.0)
+            .expect("n=3 ≤ 8");
+        let sum: f32 = credits.iter().map(|c| c.credit).sum();
+        assert!((sum - 6.0).abs() < 1e-3, "效率公理仍成立");
+        assert!(
+            credits[2].credit > credits[1].credit && credits[1].credit > credits[0].credit,
+            "γ<1 时后期步骤权重更高: {:?}",
+            credits.iter().map(|c| c.credit).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn shapley_temporal_all_zero_rewards_split_evenly() {
+        let assigner = LongTermCreditAssigner::new(0.5, 8);
+        let credits = assigner
+            .assign_shapley_temporal(&steps(&[0.0, 0.0, 0.0]), 3.0)
+            .expect("n=3 ≤ 8");
+        for c in &credits {
+            assert!((c.credit - 1.0).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn try_export_returns_error_on_length_mismatch() {
+        let assigner = LongTermCreditAssigner::new(0.9, 8);
+        let steps_vec = steps(&[1.0, 0.5]);
+        let credits = assigner.assign_discounted_return(&steps_vec, 2.0);
+        let truncated = &credits[..1];
+        let err = assigner
+            .try_export_rl_trajectory("ep-x", &steps_vec, truncated)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            crate::error::QuestError::TrajectoryExportFailed(_)
+        ));
+        assert!(assigner
+            .try_export_rl_trajectory("ep-ok", &steps_vec, &credits)
+            .is_ok());
     }
 }

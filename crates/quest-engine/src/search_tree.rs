@@ -36,7 +36,7 @@
 //! L8 `parliament::sharp`（SHARP Shapley 精确归因）+ L1 `SegmentAwarePER`
 //! （分段奖励传播）+ 本 crate `trajectory_exporter`（铁律6 轨迹导出）。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::Utc;
 use nexus_contracts::experience_card::{
@@ -54,6 +54,7 @@ fn default_memory_sync_hook() -> Box<dyn MemorySyncHook> {
 
 /// 搜索树错误（库层 thiserror，§4.1）
 #[derive(Debug, Error, PartialEq)]
+#[non_exhaustive]
 pub enum TreeError {
     /// 已达最大深度
     #[error("Max depth reached")]
@@ -61,6 +62,12 @@ pub enum TreeError {
     /// 父节点不存在
     #[error("Parent not found")]
     ParentNotFound,
+    /// 节点 ID 已存在（禁止覆盖/重复插入）
+    #[error("Duplicate node id: {0}")]
+    DuplicateNode(String),
+    /// 节点将自身作为父节点
+    #[error("Node cannot be its own parent: {0}")]
+    SelfParent(String),
 }
 
 /// 搜索树统计（规范 §14.1 TreeStats）
@@ -137,6 +144,11 @@ impl SearchTreeManager {
     /// 根卡片：Draft 算子 + `default_root()` 三因子（无父本参照）+
     /// method_family="root"；根节点即初始最佳节点。
     pub fn create_root(&mut self, task_id: &str) -> String {
+        // 单根不变量：新根替换旧树，避免历史上多 root 残留导致 prune/trace 误判
+        self.nodes.clear();
+        self.children.clear();
+        self.node_depth.clear();
+        self.best_node_id = None;
         let root_id = format!("root_{task_id}");
         let root = ExperienceCard {
             card_id: Box::from(format!("card_root_{task_id}")),
@@ -171,15 +183,21 @@ impl SearchTreeManager {
         parent_id: &str,
         card: ExperienceCard,
     ) -> Result<String, TreeError> {
-        let parent_depth = self
+        let parent_depth = *self
             .node_depth
             .get(parent_id)
             .ok_or(TreeError::ParentNotFound)?;
+        let child_id = card.node_id.to_string();
+        if child_id == parent_id {
+            return Err(TreeError::SelfParent(child_id));
+        }
+        if self.nodes.contains_key(&child_id) {
+            return Err(TreeError::DuplicateNode(child_id));
+        }
         let child_depth = parent_depth + 1;
         if child_depth > self.max_depth {
             return Err(TreeError::MaxDepthReached);
         }
-        let child_id = card.node_id.to_string();
         self.children
             .entry(parent_id.to_string())
             .or_default()
@@ -205,7 +223,7 @@ impl SearchTreeManager {
     /// 根节点与有子节点不剪（保护树结构完整性）。
     pub fn prune(&mut self, threshold: f32) {
         let root_id = self.root_id();
-        let to_remove: Vec<String> = self
+        let to_remove: HashSet<String> = self
             .nodes
             .values()
             .filter(|n| {
@@ -219,18 +237,24 @@ impl SearchTreeManager {
             })
             .map(|n| n.node_id.to_string())
             .collect();
-        for node_id in to_remove {
-            self.nodes.remove(&node_id);
-            self.children.remove(&node_id);
-            self.node_depth.remove(&node_id);
-            // 从父节点子列表中移除
-            for children in self.children.values_mut() {
-                children.retain(|c| c != &node_id);
-            }
-            // 被剪节点若为 best（低分 best 仅可能出现在根，根不剪，此处防御）
-            if self.best_node_id.as_deref() == Some(node_id.as_str()) {
-                self.best_node_id = self.root_id();
-            }
+        if to_remove.is_empty() {
+            return;
+        }
+        for node_id in &to_remove {
+            self.nodes.remove(node_id);
+            self.children.remove(node_id);
+            self.node_depth.remove(node_id);
+        }
+        // 单次遍历重建子列表（而非每个删除节点都扫描全表）
+        for children in self.children.values_mut() {
+            children.retain(|c| !to_remove.contains(c));
+        }
+        if self
+            .best_node_id
+            .as_deref()
+            .is_some_and(|id| to_remove.contains(id))
+        {
+            self.best_node_id = self.root_id();
         }
     }
 

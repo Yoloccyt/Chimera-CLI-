@@ -32,13 +32,18 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use event_bus::{EventBus, EventReceiver};
+use event_bus::{EventBus, EventBusError, EventReceiver};
 use nexus_events::NexusEvent;
 use tracing::{debug, info, warn};
 
 use crate::engine::QuestEngine;
+
+/// 单次批量 pause/resume 操作超时（秒级上限，防悬空任务）
+const AMBIENT_OP_TIMEOUT: Duration = Duration::from_secs(5);
+/// Ambient 维护检查点保存超时
+const AMBIENT_CHECKPOINT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Ambient Mode 配置
 #[derive(Debug, Clone)]
@@ -104,8 +109,17 @@ impl AmbientMode {
             let engine = Arc::clone(engine);
             let qid = quest.quest_id.clone();
             batch.spawn(async move {
-                let result = engine.pause_quest(&qid, "ambient-watchdog").await;
-                (qid, result)
+                let result = tokio::time::timeout(
+                    AMBIENT_OP_TIMEOUT,
+                    engine.pause_quest(&qid, "ambient-watchdog"),
+                )
+                .await;
+                let outcome = match result {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(e)) => Err(e.to_string()),
+                    Err(_) => Err("timeout".to_string()),
+                };
+                (qid, outcome)
             });
         }
         while let Some(joined) = batch.join_next().await {
@@ -128,24 +142,38 @@ impl AmbientMode {
     /// 批量;恢复集 = watchdog_paused 全量 drain(语义不变:只恢复自己挂起的)。
     async fn on_resource_recovered(&mut self, engine: &Arc<QuestEngine>, resource_type: &str) {
         info!(resource_type = %resource_type, "Ambient 资源看门狗:资源恢复,恢复挂起 Quest");
-        let paused: Vec<String> = self.watchdog_paused.drain().collect();
+        let paused: Vec<String> = self.watchdog_paused.iter().cloned().collect();
         let mut batch = tokio::task::JoinSet::new();
         for quest_id in paused {
             let engine = Arc::clone(engine);
             batch.spawn(async move {
-                let result = engine.resume_quest(&quest_id, "ambient-watchdog").await;
-                (quest_id, result)
+                let result = tokio::time::timeout(
+                    AMBIENT_OP_TIMEOUT,
+                    engine.resume_quest(&quest_id, "ambient-watchdog"),
+                )
+                .await;
+                let outcome = match result {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(e)) => Err(e.to_string()),
+                    Err(_) => Err("timeout".to_string()),
+                };
+                (quest_id, outcome)
             });
         }
         while let Some(joined) = batch.join_next().await {
             match joined {
                 Ok((quest_id, Ok(()))) => {
+                    self.watchdog_paused.remove(&quest_id);
                     debug!(quest_id = %quest_id, "Ambient 已恢复 Quest")
                 }
                 Ok((quest_id, Err(e))) => {
-                    warn!(quest_id = %quest_id, error = %e, "Ambient 恢复 Quest 失败")
+                    // 恢复失败必须保留在 watchdog_paused，供下次 ResourceRecovered 重试
+                    warn!(quest_id = %quest_id, error = %e, "Ambient 恢复 Quest 失败，保留跟踪")
                 }
-                Err(e) => warn!(error = %e, "Ambient 恢复任务 JoinHandle 异常"),
+                Err(e) => {
+                    // JoinError 无法定位单个 qid；集合未被提前 drain，未成功项自然保留
+                    warn!(error = %e, "Ambient 恢复任务 JoinHandle 异常，保留未确认项")
+                }
             }
         }
     }
@@ -180,8 +208,19 @@ impl AmbientMode {
             if !active.is_empty() {
                 self.last_checkpoint = now;
                 for qid in active {
-                    if let Err(e) = engine.save_checkpoint(&qid).await {
-                        warn!(quest_id = %qid, error = %e, "Ambient 检查点保存失败");
+                    match tokio::time::timeout(
+                        AMBIENT_CHECKPOINT_TIMEOUT,
+                        engine.save_checkpoint(&qid),
+                    )
+                    .await
+                    {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(e)) => {
+                            warn!(quest_id = %qid, error = %e, "Ambient 检查点保存失败")
+                        }
+                        Err(_) => {
+                            warn!(quest_id = %qid, "Ambient 检查点保存超时")
+                        }
                     }
                 }
             }
@@ -243,7 +282,15 @@ pub fn spawn_ambient_subscriber_with_receivers(
             let event = tokio::select! {
                 broadcast = rx.recv() => match broadcast {
                     Ok(e) => Some(e),
-                    Err(_) => break, // 事件流关闭
+                    Err(EventBusError::SlowConsumerDropped { lag, .. }) => {
+                        engine.note_subscriber_lag();
+                        warn!(lag, "Ambient 订阅者 Lag，跳过丢失事件并继续");
+                        continue;
+                    }
+                    Err(e) => {
+                        warn!(error = %e, "Ambient broadcast 订阅关闭，退出");
+                        None
+                    }
                 },
                 critical = critical_rx.recv() => critical,
             };
@@ -305,6 +352,22 @@ mod tests {
         assert!(ambient.watchdog_paused.contains("q-1"));
         let drained: Vec<_> = ambient.watchdog_paused.drain().collect();
         assert_eq!(drained, vec!["q-1".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn resource_recovered_keeps_failed_quest_tracked() {
+        let engine = Arc::new(QuestEngine::new(EventBus::new()));
+        let mut ambient = AmbientMode {
+            watchdog_paused: HashSet::from(["missing-quest".to_string()]),
+            last_tidy: Instant::now(),
+            last_checkpoint: Instant::now(),
+            config: AmbientModeConfig::default(),
+        };
+        ambient.on_resource_recovered(&engine, "cpu").await;
+        assert!(
+            ambient.watchdog_paused.contains("missing-quest"),
+            "恢复失败必须保留跟踪，供下次事件重试"
+        );
     }
 
     #[test]

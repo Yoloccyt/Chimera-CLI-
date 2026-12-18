@@ -59,6 +59,14 @@ pub struct QuestConfig {
     /// 任务图生成模式（默认 Linear；MultiRoot 需显式 opt-in）。
     #[serde(default)]
     pub dag_mode: DagMode,
+
+    /// 是否按句切分自动分解任务（默认 true；false 时整个意图生成单任务）
+    #[serde(default = "default_auto_decompose")]
+    pub auto_decompose: bool,
+}
+
+fn default_auto_decompose() -> bool {
+    true
 }
 
 impl Default for QuestConfig {
@@ -69,6 +77,7 @@ impl Default for QuestConfig {
             dependency_mode: DependencyMode::default(),
             checkpoint_async: true,
             dag_mode: DagMode::Linear,
+            auto_decompose: true,
         }
     }
 }
@@ -82,7 +91,29 @@ impl QuestConfig {
             dependency_mode: DependencyMode::default(),
             checkpoint_async: true,
             dag_mode: DagMode::Linear,
+            auto_decompose: true,
         }
+    }
+
+    /// 校验配置；非法值由 `try_with_*` 显式返回 `InvalidConfig`。
+    pub fn validate(&self) -> Result<(), crate::error::QuestError> {
+        if self.max_tasks_per_quest == 0 || self.max_tasks_per_quest > 64 {
+            return Err(crate::error::QuestError::InvalidConfig(format!(
+                "max_tasks_per_quest must be in 1..=64, got {}",
+                self.max_tasks_per_quest
+            )));
+        }
+        Ok(())
+    }
+
+    /// 归一化旧调用路径：非法上限钳到合法范围，避免旧构造器 panic/爆炸。
+    pub fn normalized(mut self) -> Self {
+        if self.max_tasks_per_quest == 0 {
+            self.max_tasks_per_quest = 1;
+        } else if self.max_tasks_per_quest > 64 {
+            self.max_tasks_per_quest = 64;
+        }
+        self
     }
 }
 

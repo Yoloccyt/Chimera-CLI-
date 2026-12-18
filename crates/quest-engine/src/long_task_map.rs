@@ -141,6 +141,9 @@ pub struct StepResult {
     pub success: bool,
 }
 
+/// 单张任务地图的节点上限（防异常调用无限追加）
+pub const MAX_TASK_MAP_NODES: usize = 4096;
+
 /// 长任务地图可序列化快照（LHQP 检查点联动，Wave 2）
 ///
 /// WHY 独立快照结构：`external_storage` 为 trait 对象不可序列化，
@@ -150,6 +153,8 @@ pub struct StepResult {
 struct LongTaskMapSnapshot {
     task_nodes: Vec<TaskNode>,
     task_edges: Vec<TaskEdge>,
+    #[serde(default)]
+    current_map_id: Option<String>,
 }
 
 /// 长任务地图 — TencentDB 机制（规范 §14.2）
@@ -165,6 +170,8 @@ pub struct LongTaskMap {
     external_storage: Box<dyn ExternalStorage>,
     /// L2 记忆层同步钩子（Wave 3，依赖倒置，默认 Noop）
     memory_sync_hook: Box<dyn MemorySyncHook>,
+    /// 当前活动地图 ID（单地图不变量；旧快照恢复为 None 时首次写入会绑定）
+    current_map_id: Option<String>,
 }
 
 impl Default for LongTaskMap {
@@ -181,6 +188,7 @@ impl LongTaskMap {
             task_edges: Vec::new(),
             external_storage,
             memory_sync_hook: Box::new(NoopMemorySyncHook),
+            current_map_id: None,
         }
     }
 
@@ -201,8 +209,14 @@ impl LongTaskMap {
         for task in &quest.tasks {
             quest_description.push_str(&format!("\n- {}: {}", task.task_id, task.description));
         }
+        // 单地图不变量：新地图替换旧节点/边，避免跨地图边与多 root。
+        self.task_nodes.clear();
+        self.task_edges.clear();
+        let map_id = Uuid::now_v7().to_string();
+        self.current_map_id = Some(map_id.clone());
+        let root_id = "root".to_string();
         let root = TaskNode {
-            node_id: "root".to_string(),
+            node_id: root_id.clone(),
             step_number: 0,
             state_summary: summarize_state(&quest.title),
             detail_ref: self.external_storage.store(&quest_description),
@@ -210,19 +224,42 @@ impl LongTaskMap {
             status: NodeStatus::Pending,
         };
         self.task_nodes.push(root);
-        TaskMapRef {
-            map_id: Uuid::now_v7().to_string(),
-            root_id: "root".to_string(),
-        }
+        TaskMapRef { map_id, root_id }
     }
 
-    /// 记录步骤（规范 §14.2 record_step）
-    ///
-    /// 短摘要入上下文节点 + 详情外置 + 与前序节点的边链接。
-    /// 地图为空时先隐式创建占位根（防御分支，替换原型索引假设）。
-    ///
-    /// Wave 3: record_step 时同步步骤摘要到 L2 记忆层（用 map_id 作为标识）。
-    pub fn record_step(&mut self, map_ref: &TaskMapRef, step_result: &StepResult) {
+    /// 当前地图引用（无活动地图时返回 None；用于恢复桥接态沿用 map_id）
+    #[must_use]
+    pub fn current_map_ref(&self) -> Option<TaskMapRef> {
+        self.current_map_id.as_ref().map(|map_id| TaskMapRef {
+            map_id: map_id.clone(),
+            root_id: "root".to_string(),
+        })
+    }
+
+    /// 记录步骤（强校验版本）：校验 map_id 与节点上限，失败不改状态。
+    pub fn try_record_step(
+        &mut self,
+        map_ref: &TaskMapRef,
+        step_result: &StepResult,
+    ) -> Result<(), crate::error::QuestError> {
+        match self.current_map_id.as_deref() {
+            Some(current) if current != map_ref.map_id => {
+                return Err(crate::error::QuestError::TaskMapInvariant(format!(
+                    "stale task map ref: current={current}, ref={}",
+                    map_ref.map_id
+                )));
+            }
+            None => {
+                // 旧快照未包含 map_id：首次写入时绑定为当前地图（兼容旧格式）
+                self.current_map_id = Some(map_ref.map_id.clone());
+            }
+            Some(_) => {}
+        }
+        if self.task_nodes.len() >= MAX_TASK_MAP_NODES {
+            return Err(crate::error::QuestError::TaskMapInvariant(format!(
+                "task map node limit reached: {MAX_TASK_MAP_NODES}"
+            )));
+        }
         let step_number = self.task_nodes.len() as u32;
         let state_summary = summarize_state(&step_result.state);
         let node = TaskNode {
@@ -238,7 +275,6 @@ impl LongTaskMap {
             },
         };
         self.task_nodes.push(node);
-        // 边链接：前序节点 → 当前节点（防御：至少 2 节点才成边）
         let len = self.task_nodes.len();
         if len >= 2 {
             let prev_id = self.task_nodes[len - 2].node_id.clone();
@@ -249,17 +285,38 @@ impl LongTaskMap {
                 action: step_result.action.clone(),
             });
         }
-        // Wave 3: 同步步骤摘要到 L2 记忆层（用 map_id 作为 quest 标识）
         let step_summary = format!("{} → {}", state_summary, step_result.next_action);
         self.memory_sync_hook
             .on_task_map_step(&map_ref.map_id, &step_summary);
+        Ok(())
+    }
+
+    /// 记录步骤（兼容旧签名）：不变量失败只告警不 panic、不改状态。
+    pub fn record_step(&mut self, map_ref: &TaskMapRef, step_result: &StepResult) {
+        if let Err(e) = self.try_record_step(map_ref, step_result) {
+            tracing::warn!(
+                map_id = %map_ref.map_id,
+                error = %e,
+                "record_step 被拒绝（地图引用失效或节点超限），状态未修改"
+            );
+        }
     }
 
     /// 任务地图注入上下文（规范 §14.2 inject_map_to_context）
     ///
     /// 格式：`[step] summary → next_action` 逐行拼接；
     /// Token 节约语义：上下文只留地图，详情经 detail_ref 外置。
-    pub fn inject_map_to_context(&self, _map_ref: &TaskMapRef, context: &mut String) {
+    pub fn inject_map_to_context(&self, map_ref: &TaskMapRef, context: &mut String) {
+        if let Some(current) = self.current_map_id.as_deref() {
+            if current != map_ref.map_id {
+                tracing::warn!(
+                    current,
+                    ref_map = %map_ref.map_id,
+                    "inject_map_to_context 拒绝陈旧/不匹配的 TaskMapRef"
+                );
+                return;
+            }
+        }
         let map_summary = self
             .task_nodes
             .iter()
@@ -305,6 +362,7 @@ impl LongTaskMap {
         let snapshot = LongTaskMapSnapshot {
             task_nodes: self.task_nodes.clone(),
             task_edges: self.task_edges.clone(),
+            current_map_id: self.current_map_id.clone(),
         };
         rmp_serde::to_vec_named(&snapshot)
             .map_err(|e| crate::error::QuestError::SerializationError(e.to_string()))
@@ -354,6 +412,7 @@ impl LongTaskMap {
             task_edges: snapshot.task_edges,
             external_storage,
             memory_sync_hook,
+            current_map_id: snapshot.current_map_id,
         })
     }
 }
@@ -584,7 +643,7 @@ mod tests {
 
         // 注入 storage 生效：恢复后 record_step 的详情写入注入实例（计数 +1）
         let restored_ref = TaskMapRef {
-            map_id: "restored-map".to_string(),
+            map_id: source_ref.map_id.clone(),
             root_id: "root".to_string(),
         };
         restored.record_step(&restored_ref, &step("恢复后步骤", true));
