@@ -2314,3 +2314,17 @@ concurrency = 4
 resource = "io"
 exclusive = ""
 note = "L8 治理不变量五条判据：C1 governor.rs switch_tier 冷却 early-return 前必须经 is_critical_escalation 守卫（紧急降级不被滞后吞掉）/ C2 types.rs 定义 BudgetConsumption::from_session_micro 除以 MICRO_PER_CENT 且仅 cost_subscriber 调用、全 crate 禁 context_load_count: ttft_ms 与已删 DecbCostCallback/cost_callback 重引入（cost_callback.rs 缺失为预期态，存在即违规） / C3 debate/pipeline.rs run_deliberation 投票期 Consensus::Vetoed 分支必须调用 publish_skeptic_veto_event 且 mod.rs 前置否决发布在位 / C4 parliament src/** 禁 async_trait 且 Cargo.toml 全段禁 async-trait 键 / C5 ImmuneSystem 禁自持 membrane_thickness 字段、膜厚唯一真值源为 MembraneController；复用 check_l0_purity 词法屏蔽注释/字符串/#[cfg(test)]，锚点或文件缺失退 2"
+
+[[gate]]
+id = "G-176"
+spec_ref = "L9 重构 spec l9-quest-layer-refactor（ADR-400，L9 契约静态守卫）"
+cmd = "{python} scripts/check_l9_contracts.py"
+expect = 0
+kind = "light"
+timeout_s = 120
+test_kind = "cross_crate"
+group = "governance"
+concurrency = 4
+resource = "io"
+exclusive = ""
+note = "L9 契约静态门禁：禁止 quest-engine 生产依赖 parliament/L10 crate；禁止 chimera-cli/quest_loop.rs 回头引用 parliament 或合成 ParentSelected/VariantApproved；禁止 quest-engine/runtime.rs 直接引用 parliament；要求 nexus-hook policy 模块含 HookPolicy。脚本自带 --selftest 正反例"
