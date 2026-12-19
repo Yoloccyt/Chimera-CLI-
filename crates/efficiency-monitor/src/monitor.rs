@@ -302,10 +302,9 @@ impl EfficiencyMonitor {
     ///
     /// 该方法是同步的，适合在不便 await 的场景调用。
     ///
-    /// 注意:本方法不是后台订阅消费入口——`start_event_subscriber` 拉起的
-    /// 订阅循环走 `handle_broadcast_event`(直调 collectors 的同名
-    /// `record_event`,不走告警/落盘路径),不经过本方法;本方法仅供调用方
-    /// 同步直喂事件,勿与 collectors 的同名方法混同。
+    /// 订阅路径通过 `handle_broadcast_event` 复用同一 `observe_event_sources`
+    /// 与悖论告警/JSONL 处理，不再存在“订阅只计数不告警”的断链；
+    /// Critical 类告警仍仅由有界 mpsc 旁路触发一次，避免双计。
     ///
     /// MCA 亲和事件(StreamSessionCompleted/AffinityCapabilityNegotiated/
     /// ProviderDegraded)同时喂入 affinity_metrics 采集器,更新每通道体验度量。
@@ -326,10 +325,8 @@ impl EfficiencyMonitor {
         }
 
         // P2-1 后续增强:推理悖论风险告警
-        // WHY 在 record_event 中处理:CoordinationRatioReported 由 quest-engine
-        // 通过 publish_blocking 发布;本方法非订阅消费入口(订阅循环走
-        // handle_broadcast_event,不经过此处),悖论告警与 JSONL 落盘仅当
-        // 事件经本方法直喂时才触发。
+        // 订阅路径的 handle_broadcast_event 也走同一 handle_paradox_event，
+        // 因此手动直喂与订阅消费都会触发 Warning 告警与 JSONL。
         // 当 ratio > threshold(is_paradox_risk=true) 时触发 Warning 级告警,
         // 供 TUI 事件流面板展示(三重悖论推理悖论红线度量闭环)。
         if let NexusEvent::CoordinationRatioReported {
@@ -436,11 +433,10 @@ impl EfficiencyMonitor {
     ///
     /// # 双通道消费（§6.2 红线，2026-06-29）
     /// 后台任务通过 `tokio::select!` 同时消费两个通道，职责互斥避免 double-count：
-    /// - **broadcast 主通道**：接收全部事件，**仅记录事件指标**（不触发告警）
-    /// - **critical mpsc 旁路**：接收 4 类 Critical 安全告警事件
-    ///   （SkepticVeto/RedTeamAudit/AsaIntervention/BudgetExceeded），
-    ///   **仅触发 Critical 告警**（不记录事件指标）。
-    ///   mpsc Unbounded 不会 Lagged，broadcast 丢弃时仍确保告警触发。
+    /// - **broadcast 主通道**：记录事件指标、观察指标，并处理悖论 Warning/JSONL 与周期规则评估；
+    ///   不触发 Critical 告警（Critical 只走 mpsc 旁路）
+    /// - **critical mpsc 旁路**：接收 Critical 安全告警事件，**仅触发 Critical 告警**
+    ///   （不记录事件指标）。mpsc 不会因 broadcast Lagged 丢失，确保告警触发。
     ///
     /// WHY 职责拆分：同一 Critical 事件会双投递到两个通道（broadcast + mpsc），
     /// 若两条通道都触发告警会导致 double-count。拆分后 broadcast 负责指标、
@@ -1841,14 +1837,7 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir(&dir).unwrap();
-        assert!(!append_paradox_jsonl_at(
-            &dir,
-            1.0,
-            0.5,
-            0.5,
-            1.0,
-            None
-        ));
+        assert!(!append_paradox_jsonl_at(&dir, 1.0, 0.5, 0.5, 1.0, None));
         let _ = std::fs::remove_dir(&dir);
     }
 
