@@ -225,7 +225,7 @@ impl GeaActivator {
 
             // 步骤 4:冲突消解(复用同一读锁 + 预计算范数,避免二次加锁与重算)
             let resolved =
-                resolve_conflicts_with_norms(candidates, &registry, &norms, &self.config)?;
+                resolve_conflicts_with_norms(candidates, registry, norms, &self.config)?;
             (resolved, load_factor, threshold)
         }; // 读锁在此释放,后续 await 不持锁
 
