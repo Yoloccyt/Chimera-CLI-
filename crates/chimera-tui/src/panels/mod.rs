@@ -61,6 +61,9 @@ pub(crate) mod filter_cache;
 pub(crate) mod filter_fast;
 pub mod health;
 pub mod help;
+/// W-H-TUI(ADR-327):hook 审计计数状态段(trait 注入,状态栏追加段;
+/// 不新增 PanelId——数据经 provider 注入状态栏追加段)
+pub mod hook_audit;
 /// Phase 10 §15.3:上下文注入策略面板(TencentDB 动态卡片/人格摘要/缓存统计)
 pub mod injection_strategy;
 pub(crate) mod list_state;
@@ -79,6 +82,7 @@ pub mod resource_monitor;
 /// v2.3 §(b.6)/§(b.4):审查队列面板(AdversarialReview 可视化;仅 Certify 渲染为已认证)
 pub mod review_queue;
 pub mod router;
+pub mod scheduler_stats;
 pub mod security;
 /// polish-v2.7 P1-5:自评仪表盘面板(五维度 Harness 自我评估,ADR-049)
 pub mod self_assessment;
@@ -100,6 +104,7 @@ pub use experience_card_viz::{
 };
 pub use health::HealthPanel;
 pub use help::HelpPanel;
+pub use hook_audit::{HookAuditStats, HookAuditStatsProvider};
 pub use injection_strategy::{
     InjectionSnapshot, InjectionSnapshotProvider, InjectionStrategyPanel,
 };
@@ -115,6 +120,7 @@ pub use quest::QuestPanel;
 pub use resource_monitor::ResourceMonitorPanel;
 pub use review_queue::{ReviewItem, ReviewQueuePanel, ReviewStage};
 pub use router::RouterPanel;
+pub use scheduler_stats::{SchedulerMetrics, SchedulerStatsProvider};
 pub use security::SecurityPanel;
 pub use self_assessment::SelfAssessmentPanel;
 pub use sysinfo::SysinfoPanel;
@@ -266,10 +272,15 @@ pub const MIN_PANEL_H: u16 = 4;
 /// 统一为共享判据后,各面板早退逻辑一致,提示文案也一致。
 ///
 /// # 用法(面板 render 首行)
-/// ```ignore
-/// if crate::panels::degenerate(area) {
-///     crate::panels::render_too_small(area, buf);
-///     return;
+/// ```
+/// use chimera_tui::panels::{degenerate, render_too_small};
+/// use ratatui::{buffer::Buffer, layout::Rect};
+///
+/// fn render(area: Rect, buf: &mut Buffer) {
+///     if degenerate(area) {
+///         render_too_small(area, buf);
+///         return;
+///     }
 /// }
 /// ```
 pub fn degenerate(area: Rect) -> bool {

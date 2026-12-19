@@ -19,7 +19,9 @@
 //! - **铁律3**: 消费 L0 [`AtomicMemoryCard`] 只读（仲裁不修改卡片）
 //! - **防御分支**: 空召回短路 AddNew；未知决策路径回退 AddNew（不 panic）
 
-use async_trait::async_trait;
+use std::future::Future;
+use std::pin::Pin;
+
 use nexus_contracts::memory_pyramid::AtomicMemoryCard;
 
 /// 仲裁结果（规范 §13.2 ArbitrationResult）
@@ -101,14 +103,13 @@ impl CandidateRetriever for RuleBasedRetriever {
 ///
 /// 默认实现 [`RuleBasedJudge`]（规则判断矩阵）；v4.0 模型接线经
 /// trait 替换（铁律1：运行时零 Python，注入点预留）。
-#[async_trait]
 pub trait ModelJudge: Send + Sync {
-    /// 判断新卡片与候选集的仲裁决策
-    async fn judge(
-        &self,
-        new_card: &AtomicMemoryCard,
-        candidates: &[AtomicMemoryCard],
-    ) -> ModelDecision;
+    /// 判断新卡片与候选集的仲裁决策（手写 boxed future 保持 dyn 兼容，零宏依赖）
+    fn judge<'a>(
+        &'a self,
+        new_card: &'a AtomicMemoryCard,
+        candidates: &'a [AtomicMemoryCard],
+    ) -> Pin<Box<dyn Future<Output = ModelDecision> + Send + 'a>>;
 }
 
 /// 规则式判断 — 规则判断矩阵（铁律1 默认实现）
@@ -121,9 +122,19 @@ pub trait ModelJudge: Send + Sync {
 #[derive(Clone, Debug, Default)]
 pub struct RuleBasedJudge;
 
-#[async_trait]
 impl ModelJudge for RuleBasedJudge {
-    async fn judge(
+    fn judge<'a>(
+        &'a self,
+        new_card: &'a AtomicMemoryCard,
+        candidates: &'a [AtomicMemoryCard],
+    ) -> Pin<Box<dyn Future<Output = ModelDecision> + Send + 'a>> {
+        let decision = self.judge_sync(new_card, candidates);
+        Box::pin(std::future::ready(decision))
+    }
+}
+
+impl RuleBasedJudge {
+    fn judge_sync(
         &self,
         new_card: &AtomicMemoryCard,
         candidates: &[AtomicMemoryCard],
@@ -315,14 +326,13 @@ mod tests {
     async fn custom_judge_injection() {
         // D-4 trait 注入替换验证
         struct AlwaysSkipJudge;
-        #[async_trait]
         impl ModelJudge for AlwaysSkipJudge {
-            async fn judge(
-                &self,
-                _new_card: &AtomicMemoryCard,
-                _candidates: &[AtomicMemoryCard],
-            ) -> ModelDecision {
-                ModelDecision::Skip
+            fn judge<'a>(
+                &'a self,
+                _new_card: &'a AtomicMemoryCard,
+                _candidates: &'a [AtomicMemoryCard],
+            ) -> Pin<Box<dyn Future<Output = ModelDecision> + Send + 'a>> {
+                Box::pin(std::future::ready(ModelDecision::Skip))
             }
         }
         let arbitrator = ConflictArbitrator::new(

@@ -58,7 +58,7 @@ impl TrustLevel {
 /// 单条 hook 规格
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct HookSpec {
-    /// shell 命令（可含占位符;执行器按 token 拆分 program/args）
+    /// 命令（直接 argv exec；首个 token 为 bare 程序名，其余为参数；支持简单引号，不经过 shell）
     pub command: String,
     /// 超时（ms,默认 5000;超时熔断不阻主流程）
     #[serde(default = "default_timeout_ms")]

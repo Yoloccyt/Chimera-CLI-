@@ -336,6 +336,14 @@ pub struct SecurityState {
     pub recent_interventions: Vec<AsaInterventionSummary>,
     /// 当前被冻结的能力 ID 列表
     pub frozen_capabilities: Vec<String>,
+    /// 会话内累计 SandboxViolation 打标次数(0 = 无违规)
+    ///
+    /// 来源(L4 第三波 R-05):`SecuritySync` 订阅计数 `SandboxViolation`(Critical)。
+    /// TUI 拿不到 chimera-cli 组合根的 `SecurityViolationFlags`(L10 平级无依赖边),
+    /// 故按任务书授权回退路径自行事件计数 —— 与 quest-engine
+    /// `SecurityViolationFlags::total()` 同为「该事件总发生次数」的等价观测值。
+    #[serde(default)]
+    pub sandbox_violation_count: u64,
 }
 
 /// 健康指标 — TUI Health 面板的轻量级本地视图

@@ -113,12 +113,13 @@ impl Verifier {
 
     /// 从 SecCore 策略引擎加载动态黑名单(条件编译)
     ///
-    /// 当 `dynamic-blacklist` feature 启用时,通过 SecCore 的
-    /// 策略引擎获取授权危险命令列表(如 `rm -rf /` 等)。
+    /// **占位实现**:`dynamic-blacklist` feature 门控,生产未接线;忽略传入的
+    /// `GvisorConfig`,以静态关键词 `DANGEROUS_KEYWORDS` 作初始黑名单,
+    /// 实际应从 SecCore 策略引擎的 `CommandPolicy::blocked_patterns` 加载。
     /// 当 feature 未启用时,此方法不可用。
     ///
     /// # 参数
-    /// - `_seccore_config`: SecCore gVisor 运行时配置(预留,用于未来从策略引擎加载)
+    /// - `_seccore_config`: SecCore gVisor 运行时配置(占位实现下被忽略)
     #[cfg(feature = "dynamic-blacklist")]
     pub fn from_seccore(_seccore_config: &seccore::types::GvisorConfig) -> Self {
         // 简化实现:以静态关键词作为初始黑名单

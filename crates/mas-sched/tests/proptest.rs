@@ -106,20 +106,29 @@ fn arb_decision() -> impl Strategy<Value = ShadowDecision> {
             ShadowDecision::Claim {
                 task_id,
                 peer_id,
+                input: Some(Default::default()),
                 outcome,
             }
         }),
-        (arb_task_id(), arb_renew_outcome())
-            .prop_map(|(task_id, outcome)| ShadowDecision::Renew { task_id, outcome }),
+        (arb_task_id(), arb_renew_outcome()).prop_map(|(task_id, outcome)| ShadowDecision::Renew {
+            task_id,
+            peer_id: None,
+            elapsed_ms: 0,
+            outcome,
+        }),
         (arb_task_id(), arb_id(), any::<bool>()).prop_map(|(task_id, to_peer, ok)| {
             ShadowDecision::Handoff {
                 task_id,
                 to_peer,
+                elapsed_ms: 0,
                 ok,
             }
         }),
-        (arb_task_id(), arb_verdict())
-            .prop_map(|(task_id, verdict)| ShadowDecision::ShouldRun { task_id, verdict }),
+        (arb_task_id(), arb_verdict()).prop_map(|(task_id, verdict)| ShadowDecision::ShouldRun {
+            task_id,
+            elapsed_ms: 0,
+            verdict,
+        }),
     ]
 }
 
@@ -314,7 +323,13 @@ proptest! {
             "应记录 Claim 决策,got {:?}",
             snap[0]
         );
-        if let ShadowDecision::Claim { task_id, peer_id, outcome } = &snap[0] {
+        if let ShadowDecision::Claim {
+            task_id,
+            peer_id,
+            outcome,
+            ..
+        } = &snap[0]
+        {
             prop_assert_eq!(task_id.as_str(), task.as_str());
             prop_assert_eq!(peer_id, &peer);
             // 内部真实决策入日志(不被影子的 ShadowReject 掩盖)
@@ -376,16 +391,16 @@ proptest! {
 /// 突然变红;把它写成"必然不一致"又把缺陷当规格。这里只钉住可辩护的事实——
 /// 不可回放的条目会被**计数**,即门禁失败是响亮的。
 #[test]
-fn ill_formed_inputs_are_counted_as_mismatch_not_dropped() {
-    // 1) 从未 claim 过的任务直接 renew:内部 Err → 日志降级记为 NotRenewable
+fn ill_formed_inputs_replay_with_same_control_plane() {
+    // 1) 从未 claim 过的任务直接 renew:双方均返回 Err 并降级记录为 NotRenewable
     let sched = ShadowScheduler::new(SimplePeerScheduler::new());
     let _ = sched.renew_lease("ghost", "p1");
     let report = sched.log().replay(&SimplePeerScheduler::new());
     assert_eq!(report.total, 1, "失败决策也必须留痕");
-    assert_eq!(report.mismatched, 1, "该条目在重放侧不可复现");
-    assert!(report.replay_rate() < 1.0, "不可回放率必须低于门禁");
+    assert_eq!(report.mismatched, 0, "同一控制面回放应复现 NotRenewable");
+    assert_eq!(report.replay_rate(), 1.0);
 
-    // 2) 同 peer 第 5 次 claim:内部 QuotaExceeded,重放侧只回 ShadowReject
+    // 2) 同 peer 第 5 次 claim:双方均得到 QuotaExceeded
     let burst = ShadowScheduler::new(SimplePeerScheduler::new());
     for i in 0..5 {
         let claim = TodoClaim::new(format!("t{i}"), "burst", Priority::Medium, 10_000);
@@ -393,13 +408,13 @@ fn ill_formed_inputs_are_counted_as_mismatch_not_dropped() {
     }
     let r2 = burst.log().replay(&SimplePeerScheduler::new());
     assert_eq!(r2.total, 5);
-    assert_eq!(r2.mismatched, 1, "仅被配额拒绝的那条不可复现");
-    assert_eq!(r2.matched, 4);
+    assert_eq!(r2.mismatched, 0, "配额拒绝应在同一控制面回放一致");
+    assert_eq!(r2.matched, 5);
 }
 
 /// HANDOFF 释放租约后的 should_run:两侧裁决口径分叉(见证,非规格)
 #[test]
-fn handoff_release_diverges_from_replay_verdict() {
+fn handoff_release_replays_with_same_control_plane() {
     let sched = ShadowScheduler::new(SimplePeerScheduler::new());
     let claim = TodoClaim::new("t1", "p1", Priority::Medium, 10_000);
     let _ = sched.claim(&claim);
@@ -408,8 +423,5 @@ fn handoff_release_diverges_from_replay_verdict() {
 
     let report = sched.log().replay(&SimplePeerScheduler::new());
     assert_eq!(report.total, 3);
-    assert_eq!(
-        report.mismatched, 1,
-        "重放侧不建模租约释放,故释放后的 should_run 不可复现"
-    );
+    assert_eq!(report.mismatched, 0, "同一控制面应复现 HANDOFF 释放语义");
 }

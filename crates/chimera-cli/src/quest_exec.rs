@@ -86,10 +86,10 @@ impl QuestExecConfig {
             Some("apply") | Some("on") => QuestExecMode::Apply,
             _ => QuestExecMode::Off,
         };
-        let dag_mode = match env::var("CHIMERA_QUEST_DAG").ok().as_deref() {
-            Some("multi_root") | Some("multi-root") => DagMode::MultiRoot,
-            _ => DagMode::Linear,
-        };
+        let dag_mode = resolve_dag_mode(
+            env::var("CHIMERA_QUEST_DAG").ok().as_deref(),
+            env::var("CHIMERA_QUEST_DEPENDENCY_MODE").ok().as_deref(),
+        );
         Self {
             mode,
             dag_mode,
@@ -112,6 +112,29 @@ impl QuestExecConfig {
             DagMode::Linear => 1,
             DagMode::MultiRoot => self.max_concurrent_tasks.max(1),
         }
+    }
+}
+
+/// DagMode 判据（W5b / ADR-325 D2 / 上轮方案 §7 W5b）——
+/// **「env 显式声明 或 依赖推断可用」⇒ MultiRoot**（任务窗口开）。
+///
+/// WHY 两个入口都算数：`CHIMERA_QUEST_DAG=multi_root` 是显式声明；
+/// `CHIMERA_QUEST_DEPENDENCY_MODE=heuristic-dag`（ADR-287）意味着分解器产出
+/// 真实依赖边——`QuestState::next_ready` 的就绪判定使窗口并行安全，任务窗口
+/// 不必再被保守默认按住（V15：默认 Linear 者未设两 env 时行为逐字节等价）。
+/// Linear 分解（链式）下窗口 > 1 也无害（同时至多一个就绪），保守默认不跟进。
+///
+/// WHY 纯函数：env 是进程全局态，直接测 `from_env` 会引入并行污染；
+/// 判据本身是 (Option<&str>, Option<&str>) → DagMode 的纯映射。
+fn resolve_dag_mode(dag_env: Option<&str>, dependency_env: Option<&str>) -> DagMode {
+    let explicit = matches!(dag_env, Some("multi_root") | Some("multi-root"));
+    let inferred = dependency_env
+        .map(|v| v.trim().eq_ignore_ascii_case("heuristic-dag"))
+        .unwrap_or(false);
+    if explicit || inferred {
+        DagMode::MultiRoot
+    } else {
+        DagMode::Linear
     }
 }
 
@@ -247,6 +270,15 @@ struct TaskDeps {
     lease_ms: u64,
     max_concurrent_tools: usize,
     window: usize,
+    priority: Priority,
+}
+
+fn priority_from_quest_priority(priority: u8) -> Priority {
+    match priority {
+        0..=64 => Priority::Low,
+        65..=191 => Priority::Medium,
+        _ => Priority::High,
+    }
 }
 
 /// Quest 执行面入口
@@ -309,6 +341,7 @@ impl QuestExecutor {
             lease_ms: self.cfg.task_timeout_ms.saturating_mul(2).max(1),
             max_concurrent_tools: self.cfg.max_concurrent_tools,
             window,
+            priority: priority_from_quest_priority(quest.priority),
         });
 
         let mut state = QuestState::from_quest(&quest);
@@ -417,7 +450,7 @@ async fn execute_one(deps: Arc<TaskDeps>, task: Task, cancel: CancellationToken)
     let claim = TodoClaim {
         task_id: TaskId::from(task_id.clone()),
         peer_id: deps.peer_id.clone(),
-        priority: Priority::Medium,
+        priority: deps.priority,
         est_duration_ms: deps.task_timeout_ms,
         quota: Quota {
             max_concurrent: deps.window,
@@ -700,4 +733,70 @@ fn env_u64(name: &str, default: u64) -> u64 {
         .and_then(|value| value.parse().ok())
         .filter(|value| *value > 0)
         .unwrap_or(default)
+}
+
+#[cfg(test)]
+// 测试模块 unwrap/expect 是 Rust 惯例（E-5 针对生产码）
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dag_mode_explicit_declaration_wins() {
+        // W5b 判据：显式声明 ⇒ MultiRoot（既有行为不变）
+        assert_eq!(
+            resolve_dag_mode(Some("multi_root"), None),
+            DagMode::MultiRoot
+        );
+        assert_eq!(
+            resolve_dag_mode(Some("multi-root"), None),
+            DagMode::MultiRoot
+        );
+    }
+
+    #[test]
+    fn dag_mode_dependency_inference_opens_window() {
+        // V15 核心：未显式声明但依赖推断可用 ⇒ MultiRoot（任务窗口开）
+        assert_eq!(
+            resolve_dag_mode(None, Some("heuristic-dag")),
+            DagMode::MultiRoot
+        );
+        // 大小写不敏感 + trim（与 composition.rs:304 的既有解析口径一致）
+        assert_eq!(
+            resolve_dag_mode(None, Some(" Heuristic-DAG ")),
+            DagMode::MultiRoot
+        );
+        // 双入口同时声明仍 MultiRoot（幂等）
+        assert_eq!(
+            resolve_dag_mode(Some("multi_root"), Some("heuristic-dag")),
+            DagMode::MultiRoot
+        );
+    }
+
+    #[test]
+    fn dag_mode_default_linear_is_byte_identical() {
+        // V15 等价面：两 env 皆未设（或非识别值）⇒ Linear = 历史行为逐字节等价
+        assert_eq!(resolve_dag_mode(None, None), DagMode::Linear);
+        assert_eq!(resolve_dag_mode(Some(""), None), DagMode::Linear);
+        assert_eq!(resolve_dag_mode(None, Some("linear")), DagMode::Linear);
+        assert_eq!(
+            resolve_dag_mode(None, Some("heuristicdag")),
+            DagMode::Linear,
+            "非 hyphen 形态不识别（与 composition.rs 口径一致）"
+        );
+    }
+
+    #[test]
+    fn window_follows_dag_mode() {
+        let linear = QuestExecConfig {
+            dag_mode: DagMode::Linear,
+            ..QuestExecConfig::default()
+        };
+        assert_eq!(linear.window(), 1);
+        let multi = QuestExecConfig {
+            dag_mode: DagMode::MultiRoot,
+            ..QuestExecConfig::default()
+        };
+        assert_eq!(multi.window(), multi.max_concurrent_tasks.max(1));
+    }
 }

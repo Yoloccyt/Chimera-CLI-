@@ -1,10 +1,10 @@
-# nuxus规则.md (项目专属规则 · v2.29.0-omega 基线)
+# nuxus规则.md (项目专属规则 · v2.9.30-omega 基线)
 
 > **核心位置**:本文件是 Trae/Qoder 多 agent 工具**自动加载**的 `.trae/rules/nuxus规则.md` 路径的**权威规则载体**。原 `AGENTS.md`(项目根目录)为详细全文载体;本文件聚焦"项目代发"所需的**速查 + 决策基线 + 硬约束**,便于智能体快速消费。
 >
 > **历史溯源**:早期为重定向占位(2026-08-11 之前的 nuxus规则.md 由 AGENTS.md 完全托管);自 2026-08-11 v2.26.0-omega 同步后,本文件升级为**速查 + 基线 + 硬约束**三重定位,与 `AGENTS.md`(全量规则)+ `项目域记忆`(持久记忆，2026-10-19 起其索引 `MEMORY.md` 为唯一召回面；口径见 `AGENTS.md` §10.4)形成"快速 / 详细 / 历史"三层规则体系。
 >
-> **最后更新**:2026-11-18(文档系统纠漂批次 v2:L1-D/L1-E 结构拆分与事件目录迁出之后 —— NexusEvent 152→**155**、Critical mpsc 16/总 20→**18/22**、crate 数 46→**48**(新增 nexus-events)、G 门上限 G-01~**G-168**;继承 2026-10-11 纠漂批次:ADR 磁盘主编号已至 211(不登记上限,一律现取)、继承 2026-10-07 Wave 0:ADR-193 两批次 41→39(router-traits 整 crate 退役、lsct-tiering 整并入 cmt-tiering)+ TUI 面板 30(焦点环 29)+ slash 54 条;基线口径:crate 数以 `Cargo.toml` `workspace.members` 为准 + ADR 索引见 `docs/architecture/adr_index.md` + 可达性棘轮由 `scripts/check_crate_reachability.sh` 现测;上一已发 tag = v2.28.2-omega(2026-09-08),现行 `Cargo.toml` = 2.29.0-omega;协作流程类规则(分支/提交/PR/发布)的唯一权威源为根目录 [CONTRIBUTING.md](../../../CONTRIBUTING.md);**RL 开发闸门决策持续有效**:Rust-First,Python 侧仅规划)
+> **最后更新**:2026-11-18(文档系统纠漂批次 v2:L1-D/L1-E 结构拆分与事件目录迁出之后 —— NexusEvent 152→**155**、Critical mpsc 16/总 20→**18/22**、crate 数 46→**48**(新增 nexus-events)、G 门上限 G-01~**G-168**;继承 2026-10-11 纠漂批次:ADR 磁盘主编号已至 211(不登记上限,一律现取)、继承 2026-10-07 Wave 0:ADR-193 两批次 41→39(router-traits 整 crate 退役、lsct-tiering 整并入 cmt-tiering)+ TUI 面板 30(焦点环 29)+ slash 54 条;基线口径:crate 数以 `Cargo.toml` `workspace.members` 为准 + ADR 索引见 `docs/architecture/adr_index.md` + 可达性棘轮由 `scripts/check_crate_reachability.sh` 现测;上一已发 tag = v2.29.0-omega(2026-09-27),现行 `Cargo.toml` = 2.9.30-omega（本次发布 tag `v2.9.30-omega`,2026-12-19）;协作流程类规则(分支/提交/PR/发布)的唯一权威源为根目录 [CONTRIBUTING.md](../../../CONTRIBUTING.md);**RL 开发闸门决策持续有效**:Rust-First,Python 侧仅规划)
 > **生成方式**:trae-remote-official:staff-engineer-mode + superpowers-main + praxis + brooks-lint + product-lifecycle-workbench 多 agent 工具分布式深度分析
 
 ---
@@ -25,7 +25,7 @@
 
 ---
 
-## 1. v2.29.0-omega 基线声明(2026-09-27 本地发布;上一已发 tag `v2.28.2-omega` = 2026-09-08;更早 `v2.28.0-omega` tag → 94499b4 = 2026-09-06。计数一律以门禁现取为准,本节不登记易漂计数)
+## 1. v2.9.30-omega 基线声明(2026-12-19 发布,tag `v2.9.30-omega`;上一已发 tag `v2.29.0-omega` = ca4b4b6;更早 `v2.28.2-omega` = 2026-09-08。计数一律以门禁现取为准,本节不登记易漂计数)
 
 ### 1.1 项目身份
 
@@ -36,7 +36,7 @@
 | 根目录 | `D:\Chimera CLI` |
 | 技术栈 | Rust 2021 edition · Tokio async · Workspace 多 crate(**crate 数以 `Cargo.toml` `workspace.members` 为准**；v2.28 曾新增 L10 `nexus-app-server` + L3 `session-store` + L9 `mas-sched`/`nexus-hook` + L7 `nexus-subagent`，其后批次 A 退役 `auto-dpo`/`model-router`) |
 | 核心哲学 | **OMEGA 十一定律**: Ω₁-Sparse · Ω₂-Compress · Ω₃-Evolve · Ω₄-Event · Ω₅-Credit · Ω₆-Reuse · Ω₇-Locate · Ω₈-Assess · Ω₉-Preserve · Ω₁₀-Card · Ω₁₁-Synthesize |
-| 当前版本 | `v2.29.0-omega`(workspace.package.version,**2026-09-27 发布**;收口四维深审运行期质量批次 + 架构减法 A/B/P0 治理 + mlc L2 分层检索 ADR-192;上一发布 v2.28.2-omega(2026-09-08),其 tag a1b4616 落在 release 支线而非 main 祖先——⚠ 双支线历史待治理;再早 tag v2.28.0-omega → 94499b4(2026-09-06)) |
+| 当前版本 | `v2.9.30-omega`(workspace.package.version,**2026-12-19 发布**;收口 L9 Quest 层深度重构与运行时加固（ADR-400/401）+ SchedulerStats 接入 /metrics 与 TUI;上一发布 v2.29.0-omega(2026-09-27 本地发布),再早 v2.28.2-omega(2026-09-08),其 tag a1b4616 落在 release 支线而非 main 祖先——⚠ 双支线历史待治理;再早 tag v2.28.0-omega → 94499b4(2026-09-06)) |
 | 测试规模 | **动态 passed 数不在此登记**——权威源 `docs/reports/` 最新回归报告;已登记时点 11587(2026-09-02,43 crates / 485 test target)→ **11794(2026-09-17 M13 提交态,回写提交 `d3840ba`)**,架构减法批次 `38c72e6`(43→41 crates)改动测试面 ⇒ **现势值待重测**;静态口径两尺 11232(strict)/11276(loose,2026-09-22 现取)与旧"差值=doctest+宏展开"解释的**否证**见 `docs/reports/DOC-AUDIT-FACTS_2026-09-20.md §24` |
 | crates | **48 crates**(成员数现取 `Cargo.toml` 的 `workspace.members`,单点判据 = `bash scripts/check_doc_consistency.sh` 自报行 `[A1] canonical crate count (Cargo.toml members) = N`;零 Stub / 零 `todo!()` / 零 `unimplemented!()`。**ADR-322(2026-11-18)新增 L0-B `nexus-events`**(事件目录自 `event-bus` 迁出),47→48。可达性**不登记**、以 `scripts/check_crate_reachability.sh` 现取(历史三元组见下,成员数已变、未重测,不得当现势);成员数演进:43 - 架构减法删 auto-dpo/model-router + 新增 router-traits,再经 ADR-193 两批次退役 router-traits、整并 lsct-tiering 入 cmt-tiering,41→39(2026-10-11 时点);此后 **ADR-222(2026-10-20)L0 边界重裁**把 `nexus-contracts` 拆为 1+6 契约 crate 并新建 `nexus-telemetry`,39→46;ADR-309(2026-11-15)新建 `nexus-compute`,46→47;ADR-322(2026-11-18)新建 `nexus-events`,47→**48**(2026-11-18 现取;交叉对照 `bash scripts/check_dependency_rules.sh` 自报 disk crates 与 layer map entries 应同为 48)。**"零 Stub" ≠ "已装配"** 仍然成立 |
 | NexusEvent 变体 | **计数不在此登记**——变体清单唯一权威源 `crates/nexus-events/src/types/`(ADR-322 自 `event-bus` 迁出;按域 7 个分组文件,仍是单一枚举),基线锁 `scripts/doc_count_freeze.txt`,现取命令 `pwsh scripts/check_doc_consistency.ps1`;`event_types.rs` 分层子枚举镜像已按 ADR-160 决策 5 退役删除,分类真值源收敛一处 |
@@ -64,8 +64,8 @@
 
 ### 1.2 三方一致性(权威源:Cargo.toml)
 
-- `Cargo.toml` workspace.package.version = `2.29.0-omega`(正式发布) ⇔
-- `CHANGELOG.md` 最新条目 = `[2.29.0-omega] 2026-09-27 发布` ⇔
+- `Cargo.toml` workspace.package.version = `2.9.30-omega`(正式发布) ⇔
+- `CHANGELOG.md` 最新条目 = `[2.9.30-omega] 2026-12-19 发布` ⇔
 - 三方一致性口径**不在此登记数值**，改由门禁现测：`scripts/check_doc_drift.sh`（锁定基线 `scripts/doc_count_freeze.txt`）保证 `Cargo.toml` / `types.rs` 代码实况与文档声明三者同步；文档侧计数唯一登记点为 `docs/reports/DOC-AUDIT-FACTS_2026-09-20.md`
 
 ### 1.3 关键里程碑(v2.20+ 演进链)
@@ -169,8 +169,8 @@ L1   Core ─────── nexus-core · event-bus · nexus-events · nexus
 14. R2 冻结扫描关键词命中(constrained_rl / r2_policy / train_r2 / GsoeAutoDpoRL / evolve_with_constrained_rl)
 
 **Critical 事件清单**(必须 mpsc 旁路;**权威源 `event-bus/src/bus.rs::is_critical_mpsc_event()` matches 臂,规模由同文件 `CRITICAL_MPSC_VARIANTS` / `CRITICAL_TOTAL` 常量 + D-8 双清单测试守护,行号勿抄**):
-`SkepticVeto` / `RedTeamAudit` / `BudgetExceeded` / `AgentTaskFailed` / `AsaIntervention` / `AffinityQuotaExhausted` / `R2FreezeViolation` / `R2FreezeRollbackFailed` / `FormalViolation` / `VetoOverridden` / `R1ShadowRollbackFailed` / `StopRulingIssued` / `ErrorSignatureMatched` / `FormalVerificationFailed` / `CertifyIssued` / `FailureRegistered`
-> 口径(**2026-11-18 现取**):mpsc 旁路 = **18**;severity()=Critical 总数 = **22** = 18 + 4 个历史上只走 broadcast 的 Critical(`CheckpointSaved` / `ConsensusReached` / `SlowConsumerDropped` / `OrphanCallDetected`)。取值命令:`Select-String -Path crates/event-bus/src/bus/mod.rs -Pattern 'CRITICAL_MPSC_VARIANTS|CRITICAL_TOTAL'`(2026-10-11 曾记 16/20,本行为纠漂后的现势值)。v2.3 补入 `CertifyIssued`/`FailureRegistered`(旧文档值 14 由此而来);`FormalVerificationFailed` 曾按 ADR-159 被当作 `GsoeError` 变体剔除,复证后已进旁路。**清单以代码 matches 臂为唯一事实源,文档不登记规模数字**——上列数字仅为某时点读数,任何结论必须现取。
+`SkepticVeto` / `RedTeamAudit` / `BudgetExceeded` / `AgentTaskFailed` / `AsaIntervention` / `AffinityQuotaExhausted` / `R2FreezeViolation` / `R2FreezeRollbackFailed` / `FormalViolation` / `VetoOverridden` / `R1ShadowRollbackFailed` / `StopRulingIssued` / `FormalVerificationFailed` / `CertifyIssued` / `FailureRegistered` / `ShadowBreakerTripped` / `SandboxViolation`
+> 口径(**2026-11-22 现取**):mpsc 旁路 = **17**;severity()=Critical 总数 = **21** = 17 + 4 个历史上只走 broadcast 的 Critical(`CheckpointSaved` / `ConsensusReached` / `SlowConsumerDropped` / `OrphanCallDetected`)。取值命令:`Select-String -Path crates/event-bus/src/bus/mod.rs -Pattern 'CRITICAL_MPSC_VARIANTS|CRITICAL_TOTAL'`(2026-10-11 曾记 16/20,本行为纠漂后的现势值;2026-11-18 曾记 18/22,ADR-333 前批 U3 删 `ErrorSignatureMatched` 后 17/21——该变体原构造面随 seccore W3-B 归零,六锁同批退役)。v2.3 补入 `CertifyIssued`/`FailureRegistered`(旧文档值 14 由此而来);`FormalVerificationFailed` 曾按 ADR-159 被当作 `GsoeError` 变体剔除,复证后已进旁路。**清单以代码 matches 臂为唯一事实源,文档不登记规模数字**——上列数字仅为某时点读数,任何结论必须现取。
 
 ---
 

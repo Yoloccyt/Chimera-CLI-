@@ -25,8 +25,6 @@ serde = { workspace = true, features = ["derive"] }
 thiserror = { workspace = true }
 # 结构化日志(DebateStarted/RoleRegistered 等未集成事件用 tracing 记录)
 tracing = { workspace = true }
-# D-18:WorkStealingScheduler 的全局注入器(work-stealing 队列)
-crossbeam-deque = { workspace = true }
 # FuturesUnordered 流式并发收集 5 角色 Opinion(对应 A.2 设计决策)
 futures = { workspace = true }
 # UUIDv7 ID 生成(提案 ID、决议哈希等,时间有序便于追溯)
@@ -35,8 +33,6 @@ uuid = { workspace = true }
 sha2 = { workspace = true }
 # hex 编码(将 SHA-256 字节转为 hex 字符串)
 hex = { workspace = true }
-# Phase 8 §13.2: ModelJudge async trait(冲突仲裁判断注入点,v4.0 模型接线预留)
-async-trait = { workspace = true }
 
 [dev-dependencies]
 # ADR-054 决策 3(P9-T4):AHIRT 测试注入 SecCoreCommandValidator(验证注入路径),

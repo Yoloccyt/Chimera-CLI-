@@ -374,7 +374,9 @@ impl CrossVendorDebate {
             decorrelation_status: decorrelation_status.to_string(),
         };
         // 发布失败不影响分配结果（仅留痕目的）
-        let _ = self.event_bus.publish_blocking(event);
+        if let Err(e) = self.event_bus.publish_blocking(event) {
+            tracing::warn!(error = %e, "发布 CrossVendorNegotiation 事件失败");
+        }
 
         info!(
             session_id = %session_id,

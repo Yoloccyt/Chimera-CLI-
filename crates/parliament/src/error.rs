@@ -5,6 +5,30 @@
 
 use thiserror::Error;
 
+/// Parliament 错误归因分类（供上层统一映射/重试/告警）
+///
+/// 加性类型：不改变既有 `ParliamentError` 变体与 Display 文案。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ParliamentErrorKind {
+    /// 角色不存在/角色注册失败
+    Role,
+    /// 辩论超时
+    Timeout,
+    /// 法定人数不足
+    Quorum,
+    /// 否决相关失败
+    Veto,
+    /// 行为契约违反
+    Contract,
+    /// 配置非法（含配置校验、角色注册权重非法与调用方输入参数非法）
+    Config,
+    /// 事件发布失败（保留）
+    EventPublish,
+    /// 内部状态异常（如 RwLock 中毒）
+    Internal,
+}
+
 /// Parliament 错误类型
 ///
 /// WHY thiserror:库层错误用自定义 enum(§4.1),应用层才用 anyhow。
@@ -54,6 +78,37 @@ pub enum ParliamentError {
     /// 行为契约违反 — 候选在审议前被否决（Milestone B-3c 生产接线，P1-4）
     #[error("行为契约违反: {0}")]
     ContractViolated(String),
+
+    /// 输入参数非法（非有限浮点、越界等）
+    #[error("invalid input `{field}`: {detail}")]
+    InvalidInput {
+        /// 非法字段名
+        field: &'static str,
+        /// 非法原因详情
+        detail: String,
+    },
+
+    /// 内部状态异常（如同步锁中毒）
+    #[error("internal error: {detail}")]
+    Internal {
+        /// 内部异常详情
+        detail: String,
+    },
+}
+
+impl ParliamentError {
+    /// 稳定错误归因（上层可按 kind 分类/重试/告警，无需匹配具体字段）
+    pub fn kind(&self) -> ParliamentErrorKind {
+        match self {
+            Self::RoleNotFound { .. } => ParliamentErrorKind::Role,
+            Self::DebateTimeout { .. } => ParliamentErrorKind::Timeout,
+            Self::QuorumNotMet { .. } => ParliamentErrorKind::Quorum,
+            Self::VetoFailed { .. } => ParliamentErrorKind::Veto,
+            Self::ConfigError { .. } | Self::InvalidInput { .. } => ParliamentErrorKind::Config,
+            Self::ContractViolated(_) => ParliamentErrorKind::Contract,
+            Self::Internal { .. } => ParliamentErrorKind::Internal,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -100,5 +155,76 @@ mod tests {
             detail: "weights sum != 1.0".into(),
         };
         assert!(err.to_string().contains("weights sum != 1.0"));
+    }
+
+    #[test]
+    fn error_kind_maps_all_parliament_variants() {
+        let cases = [
+            (
+                ParliamentError::RoleNotFound {
+                    role_id: "r".into(),
+                },
+                ParliamentErrorKind::Role,
+            ),
+            (
+                ParliamentError::DebateTimeout { timeout_ms: 1 },
+                ParliamentErrorKind::Timeout,
+            ),
+            (
+                ParliamentError::QuorumNotMet {
+                    participation: 0.1,
+                    required: 0.6,
+                },
+                ParliamentErrorKind::Quorum,
+            ),
+            (
+                ParliamentError::VetoFailed { reason: "x".into() },
+                ParliamentErrorKind::Veto,
+            ),
+            (
+                ParliamentError::ConfigError { detail: "x".into() },
+                ParliamentErrorKind::Config,
+            ),
+            (
+                ParliamentError::ContractViolated("x".into()),
+                ParliamentErrorKind::Contract,
+            ),
+            (
+                ParliamentError::InvalidInput {
+                    field: "position",
+                    detail: "must be finite".into(),
+                },
+                ParliamentErrorKind::Config,
+            ),
+            (
+                ParliamentError::Internal {
+                    detail: "registry lock poisoned".into(),
+                },
+                ParliamentErrorKind::Internal,
+            ),
+        ];
+        for (err, expected) in cases {
+            assert_eq!(err.kind(), expected);
+        }
+    }
+
+    #[test]
+    fn invalid_input_and_internal_display() {
+        let invalid = ParliamentError::InvalidInput {
+            field: "position",
+            detail: "must be finite and in [0.0, 1.0], got NaN".into(),
+        };
+        let msg = invalid.to_string();
+        assert!(msg.contains("position"), "Display 应含字段名, 实际: {msg}");
+        assert!(msg.contains("NaN"), "Display 应含详情, 实际: {msg}");
+
+        let internal = ParliamentError::Internal {
+            detail: "registry lock poisoned".into(),
+        };
+        let msg = internal.to_string();
+        assert!(
+            msg.contains("registry lock poisoned"),
+            "Display 应含内部错误详情, 实际: {msg}"
+        );
     }
 }

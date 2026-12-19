@@ -39,7 +39,6 @@ pub use seams::density;
 pub use seams::memory_strategy;
 pub use seams::parliament_policy;
 pub use seams::policy;
-pub use seams::prefetch;
 pub use seams::recall_quota;
 pub use seams::reward;
 pub use seams::rl_hooks;

@@ -3,7 +3,7 @@
 //! 背景:审计报告 `docs/audit/quad-perspective-progress-audit-v2.25.0-omega.md` SYN-P0-1
 //! 指出:quest-engine 的 ambient_mode 双通道订阅(broadcast Normal + mpsc 旁路 Critical)
 //! 仅测试了"资源恢复 → Quest 恢复"闭环,未覆盖 mpsc 通道背压满时旁路触发集
-//! (现 `CRITICAL_MPSC_VARIANTS` = 18)的 `[Critical]`
+//! (现 `CRITICAL_MPSC_VARIANTS` = 17)的 `[Critical]`
 //! 事件在 §3.4 "Critical 事件必须可靠投递"红线下的契约行为(阻塞 vs 失败 vs 丢弃)。
 //!
 //! 本文件端到端验证 event-bus 的 mpsc 旁路投递契约(不修改任何 src 代码):
@@ -18,17 +18,18 @@
 //!   **非阻塞**(publish 仍立即返回 Ok,无背压等待)、**非静默丢弃**(丢弃数可观测)。
 //!   `Err(Closed)` 表示订阅者已 drop,对应 Sender 被移除(不属于本测试契约范围)。
 //!
-//! ## 构造清单构成(26 个事件 + 1 个 Normal 对照 = 注入 27)
+//! ## 构造清单构成(25 个事件 + 1 个 Normal 对照 = 注入 26)
 //!
-//! 构造清单 = **mpsc 旁路触发集全量 18 个** + **非旁路对照 8 个**:
+//! 构造清单 = **mpsc 旁路触发集全量 17 个** + **非旁路对照 8 个**:
 //!
-//! - **旁路 18 个**(权威清单 = `bus.rs::is_critical_mpsc_event` 的 matches! 臂,
+//! - **旁路 17 个**(权威清单 = `bus.rs::is_critical_mpsc_event` 的 matches! 臂,
 //!   规模锚定常量 `CRITICAL_MPSC_VARIANTS`):SkepticVeto / RedTeamAudit /
 //!   BudgetExceeded / AgentTaskFailed / AsaIntervention / AffinityQuotaExhausted /
 //!   R2FreezeViolation / R2FreezeRollbackFailed / FormalViolation / VetoOverridden /
-//!   R1ShadowRollbackFailed / StopRulingIssued / ErrorSignatureMatched /
+//!   R1ShadowRollbackFailed / StopRulingIssued /
 //!   FormalVerificationFailed / CertifyIssued / FailureRegistered /
 //!   ShadowBreakerTripped / SandboxViolation
+//!   (ADR-333 前批 U3,2026-11-22:ErrorSignatureMatched 已退役,原旁路第 13 位移除)
 //! - **非旁路对照 8 个**:4 个 severity Critical 但只走 broadcast
 //!   (CheckpointSaved / ConsensusReached / SlowConsumerDropped / OrphanCallDetected,
 //!   即 `CRITICAL_TOTAL - CRITICAL_MPSC_VARIANTS` 的差集) + 4 个 Normal
@@ -36,12 +37,12 @@
 //!
 //! ## 两张清单的关系(双清单同步红线)
 //!
-//! - **旁路集 ⊆ severity Critical 集**:18 个旁路变体在定级表
+//! - **旁路集 ⊆ severity Critical 集**:17 个旁路变体在定级表
 //!   (`event-bus/src/registry.rs` 的 `define_event_registry!`)中**全部**同时定级 Critical。
 //!   故旁路集从 10 扩到 18 **不改变** broadcast 侧的期望集。
 //! - **两通道是并集不是二选一**:`bus.rs` 派发宏先走 mpsc 旁路后**照发 broadcast**
 //!   ("旁路不减 broadcast,两通道是并集不是二选一"),故 broadcast 侧收到**全部**注入事件
-//!   (26 清单 + 1 Normal),而非"severity Critical ∩ 非旁路"子集。
+//!   (25 清单 + 1 Normal),而非"severity Critical ∩ 非旁路"子集。
 //!   旁路扩容只影响 mpsc 侧的期望集(10 → 18)。
 
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test/bench code idiom; E-5 targets production code
@@ -58,7 +59,7 @@ use event_bus::{
 use nexus_contracts::behavior_contract::ContractContext;
 use nexus_contracts::reward::RewardSignal;
 
-/// 构造 Critical 事件清单(26 个:旁路 18 + 非旁路对照 8)
+/// 构造 Critical 事件清单(25 个:旁路 17 + 非旁路对照 8)
 ///
 /// 每个变体携带唯一可辨识字段,便于端到端断言"按序投递、无一丢失"。
 fn audit_critical_events() -> Vec<NexusEvent> {
@@ -186,7 +187,7 @@ fn audit_critical_events() -> Vec<NexusEvent> {
         },
         // ── 旁路全集补齐(在途基线扩展的 7 个旁路变体)──────────────────
         // 权威清单 = bus.rs `is_critical_mpsc_event` 的 matches! 臂,
-        // 规模锚定 `CRITICAL_MPSC_VARIANTS`(现取 18)。此前本清单只覆盖 11 个,
+        // 规模锚定 `CRITICAL_MPSC_VARIANTS`(现取 17)。此前本清单只覆盖 11 个,
         // 漏 7 个 ⇒ 旁路侧期望集与实际投递集长期不一致(本测试红)。
         NexusEvent::R1ShadowRollbackFailed {
             metadata: meta(),
@@ -202,11 +203,8 @@ fn audit_critical_events() -> Vec<NexusEvent> {
             reason: "stagnation".into(),
             preserve_best: true,
         },
-        NexusEvent::ErrorSignatureMatched {
-            metadata: meta(),
-            error_hash: "sig-1".into(),
-            matched_card_ids: vec!["card-1".into()],
-        },
+        // ADR-333 前批 U3(2026-11-22,用户书面授权): ErrorSignatureMatched 已退役
+        // (构造面随 seccore W3-B 归零),构造样本与旁路清单登记随删。
         NexusEvent::FormalVerificationFailed {
             metadata: meta(),
             property: "property-1".into(),
@@ -232,16 +230,16 @@ fn audit_critical_events() -> Vec<NexusEvent> {
     ]
 }
 
-/// mpsc 旁路触发集全集(bus.rs `is_critical_mpsc_event`)= 18 个
+/// mpsc 旁路触发集全集(bus.rs `is_critical_mpsc_event`)= 17 个
 ///
 /// 权威清单 = `bus.rs::is_critical_mpsc_event` 的 matches! 臂,规模锚定常量
-/// `CRITICAL_MPSC_VARIANTS`(现取 18):SkepticVeto/RedTeamAudit/BudgetExceeded/
+/// `CRITICAL_MPSC_VARIANTS`(现取 17):SkepticVeto/RedTeamAudit/BudgetExceeded/
 /// AgentTaskFailed/AsaIntervention/AffinityQuotaExhausted/R2FreezeViolation/
 /// R2FreezeRollbackFailed/FormalViolation/VetoOverridden/R1ShadowRollbackFailed/
-/// StopRulingIssued/ErrorSignatureMatched/FormalVerificationFailed/CertifyIssued/
+/// StopRulingIssued/FormalVerificationFailed/CertifyIssued/
 /// FailureRegistered/ShadowBreakerTripped/SandboxViolation。
 ///
-/// 此集合与 `severity()` 是两张独立清单(双清单同步红线),但当前 18 项**全部**
+/// 此集合与 `severity()` 是两张独立清单(双清单同步红线),但当前 17 项**全部**
 /// 同时定级 Critical(定级表 = registry.rs 的 `define_event_registry!`),
 /// 故"旁路 ∩ severity Critical"= 旁路全集本身。
 fn is_audit_bypass_event(event: &NexusEvent) -> bool {
@@ -259,7 +257,7 @@ fn is_audit_bypass_event(event: &NexusEvent) -> bool {
             | NexusEvent::VetoOverridden { .. }
             | NexusEvent::R1ShadowRollbackFailed { .. }
             | NexusEvent::StopRulingIssued { .. }
-            | NexusEvent::ErrorSignatureMatched { .. }
+            // ErrorSignatureMatched 已退役（ADR-333 前批 U3，2026-11-22 用户授权）：原构造面随 seccore W3-B 归零，六锁删除
             | NexusEvent::FormalVerificationFailed { .. }
             | NexusEvent::CertifyIssued { .. }
             | NexusEvent::FailureRegistered { .. }
@@ -288,9 +286,9 @@ async fn recv_critical(
     }
 }
 
-/// 测试 1(容量内投递):注入 27 个事件(26 构造清单 + 1 Normal 对照),
-/// 断言全部投递成功 —— broadcast 保序收到全部 27 个,mpsc 旁路收到且仅收到
-/// 旁路触发集全集(`CRITICAL_MPSC_VARIANTS` 现取 18),
+/// 测试 1(容量内投递):注入 26 个事件(25 构造清单 + 1 Normal 对照),
+/// 断言全部投递成功 —— broadcast 保序收到全部 26 个,mpsc 旁路收到且仅收到
+/// 旁路触发集全集(`CRITICAL_MPSC_VARIANTS` 现取 17),
 /// 全程 `critical_dropped_count == 0`。
 #[tokio::test]
 async fn critical_events_within_capacity_all_delivered() {
@@ -298,9 +296,9 @@ async fn critical_events_within_capacity_all_delivered() {
     let mut broadcast_rx = bus.subscribe(); // 先 subscribe 再发布(异步红线)
     let mut critical_rx = bus.subscribe_critical_events(); // 先订阅旁路再发布
 
-    let mut events = audit_critical_events(); // 18 旁路 + 8 非旁路对照
-    assert_eq!(events.len(), 26, "构造清单应构造齐全(18 旁路 + 8 非旁路)");
-    // 构造清单覆盖 severity Critical 全集(18 旁路 + 4 只走 broadcast 的历史 Critical)
+    let mut events = audit_critical_events(); // 17 旁路 + 8 非旁路对照
+    assert_eq!(events.len(), 25, "构造清单应构造齐全(17 旁路 + 8 非旁路)");
+    // 构造清单覆盖 severity Critical 全集(17 旁路 + 4 只走 broadcast 的历史 Critical)
     let critical_in_list = events
         .iter()
         .filter(|e| e.severity() == EventSeverity::Critical)
@@ -312,11 +310,11 @@ async fn critical_events_within_capacity_all_delivered() {
     // 1 个 Normal 事件(severity Normal,不走旁路,作为对照)
     events.push(NexusEvent::QuestCreated {
         metadata: EventMetadata::new("critical-bypass-test"),
-        quest_id: "q-27".into(),
+        quest_id: "q-26".into(),
         title: "普通事件".into(),
         task_count: 1,
     });
-    assert_eq!(events.len(), 27, "共注入 27 个事件");
+    assert_eq!(events.len(), 26, "共注入 26 个事件");
 
     let expected: Vec<&str> = events.iter().map(|e| e.type_name()).collect();
     for event in events {
@@ -324,25 +322,25 @@ async fn critical_events_within_capacity_all_delivered() {
         assert!(result.is_ok(), "容量内 publish 应成功,实际: {result:?}");
     }
 
-    // broadcast 侧:按注入顺序收到全部 27 个事件(容量内 broadcast 无丢失)
+    // broadcast 侧:按注入顺序收到全部 26 个事件(容量内 broadcast 无丢失)
     // WHY 旁路不减 broadcast:bus.rs 派发宏先走 mpsc 旁路后照发 broadcast
     // (两通道是并集不是二选一),故 broadcast 侧期望集 = 全部注入事件。
-    let mut received: Vec<String> = Vec::with_capacity(27);
-    for _ in 0..27 {
+    let mut received: Vec<String> = Vec::with_capacity(26);
+    for _ in 0..26 {
         match recv_broadcast(&mut broadcast_rx, Duration::from_secs(2)).await {
             Ok(event) => received.push(event.type_name().to_string()),
-            Err(msg) => panic!("broadcast 应收到全部 27 个事件: {msg}"),
+            Err(msg) => panic!("broadcast 应收到全部 26 个事件: {msg}"),
         }
     }
     assert_eq!(
         received, expected,
-        "broadcast 应保序送达全部 27 个事件(26 构造清单 + 1 Normal)"
+        "broadcast 应保序送达全部 26 个事件(25 构造清单 + 1 Normal)"
     );
     // 无多余事件
     let extra = tokio::time::timeout(Duration::from_millis(100), broadcast_rx.recv()).await;
     assert!(extra.is_err(), "broadcast 不应有多余事件");
 
-    // mpsc 旁路侧:收到且仅收到旁路触发集全集(18 个)
+    // mpsc 旁路侧:收到且仅收到旁路触发集全集(17 个)
     let mut bypass_received: HashSet<String> = HashSet::new();
     for _ in 0..CRITICAL_MPSC_VARIANTS {
         match recv_critical(&mut critical_rx, Duration::from_secs(2)).await {
@@ -365,7 +363,7 @@ async fn critical_events_within_capacity_all_delivered() {
         "VetoOverridden",
         "R1ShadowRollbackFailed",
         "StopRulingIssued",
-        "ErrorSignatureMatched",
+        // ErrorSignatureMatched 已退役（ADR-333 前批 U3，2026-11-22 用户授权）：原构造面随 seccore W3-B 归零，六锁删除
         "FormalVerificationFailed",
         "CertifyIssued",
         "FailureRegistered",
@@ -457,8 +455,8 @@ async fn overflow_fails_explicitly_not_silently_dropped() {
     }
 }
 
-/// 测试 3(逐个投递验证,加分):26 个构造清单事件逐个发布,
-/// 确认每一个都经 broadcast 送达、旁路触发集内的 18 个经 mpsc 旁路送达,
+/// 测试 3(逐个投递验证,加分):25 个构造清单事件逐个发布,
+/// 确认每一个都经 broadcast 送达、旁路触发集内的 17 个经 mpsc 旁路送达,
 /// 全程 `critical_dropped_count == 0` —— 无一被静默丢弃。
 #[tokio::test]
 async fn each_critical_variant_delivered_individually() {
@@ -511,10 +509,10 @@ async fn each_critical_variant_delivered_individually() {
     let extra_critical = tokio::time::timeout(Duration::from_millis(100), critical_rx.recv()).await;
     assert!(extra_critical.is_err(), "旁路不应有多余事件");
 
-    // 全部 26 个变体投递完毕,不得产生任何丢弃
+    // 全部 25 个变体投递完毕,不得产生任何丢弃
     assert_eq!(
         bus.critical_dropped_count(),
         0,
-        "26 个构造清单事件逐个投递不得被丢弃(禁止静默丢弃)"
+        "25 个构造清单事件逐个投递不得被丢弃(禁止静默丢弃)"
     );
 }

@@ -1,6 +1,6 @@
 //! PlanRunner bounded-parallelism, deadline, cancellation, budget and
 //! fail-fast contracts (Phase 2).
-
+#![allow(deprecated)] // W4b(ADR-325 D6): legacy `execute` deprecated 一版本窗, 夹具直调保留
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test code idiom
 #![forbid(unsafe_code)]
 

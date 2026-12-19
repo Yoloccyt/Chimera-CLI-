@@ -298,7 +298,7 @@ macro_rules! variants_evolution {
             /// `consensus_quality`(协调度量接线闭环)。
             ///
             /// WHY 新增 Normal 事件而非扩容 Critical 级 `ConsensusReached`:
-            /// ConsensusReached 走 mpsc 旁路且被 GSOE/AutoDPO/SecCore 多方消费,
+            /// ConsensusReached 为广播专属 Critical（非 mpsc 旁路，Q-04 登记）且被 GSOE/AutoDPO/SecCore 多方消费,
             /// 扩字段回归面大;观测数据与治理决策事件分离更干净
             /// (同 `CoordinationRatioReported` 的设计原则"事件是事实,告警是解释")。
             DebateCompleted {

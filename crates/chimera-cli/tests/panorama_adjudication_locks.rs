@@ -41,9 +41,19 @@ async fn u20_metrics_dump_env_path() {
     std::env::set_var("CHIMERA_METRICS_DUMP_PATH", &dump);
 
     let ctx = build(&ChimeraConfig::default()).expect("组合根装配应成功");
-    let _handles = spawn_experience_loop(ctx.bus, std::sync::Arc::new(ctx.engine), false)
-        .await
-        .expect("经验闭环装配应成功");
+    // W1-A（P-4）：第 4 参 = 进程唯一 SandboxOwner（共享拦截率计数真源）；
+    // 用共享单例与组合根同实例，测试不另起 Sandbox。
+    // Task 7:第 5 参 = 组合根进化反馈接线束(生产单实例,不得另建)。
+    let plane = ctx.evolution_feedback_plane.clone();
+    let _handles = spawn_experience_loop(
+        ctx.bus,
+        std::sync::Arc::new(ctx.engine),
+        false,
+        chimera_cli::tool_plane::shared_sandbox_owner(),
+        plane,
+    )
+    .await
+    .expect("经验闭环装配应成功");
 
     // dump 周期 5s(首个 tick 跳过,第二个 tick 落盘)——等 6.5s 覆盖一个写点
     tokio::time::sleep(std::time::Duration::from_millis(6_500)).await;
@@ -78,12 +88,15 @@ fn u08_session_store_note_parity() {
 
 /// 锁 3（F-09）：`TuiActionProgressed` 无 request_id 是**刻意决策**——
 /// types.rs 注释段在场（防误判缺陷私加 request_id,ADR-259 D7）。
+/// W4b 期路径订正（方案外收获 #6，ADR-322 漏改）：事件目录已迁
+/// `nexus-events`（ADR-322），注释段权威位置随之迁移——本锁原指
+/// `event-bus/src/types.rs` 旧路径在干净树上必红（存量红，非本轮引入）。
 #[test]
 fn f09_no_producer_is_deliberate() {
-    let types = src_of("crates/event-bus/src/types.rs");
+    let types = src_of("crates/nexus-events/src/types/interface.rs");
     assert!(
         types.contains("本变体**不携带** `request_id`"),
-        "F-09 刻意决策注释段应在场（types.rs TuiActionProgressed）"
+        "F-09 刻意决策注释段应在场（nexus-events interface.rs TuiActionProgressed）"
     );
     assert!(
         types.contains("再以独立 ADR 补充"),
@@ -124,8 +137,13 @@ fn variant_count_lock_unchanged() {
     // 「变体新增必须同批同步全部锁面」的六锁纪律（本锁自身即当时的漏同步点，
     // 吸收验收 R9b 补齐——引以为戒：锁面清单以 grep VARIANT_COUNT_LOCK 全仓为准）
     // B5/ADR-312:-TokenLedgerRecorded 后 156→155。
+    // ADR-329 W-C:-cmt 三零生产四变体后 155→151（本锁又一漏同步点,由
+    // ADR-331 W-F 全量回归当场抓获——doc/ freeze 面已 reconcile 而锁面漏,
+    // 再次印证:退役批次必须 grep 锁面全仓清单,不能只扫 doc/freeze 面）
+    // ADR-333 前批 U3:-ErrorSignatureMatched 后 151→150（U3 删 ErrorSignatureMatched,
+    // 2026-11-22 用户书面授权;六锁同批:声明点/注册行/旁路清单/计数锁/台账/登记面）。
     assert!(
-        test.contains("VARIANT_COUNT_LOCK: usize = 155"),
-        "事件变体计数锁必须与 event-bus variant_count_test 同值（当前 155）"
+        test.contains("VARIANT_COUNT_LOCK: usize = 150"),
+        "事件变体计数锁必须与 event-bus variant_count_test 同值（当前 150）"
     );
 }

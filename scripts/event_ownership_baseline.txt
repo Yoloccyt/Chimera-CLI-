@@ -15,7 +15,6 @@ AgentHeartbeat  #  prod_ctor=0 test_ctor=17 consumers=crates/chimera-mas/src/orc
 BenchmarkMetricsCollected  #  RESERVED-BY-ADR-159 决策4/ADR-160:70 正式预留(禁删)，无自然发布流；prod_ctor=0 test_ctor=2 consumers=crates/event-bus/src/membrane.rs
 DpoPairGenerated  #  prod_ctor=0 test_ctor=2 consumers=-
 ModelRouteSelected  #  prod_ctor=0 test_ctor=6 consumers=crates/chimera-tui/src/panels/event_stream.rs,crates/chimera-tui/src/panels/log.rs
-QuestCompleted  #  prod_ctor=0 test_ctor=11 consumers=crates/chimera-cli/src/quest_loop.rs,crates/chimera-tui/src/chat_cards.rs,crates/chimera-tui/src/data/sync.rs,crates/chimera-tui/src/panels/event_stream.rs,crates/chimera-tui/src/panels/log.rs 内构造均为测试夹具；2026-09-25 恢复误删行
 QuestListUpdated  #  prod_ctor=0 test_ctor=7 consumers=crates/chimera-tui/src/data/pipeline.rs,crates/chimera-tui/src/data/sync.rs,crates/chimera-tui/src/panels/event_stream.rs,crates/chimera-tui/src/panels/log.rs
 RouterStatsReported  #  prod_ctor=0 test_ctor=5 consumers=crates/chimera-tui/src/data/sync.rs,crates/event-bus/src/membrane.rs,crates/osa-coordinator/src/six_dimension.rs
 TuiActionProgressed  #  prod_ctor=0 test_ctor=6 consumers=crates/chimera-cli/src/commands/chat.rs
@@ -32,4 +31,7 @@ R2FreezeViolation  #  prod_ctor=0 test_ctor=13 consumers=crates/event-bus/src/bu
 R2FreezeRollbackFailed  #  prod_ctor=0 test_ctor=11 consumers=crates/event-bus/src/bus.rs,crates/event-bus/src/membrane.rs R2FreezeViolation（回滚失败告警无生产发出点）
 R1ShadowRollbackFailed  #  prod_ctor=0 test_ctor=9 consumers=crates/event-bus/src/bus.rs,crates/event-bus/src/membrane.rs 本身也零生产构造，见 N-6）
 FailureRegistered  #  prod_ctor=0 test_ctor=4 consumers=crates/event-bus/src/bus.rs 旁路清单在册但无生产者；TUI 侧已如实判 NotForTui（event_coverage_drift_test.rs:157）
-# total 154 variant(s): 136 owned / 18 without a production ctor
+# total 150 variant(s): 133 owned / 17 without a production ctor
+# (ADR-333 前批 U3,2026-11-22: ErrorSignatureMatched 行已随变体六锁删除。
+#  本行计数由 `check_event_ownership.py --emit` 实读派生;此前手抄值曾两度漂移
+#  (135/16、135/15 均与门实读不符),现以 --emit 输出为唯一权威。)

@@ -43,10 +43,13 @@
 //!   AuditFindingRaised / HarnessReportGenerated(EventBus)
 //! ```
 
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use dashmap::DashMap;
 use decb_governor::DecbGovernor;
 use event_bus::EventBus;
-use nexus_events::{EventMetadata, NexusEvent};
+use nexus_events::{EventMetadata, NexusEvent, QuestStatus};
 use tracing::warn;
 
 // ============================================================
@@ -140,6 +143,22 @@ pub struct Finding {
     pub fix_hint: String,
 }
 
+/// RuntimeAuditor 只读快照。
+///
+/// 计数为各 DashMap 分片的弱一致视图,不发布事件、不改变审计状态。
+/// `event_counts` 保留按 `type_name` 的原始计数(含三态 `QuestCompleted` 与
+/// `ExecutionCompleted`),不等同于五维度评分的分子口径——可靠交付/经验沉淀
+/// 仅认成功终态 `QuestCompleted{Completed}`。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AuditorSnapshot {
+    /// 事件类型到累计次数的有序映射。
+    pub event_counts: BTreeMap<&'static str, u64>,
+    /// 能力到累计使用次数的有序映射。
+    pub capability_uses: BTreeMap<String, u64>,
+    /// 已登记能力数量。
+    pub registered_capabilities: usize,
+}
+
 /// 五维度 Harness 报告(Qoder Better Harness 评估体系)
 ///
 /// 所有维度取值 [0.0, 1.0]。分母为零(无观测数据)时该维度取中性值 0.5:
@@ -151,13 +170,18 @@ pub struct HarnessReport {
     pub contract_compliance: f32,
     /// 任务理解:意图 → 任务的转化率(QuestCreated / UserIntentEncoded)
     pub task_comprehension: f32,
-    /// 可控执行:1 − 失控事件率(超时/孤儿调用/沙箱违规 vs 完成数)
+    /// 可控执行:1 − 失控事件率(超时/孤儿调用/沙箱违规 vs `ExecutionCompleted` 终态数)
+    ///
+    /// 注:`ExecutionCompleted` 含 Failed 终态(成功/失败均发),此处度量的是
+    /// 终态总量而非成功交付;成功交付口径见 `reliable_delivery`。
     pub controllable_execution: f32,
     /// 变更验证:验证通过率(PredictionVerified / OperationProduced)
     pub change_verification: f32,
-    /// 可靠交付:任务完成率(QuestCompleted / QuestCreated)
+    /// 可靠交付:成功完成率(`QuestCompleted{status=Completed}` / QuestCreated)
     pub reliable_delivery: f32,
-    /// 经验沉淀:知识/检查点沉淀率((WikiUpdated + CheckpointSaved) / QuestCompleted)
+    /// 经验沉淀:知识/检查点沉淀率((WikiUpdated + CheckpointSaved) / 成功完成 Quest 数)
+    ///
+    /// 分母仅计 `QuestCompleted{status=Completed}`;Failed/Cancelled 终态不稀释沉淀率。
     pub experience_accumulation: f32,
     /// 预算纪律(第 6 维,M13):DECB 剩余预算率(1 − 预算利用率)。
     /// 未注入 DECB 治理器时为中性 0.5;注入后每次报告经
@@ -231,6 +255,12 @@ struct GroundingState {
 pub struct RuntimeAuditor {
     /// 事件类型计数(type_name → 观察次数)— record_event 热路径
     event_counts: DashMap<&'static str, u64>,
+    /// 成功终态 Quest 计数(`QuestCompleted{status=Completed}`)
+    ///
+    /// WHY 独立于 `event_counts`:原始计数保留三态 QuestCompleted 与
+    /// ExecutionCompleted(含失败终态);可靠交付/经验沉淀的分子只认成功终态,
+    /// 避免 Failed/Cancelled 虚高或把 ExecutionCompleted 误当成功交付。
+    completed_quests_ok: AtomicU64,
     /// 能力运行时使用证据(capability → 使用次数)
     capability_uses: DashMap<String, u64>,
     /// 静态登记的待验证能力清单
@@ -255,6 +285,7 @@ impl RuntimeAuditor {
     pub fn new() -> Self {
         Self {
             event_counts: DashMap::new(),
+            completed_quests_ok: AtomicU64::new(0),
             capability_uses: DashMap::new(),
             registered_capabilities: DashMap::new(),
             bayesian_config: BayesianConfig::default(),
@@ -312,11 +343,22 @@ impl RuntimeAuditor {
         self.decb.as_ref()
     }
 
-    /// 同步记录一个事件 — 按 type_name 累积计数
+    /// 同步记录一个事件 — 按 type_name 累积原始计数,并单独累计成功终态 Quest
+    ///
+    /// `event_counts` 保持原始语义(所有终态与 ExecutionCompleted 均计数);
+    /// `completed_quests_ok` 仅对 `QuestCompleted{status=Completed}` 递增,供
+    /// `generate_report` 的可靠交付/经验沉淀维度使用。
     ///
     /// # 性能
-    /// DashMap 分片计数 ~20ns,适合在事件订阅循环中逐条调用。
+    /// DashMap 分片计数 + 单原子自增 ~20ns 级,适合在事件订阅循环中逐条调用。
     pub fn record_event(&self, event: &NexusEvent) {
+        if let NexusEvent::QuestCompleted {
+            status: QuestStatus::Completed,
+            ..
+        } = event
+        {
+            self.completed_quests_ok.fetch_add(1, Ordering::Relaxed);
+        }
         *self.event_counts.entry(event.type_name()).or_insert(0) += 1;
     }
 
@@ -335,6 +377,23 @@ impl RuntimeAuditor {
     /// 显式埋点保证证据的确定性(证据纪律要求零猜测)。
     pub fn record_capability_use(&self, name: impl Into<String>) {
         *self.capability_uses.entry(name.into()).or_insert(0) += 1;
+    }
+
+    /// 返回只读计数快照,不发布 Finding/Report 事件。
+    pub fn snapshot(&self) -> AuditorSnapshot {
+        AuditorSnapshot {
+            event_counts: self
+                .event_counts
+                .iter()
+                .map(|entry| (*entry.key(), *entry.value()))
+                .collect(),
+            capability_uses: self
+                .capability_uses
+                .iter()
+                .map(|entry| (entry.key().clone(), *entry.value()))
+                .collect(),
+            registered_capabilities: self.registered_capabilities.len(),
+        }
     }
 
     /// 审计单个能力:静态配置是否真正生效
@@ -395,6 +454,10 @@ impl RuntimeAuditor {
     ///
     /// 五维度全部为事件计数启发式(可实测、可复现),findings 为全量能力审计结果。
     pub fn generate_report(&self) -> HarnessReport {
+        // 口径：这是**本进程内观察计数**——只统计经本进程 EventBus 投递并被订阅回调
+        // 观察到的事件，不聚合其他进程的同名事件，也不代表跨进程总量。
+        // 跨进程缺口的可复现证据与三条待裁决路径（severity 升级 / 通用落盘 sink /
+        // metrics 端点）见 ADR-359 DEC-L5-28 与 `auditor_cross_process_gap.rs`。
         let count = |name: &str| -> f32 {
             self.event_counts
                 .get(name)
@@ -422,13 +485,15 @@ impl RuntimeAuditor {
         let change_verification =
             bayesian_average(count("PredictionVerified"), count("OperationProduced"), cfg);
 
-        // 可靠交付:任务完成率(贝叶斯平均)
-        let reliable_delivery = bayesian_average(count("QuestCompleted"), quests, cfg);
+        // 可靠交付:成功完成率(贝叶斯平均)。分子只认 QuestCompleted{Completed},
+        // Failed/Cancelled 仍进 event_counts 原始计数但不计交付成功。
+        let delivered_ok = self.completed_quests_ok.load(Ordering::Relaxed) as f32;
+        let reliable_delivery = bayesian_average(delivered_ok, quests, cfg);
 
-        // 经验沉淀:知识/检查点沉淀率(贝叶斯平均)
+        // 经验沉淀:知识/检查点沉淀率(贝叶斯平均);分母同样只认成功完成 Quest。
         let experience_accumulation = bayesian_average(
             count("WikiUpdated") + count("CheckpointSaved"),
-            count("QuestCompleted"),
+            delivered_ok,
             cfg,
         );
 
@@ -478,14 +543,14 @@ impl RuntimeAuditor {
     /// 无观测既不给满分也不给零分,与五维同口径)。
     ///
     /// WHY 零消耗也取中性值(C-78/M58):利用率 0 有**两种**成因——「真的没花
-    /// 预算」与「根本没人记账」。实测生产侧 `record_consumption` 的调用数
-    /// **为 0**(`DecbCostCallback::record_cost` 无生产构造点),故生产利用率
-    /// 恒为 0;此时返回 1.0 等于把「无观测」记成「满分」,与五维的证据纪律相反。
-    /// 无观测一律给 NEUTRAL_SCORE;接上写侧(T-19)后本分支自然消失。
+    /// 预算」与「根本没人记账」。A-12 起生产侧由 `decb_governor::spawn_cost_subscriber`
+    /// 订阅 `StreamSessionCompleted` 调 `record_consumption`（CostCallback 仍无生产构造点）；
+    /// 无成本事件时仍为 0；此时返回 1.0 等于把「无观测」记成「满分」,与五维的证据纪律相反。
+    /// 无观测一律给 NEUTRAL_SCORE;写侧接通后仅在确实无成本事件时命中本分支。
     ///
-    /// ADR-276 D5：本维当前是**无载体**状态，不是「已评估且中性」——
+    /// ADR-276 D5（A-12 后状态更新）：写侧已由 cost_subscriber 接线；无成本事件时仍为中性——
     /// DECB 写侧（`DecbCostCallback::record_cost` / `record_consumption`）在生产
-    /// 零构造点，故 `total_consumption` 恒 0。NEUTRAL 在此的含义是「没有证据」，
+    /// 接线（A-12）；`total_consumption` 仅在无 `StreamSessionCompleted` 成本事件时为 0。NEUTRAL 在此的含义是「没有证据」，
     /// 不得被读成「预算纪律合格」。
     fn budget_discipline(&self) -> f32 {
         match self.decb.as_ref() {
@@ -599,10 +664,22 @@ mod tests {
     }
 
     fn quest_completed(id: &str) -> NexusEvent {
+        quest_completed_with(id, QuestStatus::Completed)
+    }
+
+    fn quest_completed_with(id: &str, status: QuestStatus) -> NexusEvent {
         NexusEvent::QuestCompleted {
             metadata: EventMetadata::new("test"),
             quest_id: id.into(),
-            status: QuestStatus::Completed,
+            status,
+        }
+    }
+
+    fn execution_completed(id: &str) -> NexusEvent {
+        NexusEvent::ExecutionCompleted {
+            metadata: EventMetadata::new("test"),
+            quest_id: id.into(),
+            result_hash: "hash".into(),
         }
     }
 
@@ -686,6 +763,80 @@ mod tests {
         let report = auditor.generate_report();
         let expected = (10.0 * 0.5 + 1.0) / (10.0 + 4.0);
         assert!((report.reliable_delivery - expected).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn test_report_failed_and_cancelled_quests_not_counted_as_delivered() {
+        let auditor = RuntimeAuditor::new();
+        for i in 0..3 {
+            auditor.record_event(&quest_created(&format!("q{i}")));
+        }
+        auditor.record_event(&quest_completed_with("q0", QuestStatus::Completed));
+        auditor.record_event(&quest_completed_with("q1", QuestStatus::Failed));
+        auditor.record_event(&quest_completed_with("q2", QuestStatus::Cancelled));
+        let report = auditor.generate_report();
+        // 仅 1 个成功终态计入交付分子: (10*0.5 + 1) / (10 + 3) = 6/13
+        let expected = (10.0 * 0.5 + 1.0) / (10.0 + 3.0);
+        assert!((report.reliable_delivery - expected).abs() < 1e-6);
+        // 原始 type_name 计数保留三态总数,供快照/诊断消费
+        assert_eq!(
+            auditor.snapshot().event_counts.get("QuestCompleted"),
+            Some(&3)
+        );
+    }
+
+    #[test]
+    fn test_report_failed_quest_alone_does_not_raise_experience_denominator() {
+        let auditor = RuntimeAuditor::new();
+        auditor.record_event(&quest_created("q0"));
+        auditor.record_event(&quest_completed_with("q0", QuestStatus::Failed));
+        auditor.record_event(&NexusEvent::CheckpointSaved {
+            metadata: EventMetadata::new("test"),
+            quest_id: "q0".into(),
+            checkpoint_id: "c0".into(),
+            memory_snapshot_hash: "h".into(),
+        });
+        let report = auditor.generate_report();
+        // 成功终态分母为 0 → 中性先验 0.5(不得因 Failed 终态被抬高到 6/11)
+        assert_eq!(report.experience_accumulation, NEUTRAL_SCORE);
+    }
+
+    #[test]
+    fn test_report_execution_completed_is_not_delivery_success() {
+        let auditor = RuntimeAuditor::new();
+        auditor.record_event(&quest_created("q0"));
+        auditor.record_event(&quest_created("q1"));
+        for _ in 0..5 {
+            auditor.record_event(&execution_completed("q0"));
+        }
+        let report = auditor.generate_report();
+        // ExecutionCompleted 仍驱动可控执行(分母=5,无失控→1.0)
+        assert_eq!(report.controllable_execution, 1.0);
+        // 但不得冒充成功交付: 0 成功 / 2 创建 → (10*0.5 + 0)/(10 + 2) = 5/12
+        let expected_reliable = (10.0 * 0.5) / (10.0 + 2.0);
+        assert!((report.reliable_delivery - expected_reliable).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_report_success_only_formulas_for_reliable_and_experience() {
+        let auditor = RuntimeAuditor::new();
+        auditor.record_event(&quest_created("q0"));
+        auditor.record_event(&quest_created("q1"));
+        auditor.record_event(&quest_completed_with("q0", QuestStatus::Completed));
+        auditor.record_event(&quest_completed_with("q1", QuestStatus::Failed));
+        auditor.record_event(&NexusEvent::CheckpointSaved {
+            metadata: EventMetadata::new("test"),
+            quest_id: "q0".into(),
+            checkpoint_id: "c0".into(),
+            memory_snapshot_hash: "h".into(),
+        });
+        let report = auditor.generate_report();
+        // 可靠交付: 1 成功 / 2 创建 → (5 + 1) / (10 + 2) = 0.5
+        let expected_reliable = (10.0 * 0.5 + 1.0) / (10.0 + 2.0);
+        assert!((report.reliable_delivery - expected_reliable).abs() < 1e-6);
+        // 经验沉淀: 1 检查点 / 1 成功（Failed 不稀释）→ (5 + 1) / (10 + 1) = 6/11
+        let expected_experience = (10.0 * 0.5 + 1.0) / (10.0 + 1.0);
+        assert!((report.experience_accumulation - expected_experience).abs() < 1e-6);
     }
 
     #[test]

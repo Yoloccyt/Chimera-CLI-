@@ -6,10 +6,10 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test/bench code idiom; E-5 targets production code
 #![forbid(unsafe_code)]
 
-use nexus_contracts::VariantId;
+use nexus_contracts::{VariantContract, VariantId};
 use parliament::{
     AdjudicationResult, ParliamentDecision, SmokeResults, ThreeFactorAdjudicator,
-    VariantPerformance, Vote,
+    VariantPerformance, VariantPool, Vote,
 };
 use proptest::prelude::*;
 
@@ -33,6 +33,7 @@ fn smoke(has_regression: bool) -> SmokeResults {
         tests_failed: if has_regression { 2 } else { 0 },
         has_regression,
         regression_details: Vec::new(),
+        security_concerns: Vec::new(),
     }
 }
 
@@ -85,6 +86,88 @@ fn decision_matrix_full_coverage() {
     // 三态投票记录完整（角色名固定）
     let roles: Vec<&str> = r1.votes.iter().map(|(name, _)| name.as_str()).collect();
     assert_eq!(roles, vec!["Skeptic", "Security", "Execution"]);
+}
+
+#[test]
+fn security_concerns_trigger_veto_even_with_score_gain() {
+    let adj = adjudicator();
+    let v = variant(0.95, 2, 10);
+    let b = variant(0.5, 1, 10);
+    let mut smoke = smoke(false);
+    smoke.security_concerns = vec!["privilege_escalation".to_string()];
+
+    let result = adj.adjudicate_variant(&v, &b, &smoke);
+    assert!(
+        result.three_factor.progress > adj.skeptic_threshold,
+        "前置条件：分数大涨，Skeptic 应赞成"
+    );
+    assert!(
+        matches!(
+            &result.decision,
+            ParliamentDecision::Reject(reason)
+                if reason.contains("privilege_escalation")
+                    && reason != "Security: regression detected"
+        ),
+        "安全关切必须触发 Security 一票否决且原因区别于分数回归，实际 {:?}",
+        result.decision
+    );
+    let security_vote = result
+        .votes
+        .iter()
+        .find(|(name, _)| name == "Security")
+        .map(|(_, vote)| vote);
+    assert_eq!(security_vote, Some(&Vote::Reject));
+
+    let (_, ticket) = adj.adjudicate_variant_with_ticket(&v, &b, &smoke);
+    assert!(ticket.is_none(), "被安全否决的变体不得签发入池凭证");
+}
+
+#[test]
+fn adjudicator_issues_ticket_only_on_approve() {
+    let adj = adjudicator();
+    let v = variant(0.8, 1, 10);
+    let b = variant(0.6, 1, 10);
+
+    let (approved, ticket) = adj.adjudicate_variant_with_ticket(&v, &b, &smoke(false));
+    assert_eq!(approved.decision, ParliamentDecision::Approve);
+    let ticket = ticket.expect("Approve 应签发入池凭证");
+    assert_eq!(ticket.variant_id(), &v.variant_id);
+    let contract = VariantContract::new(v.variant_id.clone(), vec!["code_fix".into()], 0.8, 0.1);
+    let mut pool = VariantPool::new();
+    pool.register_reviewed(contract, ticket)
+        .expect("持有效凭证且契约一致应可入池");
+    assert_eq!(pool.len(), 1);
+
+    // RequestMoreData 不签发凭证
+    let cautious = ThreeFactorAdjudicator::new(0.5, 0.6, 0.9, 0.1);
+    let (more_data, no_ticket) =
+        cautious.adjudicate_variant_with_ticket(&v, &variant(0.79, 1, 0), &smoke(false));
+    assert!(matches!(
+        more_data.decision,
+        ParliamentDecision::RequestMoreData(_)
+    ));
+    assert!(no_ticket.is_none(), "RequestMoreData 不得签发入池凭证");
+}
+
+#[test]
+fn non_finite_scores_fail_closed_to_reject() {
+    let adj = adjudicator();
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let r_variant =
+            adj.adjudicate_variant(&variant(bad, 1, 10), &variant(0.6, 1, 10), &smoke(false));
+        assert!(
+            matches!(r_variant.decision, ParliamentDecision::Reject(_)),
+            "非有限变体分数 {bad} 必须 fail-closed 为 Reject，实际 {:?}",
+            r_variant.decision
+        );
+        let r_baseline =
+            adj.adjudicate_variant(&variant(0.9, 1, 10), &variant(bad, 1, 10), &smoke(false));
+        assert!(
+            matches!(r_baseline.decision, ParliamentDecision::Reject(_)),
+            "非有限基线分数 {bad} 必须 fail-closed 为 Reject，实际 {:?}",
+            r_baseline.decision
+        );
+    }
 }
 
 #[test]

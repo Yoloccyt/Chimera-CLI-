@@ -111,8 +111,11 @@ pub mod s1_density;
 /// S2 接缝 — mlc-engine 记忆策略选择学习器（P4-W14.1）
 pub mod s2_memory;
 
-/// S3 接缝 — scc-cache 预取策略学习器（P4-W14.2）
-pub mod s3_prefetch;
+// ADR-329 W-B（2026-11-21）：原 S3 接缝（s3_prefetch,scc-cache 预取策略学习器）
+// 随 scc-cache 预取学习面整面退场——生产消费者为零（G-172 dormant 在册）。
+// SeamId::S3Prefetch 臂身份保留（omega-learner/seam.rs + L0 capability_token
+// 臂注册表是 LinUCB 臂集概念,与本实现解耦）;PrefetchStrategy 载荷迁入
+// L0 seams::rl_types（RLAction::Prefetch 载荷,RL 域自持）。
 
 /// S4 接缝 — HCW selector 权重系数学习器（P4-W13.3）
 pub mod s4_selector;
@@ -219,12 +222,7 @@ pub use s2_memory::{
     arm_index_to_strategy, s2_arm_set, strategy_to_arm_index, S2Context, S2Learner, S2Reward,
     S2RewardParams, S2StrategyAdapter, TaskPhase, DEFAULT_S2_ALPHA, S2_ARM_COUNT, S2_CONTEXT_DIM,
 };
-// P4-W14.2: S3 接缝（scc-cache 预取策略）学习器
-pub use s3_prefetch::{
-    arm_index_to_strategy as arm_index_to_prefetch_strategy, s3_arm_set,
-    strategy_to_arm_index as prefetch_strategy_to_arm_index, S3Context, S3Learner, S3Reward,
-    S3RewardParams, DEFAULT_S3_ALPHA, S3_ARM_COUNT, S3_CONTEXT_DIM,
-};
+// ADR-329 W-B: S3 接缝（s3_prefetch）随 scc-cache 预取面退场——再导出删除。
 // P4-W13.3: S4 接缝（HCW selector 权重系数）学习器
 pub use s4_selector::{
     arm_index_to_short_name, arm_index_to_weights, s4_arm_set, weights_to_arm_index, BlockType,
@@ -357,12 +355,7 @@ pub mod prelude {
         arm_index_to_strategy, s2_arm_set, strategy_to_arm_index, S2Context, S2Learner, S2Reward,
         S2RewardParams, TaskPhase, DEFAULT_S2_ALPHA, S2_ARM_COUNT, S2_CONTEXT_DIM,
     };
-    // P4-W14.2: S3 接缝（scc-cache 预取策略）学习器
-    pub use crate::s3_prefetch::{
-        arm_index_to_strategy as arm_index_to_prefetch_strategy, s3_arm_set,
-        strategy_to_arm_index as prefetch_strategy_to_arm_index, S3Context, S3Learner, S3Reward,
-        S3RewardParams, DEFAULT_S3_ALPHA, S3_ARM_COUNT, S3_CONTEXT_DIM,
-    };
+    // ADR-329 W-B: S3 接缝（s3_prefetch）随 scc-cache 预取面退场——prelude 再导出删除。
     // P4-W13.3: S4 接缝（HCW selector 权重系数）学习器
     pub use crate::s4_selector::{
         arm_index_to_short_name, arm_index_to_weights, s4_arm_set, weights_to_arm_index, BlockType,

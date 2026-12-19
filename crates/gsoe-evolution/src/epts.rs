@@ -17,7 +17,11 @@ use std::collections::HashMap;
 
 /// Judge 通过率暂停阈值 — <40% 暂停合成（WI-31 门禁）
 pub const JUDGE_PASS_GATE: f64 = 0.4;
-/// 周产任务目标 — ≥20（WI-31 验收口径）
+/// 周产任务目标 — ≥20（WI-31 对外验收口径）。
+///
+/// 注意：当前仅作为目标常量/报告参考，**不参与** `EptsStatus` 或
+/// `TaskGenerator` 的任何准入判定（D-11）。是否把它实现为 Active 门槛
+/// 属产品语义决策；在裁决前不得把「常量存在」当成「周目标已执行」。
 pub const WEEKLY_TARGET: usize = 20;
 
 /// 任务模板 — Extractor 产物（Generator 输入）
@@ -81,7 +85,10 @@ impl TaskExtractor {
             .map(|(ty, v)| TaskTemplate {
                 template_id: format!("tmpl-{}", ty),
                 task_type: ty.to_string(),
-                // 简化参数化:取首个轨迹的目标/断言为模板,数值/路径子串替换为 {param}
+                // 简化参数化:取该类型输入序列的**首条**轨迹为模板（不是从
+                // HashMap 取首条；by_type 的 value 保持输入顺序）。
+                // D-12：若未来要求「最新/最高置信度/轮转」选择，须先裁决并
+                // 补充对应用例；当前不把首条伪装成最优模板。
                 goal_template: parameterize(v[0].0),
                 assert_template: parameterize(v[0].1),
             })

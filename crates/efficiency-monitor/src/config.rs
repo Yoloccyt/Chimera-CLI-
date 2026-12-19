@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 ///
 /// 所有字段均有合理默认值,可通过 `Default::default()` 快速创建。
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct MonitorConfig {
     /// 采集间隔(毫秒)
     ///
@@ -36,6 +37,9 @@ pub struct MonitorConfig {
     /// 为 `Some(secs)` 时使用自定义窗口长度;为 `None` 时使用默认值 60 秒。
     /// WHY Option:向后兼容,现有代码不设置此字段时仍使用默认 60s。
     pub oscillation_window_secs: Option<u64>,
+
+    /// 悖论 JSONL 有界队列容量（条目数）；满时丢弃并计数，不阻塞事件消费。
+    pub jsonl_queue_capacity: usize,
 }
 
 impl Default for MonitorConfig {
@@ -45,6 +49,7 @@ impl Default for MonitorConfig {
             default_cooldown_secs: 60,
             critical_instant_alert: true,
             oscillation_window_secs: None,
+            jsonl_queue_capacity: 256,
         }
     }
 }
@@ -70,6 +75,7 @@ mod tests {
             default_cooldown_secs: 30,
             critical_instant_alert: false,
             oscillation_window_secs: Some(120),
+            jsonl_queue_capacity: 64,
         };
         let json = serde_json::to_string(&config).expect("序列化失败");
         let restored: MonitorConfig = serde_json::from_str(&json).expect("反序列化失败");
@@ -77,6 +83,13 @@ mod tests {
         assert_eq!(restored.default_cooldown_secs, 30);
         assert!(!restored.critical_instant_alert);
         assert_eq!(restored.oscillation_window_secs, Some(120));
+    }
+
+    #[test]
+    fn test_config_old_json_defaults_new_fields() {
+        let json = r#"{"collect_interval_ms":500,"default_cooldown_secs":30,"critical_instant_alert":false,"oscillation_window_secs":120}"#;
+        let restored: MonitorConfig = serde_json::from_str(json).expect("旧配置应可反序列化");
+        assert_eq!(restored.jsonl_queue_capacity, 256);
     }
 
     #[test]

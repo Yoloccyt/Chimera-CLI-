@@ -22,8 +22,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use gqep_executor::tool_runtime::{
-    DispatchError, DispatchRequest, DispatchRequestRef, SandboxGate, SeccoreSandboxGate,
-    ToolRuntime,
+    DispatchError, DispatchRequest, DispatchRequestRef, SandBoxedDispatchChain, SandboxGate,
+    SeccoreSandboxGate,
 };
 use gqep_executor::ToolExecutor;
 use nexus_contracts::tool_dispatch::DispatchRequestRef as L0DispatchRequestRef;
@@ -48,8 +48,9 @@ fn echo_only_policy() -> Arc<ExecPolicy> {
     }))
 }
 
-fn runtime() -> ToolRuntime {
-    ToolRuntime::new(Arc::new(EchoExecutor), echo_only_policy()).expect("四环齐备的装配应成功")
+fn runtime() -> SandBoxedDispatchChain {
+    SandBoxedDispatchChain::new(Arc::new(EchoExecutor), echo_only_policy())
+        .expect("四环齐备的装配应成功")
 }
 
 // 不变量 1：借用派发与拥有派发逐位等价。
@@ -160,7 +161,7 @@ async fn borrowed_dispatch_preserves_sandbox_short_circuit() {
     let counting = Arc::new(CountingExecutor {
         calls: Arc::clone(&calls),
     });
-    let runtime = ToolRuntime::new(counting, echo_only_policy()).expect("装配应成功");
+    let runtime = SandBoxedDispatchChain::new(counting, echo_only_policy()).expect("装配应成功");
 
     let tool_name = "echo";
     let args_json = "$(rm -rf /)";

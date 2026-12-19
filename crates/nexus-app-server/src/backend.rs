@@ -16,7 +16,8 @@ use async_trait::async_trait;
 use event_bus::EventBus;
 use nexus_contracts::app::{Item, ItemId, ItemStatus, Thread, TurnId, UserInput};
 use nexus_contracts::UserIntent;
-use quest_engine::QuestEngine;
+use quest_engine::{QuestEngine, QuestRuntime, QuestRuntimeConfig, QuestRuntimePorts};
+use std::sync::Arc;
 
 use crate::server::{BackendError, CoreBackend};
 
@@ -26,6 +27,27 @@ pub struct QuestBackend {
     engine: QuestEngine,
     /// 事件总线（引擎广播 QuestCreated 等）
     _bus: EventBus,
+    /// L9 无头运行时；无 tokio 上下文时延迟为空。
+    _runtime: Option<QuestRuntime>,
+}
+
+fn try_start_runtime(bus: &EventBus, engine: &QuestEngine) -> Option<QuestRuntime> {
+    try_start_runtime_with_ports(bus, engine, QuestRuntimePorts::default())
+}
+
+fn try_start_runtime_with_ports(
+    bus: &EventBus,
+    engine: &QuestEngine,
+    ports: QuestRuntimePorts,
+) -> Option<QuestRuntime> {
+    tokio::runtime::Handle::try_current().is_ok().then(|| {
+        QuestRuntime::start_with_ports(
+            bus.clone(),
+            Arc::new(engine.clone()),
+            QuestRuntimeConfig::default(),
+            ports,
+        )
+    })
 }
 
 impl std::fmt::Debug for QuestBackend {
@@ -39,16 +61,39 @@ impl QuestBackend {
     /// 新建后端（内部创建引擎,默认配置）
     #[must_use]
     pub fn new(bus: EventBus) -> Self {
+        let engine = QuestEngine::new(bus.clone());
+        let runtime = try_start_runtime(&bus, &engine);
         Self {
-            engine: QuestEngine::new(bus.clone()),
+            engine,
             _bus: bus,
+            _runtime: runtime,
         }
     }
 
     /// 新建后端（注入既有引擎——宿主组合根装配路径）
     #[must_use]
     pub fn with_engine(engine: QuestEngine, bus: EventBus) -> Self {
-        Self { engine, _bus: bus }
+        let runtime = try_start_runtime(&bus, &engine);
+        Self {
+            engine,
+            _bus: bus,
+            _runtime: runtime,
+        }
+    }
+
+    /// 新建后端并注入 L9 运行时端口（生产组合根路径）。
+    #[must_use]
+    pub fn with_engine_and_ports(
+        engine: QuestEngine,
+        bus: EventBus,
+        ports: QuestRuntimePorts,
+    ) -> Self {
+        let runtime = try_start_runtime_with_ports(&bus, &engine, ports);
+        Self {
+            engine,
+            _bus: bus,
+            _runtime: runtime,
+        }
     }
 }
 
@@ -133,6 +178,27 @@ mod tests {
         assert_eq!(items[1].kind, Box::<str>::from("quest_state"));
         // quest_state 载荷含真实 quest_id（引擎生成,非空）
         assert!(items[1].payload.contains("quest_id"));
+    }
+
+    #[tokio::test]
+    async fn with_engine_shares_registry_with_composition_root() {
+        let bus = EventBus::new();
+        let shared = QuestEngine::new(bus.clone());
+        let backend = QuestBackend::with_engine(shared.clone(), bus);
+        let thread = Thread::new(ThreadId::new("goal-share::run-1"), "goal-share", "run-1", 1);
+        let input = UserInput {
+            text: "共享引擎验证".into(),
+            extras: None,
+        };
+        backend
+            .submit_turn(&thread, &TurnId::new("turn-share"), &input)
+            .await
+            .unwrap();
+        assert_eq!(
+            shared.list_quests().len(),
+            1,
+            "宿主创建的 Quest 必须对共享组合根引擎可见"
+        );
     }
 
     /// 中断确认 — 无运行中任务时仅确认（不报错）

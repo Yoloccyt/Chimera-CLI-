@@ -33,8 +33,8 @@ REQUIRED = ("id", "spec_ref", "cmd", "expect", "kind", "note")
 CR_BYTE = b"\x0d"
 
 
-def load():
-    with open(MANIFEST, "rb") as f:
+def load(path=None):
+    with open(path or MANIFEST, "rb") as f:
         doc = tomllib.load(f)
     gates = doc.get("gate", [])
     problems = []
@@ -189,10 +189,12 @@ def classify(rc, expect, log_text, cmd):
 KNOWN_FLAGS = ("--selftest", "--list", "--with-heavy", "--no-fail-fast", "--ci")
 ENGINES = ("legacy", "govd")
 USAGE = ("用法: py -3 scripts/run_gate_manifest.py [--list] [--selftest] [--with-heavy] [--ci]\n"
-         "                              [--engine legacy|govd] [--jobs N] [--no-fail-fast]\n"
+         "                              [--engine legacy|govd] [--jobs N] [--manifest PATH] [--no-fail-fast]\n"
          "  无参数 = 跑全部 light 判据（heavy 需显式 --with-heavy）\n"
          "  --ci = 只跑 CI 面：跳过清单里声明 ci_exempt 的门（CI 的定义就在清单里）\n"
          "  --engine govd = 默认：同一清单交给 scripts.govd 执行（--engine legacy 保留回滚面）\n"
+         "  --manifest PATH = 指定清单（默认 scripts/gate_manifest.toml；govd 引擎的真 DAG\n"
+         "                    首吃入口是 scripts/toolchain_plan.toml，legacy 引擎同口径透传）\n"
          "  --no-fail-fast = 真红后仍跑完全部门（存量债普查 / A/B 推论所需的完整台账）\n"
          "  --jobs N = 显式并发度；缺省（0）由 govd 按 profile 声明值 + 本机资源上限决定\n"
          "  ⚠ 未知参数不再静默降级为「跑全部」，而是退 2（不可判定）")
@@ -232,6 +234,11 @@ def unknown_flags(argv):
             continue
         if arg.startswith("--jobs="):
             continue
+        if arg == "--manifest":
+            skip = True
+            continue
+        if arg.startswith("--manifest="):
+            continue
         if arg not in KNOWN_FLAGS:
             out.append(arg)
     return out
@@ -256,6 +263,22 @@ def jobs_of(argv):
             except ValueError:
                 return None, "--jobs 必须是整数"
     return 0, None
+
+
+def manifest_of(argv):
+    """解析 --manifest PATH（或 --manifest=PATH），返回 (str, error)。缺省 "" = 默认清单。
+
+    Task 11：toolchain_plan.toml 的首吃入口。取值缺失是「不可判定」而不是
+    静默回落默认——拼错的旗标值与拼错的旗标名同纪律（F24 家族）。
+    """
+    for i, arg in enumerate(argv):
+        if arg == "--manifest":
+            if i + 1 >= len(argv):
+                return None, "--manifest 需要一个路径参数"
+            return argv[i + 1], None
+        if arg.startswith("--manifest="):
+            return arg.split("=", 1)[1], None
+    return "", None
 
 
 def is_launcher_absent(err: OSError) -> bool:
@@ -364,6 +387,29 @@ def mode_selftest():
         fails += 0 if ok else 1
         print(f"  [{'PASS' if ok else 'FAIL'}] selftest-{name} "
               f"(want_engine={want_engine} got={got_engine} err={got_err!r})")
+    # Task 11：--manifest 的取值夹具——缺值必须不可判定，不得静默回落默认清单。
+    manifest_cases = [
+        ("manifest-default", [], "", False),
+        ("manifest-explicit", ["--manifest", "scripts/toolchain_plan.toml"],
+         "scripts/toolchain_plan.toml", False),
+        ("manifest-equals", ["--manifest=scripts/toolchain_plan.toml"],
+         "scripts/toolchain_plan.toml", False),
+        ("manifest-missing-value", ["--manifest"], None, True),
+    ]
+    for name, argv_in, want_manifest, want_err in manifest_cases:
+        got_manifest, got_err = manifest_of(argv_in)
+        ok = got_manifest == want_manifest and bool(got_err) == want_err
+        fails += 0 if ok else 1
+        print(f"  [{'PASS' if ok else 'FAIL'}] selftest-{name} "
+              f"(want_manifest={want_manifest} got={got_manifest} err={got_err!r})")
+    # --manifest 不得被 unknown_flags 误伤（含 --manifest= 形态）。
+    for name, argv_in, want_unknown in (
+            ("flags-manifest-value", ["--manifest", "x.toml"], 0),
+            ("flags-manifest-equals", ["--manifest=x.toml"], 0)):
+        got = len(unknown_flags(argv_in))
+        ok = got == want_unknown
+        fails += 0 if ok else 1
+        print(f"  [{'PASS' if ok else 'FAIL'}] selftest-{name} (want_unknown={want_unknown} got={got})")
     # F33: 判决的**顺序**也要有夹具 —— 只看分类器有牙不够, expect=1 的门崩掉时必须
     # 落进 env 而不是 ok, 否则台账上是一次静默假绿（这条正是本轮实测到的形状）。
     verdict_cases = [
@@ -387,7 +433,7 @@ def mode_selftest():
         fails += 0 if ok else 1
         print(f"  [{'PASS' if ok else 'FAIL'}] selftest-{name} (want={want} got={got})")
     total = (len(cases) + len(launcher_cases) + len(flag_cases) + len(jobs_cases)
-             + len(engine_cases) + len(verdict_cases))
+             + len(engine_cases) + len(manifest_cases) + 2 + len(verdict_cases))
     print(f"  RESULT: {'FAIL' if fails else 'PASS'} ({fails}/{total} assertion(s) violated)")
     return 1 if fails else 0
 
@@ -461,7 +507,7 @@ def usable_bash():
     return None, "; ".join(rejected) or "无可用 bash"
 
 
-def run_govd(list_only, with_heavy, jobs=0, no_fail_fast=False, ci=False):
+def run_govd(list_only, with_heavy, jobs=0, no_fail_fast=False, ci=False, manifest=""):
     """Thin adapter: same gate_manifest.toml, govd executor.
 
     并发度不再由本适配器钉死为 1：`--jobs` 缺省（0）时交给 govd 按 profile 声明值
@@ -470,6 +516,8 @@ def run_govd(list_only, with_heavy, jobs=0, no_fail_fast=False, ci=False):
     `--engine legacy` 保留为回滚面。
     `--ci` 原样下传：过滤依据是清单自身的 `ci_exempt` 字段，不在本适配器里
     维护第二份「哪些门进 CI」的名单。
+    `--manifest` 原样下传（Task 11）：toolchain_plan.toml 的 DAG 首吃入口，
+    缺省（""）时 govd 用自己的默认清单，语义零分叉。
     """
     here = os.path.dirname(os.path.abspath(__file__))
     if here not in sys.path:
@@ -484,6 +532,8 @@ def run_govd(list_only, with_heavy, jobs=0, no_fail_fast=False, ci=False):
         argv += ["--jobs", str(jobs)]
     if not list_only and no_fail_fast:
         argv += ["--no-fail-fast"]
+    if manifest:
+        argv += ["--manifest", manifest]
     return govd_cli.main(argv)
 
 def main(argv):
@@ -511,6 +561,11 @@ def main(argv):
         print(USAGE)
         print("[UNDECIDABLE] --jobs 必须是非负整数（收到 %d）——未执行任何判据" % jobs)
         return 2
+    manifest, manifest_err = manifest_of(argv)
+    if manifest_err:
+        print(USAGE)
+        print("[UNDECIDABLE] %s——未执行任何判据" % manifest_err)
+        return 2
     if "--selftest" in argv:
         return mode_selftest()
     list_only = "--list" in argv
@@ -518,9 +573,9 @@ def main(argv):
     no_fail_fast = "--no-fail-fast" in argv
     ci = "--ci" in argv
     if engine == "govd":
-        return run_govd(list_only, with_heavy, jobs, no_fail_fast, ci)
+        return run_govd(list_only, with_heavy, jobs, no_fail_fast, ci, manifest)
     try:
-        gates, problems = load()
+        gates, problems = load(manifest or None)
     except Exception as e:
         # 工具自身报错不能伪装成“某条判据不符”：本函数初版就是 load() 抛异常后以 rc=1 退出，
         # 与“判据失败”同码，会把人引向去改仓库而不是去修工具。

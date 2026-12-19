@@ -3,7 +3,7 @@
 //! # WHY 需要这个文件
 //!
 //! ADR-248 的「会被发布而非能构造」纪律：Sink 链路（`TelemetryBatchSink`
-//! 注册进 `BusLogger`、注入 `ToolRuntime`）必须在**组合根生产装配**中闭合——
+//! 注册进 `BusLogger`、注入 `SandBoxedDispatchChain`）必须在**组合根生产装配**中闭合——
 //! `chimera exec/run` 走 `execute_batch` 时，`render_metrics()` 必须出现
 //! 递增后的 `chimera_tool_batch_*_total`。若有人拆掉组合根注入
 //! （`with_batch_sink`）或改掉 `TelemetryBatchSink::register`，本测试立即红。

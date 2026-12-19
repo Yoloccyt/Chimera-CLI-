@@ -2,7 +2,7 @@
 //! 都必须被显式分类:TUI 消费(Consumed)或明确不消费(NotForTui)。
 //!
 //! # 强制机制(三层)
-//! 1. **编译期**:`classify` 对 145 个变体**穷尽匹配、无 `_` 兜底** ——
+//! 1. **编译期**:`classify` 对 150 个变体**穷尽匹配、无 `_` 兜底** ——
 //!    event-bus 新增变体时本文件编译失败(E0004),强制开发者显式分类,
 //!    杜绝"新增面向 TUI 的事件被 sync.rs 的 `_ =>` 兜底静默吞掉"(评估报告 F-5)。
 //! 2. **审计期**:`CONSUMED_NAMES` 锁定 Consumed 集合(规模见测试),防止有人
@@ -45,10 +45,8 @@ pub const CONSUMED_NAMES: &[&str] = &[
     "BudgetStatsReported",
     "CacheHit",
     "CacheMiss",
-    "CachePrefetched",
     "CacheStatsReported",
     "CapabilityFrozen",
-    "CapabilityTierStatsReported",
     "CertifyIssued",
     "CheckpointLoaded",
     "CheckpointSaved",
@@ -121,7 +119,7 @@ pub const CONSUMED_NAMES: &[&str] = &[
 /// WHY 测试 Crate 而非生产代码:本分类是**策略对账单**而非运行时行为,
 /// 强制力来自穷尽性(编译期)与名单锁(运行期);置于 tests/ 与
 /// `key_drift_regression_test`/`dual_source_invariant_test` 同范式,
-/// 且不向生产二进制引入 145 臂的死代码。
+/// 且不向生产二进制引入 150 臂的死代码。
 pub fn classify(event: &NexusEvent) -> TuiEventClass {
     use NexusEvent::*;
     match event {
@@ -172,11 +170,10 @@ pub fn classify(event: &NexusEvent) -> TuiEventClass {
         CacheAffinityApplied { .. } => TuiEventClass::NotForTui,
         CacheHit { .. } => TuiEventClass::Consumed,
         CacheMiss { .. } => TuiEventClass::Consumed,
-        CachePrefetched { .. } => TuiEventClass::Consumed,
+        // ADR-329 W-B: CachePrefetched 随面退役,分类臂删除。
         CacheStatsReported { .. } => TuiEventClass::Consumed,
         CapabilityFrozen { .. } => TuiEventClass::Consumed,
-        CapabilityTierStatsReported { .. } => TuiEventClass::Consumed,
-        CapabilityTiered { .. } => TuiEventClass::NotForTui,
+        // ADR-329 W-C: CapabilityTiered 随面退役,分类臂删除。
         CheckpointLoaded { .. } => TuiEventClass::Consumed,
         CheckpointSaved { .. } => TuiEventClass::Consumed,
         ChtcAdapterStatus { .. } => TuiEventClass::Consumed,
@@ -202,7 +199,8 @@ pub fn classify(event: &NexusEvent) -> TuiEventClass {
         DpoPairGenerated { .. } => TuiEventClass::NotForTui,
         EfficiencyAlertTriggered { .. } => TuiEventClass::Consumed,
         EntropyBalanced { .. } => TuiEventClass::NotForTui,
-        ErrorSignatureMatched { .. } => TuiEventClass::NotForTui,
+        // ADR-333 前批 U3(2026-11-22 用户书面授权):ErrorSignatureMatched 已退役
+        // (变体删除),分类臂删除。先例同 CachePrefetched/CapabilityTiered(ADR-329)。
         EvolutionTriggered { .. } => TuiEventClass::NotForTui,
         ExecutionCompleted { .. } => TuiEventClass::NotForTui,
         ExpertActivated { .. } => TuiEventClass::NotForTui,
@@ -217,7 +215,7 @@ pub fn classify(event: &NexusEvent) -> TuiEventClass {
         HarnessReportGenerated { .. } => TuiEventClass::Consumed,
         HcwRecallDegraded { .. } => TuiEventClass::NotForTui,
         HcwRecallReported { .. } => TuiEventClass::Consumed,
-        LsctTierSwitched { .. } => TuiEventClass::NotForTui,
+        // ADR-329 W-C: LsctTierSwitched 随面退役,分类臂删除。
         McpMeshTransactionCompleted { .. } => TuiEventClass::Consumed,
         McpMessageReceived { .. } => TuiEventClass::Consumed,
         McpNodeHeartbeat { .. } => TuiEventClass::Consumed,
@@ -345,13 +343,14 @@ fn unconsumed_variant_classified_as_not_for_tui() {
 
 #[test]
 fn consumed_names_lock_is_sorted_unique_and_sized() {
-    // 审计锁自检:严格升序(= 排序 + 去重)、规模 72(与 2026-09-09 评估实测一致)。
+    // 审计锁自检:严格升序(= 排序 + 去重)、规模 78(80 - CachePrefetched -
+    // CapabilityTierStatsReported,ADR-329 W-B/W-C 退役)。
     // 名单变动必须是有意识的审计行为(伴随评估报告更新),而非顺手增删。
     assert!(
         CONSUMED_NAMES.windows(2).all(|w| w[0] < w[1]),
         "CONSUMED_NAMES 必须严格升序且无重复"
     );
-    assert_eq!(CONSUMED_NAMES.len(), 80, "Consumed 集合规模变更属审计行为");
+    assert_eq!(CONSUMED_NAMES.len(), 78, "Consumed 集合规模变更属审计行为");
 }
 
 // ============================================================

@@ -134,6 +134,18 @@ pub struct TuiApp {
     /// `experience_card_provider` 都落在 `TuiApp`。
     pub(crate) approval_rx:
         Option<tokio::sync::mpsc::UnboundedReceiver<crate::approval_gate::ApprovalTicket>>,
+    /// hook 审计计数提供者（W-H-TUI / ADR-327）
+    ///
+    /// 由组合根（chimera-cli，`--features hooks` 门控）经
+    /// [`TuiApp::install_hook_audit_provider`] 注入；`render_status_bar` 每帧
+    /// poll 渲染状态栏追加段。`None` = 未注入（默认构建无 hooks feature）⇒
+    /// 状态栏零变化（诚实缺省，`BenchStatsProvider` 未接线同哲学）。
+    ///
+    /// WHY 挂在 `TuiApp`：进程级 AtomicU64 句柄（非 Clone 序列化参与方），
+    /// 与 `pending_export`/`approval_rx` 同仓先例一致。
+    hook_audit_provider: Option<std::sync::Arc<dyn crate::panels::HookAuditStatsProvider>>,
+    /// 调度控制面统计提供者（组合根注入；未注入时状态栏零渲染段）
+    scheduler_stats_provider: Option<std::sync::Arc<dyn crate::panels::SchedulerStatsProvider>>,
     /// 待答的写工具审批：`call_id` → 一次性回执发送端（第三波 B 批）
     ///
     /// WHY 单独一张表而不是把 sender 塞进弹窗：`PopupKind` 要能序列化，sender 不能。
@@ -366,6 +378,8 @@ impl TuiApp {
             // Phase 6B/T6B.5:导出改异步后,构造期无在飞任务、无目录覆盖
             pending_export: None,
             approval_rx: None,
+            hook_audit_provider: None,
+            scheduler_stats_provider: None,
             pending_approvals: Default::default(),
             export_dir: None,
         };
@@ -453,6 +467,28 @@ impl TuiApp {
         if let Some(idx) = self.panel_index(crate::types::PanelId::Bench) {
             self.panels[idx] = Box::new(crate::panels::BenchPanel::with_provider(provider));
         }
+    }
+
+    /// W-H-TUI(ADR-327)：安装 hook 审计计数提供者（状态栏追加段数据源）。
+    ///
+    /// 与 [`Self::install_bench_provider`] 同构（setter 注入，不加构造 arity，
+    /// 重复调用替换）；未安装时 `render_status_bar` 零渲染段——默认构建无
+    /// `hooks` feature ⇒ 组合根不注入 ⇒ 状态栏与未引入本段前逐位一致。
+    /// `render_status_bar` 每帧 poll（Relaxed load，零锁），静默帧复用路径
+    /// 同步重绘（event_loop 的 status_bar 字节级重绘保证）。
+    pub fn install_hook_audit_provider(
+        &mut self,
+        provider: std::sync::Arc<dyn crate::panels::HookAuditStatsProvider>,
+    ) {
+        self.hook_audit_provider = Some(provider);
+    }
+
+    /// 安装调度控制面统计提供者（状态栏追加调度段；未注入时零渲染段）。
+    pub fn install_scheduler_stats_provider(
+        &mut self,
+        provider: std::sync::Arc<dyn crate::panels::SchedulerStatsProvider>,
+    ) {
+        self.scheduler_stats_provider = Some(provider);
     }
 
     /// 返回配置引用

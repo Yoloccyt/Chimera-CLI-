@@ -8,16 +8,20 @@
 //! 5. Wiki 检索上限(Top-K via select_nth_unstable + check_risk)
 
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test/bench code idiom; E-5 targets production code
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
 use chimera_mas::knowledge::{
-    ConsultSla, ExpertConsultant, KnowledgeChain, MutualInquirer, WikiRetriever,
+    ConsultSla, ExpertConsultant, KnowledgeChain, KnowledgeRisk, MutualInquirer, WikiRetriever,
 };
 use chimera_mas::MasError;
 use event_bus::{ConsultUrgency, EventBus, EventMetadata, NexusEvent};
-use osa_coordinator::RiskLevel;
-use repo_wiki::{WikiEntry, WikiStore};
+use nexus_contracts::knowledge::{
+    EmbeddingError, EmbeddingSpec, KnowledgeError, KnowledgeHit, KnowledgeQuery,
+    KnowledgeSearchPort, QueryEmbedding, TextEmbeddingPort, WikiEntry, WikiEntryId,
+};
 
 // === SubTask 18.3: 专家旗舰咨询测试 ===
 
@@ -313,79 +317,130 @@ fn test_mutual_inquirer_construction() {
     let _cloned = inquirer.clone();
 }
 
-// === SubTask 18.7: Wiki 检索上限测试 ===
+// === SubTask 18.7: Wiki 端口检索测试 ===
 
-/// 辅助:用临时目录构造 WikiStore 并插入若干条目
-async fn setup_wiki_store(entries: Vec<WikiEntry>) -> Arc<WikiStore> {
-    let tmp = tempfile::tempdir().expect("tempdir creation failed");
-    let db_path = tmp.path().join("test_wiki.db");
-    let store = WikiStore::open(&db_path).expect("WikiStore::open failed");
-    // WHY 不 keep tmp:tempfile::TempDir drop 时会清理目录,
-    // 但 SQLite 连接在 drop 前关闭,这里泄漏 tmp 保证测试期间路径有效
-    std::mem::forget(tmp);
-    for entry in entries {
-        store.insert(entry).await.expect("WikiStore::insert failed");
+#[derive(Debug)]
+struct FakeSearch {
+    entries: Vec<WikiEntry>,
+}
+
+impl KnowledgeSearchPort for FakeSearch {
+    fn search<'a>(
+        &'a self,
+        query: KnowledgeQuery,
+        _embedding: Option<QueryEmbedding>,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<KnowledgeHit>, KnowledgeError>> + Send + 'a>> {
+        let hits = self
+            .entries
+            .iter()
+            .take(query.limit.get())
+            .enumerate()
+            .map(|(index, entry)| KnowledgeHit {
+                entry_id: WikiEntryId::new(entry.entry_id.clone()),
+                rrf_score: 1.0 / (index as f32 + 1.0),
+                sparse_rank: Some(index as u32 + 1),
+                dense_rank: None,
+            })
+            .collect();
+        Box::pin(async move { Ok(hits) })
     }
-    Arc::new(store)
+
+    fn get_many<'a>(
+        &'a self,
+        ids: &'a [WikiEntryId],
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<WikiEntry>, KnowledgeError>> + Send + 'a>> {
+        let entries = self.entries.clone();
+        let ids = ids.to_vec();
+        Box::pin(async move {
+            Ok(ids
+                .iter()
+                .filter_map(|id| {
+                    entries
+                        .iter()
+                        .find(|entry| entry.entry_id == id.as_str())
+                        .cloned()
+                })
+                .collect())
+        })
+    }
+
+    fn count<'a>(
+        &'a self,
+    ) -> Pin<Box<dyn Future<Output = Result<usize, KnowledgeError>> + Send + 'a>> {
+        let count = self.entries.len();
+        Box::pin(async move { Ok(count) })
+    }
+}
+
+#[derive(Debug)]
+struct FakeEmbedder;
+
+impl TextEmbeddingPort for FakeEmbedder {
+    fn embed<'a>(
+        &'a self,
+        text: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<QueryEmbedding, EmbeddingError>> + Send + 'a>> {
+        let text = text.to_string();
+        Box::pin(async move {
+            let spec = EmbeddingSpec::new(2, "fake")
+                .map_err(|error| EmbeddingError::Failed(error.to_string()))?;
+            Ok(QueryEmbedding {
+                spec,
+                values: vec![text.len() as f32, 1.0],
+            })
+        })
+    }
+}
+
+fn setup_wiki_ports(entries: Vec<WikiEntry>) -> (Arc<FakeSearch>, Arc<FakeEmbedder>) {
+    (Arc::new(FakeSearch { entries }), Arc::new(FakeEmbedder))
 }
 
 /// 测试 WikiRetriever::search 返回 top_k 个结果(§18.7)
 #[tokio::test]
 async fn test_wiki_search_top_k_limit() {
-    // 构造 5 个条目,查询 "rust",期望 top_k=3 时返回 3 个
     let entries: Vec<WikiEntry> = (0..5)
         .map(|i| {
             WikiEntry::new(
                 format!("e-{i}"),
                 format!("Rust topic {i}"),
-                format!("rust rust rust content {i}"), // 含 3 次 "rust"
+                format!("rust rust rust content {i}"),
                 vec!["rust".into()],
-                vec![0.0; 512],
+                vec![0.0; 2],
             )
         })
         .collect();
-    let store = setup_wiki_store(entries).await;
-    let retriever = WikiRetriever::with_default_threshold(store);
+    let (search, embedder) = setup_wiki_ports(entries);
+    let retriever = WikiRetriever::with_default_threshold(search, embedder);
 
-    let results = retriever.search("rust", 3).await;
-    assert!(
-        results.is_ok(),
-        "search should succeed: {:?}",
-        results.err()
-    );
-    let results = results.unwrap();
+    let results = retriever.search("rust", 3).await.unwrap();
     assert_eq!(results.len(), 3, "should return exactly top_k=3 results");
 }
 
 /// 测试 Top-K 不超过 Wiki 条目总数(§18.7)
 #[tokio::test]
 async fn test_wiki_search_top_k_exceeds_total() {
-    // 构造 2 个条目,top_k=10(超过总数),应返回 2 个
     let entries = vec![
         WikiEntry::new(
             "e-1",
             "Rust async",
             "tokio runtime",
             vec!["rust".into()],
-            vec![0.0; 512],
+            vec![0.0; 2],
         ),
         WikiEntry::new(
             "e-2",
             "Rust ownership",
             "borrow checker",
             vec!["rust".into()],
-            vec![0.0; 512],
+            vec![0.0; 2],
         ),
     ];
-    let store = setup_wiki_store(entries).await;
-    let retriever = WikiRetriever::with_default_threshold(store);
+    let (search, embedder) = setup_wiki_ports(entries);
+    let retriever = WikiRetriever::with_default_threshold(search, embedder);
 
     let results = retriever.search("rust", 10).await.unwrap();
-    assert!(
-        results.len() <= 2,
-        "top_k should not exceed total entries, got {}",
-        results.len()
-    );
+    assert_eq!(results.len(), 2, "top_k should not exceed total entries");
 }
 
 /// 测试 check_risk 在条目数 < 10000 时返回 Low(§18.7)
@@ -396,13 +451,12 @@ async fn test_wiki_check_risk_low() {
         "single entry",
         "content",
         vec!["test".into()],
-        vec![0.0; 512],
+        vec![0.0; 2],
     )];
-    let store = setup_wiki_store(entries).await;
-    let retriever = WikiRetriever::with_default_threshold(store);
+    let (search, embedder) = setup_wiki_ports(entries);
+    let retriever = WikiRetriever::with_default_threshold(search, embedder);
 
-    let risk = retriever.check_risk().await;
-    assert_eq!(risk, RiskLevel::Low, "1 entry should be Low risk");
+    assert_eq!(retriever.check_risk().await, KnowledgeRisk::Low);
 }
 
 /// 测试 check_risk 在条目数 > threshold 时返回 High(§18.7)
@@ -413,18 +467,12 @@ async fn test_wiki_check_risk_high() {
         "single entry",
         "content",
         vec!["test".into()],
-        vec![0.0; 512],
+        vec![0.0; 2],
     )];
-    let store = setup_wiki_store(entries).await;
-    // threshold=0,1 > 0,应返回 High
-    let retriever = WikiRetriever::new(store, 0);
+    let (search, embedder) = setup_wiki_ports(entries);
+    let retriever = WikiRetriever::new(search, embedder, 0);
 
-    let risk = retriever.check_risk().await;
-    assert_eq!(
-        risk,
-        RiskLevel::High,
-        "1 entry > threshold=0 should be High"
-    );
+    assert_eq!(retriever.check_risk().await, KnowledgeRisk::High);
 }
 
 /// 测试 WikiRetriever 风险阈值默认值
@@ -439,13 +487,10 @@ fn test_wiki_default_risk_threshold() {
 /// 测试 WikiRetriever::risk_threshold 查询
 #[tokio::test]
 async fn test_wiki_retriever_risk_threshold_query() {
-    let tmp = tempfile::tempdir().expect("tempdir failed");
-    let store = WikiStore::open(&tmp.path().join("empty.db")).expect("open failed");
-    let retriever = WikiRetriever::new(Arc::new(store), 5000);
+    let (search, embedder) = setup_wiki_ports(Vec::new());
+    let retriever = WikiRetriever::new(search, embedder, 5000);
     assert_eq!(retriever.risk_threshold(), 5000);
 }
-
-// === 集成测试:KnowledgeChain 配合 WikiRetriever ===
 
 /// 测试 KnowledgeChain 在本地 miss 时降级到 Wiki 检索
 #[tokio::test]
@@ -455,22 +500,11 @@ async fn test_knowledge_chain_fallback_to_wiki() {
         "Rust guide",
         "rust programming guide content",
         vec!["rust".into()],
-        vec![0.0; 512],
+        vec![0.0; 2],
     )];
-    let store = setup_wiki_store(entries).await;
-    let retriever = WikiRetriever::with_default_threshold(store);
-
+    let (search, embedder) = setup_wiki_ports(entries);
+    let retriever = WikiRetriever::with_default_threshold(search, embedder);
     let chain = KnowledgeChain::new(None, None, Some(retriever));
 
-    let result = chain.search("rust", 5).await;
-    assert!(
-        result.is_ok(),
-        "wiki fallback should succeed: {:?}",
-        result.err()
-    );
-    let answer = result.unwrap();
-    assert!(
-        answer.contains("Rust guide"),
-        "answer should contain wiki title: {answer}"
-    );
+    assert_eq!(chain.search("rust", 5).await.unwrap(), "Rust guide");
 }

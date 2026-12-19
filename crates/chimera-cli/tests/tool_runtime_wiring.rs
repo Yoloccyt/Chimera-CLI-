@@ -35,7 +35,7 @@ use gqep_executor::tool_runtime::{DispatchError, DispatchRequest};
 
 /// 组合根装配的工具运行时必须存在且可派发。
 ///
-/// WHY 不是 `is_some()`：字段类型是 `Arc<ToolRuntime>`（非 Option）——
+/// WHY 不是 `is_some()`：字段类型是 `Arc<SandBoxedDispatchChain>`（非 Option）——
 /// 组合根**必须**装配它，没有「不装配」这条路径。这正是本测试要锁的：
 /// 若将来有人把字段改成 Option 并默认 None，本测试会红。
 ///
@@ -55,17 +55,19 @@ async fn composition_root_wires_tool_runtime() {
     };
     let result = ctx.tool_runtime.dispatch(&req).await;
     match result {
-        // 已接线传输环：未知内置工具如实 fail-closed，归因 Transport。
+        // 已接线传输环：未知内置工具如实 fail-closed，归因 Route。
         // W2 语义：delegate = UnifiedExecutorAdapter → tool_plane 注册表
-        // resolve miss ⇒ `route: tool not found`（原 Composite builtin
-        // 分派文案 `unknown builtin tool` 随模拟面退役）
-        Err(DispatchError::Transport(msg)) => {
+        // resolve miss ⇒ `tool not found`（原 Composite builtin
+        // 分派文案 `unknown builtin tool` 随模拟面退役）。
+        // W4b（V11 / ADR-325 D6）：typed 链下按真实层归因回 `Route` 变体
+        // （W2 期被 InProc 一刀切盖成 `Transport` 的层型精度缺陷收口）。
+        Err(DispatchError::Route(msg)) => {
             assert!(
-                msg.contains("route: tool not found"),
-                "未知工具必须由传输环如实拒绝（route: tool not found），实际: {msg}"
+                msg.contains("tool not found"),
+                "未知工具必须由传输环如实拒绝（tool not found），实际: {msg}"
             );
         }
-        // 沙箱层拦截注入形态 —— 也是合法路径，但归因必须是 Sandbox 而非 Transport
+        // 沙箱层拦截注入形态 —— 也是合法路径，但归因必须是 Sandbox 而非 Route
         Err(other) => panic!("期望传输环的未知工具拒绝，实际: {other:?}"),
         Ok(outcome) => panic!(
             "未知工具不得返回成功（会虚构功能），实际: {}",

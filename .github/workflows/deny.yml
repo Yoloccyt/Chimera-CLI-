@@ -5,10 +5,16 @@
 #      漏洞检查仍归 audit.yml,避免双维护。
 name: Deny (licenses/bans)
 
+# A-29：同 ref 仅保留最新一次依赖策略检查
+concurrency:
+  group: deny-licenses-${{ github.ref }}
+  cancel-in-progress: true
+
 on:
   schedule:
     # 每日 UTC 05:00 执行(北京时间 13:00,在 audit.yml 02:00 之后)
-    - cron: '0 5 * * *'
+    # A-29：错峰至 05:30 UTC，避开 perf_redline 05:00 长作业
+    - cron: '30 5 * * *'
   pull_request:
     paths:
       - 'Cargo.lock'

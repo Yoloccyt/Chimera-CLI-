@@ -3,7 +3,7 @@
 //! 对应 SubTask 3.5
 //!
 //! # 测试覆盖
-//! - 事件发布:evolve_once 触发 GsoePolicyUpdated 事件
+//! - 事件发布:evolve_once_guarded 触发 GsoePolicyUpdated 事件
 //! - 事件字段:generation/improvement/new_mutation_rate/new_selection_pressure 正确性
 //! - 事件 source:metadata.source == "gsoe-evolution"
 //! - 多代进化:连续多代均发布事件
@@ -21,23 +21,60 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test/bench/example code idiom; E-5 targets production code
                                                     // Task 3.10: EventMetadata 已下沉至 L0 nexus-contracts(ADR-033 扩展)
 use event_bus::{EventBus, EventSeverity, NexusEvent};
+use gsoe_evolution::ci_gate::CandidateCiEvidence;
+use gsoe_evolution::formal_gate::FormalEvidenceCollector;
 use gsoe_evolution::{
-    CargoCiGate, CiFailure, CiFailureKind, CiGate, DelegationEdge, GsoeConfig, GsoeError,
-    GsoeEvolutionEngine, MockCiGate, SignificanceDetector, SpecRegistry, SpecRegistryError,
+    CandidateBinding, CargoCiGate, CiFailure, CiFailureKind, CiGate, DelegationEdge, GsoeConfig,
+    GsoeError, GsoeEvolutionEngine, MockCiGate, SignificanceDetector, SpecRegistry,
+    SpecRegistryError,
 };
+use nexus_contracts::spec::formal_props::{FormalPropertyId, VerificationResult};
 use nexus_contracts::{
     ContractSpec, EventMetadata, HarnessMeta, HarnessSpec, HopSpec, RetryPolicy,
 };
 use std::time::Duration;
 
-/// 验证 evolve_once 正确发布 GsoePolicyUpdated 事件
+/// 测试夹具:全 Satisfied 形式化证据采集器(驱动 guarded 进化的通过形态)。
+struct AllSatisfiedCollector;
+
+impl FormalEvidenceCollector for AllSatisfiedCollector {
+    fn collect(
+        &self,
+        binding: &nexus_contracts::spec::formal_props::EvidenceBinding,
+        _candidate: &gsoe_evolution::types::EvolutionPolicy,
+    ) -> Result<nexus_contracts::spec::formal_props::FormalEvidence, GsoeError> {
+        Ok(
+            nexus_contracts::spec::formal_props::FormalEvidence::from_results(
+                binding.clone(),
+                FormalPropertyId::ALL.into_iter().map(|property| {
+                    (
+                        property,
+                        VerificationResult::Satisfied { samples_tested: 8 },
+                    )
+                }),
+            ),
+        )
+    }
+}
+
+/// 便捷驱动:以全通过证据跑一轮 guarded 进化。
+async fn evolve_guarded(
+    engine: &mut GsoeEvolutionEngine,
+) -> Result<gsoe_evolution::types::EvolutionResult, GsoeError> {
+    let mut breaker = decay_engine::ShadowModeCircuitBreaker::new();
+    engine
+        .evolve_once_guarded(&AllSatisfiedCollector, &mut breaker, None)
+        .await
+}
+
+/// 验证 evolve_once_guarded 正确发布 GsoePolicyUpdated 事件
 #[tokio::test]
-async fn test_evolve_once_publishes_gsoe_policy_updated() {
+async fn test_evolve_once_guarded_publishes_gsoe_policy_updated() {
     let bus = EventBus::new();
     let mut rx = bus.subscribe();
     let mut engine = GsoeEvolutionEngine::with_event_bus(GsoeConfig::default(), bus);
 
-    engine.evolve_once().await.expect("进化失败");
+    evolve_guarded(&mut engine).await.expect("进化失败");
 
     let event = rx
         .recv_timeout(Duration::from_secs(1))
@@ -57,7 +94,7 @@ async fn test_gsoe_policy_updated_event_fields() {
     let mut rx = bus.subscribe();
     let mut engine = GsoeEvolutionEngine::with_event_bus(GsoeConfig::default(), bus);
 
-    engine.evolve_once().await.unwrap();
+    evolve_guarded(&mut engine).await.unwrap();
 
     let event = rx.recv_timeout(Duration::from_secs(1)).await.unwrap();
 
@@ -91,7 +128,7 @@ async fn test_gsoe_policy_updated_event_source() {
     let mut rx = bus.subscribe();
     let mut engine = GsoeEvolutionEngine::with_event_bus(GsoeConfig::default(), bus);
 
-    engine.evolve_once().await.unwrap();
+    evolve_guarded(&mut engine).await.unwrap();
 
     let event = rx.recv_timeout(Duration::from_secs(1)).await.unwrap();
     assert_eq!(
@@ -110,7 +147,7 @@ async fn test_multi_generation_publishes_events() {
 
     // 进化 3 代
     for _ in 0..3 {
-        engine.evolve_once().await.unwrap();
+        evolve_guarded(&mut engine).await.unwrap();
     }
 
     // 应收到 3 个 GsoePolicyUpdated,generation 分别为 1, 2, 3;
@@ -140,7 +177,7 @@ async fn test_gsoe_policy_updated_serialization() {
     let mut rx = bus.subscribe();
     let mut engine = GsoeEvolutionEngine::with_event_bus(GsoeConfig::default(), bus);
 
-    engine.evolve_once().await.unwrap();
+    evolve_guarded(&mut engine).await.unwrap();
 
     let event = rx.recv_timeout(Duration::from_secs(1)).await.unwrap();
 
@@ -158,8 +195,8 @@ async fn test_gsoe_policy_updated_serialization() {
 /// 验证无 EventBus 时进化正常工作(不发布事件)
 #[tokio::test]
 async fn test_evolve_without_event_bus() {
-    let mut engine = GsoeEvolutionEngine::new(GsoeConfig::default());
-    let result = engine.evolve_once().await.expect("进化失败");
+    let mut engine = GsoeEvolutionEngine::try_new(GsoeConfig::default()).unwrap();
+    let result = evolve_guarded(&mut engine).await.expect("进化失败");
     assert_eq!(result.generation, 1);
     assert!(result.improvement.is_finite());
 }
@@ -176,7 +213,7 @@ async fn test_consensus_signal_consumed_after_evolution() {
     engine.handle_consensus_reached();
 
     // 进化后信号应被消费
-    engine.evolve_once().await.unwrap();
+    evolve_guarded(&mut engine).await.unwrap();
 
     let event = rx.recv_timeout(Duration::from_secs(1)).await.unwrap();
     assert!(
@@ -197,7 +234,7 @@ async fn test_red_team_signal_triggers_adversarial_evolution() {
     // 模拟收到红队审计信号
     engine.handle_red_team_audit();
 
-    engine.evolve_once().await.unwrap();
+    evolve_guarded(&mut engine).await.unwrap();
 
     let event = rx.recv_timeout(Duration::from_secs(1)).await.unwrap();
     if let NexusEvent::GsoePolicyUpdated {
@@ -223,7 +260,7 @@ async fn test_gsoe_policy_updated_severity_normal() {
     let mut rx = bus.subscribe();
     let mut engine = GsoeEvolutionEngine::with_event_bus(GsoeConfig::default(), bus);
 
-    engine.evolve_once().await.unwrap();
+    evolve_guarded(&mut engine).await.unwrap();
 
     let event = rx.recv_timeout(Duration::from_secs(1)).await.unwrap();
     assert_eq!(
@@ -240,7 +277,7 @@ async fn test_gsoe_policy_updated_type_name() {
     let mut rx = bus.subscribe();
     let mut engine = GsoeEvolutionEngine::with_event_bus(GsoeConfig::default(), bus);
 
-    engine.evolve_once().await.unwrap();
+    evolve_guarded(&mut engine).await.unwrap();
 
     let event = rx.recv_timeout(Duration::from_secs(1)).await.unwrap();
     assert_eq!(
@@ -320,6 +357,56 @@ fn make_candidate_spec(name: &str, version: u32, parent: Option<u32>) -> Harness
     }
 }
 
+async fn bind_candidate(spec: &HarnessSpec) -> (tempfile::TempDir, CandidateBinding) {
+    let workspace = tempfile::tempdir().expect("创建测试工作树失败");
+    std::fs::create_dir(workspace.path().join("src")).unwrap();
+    std::fs::write(workspace.path().join("src/lib.rs"), "pub fn candidate() {}").unwrap();
+    std::fs::write(
+        workspace.path().join("Cargo.toml"),
+        "[package]\nname = \"candidate-integration-fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
+    )
+    .unwrap();
+    // 夹具不执行 cargo：系统临时目录可能位于本 workspace 内，cargo 会向上
+    // 发现父 workspace。空 [workspace] 隔离发现，锁内容在此确定性地物化。
+    std::fs::write(
+        workspace.path().join("Cargo.lock"),
+        "version = 4\n\n[[package]]\nname = \"candidate-integration-fixture\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    let binding = CandidateBinding::materialize(spec, workspace.path())
+        .await
+        .expect("候选物化与绑定捕获应成功");
+    (workspace, binding)
+}
+
+fn candidate_with_edges(mut spec: HarnessSpec, edges: &[DelegationEdge]) -> HarnessSpec {
+    let edge_values: Vec<toml::Value> = edges
+        .iter()
+        .map(|edge| {
+            toml::Value::Table(toml::map::Map::from_iter([
+                ("from".to_string(), toml::Value::String(edge.from.clone())),
+                ("to".to_string(), toml::Value::String(edge.to.clone())),
+            ]))
+        })
+        .collect();
+    let mut auxiliary = toml::map::Map::new();
+    auxiliary.insert(
+        "acceptance_gates".to_string(),
+        toml::Value::Array(
+            nexus_contracts::REQUIRED_ACCEPTANCE_GATES
+                .iter()
+                .map(|gate| toml::Value::String((*gate).to_string()))
+                .collect(),
+        ),
+    );
+    auxiliary.insert(
+        "delegation_edges".to_string(),
+        toml::Value::Array(edge_values),
+    );
+    spec.auxiliary = Some(toml::to_string(&toml::Value::Table(auxiliary)).unwrap());
+    spec
+}
+
 /// P5.2.4 场景 1: happy path — CI 通过 + 无回归 → 注册 spec + 发布事件
 ///
 /// 验证通道 B 正常路径:
@@ -336,10 +423,11 @@ async fn p524_happy_path_ci_passes_registers_spec() {
     // 步骤 1: 模拟通道 B 的 CI 执行门(永远通过)
     let gate = MockCiGate::with_passing_result();
     let candidate = make_candidate_spec("quest-parse", 1, None);
+    let (_workspace, binding) = bind_candidate(&candidate).await;
 
     // 步骤 2: 执行 CI 检查
     let ci_result = gate
-        .execute(&candidate)
+        .execute(&candidate, &binding)
         .await
         .expect("MockCiGate 不应返回错误");
     assert!(ci_result.passed, "CI 应通过");
@@ -517,12 +605,14 @@ async fn p524_inv9_violation_triggers_veto() {
     ];
 
     // 步骤 2: 创建 CargoCiGate,禁用子进程(仅测 INV-9 路径)
-    let gate = CargoCiGate::new(cyclic_edges).with_subprocess_enabled(false);
-    let candidate = make_candidate_spec("quest-parse", 1, None);
+    let gate = CargoCiGate::new().with_subprocess_enabled(false);
+    let candidate =
+        candidate_with_edges(make_candidate_spec("quest-parse", 1, None), &cyclic_edges);
+    let (_workspace, binding) = bind_candidate(&candidate).await;
 
     // 步骤 3: 执行 CI 检查
     let ci_result = gate
-        .execute(&candidate)
+        .execute(&candidate, &binding)
         .await
         .expect("CI 执行应成功(非子进程故障)");
 
@@ -646,10 +736,19 @@ async fn p524_channel_a_to_b_end_to_end() {
     // 步骤 2: 通道 A 提议 v2(候选版本)
     let v2_candidate = make_candidate_spec("quest-parse", 2, Some(1));
 
-    // 步骤 3: 通道 B 执行 CiGate(使用 MockCiGate 模拟通过)
-    let ci_gate = MockCiGate::with_passing_result();
-    let ci_result = ci_gate.execute(&v2_candidate).await.expect("CI 执行应成功");
-    assert!(ci_result.passed, "CI 应通过");
+    // 步骤 3: 通道 B 在隔离 cargo 项目执行真实 test/clippy，并提取绑定证据。
+    let ci_gate = CargoCiGate::new();
+    let (_workspace, binding) = bind_candidate(&v2_candidate).await;
+    let ci_result = ci_gate
+        .execute(&v2_candidate, &binding)
+        .await
+        .expect("CI 执行应成功");
+    assert!(
+        ci_result.passed,
+        "CI 应通过，实际失败: {:#?}",
+        ci_result.failures
+    );
+    let evidence = CandidateCiEvidence::from_ci_result(ci_result).expect("真实 CI 应产生候选证据");
 
     // 步骤 4: 通道 B 显著性检测(无回归 → 无需否决)
     let detector = SignificanceDetector::new();
@@ -704,7 +803,7 @@ async fn p524_channel_a_to_b_end_to_end() {
     assert_eq!(versions, vec![1, 2], "specs 表应包含 v1 和 v2");
 
     // 步骤 10: 模拟通道 A 后续 promote v2 为 active(A/B 测试通过后)
-    registry.set_candidate("quest-parse", 2).unwrap();
+    registry.set_candidate("quest-parse", 2, evidence).unwrap();
     let promoted = registry.promote_candidate("quest-parse").unwrap();
     assert_eq!(promoted, 2);
     assert_eq!(
@@ -746,10 +845,11 @@ async fn p524_veto_path_ci_failure_skips_registration() {
     )];
     let ci_gate = MockCiGate::with_failing_result(failures);
     let candidate = make_candidate_spec("quest-parse", 1, None);
+    let (_workspace, binding) = bind_candidate(&candidate).await;
 
     // 步骤 2: 执行 CI 检查
     let ci_result = ci_gate
-        .execute(&candidate)
+        .execute(&candidate, &binding)
         .await
         .expect("MockCiGate 不应返回错误");
 
@@ -770,4 +870,66 @@ async fn p524_veto_path_ci_failure_skips_registration() {
     // 步骤 6: 验证无 SpecRegistered 事件
     let event = rx.try_recv().expect("try_recv 不应报错");
     assert!(event.is_none(), "CI 失败时不应发布 SpecRegistered 事件");
+}
+
+// ============================================================
+// Task 5 / D-19: AEGIS accepted 候选的证据链与候选登记
+// ============================================================
+
+/// D-19:AEGIS Critic 接受候选时必须携带物化绑定的 CI 通过证据,
+/// 且该证据可直接驱动 SpecRegistry::set_candidate 候选灰度(不自动 promote)。
+///
+/// 证据链:CandidateBinding::materialize(真实隔离产物 + 工作树指纹)
+/// → CiGate 通过裁决 → AcceptedCandidate{spec, evidence}
+/// → register(基线/候选) → set_candidate(evidence 复核通过) → active 不变。
+#[tokio::test]
+async fn aegis_accepted_candidate_carries_evidence_for_candidate_registration() {
+    use gsoe_evolution::{AegisPipeline, TrajectoryOutcome};
+
+    let base = make_candidate_spec("aegis-evidence-chain", 1, None);
+    let workspace = tempfile::tempdir().expect("创建测试工作树失败");
+    let gate = MockCiGate::with_passing_result();
+    let mut pipeline = AegisPipeline::new();
+
+    // timeout 主导的失败轨迹 → AEGIS 产出放宽重试变体并跑 CI 门
+    let trajectories: Vec<TrajectoryOutcome> = (0..10)
+        .map(|i| {
+            if i < 6 {
+                TrajectoryOutcome::failed(format!("t{i}"), "timeout", "pvl-layer", 5_000)
+            } else {
+                TrajectoryOutcome::succeeded(format!("t{i}"), 1_000)
+            }
+        })
+        .collect();
+    let verdict = pipeline
+        .run_once(&trajectories, &base, &gate, workspace.path())
+        .await
+        .expect("流水线不应报错");
+
+    // 接受臂:候选 + 证据同时存在(修复前 accepted 只带 spec,证据链断裂)
+    let accepted = verdict.accepted.expect("timeout 主导失败应产出被接受候选");
+    assert_eq!(accepted.spec.meta.version, 2);
+    assert_eq!(accepted.spec.meta.parent, Some(1));
+
+    // 候选登记链:基线确立 active → 候选登记 → set_candidate 绑定证据
+    let mut registry = SpecRegistry::new();
+    registry.register(base).expect("基线登记失败");
+    let version = registry.register(accepted.spec).expect("候选登记失败");
+    assert_eq!(version, 2);
+    registry
+        .set_candidate("aegis-evidence-chain", version, accepted.evidence)
+        .expect("真实绑定证据必须能通过 set_candidate 复核");
+
+    // 关键断言:候选已登记但**不自动 promote**,active 仍为基线 v1
+    assert!(
+        registry.get_candidate("aegis-evidence-chain").is_some(),
+        "候选应已登记(A/B 测试入口)"
+    );
+    assert_eq!(
+        registry
+            .get_active("aegis-evidence-chain")
+            .map(|spec| spec.meta.version),
+        Some(1),
+        "候选登记不得自动 promote,active 必须仍为基线"
+    );
 }

@@ -78,7 +78,7 @@ impl ParliamentConfig {
     /// WHY:在构造 Parliament 时调用,提前暴露配置错误,
     /// 避免运行时投票计算产生 NaN 或负值导致共识判定异常
     pub fn validate(&self) -> Result<(), ParliamentError> {
-        // 权重应为非负
+        // 权重必须为有限非负数(NaN 在有序比较中恒为 false,须显式 is_finite 拦截)
         let weights = [
             self.architect_weight,
             self.skeptic_weight,
@@ -86,17 +86,17 @@ impl ParliamentConfig {
             self.librarian_weight,
             self.bard_weight,
         ];
-        if weights.iter().any(|&w| w < 0.0) {
+        if weights.iter().any(|&w| !w.is_finite() || w < 0.0) {
             return Err(ParliamentError::ConfigError {
-                detail: "weights must be non-negative".into(),
+                detail: "weights must be finite and non-negative".into(),
             });
         }
 
-        // 权重和应接近 1.0(允许浮点误差)
+        // 权重和应有限且接近 1.0(允许浮点误差;NaN 和会使 abs() > 1e-3 为 false)
         let sum: f32 = weights.iter().sum();
-        if (sum - 1.0).abs() > 1e-3 {
+        if !sum.is_finite() || (sum - 1.0).abs() > 1e-3 {
             return Err(ParliamentError::ConfigError {
-                detail: format!("weights sum must be ~1.0, got {sum}"),
+                detail: format!("weights sum must be finite and ~1.0, got {sum}"),
             });
         }
 
@@ -277,6 +277,47 @@ mod tests {
             ..Default::default()
         };
         assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn validate_rejects_nan_weights() {
+        // NaN 在有序比较中恒为 false，若只检查 w < 0.0 与 (sum - 1.0).abs() > 1e-3 会被静默放过
+        let nan_cases = [
+            ParliamentConfig {
+                architect_weight: f32::NAN,
+                ..Default::default()
+            },
+            ParliamentConfig {
+                skeptic_weight: f32::NAN,
+                ..Default::default()
+            },
+            ParliamentConfig {
+                optimizer_weight: f32::NAN,
+                ..Default::default()
+            },
+            ParliamentConfig {
+                librarian_weight: f32::NAN,
+                ..Default::default()
+            },
+            ParliamentConfig {
+                bard_weight: f32::NAN,
+                ..Default::default()
+            },
+        ];
+        for cfg in nan_cases {
+            assert!(
+                cfg.validate().is_err(),
+                "任一角色权重为 NaN 时 validate 必须返回 Err"
+            );
+        }
+
+        // 无穷大权重同样属于非有限输入，必须在配置边界拒绝
+        let inf_cfg = ParliamentConfig {
+            skeptic_weight: f32::INFINITY,
+            bard_weight: 0.0,
+            ..Default::default()
+        };
+        assert!(inf_cfg.validate().is_err(), "权重为 INFINITY 时应返回 Err");
     }
 
     #[test]

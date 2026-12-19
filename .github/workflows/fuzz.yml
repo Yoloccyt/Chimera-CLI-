@@ -29,7 +29,8 @@ on:
   # 与 slo.yml 每日 04:00 UTC / stress nightly 错峰;
   # 注意: schedule 仅对默认分支上的本文件生效(合入后生效)。
   schedule:
-    - cron: '0 3 * * 1'
+    # A-29：错峰至周一 03:30 UTC，避开 stress 每日 03:00
+    - cron: '30 3 * * 1'
   workflow_dispatch:  # 允许手动触发
 
 permissions:

@@ -20,6 +20,9 @@ use tracing::warn;
 use crate::config::ParliamentConfig;
 use crate::types::{Consensus, Opinion, Proposal, Role};
 
+/// 比率阈值比较的浮点容差:吸收 f32 除法/求和的末位舍入误差(如 0.45/0.75 = 0.59999994)
+pub(crate) const RATE_EPSILON: f32 = 1e-6;
+
 /// 多维共识质量指标 — 单次审议共识的质量画像(M2-T2.1)
 ///
 /// 在单一 weighted_approval_rate proxy 之外,额外提供弃权率/分歧度/
@@ -38,8 +41,9 @@ pub struct ConsensusQualityMetrics {
     pub abstention_rate: f32,
     /// 意见分歧度 [0.0, 1.0](熵基归一化)
     ///
-    /// 对 position ∈ {0, 1} 两个非弃权离散值计算信息熵
-    /// H = -(p0·log₂(p0) + p1·log₂(p1)), 最大值 log₂(2) = 1, 直接归一化到 [0, 1]。
+    /// 对全部非弃权意见按 `position > 0.5` 归入赞成(1) 侧、否则归入反对(0) 侧后
+    /// 计算信息熵 H = -(p0·log₂(p0) + p1·log₂(p1)), 最大值 log₂(2) = 1, 归一化到 [0, 1]。
+    /// 非规范 position（如 0.25/0.75）与加权赞成率同口径完整计入，不再漏出熵桶；
     /// 全体一致 → 0.0; 半赞成半反对(最大分歧)→ 1.0; 全弃权 → 0.0。
     /// WHY 熵基归一化:熵对分布形状更敏感,能更好反映实际分歧度。
     pub divergence: f32,
@@ -146,8 +150,8 @@ impl VoteCounter {
             opinions.len() as f32 / total_roles as f32
         };
 
-        // 步骤 2:法定人数检查(优先级最高)
-        if participation_rate < self.config.quorum_threshold {
+        // 步骤 2:法定人数检查(优先级最高,含 RATE_EPSILON 容差)
+        if participation_rate + RATE_EPSILON < self.config.quorum_threshold {
             return VoteResult {
                 weighted_approval_rate: 0.0,
                 participation_rate,
@@ -175,7 +179,9 @@ impl VoteCounter {
                     participation_rate,
                     consensus: Consensus::Vetoed {
                         veto_reason,
-                        // 冻结能力列表:当前为空,Week 5 Task 31 接入 SecCore 后填充
+                        // 冻结能力列表:VoteCounter 计票阶段恒留空;下游 run_deliberation
+                        // (debate/pipeline.rs)捕获投票期 Vetoed 后按投票否决意图填充
+                        // ["sudo", "chmod", "chown"] 并发布 SkepticVeto/CapabilityFrozen 事件。
                         frozen_capabilities: Vec::new(),
                     },
                     // 否决路径仍派生质量画像(Skeptic 立场、分歧度对审计有价值)
@@ -187,8 +193,8 @@ impl VoteCounter {
         // 步骤 4:计算加权赞成率(弃权不计入分母)
         let (weighted_approval_rate, _) = self.compute_weighted_approval(opinions);
 
-        // 步骤 5-6:共识判定
-        let consensus = if weighted_approval_rate >= consensus_threshold {
+        // 步骤 5-6:共识判定(含 RATE_EPSILON 容差;若比率为 NaN,比较恒为 false,天然 fail-closed)
+        let consensus = if weighted_approval_rate + RATE_EPSILON >= consensus_threshold {
             // 共识达成:生成决议哈希
             let decision_hash = compute_decision_hash(proposal, opinions);
             Consensus::Reached {
@@ -238,13 +244,14 @@ impl VoteCounter {
             total_weight += w;
             if o.is_abstain() {
                 abstain_weight += w;
-            }
-            if o.position == 0.0 {
-                w0 += w;
-            } else if o.position == 1.0 {
+            } else if o.position > 0.5 {
+                // 非弃权意见按 0.5 分侧入熵桶：非规范 position（如 0.25/0.75）也纳入，
+                // 与加权赞成率同口径；canonical {0,0.5,1} 结果不变；NaN 走 else → w0 fail-closed
                 w1 += w;
+            } else {
+                w0 += w;
             }
-            // position=0.5(弃权)不计入分歧度
+            // 弃权票(is_abstain)不计入分歧度
             if o.role == Role::Skeptic {
                 skeptic_stance = o.position;
             }
@@ -256,7 +263,7 @@ impl VoteCounter {
             0.0
         };
 
-        // 熵基归一化:对 position ∈ {0, 1} 两个非弃权离散值计算信息熵
+        // 熵基归一化:对全部非弃权意见按 position > 0.5 分入 {赞成,反对} 两桶计算信息熵
         // H = -(p0·log₂(p0) + p1·log₂(p1)), 最大值 log₂(2) = 1, 直接归一化到 [0, 1]。
         // 全体一致 → 0.0; 半赞成半反对 → 1.0; 全弃权 → 0.0。
         let divergence = if total_weight > 0.0 {
@@ -421,6 +428,16 @@ pub(crate) fn compute_decision_hash(proposal: &Proposal, opinions: &[Opinion]) -
     hex::encode(bytes)
 }
 
+/// 提案内容摘要（SHA-256）— 用于审议缓存键匹配，防止同 ID 内容变化命中陈旧结果
+pub(crate) fn content_digest(proposal: &Proposal) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(proposal.proposal_id.as_bytes());
+    hasher.update(proposal.quest_id.as_bytes());
+    hasher.update(proposal.content.as_bytes());
+    hasher.update(proposal.risk_level.to_le_bytes());
+    hasher.finalize().into()
+}
+
 /// 发布共识达成事件(Critical 级)
 ///
 /// WHY Critical:ConsensusReached 事件丢失会导致 GSOE/AutoDPO
@@ -435,16 +452,27 @@ pub async fn publish_consensus_event(
     decision_hash: &str,
     dpo_pair_id: Option<&str>,
 ) {
+    if let Err(e) =
+        try_publish_consensus_event(event_bus, quest_id, decision_hash, dpo_pair_id).await
+    {
+        warn!(error = %e, "发布 ConsensusReached 事件失败");
+    }
+}
+
+/// 发布 `ConsensusReached`（Critical 广播专属），返回发布结果供调用方计数
+pub(crate) async fn try_publish_consensus_event(
+    event_bus: &EventBus,
+    quest_id: &str,
+    decision_hash: &str,
+    dpo_pair_id: Option<&str>,
+) -> Result<(), event_bus::EventBusError> {
     let event = NexusEvent::ConsensusReached {
         metadata: EventMetadata::new("parliament"),
         quest_id: quest_id.to_string(),
         decision_hash: decision_hash.to_string(),
         dpo_pair_id: dpo_pair_id.map(String::from),
     };
-
-    if let Err(e) = event_bus.publish(event).await {
-        warn!(error = %e, "发布 ConsensusReached 事件失败");
-    }
+    event_bus.publish(event).await
 }
 
 /// 发布投票事件(同层通信)
@@ -474,15 +502,27 @@ pub async fn publish_debate_started_event(
     proposal_id: &str,
     participant_count: u8,
 ) {
+    if let Err(e) =
+        try_publish_debate_started_event(bus, quest_id, proposal_id, participant_count).await
+    {
+        warn!(error = %e, "发布 DebateStarted 事件失败");
+    }
+}
+
+/// 发布 `DebateStarted`，返回发布结果供调用方计数
+pub(crate) async fn try_publish_debate_started_event(
+    bus: &EventBus,
+    quest_id: &str,
+    proposal_id: &str,
+    participant_count: u8,
+) -> Result<(), event_bus::EventBusError> {
     let event = NexusEvent::DebateStarted {
         metadata: EventMetadata::new("parliament"),
         quest_id: quest_id.to_string(),
         proposal_id: proposal_id.to_string(),
         participant_count,
     };
-    if let Err(e) = bus.publish(event).await {
-        warn!(error = %e, "发布 DebateStarted 事件失败");
-    }
+    bus.publish(event).await
 }
 
 /// 发布 SkepticVeto 事件 `[Critical]`
@@ -498,15 +538,27 @@ pub async fn publish_skeptic_veto_event(
     veto_reason: &str,
     frozen_capabilities: &[String],
 ) {
+    if let Err(e) =
+        try_publish_skeptic_veto_event(bus, quest_id, veto_reason, frozen_capabilities).await
+    {
+        warn!(error = %e, "发布 SkepticVeto 事件失败");
+    }
+}
+
+/// 发布 `SkepticVeto`（Critical+mpsc），返回发布结果供调用方计数
+pub(crate) async fn try_publish_skeptic_veto_event(
+    bus: &EventBus,
+    quest_id: &str,
+    veto_reason: &str,
+    frozen_capabilities: &[String],
+) -> Result<(), event_bus::EventBusError> {
     let event = NexusEvent::SkepticVeto {
         metadata: EventMetadata::new("parliament"),
         quest_id: quest_id.to_string(),
         veto_reason: veto_reason.to_string(),
         frozen_capabilities: frozen_capabilities.to_vec(),
     };
-    if let Err(e) = bus.publish(event).await {
-        warn!(error = %e, "发布 SkepticVeto 事件失败");
-    }
+    bus.publish(event).await
 }
 
 /// 发布 CapabilityFrozen 事件
@@ -515,14 +567,23 @@ pub async fn publish_skeptic_veto_event(
 /// SecCore 订阅后撤销对应权限。Normal 级别,丢失仅导致单次冻结未生效,
 /// 可由 SkepticVeto 事件(Critical)兜底
 pub async fn publish_capability_frozen_event(bus: &EventBus, capability_id: &str, reason: &str) {
+    if let Err(e) = try_publish_capability_frozen_event(bus, capability_id, reason).await {
+        warn!(error = %e, "发布 CapabilityFrozen 事件失败");
+    }
+}
+
+/// 发布 `CapabilityFrozen`，返回发布结果供调用方计数
+pub(crate) async fn try_publish_capability_frozen_event(
+    bus: &EventBus,
+    capability_id: &str,
+    reason: &str,
+) -> Result<(), event_bus::EventBusError> {
     let event = NexusEvent::CapabilityFrozen {
         metadata: EventMetadata::new("parliament"),
         capability_id: capability_id.to_string(),
         reason: reason.to_string(),
     };
-    if let Err(e) = bus.publish(event).await {
-        warn!(error = %e, "发布 CapabilityFrozen 事件失败");
-    }
+    bus.publish(event).await
 }
 
 /// 发布 VetoOverridden 事件 `[Critical]`
@@ -548,6 +609,29 @@ pub async fn publish_veto_overridden_event(
     override_reason: &str,
     override_by: &str,
 ) {
+    if let Err(e) = try_publish_veto_overridden_event(
+        bus,
+        quest_id,
+        proposal_id,
+        veto_reason,
+        override_reason,
+        override_by,
+    )
+    .await
+    {
+        warn!(error = %e, "发布 VetoOverridden 事件失败");
+    }
+}
+
+/// 发布 `VetoOverridden`（Critical+mpsc），返回发布结果供调用方计数
+pub(crate) async fn try_publish_veto_overridden_event(
+    bus: &EventBus,
+    quest_id: &str,
+    proposal_id: &str,
+    veto_reason: &str,
+    override_reason: &str,
+    override_by: &str,
+) -> Result<(), event_bus::EventBusError> {
     let event = NexusEvent::VetoOverridden {
         metadata: EventMetadata::new("parliament"),
         quest_id: quest_id.to_string(),
@@ -556,9 +640,7 @@ pub async fn publish_veto_overridden_event(
         override_reason: override_reason.to_string(),
         override_by: override_by.to_string(),
     };
-    if let Err(e) = bus.publish(event).await {
-        warn!(error = %e, "发布 VetoOverridden 事件失败");
-    }
+    bus.publish(event).await
 }
 
 /// 发布 DebateCompleted 事件(协调度量接线闭环 + M2 多维质量)
@@ -585,6 +667,34 @@ pub async fn publish_debate_completed_event(
     quality: Option<&ConsensusQualityMetrics>,
     outcome: &str,
 ) {
+    if let Err(e) = try_publish_debate_completed_event(
+        bus,
+        quest_id,
+        proposal_id,
+        debate_latency_ms,
+        strategy,
+        vote_rates,
+        quality,
+        outcome,
+    )
+    .await
+    {
+        warn!(error = %e, "发布 DebateCompleted 事件失败");
+    }
+}
+
+/// 发布 `DebateCompleted`，返回发布结果供调用方计数
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn try_publish_debate_completed_event(
+    bus: &EventBus,
+    quest_id: &str,
+    proposal_id: &str,
+    debate_latency_ms: f64,
+    strategy: &str,
+    vote_rates: Option<(f32, f32)>,
+    quality: Option<&ConsensusQualityMetrics>,
+    outcome: &str,
+) -> Result<(), event_bus::EventBusError> {
     let event = NexusEvent::DebateCompleted {
         metadata: EventMetadata::new("parliament"),
         quest_id: quest_id.to_string(),
@@ -599,9 +709,7 @@ pub async fn publish_debate_completed_event(
         consensus_margin: quality.map(|q| q.consensus_margin),
         outcome: outcome.to_string(),
     };
-    if let Err(e) = bus.publish(event).await {
-        warn!(error = %e, "发布 DebateCompleted 事件失败");
-    }
+    bus.publish(event).await
 }
 
 #[cfg(test)]
@@ -611,6 +719,29 @@ mod tests {
 
     fn make_config() -> ParliamentConfig {
         ParliamentConfig::default()
+    }
+
+    #[tokio::test]
+    async fn try_publish_all_ok_on_fresh_bus() {
+        let bus = EventBus::new();
+        try_publish_consensus_event(&bus, "q", "hash", None)
+            .await
+            .unwrap();
+        try_publish_debate_started_event(&bus, "q", "p", 3)
+            .await
+            .unwrap();
+        try_publish_skeptic_veto_event(&bus, "q", "reason", &[])
+            .await
+            .unwrap();
+        try_publish_capability_frozen_event(&bus, "cap", "reason")
+            .await
+            .unwrap();
+        try_publish_veto_overridden_event(&bus, "q", "p", "r", "or", "admin")
+            .await
+            .unwrap();
+        try_publish_debate_completed_event(&bus, "q", "p", 1.0, "full", None, None, "Reached")
+            .await
+            .unwrap();
     }
 
     fn make_counter() -> VoteCounter {
@@ -681,6 +812,140 @@ mod tests {
 
         assert!(result.consensus.is_reached());
         assert!((result.weighted_approval_rate - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn exact_sixty_percent_weighted_approval_is_reached() {
+        // f32 舍入陷阱: (0.25 + 0.20) / (0.25 + 0.20 + 0.30) = 0.45 / 0.75
+        // 在 f32 下商为 0.5999999642, 比 0.6f32 (0.6000000238) 小 1 ULP;
+        // 数学上恰为 60%, 应借助 RATE_EPSILON 稳定判为 Reached。
+        let config = ParliamentConfig {
+            architect_weight: 0.25,
+            optimizer_weight: 0.20,
+            librarian_weight: 0.30,
+            skeptic_weight: 0.25,
+            bard_weight: 0.0,
+            ..Default::default()
+        };
+        let counter = VoteCounter::new(&config);
+        let proposal = make_proposal();
+        let opinions = vec![
+            Opinion::new(Role::Architect, 1.0, 0.9, "赞成"),
+            Opinion::new(Role::Optimizer, 1.0, 0.9, "赞成"),
+            Opinion::new(Role::Librarian, 0.0, 0.9, "反对"),
+            Opinion::new(Role::Skeptic, 0.5, 0.5, "弃权"),
+            Opinion::new(Role::Bard, 0.5, 0.5, "弃权"),
+        ];
+
+        let result = counter.count_votes(&opinions, 5, &proposal);
+
+        assert!(
+            (result.weighted_approval_rate - 0.6).abs() <= 1e-6,
+            "加权赞成率应约等于 0.60, 实际 {}",
+            result.weighted_approval_rate
+        );
+        assert!(
+            result.consensus.is_reached(),
+            "数学赞成率恰为 0.60 时应达成共识, 实际: {:?}",
+            result.consensus
+        );
+    }
+
+    #[test]
+    fn non_canonical_position_consistent_between_tally_and_quality() {
+        // position = 0.9999995 与 1.0 的偏差约 4.77e-7 < 1e-6:
+        // is_approve() 判为赞成, 但原始 o.position == 1.0 为 false。
+        // 计票与 compute_quality 必须复用同一 is_approve()/is_reject() 容差分类。
+        let counter = make_counter();
+        let proposal = make_proposal();
+        let near_one = 0.9999995_f32;
+        let opinions = vec![
+            Opinion {
+                role: Role::Architect,
+                position: near_one,
+                confidence: 0.9,
+                rationale: "近似赞成".into(),
+            },
+            Opinion {
+                role: Role::Optimizer,
+                position: near_one,
+                confidence: 0.9,
+                rationale: "近似赞成".into(),
+            },
+            Opinion::new(Role::Librarian, 0.0, 0.9, "反对"),
+            Opinion::new(Role::Skeptic, 0.5, 0.5, "弃权"),
+            Opinion::new(Role::Bard, 0.5, 0.5, "弃权"),
+        ];
+
+        let result = counter.count_votes(&opinions, 5, &proposal);
+
+        assert!(
+            result.consensus.is_reached(),
+            "0.45 / 0.60 = 0.75 加权赞成率应达成共识"
+        );
+        assert!(
+            result.quality.divergence > 0.5,
+            "计票将 0.9999995 计入赞成票时, 质量分歧度也必须将其计入 w1 (实际 divergence={})",
+            result.quality.divergence
+        );
+        // 赞成权重 0.45 vs 反对权重 0.15 → p1=0.75, p0=0.25, 熵基分歧度 ≈ 0.8113
+        assert!(
+            (result.quality.divergence - 0.8113).abs() < 1e-3,
+            "近似赞成与反对并存时分歧度应 ≈ 0.8113, 实际 {}",
+            result.quality.divergence
+        );
+    }
+
+    #[test]
+    fn non_canonical_position_buckets_into_divergence() {
+        // 0.25/0.75 不再是熵桶盲区：非弃权意见按 position > 0.5 分侧。
+        let counter = make_counter();
+        let proposal = make_proposal();
+
+        // 0.25(反对侧, 权重 0.25) vs 0.75(赞成侧, 权重 0.20) → 熵接近 1
+        let mixed = vec![
+            Opinion::new(Role::Architect, 0.25, 0.9, "偏反对"),
+            Opinion::new(Role::Optimizer, 0.75, 0.9, "偏赞成"),
+            Opinion::new(Role::Skeptic, 0.5, 0.5, "弃权"),
+            Opinion::new(Role::Librarian, 0.5, 0.5, "弃权"),
+            Opinion::new(Role::Bard, 0.5, 0.5, "弃权"),
+        ];
+        let mixed_result = counter.count_votes(&mixed, 5, &proposal);
+        assert!(
+            mixed_result.quality.divergence > 0.9,
+            "0.25 与 0.75 应分别计入反对/赞成桶（divergence={}）",
+            mixed_result.quality.divergence
+        );
+
+        // 0.25 + 0.0 同侧（反对）→ 分歧度 0
+        let reject_side = vec![
+            Opinion::new(Role::Architect, 0.25, 0.9, "偏反对"),
+            Opinion::new(Role::Optimizer, 0.0, 0.9, "反对"),
+            Opinion::new(Role::Skeptic, 0.5, 0.5, "弃权"),
+            Opinion::new(Role::Librarian, 0.5, 0.5, "弃权"),
+            Opinion::new(Role::Bard, 0.5, 0.5, "弃权"),
+        ];
+        let reject_result = counter.count_votes(&reject_side, 5, &proposal);
+        assert!(
+            reject_result.quality.divergence < 1e-6,
+            "0.25 与 0.0 同属反对侧（divergence={}）",
+            reject_result.quality.divergence
+        );
+
+        // 0.5000004 落在 is_abstain 容差内（|p-0.5|<1e-6）→ 仍弃权，不入熵桶
+        let near_half = vec![
+            Opinion::new(Role::Architect, 0.5000004, 0.9, "近似弃权"),
+            Opinion::new(Role::Optimizer, 0.0, 0.9, "反对"),
+            Opinion::new(Role::Skeptic, 0.5, 0.5, "弃权"),
+            Opinion::new(Role::Librarian, 0.5, 0.5, "弃权"),
+            Opinion::new(Role::Bard, 0.5, 0.5, "弃权"),
+        ];
+        let near_half_result = counter.count_votes(&near_half, 5, &proposal);
+        assert!(
+            near_half_result.quality.divergence < 1e-6,
+            "0.5000004 仍应计为弃权而不入熵桶（divergence={}）",
+            near_half_result.quality.divergence
+        );
     }
 
     #[test]

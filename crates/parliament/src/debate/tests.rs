@@ -1700,6 +1700,53 @@ fn test_consensus_outcome_label_all_variants() {
     assert_eq!(consensus_outcome_label(&vetoed), "Vetoed");
 }
 
+#[tokio::test]
+async fn collect_opinions_borrows_quest_without_clone() {
+    // 编译期借用断言：栈上 Quest/Proposal（非 'static、未包 Arc、未 clone）
+    // 可直接跨 collect_n 扇出 future 借用，证明 collect_n 无 'static 约束。
+    let quest = make_quest(50, ThinkingMode::Deep);
+    let proposal = Proposal::new("p-borrow-50", "q-1", "零拷贝借用编译期断言", 0.2);
+    let borrowed: Vec<usize> = fanout::collect_n(5, None, |idx| {
+        let quest_ref: &Quest = &quest;
+        let proposal_ref: &Proposal = &proposal;
+        async move { quest_ref.tasks.len() + proposal_ref.proposal_id.len() + idx }
+    })
+    .await
+    .into_ordered()
+    .0;
+    let expected_len = 50 + "p-borrow-50".len();
+    assert_eq!(
+        borrowed,
+        vec![
+            expected_len,
+            expected_len + 1,
+            expected_len + 2,
+            expected_len + 3,
+            expected_len + 4,
+        ]
+    );
+
+    // 50 任务全角色意见收集（绕过缓存直接走 collect_opinions，避免缓存命中掩盖扇出路径），
+    // 校验规范序与 wall-clock 不退化（10 轮 × 5 角色 yield_now 远低于 2s 上限）。
+    let parliament = make_parliament();
+    let start = std::time::Instant::now();
+    for round in 0..10u32 {
+        let p = Proposal::new(format!("p-borrow-{round}"), "q-1", "大任务扇出", 0.2);
+        let opinions = parliament
+            .collect_opinions(&quest, &p, None)
+            .await
+            .expect("50 任务意见收集不应超时");
+        assert_eq!(opinions.len(), 5);
+        let roles: Vec<Role> = opinions.iter().map(|o| o.role).collect();
+        assert_eq!(roles, Role::all(), "意见顺序必须保持 Role::all() 规范序");
+    }
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "50 任务 × 10 轮扇出耗时异常: {:?}",
+        start.elapsed()
+    );
+}
+
 // ============================================================
 // DeliberationCache 集成测试
 // ============================================================
@@ -1842,30 +1889,31 @@ async fn test_cache_hit_different_strategy() {
 
 #[tokio::test]
 async fn test_cache_veto_result_cached() {
-    // Skeptic 否决结果也应缓存,相同提案再次审议直接返回 Vetoed
+    // Layer-0 前置否决每次必先于缓存查询执行，写入缓存永远不会被读到（不可达写入），
+    // 故不写入缓存；重复恶意提案仍由 Layer-0 稳定返回 Vetoed。
     let parliament = make_parliament();
     let quest = make_quest(2, ThinkingMode::Fast);
     let proposal = Proposal::new("p-veto-cache", "q-1", "echo $(whoami)", 0.2);
 
-    // 首次审议(Skeptic 否决)
     let result1 = parliament.deliberate(&quest, &proposal).await.unwrap();
     assert!(result1.is_vetoed(), "首次应被 Skeptic 否决");
-    // 缓存应有 1 条
     assert_eq!(
         parliament.deliberation_cache.lock().unwrap().len(),
-        1,
-        "否决结果应写入缓存"
+        0,
+        "Layer-0 前置否决不应写入永不可达的缓存条目"
     );
 
-    // 第二次审议(应命中缓存)
     let result2 = parliament.deliberate(&quest, &proposal).await.unwrap();
-    assert!(result2.is_vetoed(), "第二次仍应为否决(缓存命中)");
-    assert_eq!(result1, result2, "缓存命中应返回相同否决结果");
+    assert!(result2.is_vetoed(), "第二次仍应为否决(Layer-0 前置拦截)");
+    assert_eq!(result1, result2, "两次否决结果应一致");
     assert_eq!(
         parliament.deliberation_cache.lock().unwrap().len(),
-        1,
-        "缓存命中不应新增条目"
+        0,
+        "重复 Layer-0 否决仍不应写入缓存"
     );
+    let snap = parliament.observability_snapshot();
+    assert_eq!(snap.vetoes, 2, "两次均应经 Layer-0 否决计数");
+    assert_eq!(snap.cache_hits, 0, "Layer-0 否决不得伪装成缓存命中");
 }
 
 proptest::proptest! {

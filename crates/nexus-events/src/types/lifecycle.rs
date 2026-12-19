@@ -195,7 +195,10 @@ macro_rules! variants_lifecycle {
             // ============================================================
             // L4 Security → L8 Parliament:能力冻结
             // ============================================================
-            /// 能力被 Decay Engine 冻结,Parliament 据此撤销对应权限
+            /// 能力被冻结 —— L8 Parliament 能力冻结公示（唯一生产发布方：
+            /// parliament voting.rs `publish_capability_frozen_event`），
+            /// L4 DecayEngine 消费展示（文档与实现逐字对齐，P-12 修复；
+            /// 旧述"Decay Engine 冻结"为归属错误）。
             CapabilityFrozen {
                 /// 事件元数据
                 metadata: EventMetadata,
@@ -253,7 +256,12 @@ macro_rules! variants_lifecycle {
             // ============================================================
             // L4 Security → L9 Quest:沙箱违规
             // ============================================================
-            /// 沙箱检测到违规,Quest 据此中止或告警
+            /// 沙箱检测到违规（L4 seccore `publish_violation` 出口）。
+            ///
+            /// L9 消费语义（W2-A 载体兑现，P-1 修复）：quest-engine
+            /// `SecurityViolationSink` 订阅本事件 → `SecurityViolationFlags`
+            /// 按 violation_type 打标计数 + tracing::warn 告警。
+            /// 不做自动 Quest 中止（Quest 语义变更超出授权，旧述"中止"未兑现）。
             SandboxViolation {
                 /// 事件元数据
                 metadata: EventMetadata,

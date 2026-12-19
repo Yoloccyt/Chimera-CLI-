@@ -435,61 +435,41 @@ enum NodeColor {
     Black,
 }
 
-/// DFS 遍历单个节点,检测环(递归实现)
-///
-/// ## 执行流程
-///
-/// 1. 将当前节点标记为 `Gray`,压入 path(DFS 栈)
-/// 2. 遍历所有邻居:
-///    - `Gray` 邻居 → 回边 → 从 path 截取环路径返回
-///    - `None`(未访问)→ 递归 DFS
-///    - `Black`(已完成)→ 跳过
-/// 3. path 弹出当前节点,标记为 `Black`
-///
-/// ## 返回
-///
-/// - `Some(Vec<&str>)`: 检测到环,返回环路径(首尾相同,如 `["A", "B", "A"]`)
-/// - `None`: 从该节点可达的子图无环
-///
-/// ## 算法复杂度
-///
-/// O(V + E) 总计(所有节点各被访问一次),空间 O(V)(递归栈 + path)
+/// 迭代 DFS 遍历单个节点；显式帧栈避免深委托图耗尽调用栈。
 fn dfs_visit_cycle<'a>(
-    node: &'a str,
+    start: &'a str,
     adj: &HashMap<&'a str, Vec<&'a str>>,
     color: &mut HashMap<&'a str, NodeColor>,
     path: &mut Vec<&'a str>,
 ) -> Option<Vec<&'a str>> {
-    color.insert(node, NodeColor::Gray);
-    path.push(node);
-
-    if let Some(neighbors) = adj.get(node) {
-        for &neighbor in neighbors {
-            match color.get(neighbor) {
-                // 回边:neighbor 在当前 DFS 栈中(Gray)→ 检测到环
-                Some(&NodeColor::Gray) => {
-                    // 从 path 中找到 neighbor 的位置,截取环路径
-                    // 环 = [neighbor, ..., node, neighbor]
-                    let cycle_start = path.iter().position(|&n| n == neighbor)?;
-                    let mut cycle: Vec<&'a str> = path[cycle_start..].to_vec();
-                    cycle.push(neighbor); // 闭合环(首尾相同)
-                    return Some(cycle);
-                }
-                // 未访问(None = White):递归 DFS
-                None => {
-                    if let Some(cycle) = dfs_visit_cycle(neighbor, adj, color, path) {
-                        return Some(cycle);
-                    }
-                }
-                // 已完成(Black):跳过,该子树已确认无环
-                Some(&NodeColor::Black) => {}
+    let mut stack = vec![(start, 0_usize)];
+    color.insert(start, NodeColor::Gray);
+    path.push(start);
+    while let Some((node, next_neighbor)) = stack.last_mut() {
+        let neighbors = adj.get(*node).map(Vec::as_slice).unwrap_or(&[]);
+        if *next_neighbor == neighbors.len() {
+            color.insert(node, NodeColor::Black);
+            path.pop();
+            stack.pop();
+            continue;
+        }
+        let neighbor = neighbors[*next_neighbor];
+        *next_neighbor += 1;
+        match color.get(neighbor).copied() {
+            Some(NodeColor::Gray) => {
+                let cycle_start = path.iter().position(|&entry| entry == neighbor)?;
+                let mut cycle = path[cycle_start..].to_vec();
+                cycle.push(neighbor);
+                return Some(cycle);
             }
+            None => {
+                color.insert(neighbor, NodeColor::Gray);
+                path.push(neighbor);
+                stack.push((neighbor, 0));
+            }
+            Some(NodeColor::Black) => {}
         }
     }
-
-    // 当前节点的所有邻居已遍历完毕,标记为 Black 并从 path 弹出
-    path.pop();
-    color.insert(node, NodeColor::Black);
     None
 }
 
@@ -636,6 +616,19 @@ mod tests {
         ];
         let result = InvariantChecker::check_inv9_delegation_acyclic(&edges);
         assert!(result.is_ok(), "线性委托链应无环");
+    }
+
+    #[test]
+    fn inv9_deep_chain_and_cycle_do_not_recurse() {
+        let mut edges: Vec<DelegationEdge> = (0..100_000)
+            .map(|index| DelegationEdge::new(format!("n{index}"), format!("n{}", index + 1)))
+            .collect();
+        assert!(InvariantChecker::check_inv9_delegation_acyclic(&edges).is_ok());
+        edges.push(DelegationEdge::new("n100000", "n0"));
+        assert!(matches!(
+            InvariantChecker::check_inv9_delegation_acyclic(&edges),
+            Err(MasError::DelegationCycleDetected { .. })
+        ));
     }
 
     /// INV-9 树结构(root→A, root→B, A→C, A→D):无环,通过

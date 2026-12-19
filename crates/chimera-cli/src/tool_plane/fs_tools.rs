@@ -38,7 +38,10 @@ fn fs_descriptor(name: &str, description: &str) -> ToolDescriptor {
         // 5s 与 echo 同档：本地文件操作，无需 30s 级网络/进程容忍
         timeout_ms: 5_000,
         max_concurrency: 8,
-        input_schema: Some(
+        max_rps: 0,
+        max_burst: 0,
+        tool_class: nexus_contracts::spec::tool_access::ToolClass::Io,
+        access: nexus_contracts::spec::tool_access::AccessSet::unknown(),input_schema: Some(
             r#"{"type":"object","properties":{"path":{"type":"string","description":"relative path under the working directory"}},"required":["path"],"additionalProperties":false}"#
                 .to_string(),
         ),
@@ -100,6 +103,9 @@ impl ToolProvider for FsToolsProvider {
 }
 
 #[cfg(test)]
+// W1 遗留：测试模块 unwrap 惯例缺 allow 头，本地 clippy 1.97.0 -D warnings 假红
+// （CI 钉定 1.97.1 口径差异连带暴露），随 W4b 批次补齐（ADR-325 施工）。
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
     use std::path::PathBuf;

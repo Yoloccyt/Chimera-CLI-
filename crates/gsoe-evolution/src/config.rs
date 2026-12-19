@@ -5,11 +5,22 @@
 //! # 设计要点
 //! - 所有默认值来自 ADR-025 与 GRPO 经验值
 //! - `max_generation` 防止无限进化(架构红线:避免资源过度消耗)
+//! - `default_rollout_count` 有上下界(GRPO 要求 ≥ 2,上限防内存爆炸,D-14)
 //! - 配置可通过 Figment 多源合并(CLI > Env > File > Default)
 
 use serde::{Deserialize, Serialize};
 
+/// 单轮 GRPO 采样数的硬上限(D-14 数值边界)
+///
+/// WHY 65536:GRPO 实际组大小通常在 8~64 之间;该上限给足实验余量的同时,
+/// 阻断 `Vec::with_capacity(count)` 级别的内存放大攻击(u32::MAX 请求会直接
+/// OOM)。超限在 `GsoeConfig::validate` / `EvolutionPolicy::new` 边界显式拒绝。
+pub const MAX_ROLLOUT_COUNT: u32 = 65_536;
+
 /// GSOE 进化引擎配置
+///
+/// 注意:本配置**不含**形式化验证开关——M0 守卫的启停归 `AegisCriticConfig`
+/// 局部管理(Task 5 配置开关归位),引擎侧不存在"看着能关实际不生效"的开关。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct GsoeConfig {
     /// 默认变异率(典型 0.05-0.3,值越大探索越强)
@@ -18,15 +29,14 @@ pub struct GsoeConfig {
     pub default_selection_pressure: f32,
     /// 默认精英比例 `[0.0, 1.0]`(直接传承到下一代)
     pub default_elite_ratio: f32,
-    /// 默认每轮采样数(GRPO 要求 ≥ 2)
+    /// 初始策略的每轮采样数(GRPO 要求 ≥ 2,且 ≤ [`MAX_ROLLOUT_COUNT`])
+    ///
+    /// WHY 只是种子(ADR-359 D-5):运行时采样规模以
+    /// [`crate::types::EvolutionPolicy::rollout_count`] 为准(随策略演进并持久化),
+    /// 本字段仅在 `to_initial_policy()` 时写入初始策略。
     pub default_rollout_count: u32,
     /// 最大进化世代(防止无限进化消耗资源)
     pub max_generation: u64,
-    /// 是否启用 FormalVerifier M0 守卫（Critic 单调性 + 反奖励黑客 + 有界性验证）
-    ///
-    /// WHY 默认 true (fail-closed): 形式化验证是安全门，默认关闭=绕过守卫。
-    /// 测试环境可通过 `GsoeConfig { enable_formal_verification: false, .. }` 关闭。
-    pub enable_formal_verification: bool,
 }
 
 impl Default for GsoeConfig {
@@ -37,7 +47,6 @@ impl Default for GsoeConfig {
             default_elite_ratio: 0.2,
             default_rollout_count: 8,
             max_generation: 1000,
-            enable_formal_verification: true,
         }
     }
 }
@@ -53,10 +62,12 @@ impl GsoeConfig {
                 ),
             });
         }
-        if self.default_selection_pressure < 0.0 {
+        // WHY is_finite 先行:NaN 与 ±∞ 的任何比较都为 false,单写 `< 0.0`
+        // 会让 NaN 漏过校验(D-14 数值边界)。
+        if !self.default_selection_pressure.is_finite() || self.default_selection_pressure < 0.0 {
             return Err(crate::error::GsoeError::ConfigError {
                 reason: format!(
-                    "default_selection_pressure={} 不能为负",
+                    "default_selection_pressure={} 必须有限且非负",
                     self.default_selection_pressure
                 ),
             });
@@ -73,6 +84,14 @@ impl GsoeConfig {
             return Err(crate::error::GsoeError::ConfigError {
                 reason: format!(
                     "default_rollout_count={} 至少为 2",
+                    self.default_rollout_count
+                ),
+            });
+        }
+        if self.default_rollout_count > MAX_ROLLOUT_COUNT {
+            return Err(crate::error::GsoeError::ConfigError {
+                reason: format!(
+                    "default_rollout_count={} 超过上限 {MAX_ROLLOUT_COUNT}(内存边界)",
                     self.default_rollout_count
                 ),
             });
@@ -137,6 +156,36 @@ mod tests {
     }
 
     #[test]
+    fn test_rollout_count_over_max_rejected() {
+        // D-14:超大 rollout 必须在配置边界显式拒绝(fail-closed),不得静默 clamp。
+        let cfg = GsoeConfig {
+            default_rollout_count: MAX_ROLLOUT_COUNT + 1,
+            ..Default::default()
+        };
+        let error = cfg.validate().expect_err("超过上限的 rollout 必须拒绝");
+        assert!(
+            matches!(error, crate::error::GsoeError::ConfigError { .. }),
+            "超限应报 ConfigError,实际 {error}"
+        );
+        assert!(cfg.to_initial_policy().is_err(), "超限配置不得产出初始策略");
+    }
+
+    #[test]
+    fn test_non_finite_selection_pressure_rejected() {
+        // D-14:NaN/∞ 选择压力必须拒绝(NaN 比较恒 false,须 is_finite 先行)。
+        for pressure in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let cfg = GsoeConfig {
+                default_selection_pressure: pressure,
+                ..Default::default()
+            };
+            assert!(
+                cfg.validate().is_err(),
+                "非有限选择压力 {pressure} 必须拒绝"
+            );
+        }
+    }
+
+    #[test]
     fn test_to_initial_policy() {
         let cfg = GsoeConfig::default();
         let policy = cfg.to_initial_policy().unwrap();
@@ -151,23 +200,5 @@ mod tests {
             ..Default::default()
         };
         assert!(cfg.validate().is_err());
-    }
-
-    #[test]
-    fn test_formal_verification_enabled_by_default() {
-        let config = GsoeConfig::default();
-        assert!(
-            config.enable_formal_verification,
-            "M0 形式化验证默认必须启用(fail-closed 安全原则)"
-        );
-    }
-
-    #[test]
-    fn test_formal_verification_can_be_disabled_for_testing() {
-        let config = GsoeConfig {
-            enable_formal_verification: false,
-            ..GsoeConfig::default()
-        };
-        assert!(!config.enable_formal_verification);
     }
 }

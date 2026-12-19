@@ -89,10 +89,10 @@ members = [
 resolver = "2"
 
 [workspace.package]
-# v2.29.0-omega: 四维深审运行期质量批次 + mlc L2 分层检索（ADR-192）+ 治理门双源同构自修
-#   收口上一发布 v2.28.2-omega(2026-09-08)后的在途全部批次；
+# v2.9.30-omega: L9 Quest 层深度重构与运行时加固（ADR-400/401）+ SchedulerStats 接入 /metrics 与 TUI
+#   收口上一发布 v2.29.0-omega(2026-09-27)后的在途全部批次；
 #   版本号唯一权威源 = 本字段，派生文档(CODE_WIKI / nuxus规则 / CHANGELOG 节标题)须与之同批同步。
-version = "2.29.0-omega"
+version = "2.9.30-omega"
 edition = "2021"
 # MSRV floor（工程工单 C1 裁决，2026-11-08）：与 CI 钉定 dtolnay/rust-toolchain@1.97.1
 # 对齐（ci.yml 等 16 处；1.97.1 含 LLVM miscompilation 修复）。edition 维持 2021——
@@ -147,7 +147,7 @@ crossterm = "0.28"
 # seccore 是唯一使用 wasmtime 的 crate,且通过 `wasm-sandbox` feature gate 隔离,
 # 在 workspace 级声明会导致孤儿依赖(seccore 用 `version = "22.0"` 而非 `workspace = true`)。
 # 保持 wasmtime 版本单一源(seccore/Cargo.toml),避免 workspace 级误导。
-rusqlite = { version = "0.32", features = ["bundled", "chrono"] }
+rusqlite = { version = "0.41", features = ["bundled", "chrono"] }
 ndarray = { version = "0.16", features = ["serde"] }
 # tract: 纯 Rust ONNX 推理引擎，无 C 依赖，跨平台兼容
 # WHY 添加到 workspace: nmc-encoder 需 ONNX Runtime 执行图像/视频/音频语义嵌入推理，
@@ -165,7 +165,7 @@ image = "0.25"
 # tokenizers: 分词器,TextPerceptor ONNX 推理分词(all-MiniLM-L6-v2,纯 Rust 分词栈)
 tokenizers = "0.21"
 # mel_spec: Mel 频谱生成,Whisper encoder 的 log-mel 频谱计算(纯 Rust)
-mel_spec = "0.4"
+mel_spec = "0.5"
 # hound: WAV 音频解码,音频预处理解析 WAV 文件头与 f32 PCM 数据
 hound = "3.5"
 reqwest = { version = "0.12", features = ["json", "rustls-tls", "blocking"] }
@@ -344,13 +344,15 @@ loom = "0.7.2"
 # 子目录下的文件必须通过 [[test]] target 显式注册才能被识别。
 # ============================================================
 
+# ADR-328 W2-1/W2-2 同步订正：week6_setup / week7_setup 是**共享夹具模块**
+# （被 week6_security / week7_security / full_integration / stress_test /
+# week8_final_acceptance 以 `#[path = "..."] mod setup;` 复用），
+# 两个文件本体均未被删除 ⇒ 其 [[test]] 登记**保留**；
+# 本轮随文件一并退场的只有 week6_main_flow / week7_main_flow（被测主体即 LSCT），
+# 那两个 target 的登记已同批删除。
 [[test]]
 name = "week6_setup"
 path = "tests/e2e/week6_setup.rs"
-
-[[test]]
-name = "week6_main_flow"
-path = "tests/e2e/week6_main_flow.rs"
 
 [[test]]
 name = "week6_security"
@@ -367,18 +369,17 @@ path = "tests/e2e/week5_event_flow.rs"
 #
 # WHY 新增 4 个 test target:Week 7 引入 4 个新 crate(mcp-mesh/
 # csn-substitutor/sesa-router/efficiency-monitor),需与既有 27 crate
-# 进行 37 模块全量集成。week7_setup 共享管线装配,week7_main_flow
-# 承载 8 条 E2E 关键路径,week7_security 覆盖 30 个攻击载荷,
+# 进行 37 模块全量集成。week7_setup 共享管线装配(同时被其他 target 以
+# `#[path] mod setup;` 复用),week7_security 覆盖 30 个攻击载荷,
 # week7_stress 执行 1000 次压测验证无内存泄漏。
+#
+# ADR-328 W2-1/W2-2:week7_main_flow 的被测主体是已退场的 LSCT 面 ⇒ 该
+# target 连同其源文件一并退场,登记同步删除;week7_setup 本体存活 ⇒ 登记保留。
 # ============================================================
 
 [[test]]
 name = "week7_setup"
 path = "tests/e2e/week7_setup.rs"
-
-[[test]]
-name = "week7_main_flow"
-path = "tests/e2e/week7_main_flow.rs"
 
 [[test]]
 name = "week7_security"

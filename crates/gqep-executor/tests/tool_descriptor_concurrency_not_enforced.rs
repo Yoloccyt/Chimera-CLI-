@@ -7,8 +7,9 @@
 //!
 //! # 文件名说明
 //!
-//! 文件名保留历史锁名 `not_enforced`（重命名需同步 bench/gate 引用面，随
-//! W7 批处理）；**内容已是生效断言**（语义与文件名相反是刻意的——文件名
+//! 文件名保留历史锁名 `not_enforced`（W7 评估：重命名会漂移 nextest target
+//! 名并触发门/台账引用面同步，成本高于历史锁名的语义价值——语义由本说明
+//! 与内容承载）；**内容已是生效断言**（语义与文件名相反是刻意的——文件名
 //! 记录的是「曾经锁过的状态」，doc 注释记录现状）。
 //!
 //! # 本文件历史（「未实现」对照 → 「生效」翻转）
@@ -103,6 +104,11 @@ impl ToolProvider for DeclaringProvider {
             timeout_ms: 5_000,
             // 本测试唯一的自变量：1 与 PROVIDER_BOUND*2
             max_concurrency: self.declared_max,
+            max_rps: 0,
+            max_burst: 0,
+            tool_class: nexus_contracts::spec::tool_access::ToolClass::Io,
+            // 并发额度夹具不访问资源，避免 ResourceGate 的 Unknown 全局串行掩盖 descriptor 判据。
+            access: nexus_contracts::spec::tool_access::AccessSet::default(),
             input_schema: None,
         }]
     }
@@ -134,16 +140,15 @@ fn runtime(providers: Vec<Arc<DeclaringProvider>>) -> Arc<ToolRuntime> {
     ));
     Arc::new(ToolRuntime::new(
         Arc::new(registry),
-        None,
+        Arc::new(seccore::execpolicy::ExecPolicy::with_default_action(
+            seccore::execpolicy::PolicyAction::Allow,
+        )),
         scheduler,
         ToolRuntimeConfig {
-            interactive_inflight: LANE_BOUND,
-            background_inflight: LANE_BOUND,
-            max_waiters: 256,
-            max_provider_inflight: PROVIDER_BOUND,
             default_timeout_ms: 5_000,
             max_payload_bytes: 4_096,
             max_batch: 64,
+            cleanup_timeout_ms: 30_000,
         },
     ))
 }

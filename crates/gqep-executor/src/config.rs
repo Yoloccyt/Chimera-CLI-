@@ -85,6 +85,16 @@ pub struct GqepConfig {
     /// 启用后,`gather_atomic` 中任一操作失败将触发回滚。
     /// 默认 true,保证批量操作的一致性。
     pub batch_atomic_enabled: bool,
+
+    /// 跨执行面预算仲裁总池（ADR-333 D2，默认禁用）
+    ///
+    /// `None` = 禁用 = 现状零行为变化（默认）；`Some(n)` = 装配期开启
+    /// `tool_plane::budget::BudgetArbiter`，`n` 为全局在飞预算上界。
+    /// 消费方经装配期接线（opt-in 能力面，非运行时开关）；
+    /// 本 crate 内只承载配置声明，gather 面与 plan 面的预算注册
+    /// 属后续批次（枚举值已预留，见 `BudgetLayer`）。
+    #[serde(default)]
+    pub arbiter_total: Option<usize>,
 }
 
 impl Default for GqepConfig {
@@ -94,6 +104,7 @@ impl Default for GqepConfig {
             max_concurrency: 100,
             gather_deadline_ms: 5000,
             batch_atomic_enabled: true,
+            arbiter_total: None,
         }
     }
 }
@@ -131,6 +142,8 @@ mod tests {
         assert_eq!(config.max_concurrency, 100);
         assert_eq!(config.gather_deadline_ms, 5000);
         assert!(config.batch_atomic_enabled);
+        // ADR-333 D2：仲裁面默认禁用 = 现状零行为变化
+        assert!(config.arbiter_total.is_none());
     }
 
     #[test]
@@ -140,6 +153,7 @@ mod tests {
             max_concurrency: 50,
             gather_deadline_ms: 8000,
             batch_atomic_enabled: false,
+            arbiter_total: None,
         };
         let json = serde_json::to_string(&config).expect("序列化失败");
         let restored: GqepConfig = serde_json::from_str(&json).expect("反序列化失败");
@@ -147,6 +161,17 @@ mod tests {
         assert_eq!(restored.max_concurrency, 50);
         assert_eq!(restored.gather_deadline_ms, 8000);
         assert!(!restored.batch_atomic_enabled);
+        // 缺省键路径（旧配置无前向兼容断点）+ 显式 None 的 roundtrip
+        assert!(restored.arbiter_total.is_none());
+        let legacy_json = r#"{"default_timeout_ms":3000,"max_concurrency":50,"gather_deadline_ms":8000,"batch_atomic_enabled":false}"#;
+        let legacy: GqepConfig = serde_json::from_str(legacy_json).expect("旧配置反序列化失败");
+        assert!(
+            legacy.arbiter_total.is_none(),
+            "无 arbiter_total 键的旧配置必须默认禁用（ADR-333 D2 零行为变化）"
+        );
+        let enabled_json = r#"{"default_timeout_ms":3000,"max_concurrency":50,"gather_deadline_ms":8000,"batch_atomic_enabled":false,"arbiter_total":16}"#;
+        let enabled: GqepConfig = serde_json::from_str(enabled_json).expect("启用配置反序列化失败");
+        assert_eq!(enabled.arbiter_total, Some(16));
     }
 
     #[test]

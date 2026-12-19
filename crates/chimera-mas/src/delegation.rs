@@ -1,4 +1,4 @@
-//! 委托执行 — 占位实现(Task 11 + Task 13 将完善)
+//! 委托执行 — 多子任务并行委托、上下文隔离与 Runner 注入
 //!
 //! 本文件定义 MAS 子系统的委托执行类型:
 //! - `AgentTask`: 任务 wrapper,包装 `nexus_contracts::domain::Task` 并扩展 MAS 特有字段
@@ -18,7 +18,7 @@
 //! - `Medium` → `ThinkingMode::Standard`(标准深度)
 //! - `Complex` / `VeryComplex` → `ThinkingMode::Deep`(深度推理)
 
-use crate::error::Result;
+use crate::error::{MasError, Result};
 use event_bus::EventBus;
 use futures::future::BoxFuture;
 use futures::stream::{FuturesUnordered, StreamExt};
@@ -355,6 +355,20 @@ impl TaskResult {
 pub type TaskRunner =
     Arc<dyn Fn(AgentTask) -> BoxFuture<'static, std::result::Result<String, String>> + Send + Sync>;
 
+/// 显式 Agent 执行端口 — 生产宿主注入真实执行器，测试可注入受控实现。
+pub trait AgentRunner: Send + Sync {
+    /// 执行单个子任务并返回摘要或错误文本。
+    fn run(&self, task: AgentTask) -> BoxFuture<'static, std::result::Result<String, String>>;
+}
+
+struct FnTaskRunner(TaskRunner);
+
+impl AgentRunner for FnTaskRunner {
+    fn run(&self, task: AgentTask) -> BoxFuture<'static, std::result::Result<String, String>> {
+        (self.0)(task)
+    }
+}
+
 /// 委托执行器 — 并行执行多个子任务并聚集结果
 ///
 /// ADR-026 决策 5: 用 `tokio::time::timeout` 包装超时(零孤儿调用,§6.1 红线)。
@@ -384,8 +398,8 @@ pub struct DelegationExecutor {
     event_bus: EventBus,
     /// 默认超时(子任务 acceptable_latency 为 0 时回退使用)
     default_timeout: Duration,
-    /// 任务执行闭包(注入实际执行逻辑,默认总是成功)
-    task_runner: TaskRunner,
+    /// 任务执行端口(注入实际执行逻辑；None 表示未配置，执行时返回 RunnerNotConfigured)
+    task_runner: Option<Arc<dyn AgentRunner>>,
     /// 批次最大在飞子任务数（Phase 5；默认 8，钳到 ≥1）
     max_concurrency: usize,
     /// GEA 门控激活器句柄(M12 / ADR-185 D1;None = 未接线,回填跳过)
@@ -400,9 +414,9 @@ pub struct DelegationExecutor {
 impl DelegationExecutor {
     /// 创建新的委托执行器(使用默认成功 runner)
     ///
-    /// 默认 runner 总是返回 `Ok("default-{task_id}")`,适用于:
-    /// - 仅需验证委托调度/超时/事件发布逻辑的场景
-    /// - 测试中通过 `with_runner` 替换为自定义 runner
+    /// 兼容旧调用方：默认 runner 总是返回 `Ok("default-{task_id}")`。
+    /// 生产路径必须使用 [`Self::with_required_runner`] 注入显式 `AgentRunner`；
+    /// 该默认 mock 路径仅保留一个发布周期，随后移除。
     ///
     /// ## 参数
     /// - `event_bus`: 事件总线(发布 AgentTaskCompleted / AgentTaskFailed)
@@ -411,9 +425,20 @@ impl DelegationExecutor {
         Self {
             event_bus,
             default_timeout,
-            task_runner: default_task_runner(),
+            task_runner: Some(Arc::new(FnTaskRunner(default_task_runner()))),
             // 进程级默认上限（`CHIMERA_DELEGATION_MAX_CONCURRENT` 覆盖，启动期一次读取）；
             // `with_max_concurrency` 可对单个执行器显式收窄（本 Spec Phase 5 契约）。
+            max_concurrency: delegation_max_concurrent(),
+            gea: None,
+        }
+    }
+
+    /// 创建未配置执行端口的委托执行器；任何执行调用返回 `RunnerNotConfigured`。
+    pub fn unconfigured(event_bus: EventBus, default_timeout: Duration) -> Self {
+        Self {
+            event_bus,
+            default_timeout,
+            task_runner: None,
             max_concurrency: delegation_max_concurrent(),
             gea: None,
         }
@@ -436,10 +461,23 @@ impl DelegationExecutor {
         default_timeout: Duration,
         task_runner: TaskRunner,
     ) -> Self {
+        Self::with_required_runner(
+            event_bus,
+            default_timeout,
+            Arc::new(FnTaskRunner(task_runner)),
+        )
+    }
+
+    /// 显式注入 `AgentRunner` 端口（生产路径推荐入口）。
+    pub fn with_required_runner(
+        event_bus: EventBus,
+        default_timeout: Duration,
+        task_runner: Arc<dyn AgentRunner>,
+    ) -> Self {
         Self {
             event_bus,
             default_timeout,
-            task_runner,
+            task_runner: Some(task_runner),
             max_concurrency: delegation_max_concurrent(),
             gea: None,
         }
@@ -580,6 +618,16 @@ impl DelegationExecutor {
     /// - `agent_id_infix`:agent_id 中缀("sub" 普通委托 / "batch" 切块批量),
     ///   拼为 `{parent_id}::{infix}::{task_id}`,供审计追溯区分来源
     /// - `err_label`:JoinError 日志/错误文案前缀(保持与原两方法一致)
+    ///
+    /// # 取消语义核对(ADR-333 D4)
+    ///
+    /// 自管超时的取消路径无孤儿/资源泄漏:timeout 触发即 drop runner future,
+    /// 但 spawn 任务本身仍以「超时失败」TaskResult 收尾——JoinHandle 必经
+    /// `FuturesUnordered` 收集循环,不存在 detached task;Semaphore 许可
+    /// `_permit` 随 `execute_single_task` 返回按作用域释放(成功/失败/超时
+    /// 三条终态路径全覆盖)。调用方整体取消(丢弃本 future)时,在飞 spawn
+    /// 任务因各自持有独立有效超时而必然终止(≤ 4× default_timeout),
+    /// 事件照常发布,与 §6.1「零孤儿」口径一致。
     async fn run_delegation_batch(
         &self,
         parent_id: &str,
@@ -587,6 +635,10 @@ impl DelegationExecutor {
         agent_id_infix: &str,
         err_label: &str,
     ) -> Result<Vec<TaskResult>> {
+        let runner = self
+            .task_runner
+            .as_ref()
+            .ok_or(MasError::RunnerNotConfigured)?;
         // 空任务列表直接返回空 Vec(避免无意义的 spawn 与零样本事件)
         if tasks.is_empty() {
             return Ok(Vec::new());
@@ -622,7 +674,7 @@ impl DelegationExecutor {
         let mut futures = FuturesUnordered::new();
 
         for task in tasks {
-            let runner = Arc::clone(&self.task_runner);
+            let runner = Arc::clone(runner);
             let bus = self.event_bus.clone();
             let gea = self.gea.clone();
             let timeout = effective_timeout(&task, self.default_timeout);
@@ -713,7 +765,7 @@ impl std::fmt::Debug for DelegationExecutor {
         f.debug_struct("DelegationExecutor")
             .field("default_timeout", &self.default_timeout)
             .field("subscriber_count", &self.event_bus.subscriber_count())
-            .field("task_runner", &"<closure>")
+            .field("task_runner_configured", &self.task_runner.is_some())
             .field("gea_wired", &self.gea.is_some())
             .finish()
     }
@@ -833,7 +885,7 @@ fn default_task_runner() -> TaskRunner {
 /// gea 侧 confidence 加权门控影响后续激活,闭合 Ω-Evolve 闭环。
 async fn execute_single_task(
     task: AgentTask,
-    runner: TaskRunner,
+    runner: Arc<dyn AgentRunner>,
     bus: EventBus,
     gea: Option<Arc<gea_activator::GeaActivator>>,
     timeout: Duration,
@@ -847,10 +899,23 @@ async fn execute_single_task(
     let start = std::time::Instant::now();
 
     // tokio::time::timeout 包装执行(零孤儿调用,§6.1 红线)
-    // WHY tokio::time::timeout 而非 gqep_executor:
-    // gqep_executor::gather() 返回 GatherResult(仅统计,不保留独立结果),
-    // 语义不匹配 DelegationExecutor 需返回 Vec<TaskResult> 的需求(SubTask 13.4 决策)
-    let outcome = tokio::time::timeout(timeout, runner(task)).await;
+    // WHY tokio::time::timeout 而非 gqep_executor(ADR-333 D4 / A4 负面裁决,
+    // 第三波 V3 注释的代码级落实):委托归因有 gqep 无法表达的不变量——
+    // 1. per-call 值归因:需回传 per-task TaskResult(summary/success/duration)
+    //    供 GEA 回填 + 结果组装;gather_cancellable 是 stats-only(丢值),
+    //    gather_collected 无调用方取消,均不构成归因等价;
+    // 2. per-task 超时多样性:effective_timeout 按 TaskComplexity 四档缩放
+    //    再经 acceptable_latency 钳制,同批异限时 gqep 单一
+    //    config.default_timeout_ms 均匀单操作超时无法表达;
+    // 3. 失败继续 vs 放弃同路径:本处单任务超时转失败结果、批次继续;
+    //    gqep 取消语义是「放弃同路径」(在飞 drop + backlog 记 not_started),
+    //    方向相反,误迁会把可归因的失败吞成统计口径;
+    // 4. spawn 层 + JoinError 合成:JoinError 须合成失败结果不丢批次(Phase 5),
+    //    gqep 收现成 future 无 spawn 层;per-task from/to 路由的
+    //    AgentTaskCompleted/AgentTaskFailed(Critical mpsc)事件面亦不可由
+    //    GatherCompleted/OrphanCallDetected 替代。
+    // 故选择自管超时(SubTask 13.4 决策)
+    let outcome = tokio::time::timeout(timeout, runner.run(task)).await;
 
     let duration = start.elapsed();
 
@@ -976,6 +1041,33 @@ mod tests {
         assert_eq!(timeout, Duration::from_secs(30));
     }
 
+    #[tokio::test]
+    async fn test_required_runner_port_drives_delegation() {
+        struct CustomRunner;
+        impl AgentRunner for CustomRunner {
+            fn run(
+                &self,
+                task: AgentTask,
+            ) -> BoxFuture<'static, std::result::Result<String, String>> {
+                Box::pin(async move { Ok(format!("custom-{}", task.inner.task_id)) })
+            }
+        }
+
+        let executor = DelegationExecutor::with_required_runner(
+            EventBus::new(),
+            Duration::from_secs(10),
+            Arc::new(CustomRunner),
+        );
+        let task = make_test_task(TaskComplexity::Simple, Duration::ZERO);
+        let results = executor
+            .execute_delegation("parent-runner", vec![task])
+            .await
+            .expect("委托执行应成功");
+        assert_eq!(results.len(), 1);
+        assert!(results[0].success);
+        assert_eq!(results[0].summary, "custom-t-1");
+    }
+
     #[test]
     fn test_effective_timeout_medium() {
         // Medium → default_timeout
@@ -1085,6 +1177,48 @@ mod tests {
         assert!(
             (rate - 0.0).abs() < 1e-6,
             "失败后成功率应为 0.0, got {rate}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_execute_delegation_records_gea_outcome_on_timeout() {
+        // ADR-333 D4:超时是归因第三态——同样按激活清单回填 GEA 失败反馈
+        // (Ω-Evolve 负通道,confidence 下降)。该 per-call 超时归因正是 A4 负面
+        // 裁决保留自管超时的理由之一:stats-only 的 gather_cancellable 丢值,
+        // 无法承载 per-task 超时结果(见 execute_single_task 的 WHY 注释)。
+        let gea = crate::gea_bridge::build_mas_activator(
+            crate::gea_bridge::mas_gea_config(),
+            EventBus::new(),
+        )
+        .expect("装配应成功");
+        // 慢 runner:睡 5s > Simple 有效超时(默认 100ms / 2 = 50ms)
+        let runner: TaskRunner = Arc::new(|_task: AgentTask| {
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                Ok("should-not-reach".to_string())
+            })
+        });
+        let executor =
+            DelegationExecutor::with_runner(EventBus::new(), Duration::from_millis(100), runner)
+                .with_gea(Arc::clone(&gea));
+        let task = make_test_task(TaskComplexity::Simple, Duration::ZERO)
+            .with_activated_experts(vec!["E03".to_string()]);
+        let results = executor
+            .execute_delegation("p-1", vec![task])
+            .await
+            .expect("委托执行框架应成功(超时在结果层)");
+        assert!(!results[0].success, "超时应标记失败");
+        assert!(
+            results[0].summary.contains("超时"),
+            "失败摘要应注明超时, got {}",
+            results[0].summary
+        );
+        let rate = gea
+            .expert_success_rate(&gea_activator::ExpertId::new("E03"))
+            .expect("E03 应按超时态回填");
+        assert!(
+            (rate - 0.0).abs() < 1e-6,
+            "超时后成功率应为 0.0, got {rate}"
         );
     }
 

@@ -25,15 +25,20 @@ REGISTRY = ROOT / "scripts" / "tool_registry.toml"
 REQUIRED = ("id", "spec_ref", "cmd", "expect", "kind", "note")
 KNOWN_KEYS = {
     "id", "spec_ref", "cmd", "expect", "kind", "note", "test_kind",
-    "timeout_s", "retry", "mutating", "needs", "profiles", "owner",
+    "timeout_s", "retry", "mutating", "profiles", "owner",
     "disk_gb", "ci_exempt", "ci_advisory", "source",
-    # ADR-315 W-T0：域化五字段（group/concurrency/resource/exclusive/needs）。
-    # WHY `needs` 已在白名单但此前 156 门零使用 —— 清单头注 :14-22 实测
-    # `needs` 只买得到入列顺序、不是互斥锁，故本次**不复用 needs 表达互斥**，
-    # 而是新增 `exclusive` 资源键承载真正的互斥语义（ADR-315 D4）。
+    # ADR-315 W-T0：域化字段（group/concurrency/resource/exclusive）。
     "group", "concurrency", "resource", "exclusive",
+    # Task 11（x-23 C-06 裁决）：needs/priority 恢复为**真** DAG 字段并回到
+    # 白名单。supersede 关系：ADR-328 W-G T-1（2026-11-21）删除的旧 needs 只买
+    # 得到入列顺序（jobs>1 整批 submit 后不再读依赖，实测 ADR-315 W-T1）；本次
+    # 恢复由调度器真消费——needs 管依赖先后（门级：前置完成下游才点火），与
+    # exclusive（资源互斥）正交。校验：目标存在（NEEDS_UNKNOWN）、Kahn 无环
+    # （NEEDS_CYCLE）、priority 词表（PRIORITY）。
+    "needs", "priority",
 }
 PROFILES = ("pr", "nightly", "release", "local")
+PRIORITIES = ("Critical", "High", "Medium", "Low")
 EXES = ("{python}", "bash", "pwsh", "cargo", "git")
 SOURCES = ("gate", "rust", "external", "diagnostic")
 # ADR-315 W-T0：域化字段的取值词表。
@@ -192,7 +197,6 @@ def validate(gates, *, family="gate"):
         bad("EMPTY", "no entries")
         return problems
     seen = set()
-    ids = set()
     for i, g in enumerate(gates, 1):
         if not isinstance(g, dict):
             bad("TYPE", "entry %d is not a table" % i)
@@ -205,7 +209,6 @@ def validate(gates, *, family="gate"):
             if key in g and (not isinstance(g[key], str) or not g[key].strip()):
                 bad("REQUIRED", "%s: %s must be a non-empty string" % (gid, key))
         if isinstance(g.get("id"), str):
-            ids.add(g["id"])
             pattern = TASK_ID_RE if family == "task" else ID_RE
             if not pattern.match(g["id"]):
                 bad("ID", "%s: id must match %s" % (gid, pattern.pattern))
@@ -245,6 +248,12 @@ def validate(gates, *, family="gate"):
                 bad("RESOURCE", "%s: resource must be one of %s" % (gid, list(GATE_RESOURCES)))
         if "exclusive" in g and not isinstance(g["exclusive"], str):
             bad("TYPE", "%s: exclusive must be a string" % gid)
+        if "needs" in g:
+            needs = g["needs"]
+            if not isinstance(needs, list) or not all(isinstance(x, str) for x in needs):
+                bad("TYPE", "%s: needs must be a list of strings" % gid)
+        if "priority" in g and g["priority"] not in PRIORITIES:
+            bad("PRIORITY", "%s: priority must be one of %s" % (gid, list(PRIORITIES)))
         if "test_kind" in g and g["test_kind"] not in TEST_KINDS:
             bad("TEST_KIND", "%s: test_kind %r not in %s (清单头注声明的词表;"
                              " 只校验类型时写错值不会红 —— ADR-235 S1)"
@@ -266,18 +275,55 @@ def validate(gates, *, family="gate"):
         for g in gates:
             if isinstance(g, dict) and not g.get("source"):
                 bad("SOURCE", "%s: tasks.toml rows need a source" % g.get("id", "?"))
+    # ADR-332 W-T2：组内 concurrency 一致性——调度器（cli.cmd_run）按 group
+    # 分桶后以组 cap 收紧自由任务并发，cap 取组内声明值；组内混值会让 cap
+    # 语义歧义（取 max 掩盖声明、取 min 静默降速），故在 schema 层钉死
+    # 「同 group ⇒ 同 concurrency」。
+    by_group: dict = {}
+    for g in gates:
+        if (isinstance(g, dict) and isinstance(g.get("group"), str) and g["group"]
+                and "concurrency" in g):
+            by_group.setdefault(g["group"], {}).setdefault(
+                g["concurrency"], []).append(str(g.get("id", "?")))
+    for grp, caps in sorted(by_group.items()):
+        if len(caps) > 1:
+            detail = "; ".join("cap=%s: %s" % (cap, ",".join(ids))
+                               for cap, ids in sorted(caps.items()))
+            bad("GROUP_UNIFORM", "group %r mixes concurrency caps (%s)" % (grp, detail))
+    # Task 11（C-06）：needs 图校验——目标存在（NEEDS_UNKNOWN）+ Kahn 无环
+    # （NEEDS_CYCLE）。WHY 在 schema 层判：清单失真必须在调度器起跑前红，而不是
+    # 跑到一半崩（G-138 的本职；govd.manifest._finalize 是同口径的第二道闸）。
+    id_set = {str(g.get("id")) for g in gates if isinstance(g, dict) and "id" in g}
+    graph = {}
     for g in gates:
         if not isinstance(g, dict):
             continue
         gid = str(g.get("id", "?"))
-        if "needs" in g:
-            needs = g["needs"]
-            if not isinstance(needs, list) or not all(isinstance(x, str) for x in needs):
-                bad("NEEDS_TYPE", "%s: needs must be a list of strings" % gid)
-            else:
-                for n in needs:
-                    if n not in ids:
-                        bad("NEEDS", "%s: needs unknown task %r" % (gid, n))
+        needs = g.get("needs")
+        if isinstance(needs, list) and all(isinstance(x, str) for x in needs):
+            unknown = [n for n in needs if n not in id_set]
+            if unknown:
+                bad("NEEDS_UNKNOWN", "%s: needs unknown task(s) %s" % (gid, unknown))
+            graph[gid] = [n for n in needs if n in id_set]
+    remaining = {gid: len(graph.get(gid, [])) for gid in id_set}
+    dependents: dict = {}
+    for gid, deps in graph.items():
+        for dep in deps:
+            dependents.setdefault(dep, []).append(gid)
+    stack = [gid for gid, n in remaining.items() if n == 0]
+    while stack:
+        cur = stack.pop()
+        for nxt in dependents.get(cur, []):
+            remaining[nxt] -= 1
+            if remaining[nxt] == 0:
+                stack.append(nxt)
+    cyclic = sorted(gid for gid, n in remaining.items() if n > 0)
+    if cyclic:
+        bad("NEEDS_CYCLE", "dependency cycle involving: %s" % ", ".join(cyclic))
+    for g in gates:
+        if not isinstance(g, dict):
+            continue
+        gid = str(g.get("id", "?"))
         if "profiles" in g:
             profiles = g["profiles"]
             if not isinstance(profiles, list) or not all(isinstance(x, str) for x in profiles):
@@ -290,26 +336,6 @@ def validate(gates, *, family="gate"):
                     bad("MUTATING_PROFILE",
                         "%s: mutating task must not be selected by pr/nightly" % gid)
 
-    graph = {}
-    for g in gates:
-        if isinstance(g, dict) and isinstance(g.get("id"), str):
-            graph[g["id"]] = [n for n in g.get("needs", [])
-                              if isinstance(n, str) and n in ids]
-    state = {}
-
-    def visit(node, stack):
-        if state.get(node) == 1:
-            bad("CYCLE", "needs cycle: %s" % " -> ".join(stack + [node]))
-            return
-        if state.get(node) == 2:
-            return
-        state[node] = 1
-        for nxt in graph.get(node, []):
-            visit(nxt, stack + [node])
-        state[node] = 2
-
-    for node in graph:
-        visit(node, [])
     return problems
 
 def _gate(**kw):
@@ -342,9 +368,17 @@ def selftest() -> int:
         ("bad-mutating", [_gate(mutating="yes")], "MUTATING"),
         ("bad-profile", [_gate(profiles=["weekly"])], "PROFILE"),
         ("mutating-in-pr", [_gate(mutating=True, profiles=["pr"])], "MUTATING_PROFILE"),
-        ("unknown-need", [_gate(needs=["G-999"])], "NEEDS"),
-        ("cycle", [_gate(id="G-100", needs=["G-101"]),
-                   _gate(id="G-101", needs=["G-100"])], "CYCLE"),
+        # Task 11（C-06）：needs/priority 真 DAG 字段的夹具（取代 ADR-328 的
+        # needs-key-removed 反向夹具——字段恢复后，「缺目标/成环/越词表」才是
+        # 该红的三类失真）。
+        ("needs-unknown", [_gate(needs=["G-404"])], "NEEDS_UNKNOWN"),
+        ("needs-not-list", [_gate(needs="G-404")], "TYPE"),
+        ("needs-cycle",
+         [_gate(id="G-1", needs=["G-2"]), _gate(id="G-2", needs=["G-1"])],
+         "NEEDS_CYCLE"),
+        ("needs-self-cycle", [_gate(needs=["G-100"])], "NEEDS_CYCLE"),
+        ("bad-priority", [_gate(priority="Urgent")], "PRIORITY"),
+        ("priority-not-string", [_gate(priority=2)], "PRIORITY"),
         ("bad-disk", [_gate(disk_gb=-1)], "DISK"),
         ("bad-exec", [_gate(cmd="python3 scripts/a.py")], "EXEC"),
         ("unknown-key", [_gate(ownerx="me")], "UNKNOWN_KEY"),
@@ -353,6 +387,10 @@ def selftest() -> int:
         ("group-not-string", [_gate(group=123)], "TYPE"),
         ("bad-concurrency", [_gate(concurrency=0)], "CONCURRENCY"),
         ("bad-resource", [_gate(resource="gpu")], "RESOURCE"),
+        # ADR-332 W-T2：组内 concurrency 混值必红（调度器组 cap 的语义前提）。
+        ("group-cap-mixed",
+         [_gate(id="G-1", group="doc", concurrency=8),
+          _gate(id="G-2", group="doc", concurrency=4)], "GROUP_UNIFORM"),
         ("exclusive-not-string", [_gate(exclusive=True)], "TYPE"),
         ("bad-id", [_gate(id="X-1")], "ID"),
         ("empty", [], "EMPTY"),
@@ -364,6 +402,16 @@ def selftest() -> int:
     for name, rows, code in cases:
         want(name, code in codes(rows), codes(rows))
     want("task-needs-source", "SOURCE" in codes([_gate()], family="task"))
+    # Task 11 阳性对照：合法 needs 边（无环）+ 合法 priority 不红——
+    # NEEDS_UNKNOWN/NEEDS_CYCLE/PRIORITY 只打失真，不误伤合法图。
+    want("needs-valid-dag-ok",
+         validate([_gate(id="G-1"),
+                   _gate(id="G-2", needs=["G-1"], priority="High"),
+                   _gate(id="G-3", needs=["G-1", "G-2"])]) == [])
+    # ADR-332 W-T2 阳性对照：同组同 cap 不红（GROUP_UNIFORM 只打混值）。
+    want("group-cap-uniform-ok",
+         validate([_gate(id="G-1", group="doc", concurrency=8),
+                   _gate(id="G-2", group="doc", concurrency=8)]) == [])
 
     def pcodes(doc):
         return {c for c, _ in validate_policy(doc)}

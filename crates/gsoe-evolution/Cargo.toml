@@ -11,19 +11,33 @@ license.workspace = true
 [features]
 default = []
 r2_path = []
+# x-23 Task 10:L5 进化评估 handler（SpecValidate/CiEvaluate/FitnessEvaluate）
+# 仅 r2_unfreeze 装配——默认构建零符号、零进化评估路径;chimera-cli 的
+# r2_unfreeze feature 链负责激活（见该 crate Cargo.toml）。
+r2_unfreeze = []
 
 [dependencies]
 tokio = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
+# x-23 Task 10:workflow_adapter 节点输入/输出的 JSON 编解码
+# （CI 评估输入、适应度轨迹载荷；workspace 既有依赖，无新增传递面）
+serde_json = { workspace = true }
 thiserror = { workspace = true }
+sha2 = { workspace = true }
 tracing = { workspace = true }
 event-bus = { workspace = true }
 # ADR-322:L0-B 事件目录(NexusEvent + payloads + EventTopic);直连此处,不再经 event-bus 的 compat-2x re-export
 nexus-events = { workspace = true }
 # R2 解冻阶段③ 前置 3:影子模式熔断器 (ShadowModeCircuitBreaker, L4 Security)
+# A6:formal 三个验证器与 R2 scope/governor 的实现亦归 L4;本 crate 旧路径仅 re-export。
 # WHY L5 → L4 向下依赖合规:§2.2 铁律允许，先例:gsoe-evolution → decay-engine
 # (P1-1 已声明),此处显式声明以支持 evolve_with_formal_verification 方法调用。
 decay-engine = { workspace = true }
+# W-V8 P6(2026-12-13,用户 Q-01 授权):ci_gate 唯一子进程出口的**策略判决层**
+# (validate_command_verdict + validate_env),执行语义仍由 tokio/std::process 承载。
+# WHY L5 → L4 向下依赖合规:§2.2 铁律允许,先例 gsoe-evolution → decay-engine。
+# 边界:不改 default_secure() 的 20 条 blocked_patterns,只 allow 4 个生产 program。
+seccore = { workspace = true }
 # P4-W15.1.2: SpecLoader 依赖
 # nexus-contracts:L0 契约层(HarnessSpec 类型定义,ADR-033)
 # toml:TOML 反序列化(spec 加载器解析 HarnessSpec DSL,设计文档 §7.2)
@@ -38,16 +52,23 @@ toml = { workspace = true }
 async-trait = { workspace = true }
 # Phase 5 §10.2: 三因子选择器 Softmax 温度采样（rand 随机采样）
 rand = { workspace = true }
+# A9：EvolutionOperatorRouter 历史记录时间戳。
+chrono = { workspace = true }
+# A8: 候选 spec 隔离物化到系统临时目录，不写入接受 CI 的工作树。
+tempfile = { workspace = true }
+# D-07(计划 Task 6): GSOE 核心状态持久化 — 独立 SQLite 状态库
+# (~/.chimera/gsoe/state.db,与 repo-wiki 库完全隔离);
+# features 继承 workspace 的 bundled(参考 repo-wiki 用法);本库无 FTS 需求不加 FTS5。
+rusqlite = { workspace = true }
+# D-07: snapshot 与 outbox 事件载荷的 MessagePack 编解码(ADR-004 消息序列化协议;
+# 先例:session-store events 表 payload 用 rmp-serde)。
+rmp-serde = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }
 criterion = { workspace = true, features = ["async_tokio"] }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
-# P4-W15.1.2 测试:临时文件用 tempfile
-tempfile = { workspace = true }
-# Phase 5 测试:构造 ExperienceCard.created_at 需要 chrono
-chrono = { workspace = true }
 
 # R2 解冻阶段③ 前置 2:FormalVerifierGate 聚合开销基线
 # WHY SLO:CI 门禁每次进化提交调用,聚合 7 属性需 <10µs 快速反馈
@@ -70,6 +91,10 @@ harness = false
 # v3.4.0 §10.2: 三因子父本选择器基准(OpenMLE UCB+Softmax+冷却,2 项候选池)
 [[bench]]
 name = "three_factor_selector_bench"
+harness = false
+
+[[bench]]
+name = "operator_select"
 harness = false
 
 # E-5 opt-in: production expects rewritten (defensive if-let / documented

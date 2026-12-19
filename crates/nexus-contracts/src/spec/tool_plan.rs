@@ -55,7 +55,8 @@ pub struct ToolNode {
     pub side_effect: Option<SideEffectDecl>,
 }
 
-/// 工具调用副作用声明 — 与 streaming_dispatch 分类对齐
+/// 工具调用副作用声明 — 与原 streaming_dispatch 分类对齐（该模块已随 S4 退役，
+/// 本声明经 L0 常驻）
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SideEffectDecl {

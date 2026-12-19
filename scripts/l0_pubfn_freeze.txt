@@ -61,6 +61,8 @@ mca/price_vector::from_parts
 mca/price_vector::input_price
 mca/price_vector::is_empty
 mca/price_vector::new
+memory/archive_monotonicity::as_str
+memory/archive_monotonicity::parse_tier
 memory/archive_monotonicity::assert_archive_monotonicity
 memory/archive_monotonicity::new
 memory/experience_card::default_root
@@ -168,7 +170,6 @@ seams/parliament_policy::version
 seams/policy::is_valid
 seams/policy::is_valid
 seams/policy::version
-seams/prefetch::version
 seams/recall_quota::fallback_to_static
 seams/recall_quota::is_learned
 seams/recall_quota::is_static
@@ -291,3 +292,57 @@ spec/tool_result::with_truncated  # W4 截断 builder
 spec/tool_result::from_legacy_err  # W4 前缀解析脚手架(随 legacy execute 退役)
 spec/tool_result::from_legacy_err  # W4 同名第二定义点(ToolExecStatus::from_legacy_err;multiset 纪律)
 spec/tool_result::error_text  # W4 legacy 风格文案重构(迁移期兼容面)
+# A14/L5：L0 知识、正式证据与工具访问契约的公开纯函数面。
+spec/formal_dtos::as_str
+spec/formal_dtos::is_allowed
+spec/formal_dtos::is_in_scope
+spec/formal_dtos::new
+spec/formal_dtos::new
+spec/formal_dtos::new
+spec/formal_dtos::new
+spec/formal_dtos::new
+spec/formal_dtos::new
+spec/formal_dtos::with_nodes_and_edges
+spec/formal_props::as_str
+spec/formal_props::from_results
+spec/formal_props::get
+spec/formal_props::iter
+spec/formal_props::new
+spec/formal_props::validate_shadow
+spec/formal_props::validate_strict
+spec/knowledge::as_str
+spec/knowledge::as_str
+spec/knowledge::as_str
+spec/knowledge::is_archived
+spec/knowledge::is_current
+spec/knowledge::is_historical
+spec/knowledge::mark_historical
+spec/knowledge::new
+spec/knowledge::new
+spec/knowledge::new
+spec/knowledge::new
+spec/knowledge::new
+spec/knowledge::new
+spec/knowledge::with_temporal_meta
+spec/tool_access::conflicts
+spec/tool_access::endpoint
+spec/tool_access::env
+spec/tool_access::has_unknown
+spec/tool_access::insert
+spec/tool_access::insert_read
+spec/tool_access::insert_write
+spec/tool_access::is_empty
+spec/tool_access::is_exclusive
+spec/tool_access::iter
+spec/tool_access::len
+spec/tool_access::path
+spec/tool_access::process
+spec/tool_access::read
+spec/tool_access::reads
+spec/tool_access::unknown
+spec/tool_access::with_inserted
+spec/tool_access::with_read
+spec/tool_access::with_write
+spec/tool_access::write
+spec/tool_access::writes
+spec/l5_error::to_workflow_message  # W-V7 P3: RetryClass 五分类 -> WorkflowError 信封的集中映射(L5 错误分类契约 spec 5.2.1)

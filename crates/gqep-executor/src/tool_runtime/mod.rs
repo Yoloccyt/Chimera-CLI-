@@ -1,7 +1,7 @@
-//! 工具运行时执行面（T2-3 / T2-4 / T1-2）— 强制四环派发链
+//! `SandBoxedDispatchChain` 执行面（T2-3 / T2-4 / T1-2）— 强制四环派发链
 //!
 //! `policy → sandbox → route → transport`，任何前一环拒绝都不会触达后续环。
-//! 组装入口唯一：`DispatcherBuilder::build()`；生产接线唯一：`ToolRuntime::new()`。
+//! 组装入口唯一：`DispatcherBuilder::build()`；生产接线唯一：`SandBoxedDispatchChain::new()`。
 
 pub mod batch;
 pub mod chain;
@@ -20,5 +20,5 @@ pub use dispatch::{
     DispatchRequest, DispatchRequestRef, ToolDispatcher,
 };
 pub use inproc::InProcDispatcher;
-pub use runtime::ToolRuntime;
+pub use runtime::SandBoxedDispatchChain;
 pub use sandbox_gate::{AllowAllSandboxGate, SandboxGate, SeccoreSandboxGate};

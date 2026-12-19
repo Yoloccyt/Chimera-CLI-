@@ -567,6 +567,10 @@ pub enum MasError {
     },
 
     // === 系统兜底(1 个)===
+    /// AgentRunner 未配置 — 生产委托执行前必须显式注入执行端口
+    #[error("AgentRunner not configured: inject an explicit runner before delegation")]
+    RunnerNotConfigured,
+
     /// 内部错误 — 兜底变体,用于未分类的内部错误
     ///
     /// 触发场景:不应发生的内部不变量违反、状态机不一致等。
@@ -596,10 +600,15 @@ impl MasError {
     ///
     /// ## 使用示例
     ///
-    /// ```ignore
-    /// match err {
-    ///     e if e.is_recoverable() => retry_or_fallback(e),
-    ///     e => escalate(e), // 不可恢复:终止或上报治理层
+    /// ```
+    /// use chimera_mas::error::MasError;
+    ///
+    /// fn handle(err: MasError) {
+    ///     if err.is_recoverable() {
+    ///         // 调用方实施重试或降级
+    ///     } else {
+    ///         // 不可恢复:终止或上报治理层
+    ///     }
     /// }
     /// ```
     pub fn is_recoverable(&self) -> bool {
@@ -646,7 +655,18 @@ impl MasError {
             | Self::R2FreezeViolation { .. }
             | Self::R1ShadowRollbackFailed { .. }
             | Self::ProviderAlreadyRegistered { .. }
+            | Self::RunnerNotConfigured
             | Self::Internal(_) => false,
+        }
+    }
+}
+
+impl nexus_contracts::safety::errors::Recoverable for MasError {
+    fn recovery_strategy(&self) -> nexus_contracts::safety::errors::RecoveryStrategy {
+        if self.is_recoverable() {
+            nexus_contracts::safety::errors::RecoveryStrategy::RetryWithBackoff
+        } else {
+            nexus_contracts::safety::errors::RecoveryStrategy::FailFast
         }
     }
 }

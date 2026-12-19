@@ -24,8 +24,8 @@
 //! # 影子模式（W16 门禁）
 //! `ShadowScheduler` 记录每条决策输入与输出,[`ShadowLog::replay`] 逐条重放;
 //! **良构决策序列**下结果与原始逐位一致（Ω₂ 确定性,门禁 100% 可回放）,
-//! 非良构决策被计入 `ReplayReport::mismatched` 而非静默丢弃
-//! （良构定义与四类不可复现决策见 [`ShadowLog::replay`] 文档）。
+//! 非良构决策被计入 `ReplayReport::mismatched` 而非静默丢弃;
+//! 旧日志缺少完整输入计入 `ReplayReport::unreplayable` 并置 `replayable=false`。
 //!
 //! # 红线
 //! `#![forbid(unsafe_code)]` 由 crate 顶层保证;依赖仅 L0/L1（内部 3 个 ≤6 门禁）;
@@ -41,13 +41,14 @@ pub mod broker_guardrail;
 #[cfg(feature = "claim_pilot")]
 pub mod claim_pilot;
 pub mod error;
+pub mod plan;
 pub mod scheduler;
 pub mod shadow;
 pub mod types;
 
 pub use broker_guardrail::ClaimRateGovernor;
 pub use error::SchedError;
-pub use scheduler::{PeerScheduler, SimplePeerScheduler};
+pub use scheduler::{PeerScheduler, SchedulerStats, SimplePeerScheduler};
 pub use shadow::{ShadowDecision, ShadowLog, ShadowScheduler};
 pub use types::{
     ClaimOutcome, DenyReason, Lease, Priority, Quota, RenewOutcome, ShouldRunVerdict, TaskId,

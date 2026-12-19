@@ -36,7 +36,7 @@ use crate::permission::{self, PermissionCtx};
 /// `json` flag(Task 1.7):`true` 时各子命令输出 JSON envelope。
 /// `perm`(Task 1.11):仅 `mcp call` 消费,用于破坏性操作前确认。
 /// `dry_run`(Task 2.2):仅 `mcp call` 消费,`true` 时只输出预览不执行。
-/// `runtime`(ADR-273):仅 `mcp call` 消费 —— 组合根**唯一** ToolRuntime，
+/// `runtime`(ADR-273):仅 `mcp call` 消费 —— 组合根**唯一** SandBoxedDispatchChain，
 /// 用于执行前的 policy + sandbox 准入前置（`list/inspect/serve` 传 `None`，
 /// 三者分类为 NoContext，不付装配税）。
 pub async fn execute(
@@ -45,7 +45,7 @@ pub async fn execute(
     json: bool,
     perm: &PermissionCtx,
     dry_run: bool,
-    runtime: Option<&gqep_executor::tool_runtime::ToolRuntime>,
+    runtime: Option<&gqep_executor::tool_runtime::SandBoxedDispatchChain>,
 ) -> Result<()> {
     tracing::info!(?action, dry_run, "MCP 量子网格管理操作");
 
@@ -277,7 +277,7 @@ async fn call_tool(
     perm: &PermissionCtx,
     json: bool,
     dry_run: bool,
-    runtime: Option<&gqep_executor::tool_runtime::ToolRuntime>,
+    runtime: Option<&gqep_executor::tool_runtime::SandBoxedDispatchChain>,
 ) -> Result<()> {
     // Task 1.11.4:破坏性操作前调用 confirm(MCP 工具可能执行任意代码)
     let details = format!("Server: {server}, Tool: {tool}, Args: {:?}", args);
@@ -288,7 +288,7 @@ async fn call_tool(
         );
     }
 
-    // ADR-273：命令面安全前置 —— 复用组合根**唯一** ToolRuntime 的 policy+sandbox 两环。
+    // ADR-273：命令面安全前置 —— 复用组合根**唯一** SandBoxedDispatchChain 的 policy+sandbox 两环。
     //
     // WHY 在 confirm 之后：confirm 是「用户意图」闸门，policy/sandbox 是「机器规则」
     // 闸门，两道独立 —— 用户同意不能替代策略放行，策略放行也不能替代用户同意。
@@ -303,7 +303,7 @@ async fn call_tool(
     runtime
         .ok_or_else(|| {
             ChimeraCliError::EngineError(
-                "内部装配错误：mcp call 缺少 ToolRuntime（分类应为 FullContext）".into(),
+                "内部装配错误：mcp call 缺少 SandBoxedDispatchChain（分类应为 FullContext）".into(),
             )
         })?
         .admit(&admission_req)

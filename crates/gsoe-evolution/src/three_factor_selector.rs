@@ -12,8 +12,14 @@
 //! 三因子归一化(各维度最大值 + 防除零 `1e-8`)、utility = Q+P+N + `exploration_weight·UCB`
 //! − 冷却系数、`ucb_bonus` = 未访问 `f32::MAX`(已访问 `√(2·ln(N)/n)`)、`cooling_factor` =
 //! `cooling_coefficient·ln(N)`,`softmax_sample` 减最大值归一化 + NaN/非有限回退 argmax。
-//! 唯一差异为**增强而非缺失**:文档用 `sort_by` 把 MAX 前置,本实现改为 `select()`
-//! 内对 UCB MAX 节点显式早返回(数值等价且避免全量排序,红线 R8 `select_nth_unstable` 对齐)。
+//! 唯一差异为**增强而非缺失**:①文档用 `sort_by` 把 MAX 前置 + Softmax,本实现改为
+//! `select()` 内**把采样限制在未访问组**(组内分值全相等 ⇒ 概率均分 ⇒ RNG 在首轮即
+//! 生效)。二者数值等价:文档路径下 MAX 项的 Softmax 权重同为 `exp(0)=1`、已访问项
+//! 权重为 `exp(-∞)=0`,概率质量同样全部落在未访问组;但旧实现的「find 第一个 MAX」
+//! 与之**不等价**(恒取候选序首个 ⇒ RNG 首轮完全失效),ADR-359 D-16 已修;
+//! ②Task 7 起 visit 计数经 `VisitStore` 间接——`Owned`(默认,语义与文档逐字
+//! 一致)或 `Shared`(生产接线:与变体/父本订阅器共享同一有界 `EvolutionFeedbackState`,
+//! 使 ParentSelected 反馈真实影响后续选择,visit map 上限 1024 LRU)。
 //!
 //! # 核心职责
 //!
@@ -29,9 +35,58 @@
 //! - **消费 L0**: 消费 `nexus_contracts::ExperienceCard / ThreeFactorScore`
 
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use nexus_contracts::ExperienceCard;
 use rand::Rng;
+
+use crate::operators::feedback::{lock_feedback_state, EvolutionFeedbackState};
+
+/// 可注入随机源：评分与选择逻辑不依赖具体 RNG。
+pub trait RandomSource {
+    /// 生成 `[0, 1)` 浮点数。
+    fn next_unit(&mut self) -> f32;
+    /// 生成 `[0, len)` 索引；空范围返回 0。
+    fn random_index(&mut self, len: usize) -> usize;
+}
+
+impl<R: Rng + ?Sized> RandomSource for R {
+    fn next_unit(&mut self) -> f32 {
+        self.gen()
+    }
+
+    fn random_index(&mut self, len: usize) -> usize {
+        if len <= 1 {
+            0
+        } else {
+            self.gen_range(0..len)
+        }
+    }
+}
+
+/// 从显式随机源生成 `[0, 1)` 浮点数。
+pub fn random_unit<R: RandomSource + ?Sized>(rng: &mut R) -> f32 {
+    rng.next_unit()
+}
+
+/// 从显式随机源生成 `[0, len)` 索引。
+pub fn random_index<R: RandomSource + ?Sized>(rng: &mut R, len: usize) -> usize {
+    rng.random_index(len)
+}
+
+/// visit 计数存储 — Task 7 双态接线。
+///
+/// - `Owned`:选择器自有的无界 HashMap（单机/测试默认;语义与设计文档 §10.2 逐字一致）。
+/// - `Shared`:与变体/父本订阅器共享的有界 [`EvolutionFeedbackState`]（生产接线,
+///   map 上限 1024 LRU）。订阅器写入的 ParentSelected 访问计数经此被选择器
+///   UCB/冷却读取,使父本反馈真实影响后续 parent/operator 选择。
+enum VisitStore {
+    Owned {
+        counts: HashMap<String, u32>,
+        total: u32,
+    },
+    Shared(Arc<Mutex<EvolutionFeedbackState>>),
+}
 
 /// 三因子父本选择器 — UCB + Softmax + 冷却
 pub struct ThreeFactorSelector {
@@ -39,10 +94,8 @@ pub struct ThreeFactorSelector {
     exploration_weight: f32,
     /// 冷却系数（随总访问数增长，抑制过度选择）
     cooling_coefficient: f32,
-    /// 节点访问计数（node_id → 被选次数）
-    visit_counts: HashMap<String, u32>,
-    /// 总访问次数
-    total_visits: u32,
+    /// 节点访问计数存储（node_id → 被选次数 + 总次数）
+    store: VisitStore,
     /// Softmax 温度（钳制 ≥ 0.1，数值稳定）
     temperature: f32,
 }
@@ -57,62 +110,79 @@ impl ThreeFactorSelector {
         Self {
             exploration_weight,
             cooling_coefficient,
-            visit_counts: HashMap::new(),
-            total_visits: 0,
+            store: VisitStore::Owned {
+                counts: HashMap::new(),
+                total: 0,
+            },
             temperature: temperature.max(0.1),
         }
     }
 
-    /// 选择父本 — 三因子归一化 + UCB + 冷却 → Softmax 采样
+    /// 切换为共享反馈状态存储（Task 7 生产接线；consume self 与 `new` 链式对称）。
     ///
-    /// 返回选中的卡片（更新 visit_counts 与 total_visits）。
+    /// 共享后 `register_visit` / `visit_count` / `total_visits` 全部读写组合根
+    /// 注入的同一有界状态:订阅器对 ParentSelected 的写入与选择器读取同源。
+    pub fn with_shared_state(mut self, state: Arc<Mutex<EvolutionFeedbackState>>) -> Self {
+        self.store = VisitStore::Shared(state);
+        self
+    }
+
+    /// 选择父本 — 三因子归一化 + UCB + 冷却 → Softmax 采样。
     pub fn select(&mut self, candidates: &[ExperienceCard]) -> Option<ExperienceCard> {
+        self.select_with_rng(candidates, &mut rand::thread_rng())
+    }
+
+    /// 使用显式随机源选择父本；相同候选、状态与种子得到相同选择。
+    pub fn select_with_rng<R: RandomSource + ?Sized>(
+        &mut self,
+        candidates: &[ExperienceCard],
+        rng: &mut R,
+    ) -> Option<ExperienceCard> {
         if candidates.is_empty() {
             return None;
         }
-        // 三因子归一化基准（各维度最大值，防除零 max(1e-8)）
+        let scored = self.score_candidates(candidates);
+        let selected = self.softmax_sample(&scored, rng)?;
+        self.register_visit(&selected.node_id);
+        Some(selected)
+    }
+
+    /// 纯评分：归一化三因子并叠加 UCB 与冷却，不修改任何状态。
+    pub fn score_candidates(&self, candidates: &[ExperienceCard]) -> Vec<(ExperienceCard, f32)> {
         let max_quality = candidates
             .iter()
-            .map(|c| c.three_factor.quality)
+            .map(|card| card.three_factor.quality)
             .fold(0.0f32, f32::max)
             .max(1e-8);
         let max_progress = candidates
             .iter()
-            .map(|c| c.three_factor.progress.abs())
+            .map(|card| card.three_factor.progress.abs())
             .fold(0.0f32, f32::max)
             .max(1e-8);
         let max_novelty = candidates
             .iter()
-            .map(|c| c.three_factor.novelty)
+            .map(|card| card.three_factor.novelty)
             .fold(0.0f32, f32::max)
             .max(1e-8);
 
-        // 计算各候选 utility（纯函数，铁律4）
-        let scored: Vec<(ExperienceCard, f32)> = candidates
+        candidates
             .iter()
-            .map(|c| {
-                let normalized = c
-                    .three_factor
-                    .normalize(max_quality, max_progress, max_novelty);
-                let ucb_bonus = self.ucb_bonus(&c.node_id);
-                // UCB 未访问节点优先（MAX）
+            .map(|card| {
+                let normalized =
+                    card.three_factor
+                        .normalize(max_quality, max_progress, max_novelty);
+                let ucb_bonus = self.ucb_bonus(&card.node_id);
                 if ucb_bonus == f32::MAX {
-                    return (c.clone(), f32::MAX);
+                    return (card.clone(), f32::MAX);
                 }
-                let cooling = self.cooling_factor();
                 let utility = normalized.quality
                     + normalized.progress
                     + normalized.novelty
                     + ucb_bonus * self.exploration_weight
-                    - cooling;
-                (c.clone(), utility)
+                    - self.cooling_factor();
+                (card.clone(), utility)
             })
-            .collect();
-
-        // Softmax 温度采样
-        let selected = self.softmax_sample(&scored)?;
-        self.register_visit(&selected.node_id);
-        Some(selected)
+            .collect()
     }
 
     /// 注册一次节点访问 — 计数同步入口(§16.4 ParentSelected 消费接线)
@@ -120,76 +190,116 @@ impl ThreeFactorSelector {
     /// 外部选择路径(如 L10 组合根发布的 ParentSelected 事件)经事件订阅器
     /// 调用本方法,使 visit_counts/total_visits 与 select() 内部选择同步演化,
     /// 保持 UCB bonus 探索/利用平衡的一致性。
+    ///
+    /// Task 7:`Shared` 存储下本方法写入共享有界反馈状态(LRU 1024),
+    /// 与订阅器写入同源;`Owned` 存储保持自有 map(测试/单机语义不变)。
     pub fn register_visit(&mut self, node_id: &str) {
-        *self.visit_counts.entry(node_id.to_string()).or_insert(0) += 1;
-        self.total_visits += 1;
+        match &mut self.store {
+            VisitStore::Owned { counts, total } => {
+                let count = counts.entry(node_id.to_string()).or_insert(0);
+                *count = count.saturating_add(1);
+                *total = total.saturating_add(1);
+            }
+            VisitStore::Shared(state) => {
+                lock_feedback_state(state).record_visit(node_id);
+            }
+        }
     }
 
     /// UCB 探索 bonus — 未访问节点返回 MAX，否则 √(2·ln(N)/n)
     fn ucb_bonus(&self, node_id: &str) -> f32 {
-        let visits = self.visit_counts.get(node_id).copied().unwrap_or(0);
+        let visits = self.visit_count(node_id);
         if visits == 0 {
             return f32::MAX;
         }
-        if self.total_visits == 0 {
+        let total = self.total_visits();
+        if total == 0 {
             return 0.0;
         }
-        (2.0 * (self.total_visits as f32).ln() / visits as f32).sqrt()
+        (2.0 * (total as f32).ln() / visits as f32).sqrt()
     }
 
     /// 冷却因子 — cooling_coefficient × ln(总访问数)
     fn cooling_factor(&self) -> f32 {
-        if self.total_visits == 0 {
+        let total = self.total_visits();
+        if total == 0 {
             return 0.0;
         }
-        self.cooling_coefficient * (self.total_visits as f32).ln().max(0.0)
+        self.cooling_coefficient * (total as f32).ln().max(0.0)
     }
 
     /// Softmax 温度采样 — 减最大值归一化 + NaN/非有限回退 argmax（数值稳定）
-    fn softmax_sample(&self, scored: &[(ExperienceCard, f32)]) -> Option<ExperienceCard> {
+    ///
+    /// # 未访问节点的探索优先（ADR-359 D-16）
+    /// `ucb_bonus = f32::MAX` 表示「未访问 ⇒ 探索优先」。本方法据此把采样**限制在
+    /// 未访问组内**：组内分值全相等（皆为 MAX）⇒ 概率均分 ⇒ 由 RNG 决定命中哪一个。
+    ///
+    /// WHY 不早退取第一个 MAX（旧实现）：同分 MAX 组在 Softmax 下本应等权，早退却恒取
+    /// 候选序首个 ⇒ RNG 在首轮完全失效（`select_with_rng` 声明的「相同候选、状态与
+    /// 种子得到相同选择」退化为恒定首项），首轮探索退化为固定的候选顺序 —— 与
+    /// 《统一架构设计》§10.2「sort_by 把 MAX 前置 + Softmax 采样」的语义不等价
+    /// （审计 D-16）。
+    ///
+    /// WHY 限制在组内而非全体 softmax：已访问节点的权重在全体 softmax 下是
+    /// `exp(-∞) ≈ 0`（浮点下溢），但**不严格为 0** ⇒ 仍存在命中已访问节点的极小
+    /// 概率；限制在组内使「未访问优先」成为**绝对**不变式（与旧实现的语义一致）。
+    fn softmax_sample<R: RandomSource + ?Sized>(
+        &self,
+        scored: &[(ExperienceCard, f32)],
+        rng: &mut R,
+    ) -> Option<ExperienceCard> {
         if scored.is_empty() {
             return None;
         }
-        // 处理 UCB MAX 优先节点（直接返回第一个 MAX）
-        if let Some((card, _)) = scored.iter().find(|(_, s)| *s == f32::MAX) {
-            return Some(card.clone());
-        }
+        // 未访问组（UCB bonus = MAX）优先：只在组内采样。
+        let unexplored: Vec<&(ExperienceCard, f32)> =
+            scored.iter().filter(|(_, s)| *s == f32::MAX).collect();
+        let pool: Vec<&(ExperienceCard, f32)> = if unexplored.is_empty() {
+            scored.iter().collect()
+        } else {
+            unexplored
+        };
         // Softmax: 减最大值防溢出
-        let max_utility = scored.iter().map(|(_, s)| *s).fold(f32::MIN, f32::max);
-        let exp_scores: Vec<f32> = scored
+        let max_utility = pool.iter().map(|(_, s)| *s).fold(f32::MIN, f32::max);
+        let exp_scores: Vec<f32> = pool
             .iter()
             .map(|(_, s)| ((s - max_utility) / self.temperature).exp())
             .collect();
         let sum_exp: f32 = exp_scores.iter().sum();
         // 数值不稳定回退到 argmax
         if sum_exp.is_nan() || sum_exp <= 0.0 || !sum_exp.is_finite() {
-            return scored
+            return pool
                 .iter()
                 .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
                 .map(|(c, _)| c.clone());
         }
         // 轮盘赌采样
         let probs: Vec<f32> = exp_scores.iter().map(|e| e / sum_exp).collect();
-        let mut rng = rand::thread_rng();
-        let sample: f32 = rng.gen();
+        let sample: f32 = random_unit(rng);
         let mut cumsum = 0.0;
         for (i, prob) in probs.iter().enumerate() {
             cumsum += prob;
             if sample <= cumsum {
-                return Some(scored[i].0.clone());
+                return Some(pool[i].0.clone());
             }
         }
-        scored.last().map(|(c, _)| c.clone())
+        pool.last().map(|(c, _)| c.clone())
     }
 
     /// 总访问次数只读访问（可观测性）
     pub fn total_visits(&self) -> u32 {
-        self.total_visits
+        match &self.store {
+            VisitStore::Owned { total, .. } => *total,
+            VisitStore::Shared(state) => lock_feedback_state(state).total_visits(),
+        }
     }
 
     /// 节点访问计数只读访问（可观测性）
     pub fn visit_count(&self, node_id: &str) -> u32 {
-        self.visit_counts.get(node_id).copied().unwrap_or(0)
+        match &self.store {
+            VisitStore::Owned { counts, .. } => counts.get(node_id).copied().unwrap_or(0),
+            VisitStore::Shared(state) => lock_feedback_state(state).visit_count(node_id),
+        }
     }
 }
 
@@ -226,6 +336,21 @@ mod tests {
             token_evidence_ids: Vec::new(),
             segment_id: None,
             metadata: CardMetadata::default(),
+        }
+    }
+
+    struct FixedRng {
+        unit: f32,
+        index: usize,
+    }
+
+    impl RandomSource for FixedRng {
+        fn next_unit(&mut self) -> f32 {
+            self.unit
+        }
+
+        fn random_index(&mut self, len: usize) -> usize {
+            self.index.min(len.saturating_sub(1))
         }
     }
 
@@ -359,6 +484,114 @@ mod tests {
     }
 
     #[test]
+    fn explicit_rng_replays_the_same_selection() {
+        let candidates = [card("first", 0.5, 0.0, 0.5), card("second", 0.5, 0.0, 0.5)];
+        let mut selector = ThreeFactorSelector::new(0.0, 0.0, 1.0);
+        selector.register_visit("first");
+        selector.register_visit("second");
+
+        let first = selector
+            .select_with_rng(
+                &candidates,
+                &mut FixedRng {
+                    unit: 0.1,
+                    index: 0,
+                },
+            )
+            .expect("固定随机源应选出父本");
+        let second = selector
+            .select_with_rng(
+                &candidates,
+                &mut FixedRng {
+                    unit: 0.9,
+                    index: 1,
+                },
+            )
+            .expect("固定随机源应选出父本");
+        assert_eq!(first.node_id.as_ref(), "first");
+        assert_eq!(second.node_id.as_ref(), "second");
+    }
+
+    #[test]
+    fn scoring_does_not_mutate_selection_state() {
+        let selector = ThreeFactorSelector::new(1.414, 0.1, 1.0);
+        let candidates = [card("first", 0.8, 0.1, 0.4), card("second", 0.3, 0.2, 0.9)];
+        let first = selector.score_candidates(&candidates);
+        let second = selector.score_candidates(&candidates);
+
+        assert_eq!(selector.total_visits(), 0);
+        assert_eq!(selector.visit_count("first"), 0);
+        assert_eq!(selector.visit_count("second"), 0);
+        for ((left_card, left_score), (right_card, right_score)) in first.iter().zip(&second) {
+            assert_eq!(left_card.node_id, right_card.node_id);
+            assert_eq!(left_score, right_score);
+        }
+    }
+
+    #[test]
+    fn visit_counters_saturate_instead_of_wrapping() {
+        let mut selector = ThreeFactorSelector::new(1.0, 0.1, 1.0);
+        if let VisitStore::Owned { counts, total } = &mut selector.store {
+            counts.insert("node".into(), u32::MAX);
+            *total = u32::MAX;
+        } else {
+            panic!("默认构造应为 Owned 存储");
+        }
+
+        selector.register_visit("node");
+
+        assert_eq!(selector.visit_count("node"), u32::MAX);
+        assert_eq!(selector.total_visits(), u32::MAX);
+    }
+
+    #[test]
+    fn shared_store_reads_and_writes_feedback_state() {
+        // Task 7 接线:Shared 存储下选择器与订阅器读写同一有界状态。
+        let state = Arc::new(Mutex::new(EvolutionFeedbackState::new()));
+        let mut selector =
+            ThreeFactorSelector::new(1.0, 0.1, 1.0).with_shared_state(Arc::clone(&state));
+
+        // 订阅器侧写入(ParentSelected 消费路径)
+        state.lock().unwrap().record_visit("node-parent");
+        state.lock().unwrap().record_visit("node-parent");
+        assert_eq!(selector.visit_count("node-parent"), 2, "选择器读共享状态");
+        assert_eq!(selector.total_visits(), 2);
+
+        // 选择器侧写入(select 内部 register_visit 路径)
+        selector.register_visit("op-Draft");
+        assert_eq!(
+            state.lock().unwrap().visit_count("op-Draft"),
+            1,
+            "写回同一状态"
+        );
+
+        // UCB bonus 基于共享计数:已访问节点不再享受 MAX 优先
+        let c = card("node-parent", 0.9, 0.1, 0.5);
+        let scored = selector.score_candidates(std::slice::from_ref(&c));
+        assert_ne!(scored[0].1, f32::MAX, "已访问父本不再是未探索态");
+    }
+
+    #[test]
+    fn shared_store_bounded_by_feedback_lru() {
+        // 共享状态的 visit map 有 1024 上限(D-09):选择器写入同样受 LRU 约束。
+        let state = Arc::new(Mutex::new(EvolutionFeedbackState::new()));
+        let mut selector =
+            ThreeFactorSelector::new(1.0, 0.1, 1.0).with_shared_state(Arc::clone(&state));
+        for i in 0..crate::operators::feedback::VISIT_MAP_CAP {
+            selector.register_visit(&format!("node-{i}"));
+        }
+        let guard = state.lock().unwrap();
+        assert_eq!(
+            guard.visit_map_len(),
+            crate::operators::feedback::VISIT_MAP_CAP
+        );
+        assert_eq!(
+            guard.total_visits(),
+            crate::operators::feedback::VISIT_MAP_CAP as u32
+        );
+    }
+
+    #[test]
     fn exploration_weight_encourages_under_visited_node() {
         // UCB 已访问节点回归 √(2·ln(N)/n):访问越少节点 bonus 越高,
         // 高 exploration_weight(区别于冷却)可在利用之外维持探索。
@@ -382,5 +615,37 @@ mod tests {
             "under",
             "高 exploration_weight 应补偿低分但欠访问节点"
         );
+    }
+    /// D-16:首轮(候选全未访问)必须由 RNG 决定命中哪一个,不能恒取候选序首个。
+    ///
+    /// WHY:旧实现对 UCB MAX 早退取首个 ⇒ `select_with_rng` 声明的「相同候选、状态与
+    /// 种子得到相同选择」退化为恒定首项,首轮探索退化为候选顺序(与《统一架构设计》
+    /// §10.2「sort_by 把 MAX 前置 + Softmax 采样」不等价)。
+    #[test]
+    fn first_round_sampling_is_rng_driven_not_candidate_order() {
+        let c1 = card("n1", 0.1, 0.0, 0.1);
+        let c2 = card("n2", 0.9, 0.5, 0.9);
+        let mut low = ThreeFactorSelector::new(1.414, 0.0, 1.0);
+        let first = low
+            .select_with_rng(
+                &[c1.clone(), c2.clone()],
+                &mut FixedRng {
+                    unit: 0.0,
+                    index: 0,
+                },
+            )
+            .expect("选择成功");
+        let mut high = ThreeFactorSelector::new(1.414, 0.0, 1.0);
+        let second = high
+            .select_with_rng(
+                &[c1.clone(), c2.clone()],
+                &mut FixedRng {
+                    unit: 0.99,
+                    index: 0,
+                },
+            )
+            .expect("选择成功");
+        assert_eq!(first.node_id.as_ref(), "n1", "RNG 落在低位分位 ⇒ 命中前项");
+        assert_eq!(second.node_id.as_ref(), "n2", "RNG 落在高位分位 ⇒ 命中后项");
     }
 }

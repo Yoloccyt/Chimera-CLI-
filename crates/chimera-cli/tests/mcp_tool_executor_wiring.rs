@@ -11,12 +11,19 @@
 #![allow(deprecated)] // McpToolExecutor/CompositeToolExecutor 于 W2 退役；proptest 段仍直测其固有行为
 #![forbid(unsafe_code)]
 
-use chimera_cli::composition::build;
+use std::sync::Arc;
+
+use chimera_cli::composition::{build, tool_runtime_policy};
 use chimera_cli::config_types::{
     McpConfig, McpServerConfig, ToolPolicyAction, ToolPolicyConfig, ToolPolicyRuleDef,
 };
 use chimera_cli::ChimeraConfig;
+use gqep_executor::tool_plane::{
+    BoundedToolScheduler, ToolInvocation, ToolOrigin, ToolPriority, ToolRegistry, ToolRuntime,
+    ToolRuntimeConfig, ToolStatus,
+};
 use gqep_executor::tool_runtime::{DispatchError, DispatchRequest};
+use tokio_util::sync::CancellationToken;
 
 /// 带 mcp server 注册的配置（TEST-NET-1 文档段地址——SSRF 白名单放行，
 /// 且 InProcessClient 默认传输下全程零 socket）。
@@ -63,13 +70,16 @@ async fn unregistered_server_fails_with_route_text() {
     };
     let result = ctx.tool_runtime.dispatch(&req).await;
     match &result {
-        Err(DispatchError::Transport(msg)) => {
+        // W4b（V11 / ADR-325 D6）：typed 链下注册表 miss 按真实层归因回
+        // `Route` 变体（W2 期被 InProc 一刀切盖成 `Transport` 的层型精度
+        // 缺陷在此收口；"tool not found" 语义段保留）。
+        Err(DispatchError::Route(msg)) => {
             assert!(
-                msg.contains("route: tool not found"),
+                msg.contains("tool not found"),
                 "错误文案须携带 route 语义段（tool_plane 注册表 miss 归因），实际: {msg}"
             );
         }
-        other => panic!("未注册 server 应归因 Transport（adapter route: 文案），实际: {other:?}"),
+        other => panic!("未注册 server 应归因 Route 层（typed 精确归因），实际: {other:?}"),
     }
 }
 
@@ -90,9 +100,10 @@ async fn url_server_fails_loud_not_fake_success() {
     };
     let result = ctx.tool_runtime.dispatch(&req).await;
     match &result {
-        Err(DispatchError::Transport(msg)) => {
+        // W4b（V11）：typed 链下归因 Route 变体（层型精度收口，语义不变）。
+        Err(DispatchError::Route(msg)) => {
             assert!(
-                msg.contains("route: tool not found"),
+                msg.contains("tool not found"),
                 "url 型 server 必须 fail-loud（不再伪造 success:true），实际: {msg}"
             );
         }
@@ -100,13 +111,14 @@ async fn url_server_fails_loud_not_fake_success() {
             "url 型 server 不得返回模拟成功（病灶 P2 已根除），实得: {:?}",
             outcome.content_json
         ),
-        other => panic!("url 型 fail-loud 应归因 Transport，实际: {other:?}"),
+        other => panic!("url 型 fail-loud 应归因 Route 层，实际: {other:?}"),
     }
 }
 
 /// 集成 3（W2 回归）：非 mcp 未知工具经 adapter → tool_plane 注册表 miss 失败。
-/// 原文案 `unknown builtin tool`（Composite builtin 分派）随模拟面退役；新文案
-/// `route: tool not found` 归因同源（transport 环把 delegate Err 包成 Transport）。
+/// 原文案 `unknown builtin tool`（Composite builtin 分派）随模拟面退役；
+/// W4b（V11）typed 链下归因 `Route` 变体（层型精度收口，"tool not found"
+/// 语义段保留）。
 #[tokio::test]
 async fn unknown_builtin_still_fails() {
     let cfg = config_with_mcp_server("docsrv", "http://192.0.2.55:8080");
@@ -117,13 +129,13 @@ async fn unknown_builtin_still_fails() {
     };
     let result = ctx.tool_runtime.dispatch(&req).await;
     match &result {
-        Err(DispatchError::Transport(msg)) => {
+        Err(DispatchError::Route(msg)) => {
             assert!(
-                msg.contains("route: tool not found"),
+                msg.contains("tool not found"),
                 "未知工具须携带 route 语义段，实际: {msg}"
             );
         }
-        other => panic!("unknown builtin 应归因 Transport，实际: {other:?}"),
+        other => panic!("unknown builtin 应归因 Route 层，实际: {other:?}"),
     }
 }
 
@@ -132,21 +144,37 @@ async fn unknown_builtin_still_fails() {
 #[tokio::test]
 async fn policy_rule_blocks_mcp_tool() {
     let cfg = config_with_deny_rule("mcp.gh.deploy");
-    let ctx = build(&cfg).expect("组合根装配应成功");
-    let req = DispatchRequest {
-        tool_name: "mcp.gh.deploy".to_string(),
-        args_json: "{}".to_string(),
-    };
-    let result = ctx.tool_runtime.dispatch(&req).await;
-    match &result {
-        Err(DispatchError::Policy(msg)) => {
-            assert!(
-                msg.contains("mcp.gh.deploy"),
-                "policy 拒绝文案须携带工具全名，实际: {msg}"
-            );
-        }
-        other => panic!("deny 规则应归因 Policy 环，实际: {other:?}"),
-    }
+    let (rules, action) = tool_runtime_policy(&cfg);
+    let policy = rules.into_iter().fold(
+        seccore::execpolicy::ExecPolicy::with_default_action(action),
+        |policy, rule| policy.add_rule(rule),
+    );
+    // 独立注册表避免进程级 SharedToolPlane 首装配置污染本用例；安全语义仍走
+    // 生产 ToolRuntime 的 policy-before-route 入口。
+    let runtime = ToolRuntime::new(
+        Arc::new(ToolRegistry::new()),
+        Arc::new(policy),
+        Arc::new(BoundedToolScheduler::new(1, 1, 8, 1)),
+        ToolRuntimeConfig::default(),
+    );
+    let outcome = runtime
+        .invoke(
+            ToolInvocation {
+                call_id: "policy-mcp".into(),
+                tool: "mcp.gh.deploy".into(),
+                args_json: "{}".into(),
+                timeout_ms: None,
+                priority: ToolPriority::Normal,
+                origin: ToolOrigin::Cli,
+                quest_id: None,
+                task_id: None,
+                approved: false,
+            },
+            &CancellationToken::new(),
+        )
+        .await;
+    assert_eq!(outcome.status, ToolStatus::Denied);
+    assert!(outcome.error.unwrap_or_default().contains("mcp.gh.deploy"));
 }
 
 /// 集成 5：沙箱层对 `mcp.*` 参数同样拦截（ADR-238 D4 对 mcp 生效）——注入形态
@@ -284,20 +312,19 @@ proptest! {
 // ===========================================================================
 //
 // 修复前的事实链：McpToolExecutor.declared_side_effects() 已返回配置表
-// （R10 WP-T1），但 ToolRuntime / exec_plan.rs 三装饰器只转发
+// （R10 WP-T1），但 SandBoxedDispatchChain / exec_plan.rs 三装饰器只转发
 // capability_of / declared_tools，批量声明表在装饰器链被静默丢弃 ⇒
 // `effective_side_effect` 第三优先级查表恒空 ⇒ MCP 工具恒判「可能写」
 // 整层串行（并行封顶 = 0）。以下测试锁住修复后的两条语义：
-// ① 声明表穿透全链（build() 组合根 → 装饰器 → ToolRuntime → Composite → Mcp）；
+// ① 声明表穿透全链（build() 组合根 → 装饰器 → SandBoxedDispatchChain → Composite → Mcp）；
 // ② 声明只读的工具在计划层内真并行，未声明仍保守串行（fail-closed 不放宽）。
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use chimera_cli::exec_plan::{OpTimeoutExecutor, RuntimeToolExecutor};
-use gqep_executor::tool_runtime::ToolRuntime;
+use gqep_executor::tool_runtime::SandBoxedDispatchChain;
 use gqep_executor::toolplan_runner::{PlanGuards, PlanRunner, ToolExecutor};
 use nexus_contracts::tool_plan::{SideEffectDecl, ToolNode, ToolOp, ToolPlan};
 
@@ -368,7 +395,7 @@ fn probe_plan(n: usize) -> ToolPlan {
 fn probe_chain(readonly_names: Vec<String>) -> (OpTimeoutExecutor, Arc<AtomicUsize>) {
     let probe = Arc::new(SideEffectProbeExecutor::new(readonly_names));
     let peak = Arc::clone(&probe.peak);
-    let runtime = ToolRuntime::with_optional_delegate(
+    let runtime = SandBoxedDispatchChain::with_optional_delegate(
         Some(probe as Arc<dyn ToolExecutor>),
         Vec::new(),
         seccore::execpolicy::PolicyAction::Allow,
@@ -405,7 +432,7 @@ async fn declared_side_effects_flow_through_full_decorator_chain() {
     assert_eq!(
         table.len(),
         1,
-        "声明表必须穿透装饰器链+ToolRuntime+CompositeToolExecutor 到达最外层，实得 {table:?}"
+        "声明表必须穿透装饰器链+SandBoxedDispatchChain+CompositeToolExecutor 到达最外层，实得 {table:?}"
     );
     assert_eq!(table[0].0, "mcp.docsrv.search");
     assert_eq!(table[0].1, SideEffectDecl::ReadOnly);
@@ -426,7 +453,7 @@ async fn declared_side_effects_flow_through_full_decorator_chain() {
 }
 
 /// 行为契约（解封正向）：声明只读的工具经生产构造入口 + 装饰器链后层内真并行。
-/// 修复前本测试必红——声明表在 ToolRuntime/装饰器层被丢弃，恒整层串行。
+/// 修复前本测试必红——声明表在 SandBoxedDispatchChain/装饰器层被丢弃，恒整层串行。
 #[tokio::test]
 async fn declared_readonly_tools_run_concurrent_through_production_chain() {
     let n = 4;

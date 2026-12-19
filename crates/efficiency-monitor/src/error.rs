@@ -3,6 +3,7 @@
 //! 遵循 §4.1 规范:库层用自定义 `thiserror` enum,不使用 `anyhow`。
 //! 这些错误覆盖监控器在事件订阅、告警发布与配置校验过程中的失败场景。
 
+use nexus_contracts::safety::errors::{Recoverable, RecoveryStrategy};
 use thiserror::Error;
 
 /// 监控器错误枚举
@@ -24,6 +25,15 @@ pub enum MonitorError {
         /// 错误原因(人类可读描述)
         reason: String,
     },
+}
+
+impl Recoverable for MonitorError {
+    fn recovery_strategy(&self) -> RecoveryStrategy {
+        match self {
+            Self::EventBus(_) => RecoveryStrategy::RetryWithBackoff,
+            Self::Config { .. } => RecoveryStrategy::FailFast,
+        }
+    }
 }
 
 #[cfg(test)]

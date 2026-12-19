@@ -43,7 +43,7 @@
 
 use std::path::PathBuf;
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 
 /// 顶层 CLI 解析结构
 ///
@@ -147,6 +147,15 @@ pub struct Cli {
     /// dry-run 检查在 permission prompt 之后,确保预览前仍经过权限确认。
     #[arg(long = "dry-run", global = true)]
     pub dry_run: bool,
+}
+
+/// 技能查询后的生命周期结果。
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum SkillOutcome {
+    /// 技能执行成功。
+    Success,
+    /// 技能执行失败。
+    Failure,
 }
 
 /// 一级子命令枚举
@@ -278,8 +287,24 @@ chimera wiki --limit 20 \"OMEGA 九定律\"        # 限制返回 20 条\n  \
 chimera --json wiki \"EventBus\"               # JSON 输出"
     )]
     Wiki {
-        /// 查询语句(自然语言)
-        query: String,
+        /// 查询语句(自然语言;与 --ingest/--anchors 互斥)
+        #[arg(required_unless_present_any = ["ingest", "anchors", "skills"], conflicts_with_all = ["ingest", "anchors", "skills"])]
+        query: Option<String>,
+        /// 从 Quest JSON 生成并沉淀 Wiki 条目,同时建立 ISCM 锚点
+        #[arg(long, value_name = "QUEST_JSON", conflicts_with_all = ["query", "anchors", "skills"])]
+        ingest: Option<PathBuf>,
+        /// 查询指定知识实体的 ISCM 锚点
+        #[arg(long, value_name = "ENTITY", conflicts_with_all = ["query", "ingest", "skills"])]
+        anchors: Option<String>,
+        /// 按任务描述渐进加载技能索引与正文
+        #[arg(long, value_name = "QUERY", allow_hyphen_values = true, conflicts_with_all = ["query", "ingest", "anchors"])]
+        skills: Option<String>,
+        /// 记录本次技能执行结果并驱动生命周期状态转移
+        #[arg(long, value_enum, requires = "skills")]
+        skill_outcome: Option<SkillOutcome>,
+        /// 技能正文最大加载数量(默认 1)
+        #[arg(long, default_value_t = 1, requires = "skills")]
+        full_load: usize,
         /// 输出 JSON 格式(兼容保留；推荐全局位置 `chimera --json wiki ...`)
         #[arg(long)]
         json: bool,
@@ -289,6 +314,19 @@ chimera --json wiki \"EventBus\"               # JSON 输出"
         /// 用户可通过 `--limit 20` 扩大或 `--limit 1` 缩小。
         #[arg(long, default_value_t = 10)]
         limit: usize,
+    },
+    /// R2 解冻进化编排(仅 r2_unfreeze 构建)
+    #[cfg(feature = "r2_unfreeze")]
+    #[command(
+        long_about = "执行候选谱系、AEGIS、自我改进、EPTS、RTL Shadow 与严格形式化门。",
+        after_long_help = "EXAMPLES:\n  \
+chimera evolve --request evolve-request.json          # 按 JSON 请求执行\n  \
+chimera --json evolve --request evolve-request.json   # JSON 输出阶段摘要"
+    )]
+    Evolve {
+        /// 进化请求 JSON 文件
+        #[arg(long, value_name = "REQUEST_JSON")]
+        request: PathBuf,
     },
     /// Agent Grep — 双通道检索知识库与代码行为定位（Milestone B-5）
     #[command(

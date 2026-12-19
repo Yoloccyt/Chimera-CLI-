@@ -93,6 +93,8 @@ fn declarative_rules_map_to_execpolicy() {
     let cfg = config_with_policy(ToolPolicyConfig {
         default_action: ToolPolicyAction::Allow,
         rules: vec![deny_rule("rm"), deny_rule("git push")],
+        arbiter_total: None,
+        ..ToolPolicyConfig::default()
     });
     let (rules, action) = tool_runtime_policy(&cfg);
     assert_eq!(action, seccore::execpolicy::PolicyAction::Allow);
@@ -127,6 +129,63 @@ fn declarative_rules_map_to_execpolicy() {
     );
 }
 
+/// A11：历史名/canonical 名必须共享动作与 args_glob，且保持配置规则首次命中序。
+#[test]
+fn aliases_share_policy_action_args_and_rule_order() {
+    let cfg = config_with_policy(ToolPolicyConfig {
+        default_action: ToolPolicyAction::Allow,
+        rules: vec![
+            deny_rule("text.echo safe*"),
+            ToolPolicyRuleDef {
+                pattern: "echo.echo".to_string(),
+                action: ToolPolicyAction::Ask,
+            },
+        ],
+        ..ToolPolicyConfig::default()
+    });
+    let (rules, action) = tool_runtime_policy(&cfg);
+    let policy = rules.into_iter().fold(
+        seccore::execpolicy::ExecPolicy::with_default_action(action),
+        |policy, rule| policy.add_rule(rule),
+    );
+
+    for name in ["text.echo", "echo.echo"] {
+        assert_eq!(
+            policy.evaluate(name, &["safe-input".to_string()]),
+            seccore::execpolicy::PolicyAction::Deny,
+            "{name} 的历史/canonical 形态必须命中同一首条 Deny"
+        );
+        assert_eq!(
+            policy.evaluate(name, &["other-input".to_string()]),
+            seccore::execpolicy::PolicyAction::Ask,
+            "{name} 未命中首条 args_glob 时必须继续到下一条 Ask"
+        );
+    }
+}
+
+/// A11：MCP 点号配置与 canonical 斜杠发布名必须得到同判决。
+#[test]
+fn mcp_dotted_and_canonical_names_share_policy_action() {
+    let cfg = config_with_policy(ToolPolicyConfig {
+        default_action: ToolPolicyAction::Allow,
+        rules: vec![deny_rule("mcp.server.tool.name")],
+        ..ToolPolicyConfig::default()
+    });
+    let (rules, action) = tool_runtime_policy(&cfg);
+    let policy = rules.into_iter().fold(
+        seccore::execpolicy::ExecPolicy::with_default_action(action),
+        |policy, rule| policy.add_rule(rule),
+    );
+
+    for name in ["mcp.server.tool.name", "mcp:server/tool.name"] {
+        assert_eq!(
+            policy.evaluate(name, &[] as &[String]),
+            seccore::execpolicy::PolicyAction::Deny,
+            "MCP 双格式不得产生策略分叉: {name}"
+        );
+    }
+}
+
 // ============================================================
 // 3. 组合根集成：声明在四环链策略环真实生效
 // ============================================================
@@ -141,6 +200,8 @@ async fn declarative_deny_blocks_tool_at_policy_ring() {
     let cfg = config_with_policy(ToolPolicyConfig {
         default_action: ToolPolicyAction::Allow,
         rules: vec![deny_rule("text.echo")],
+        arbiter_total: None,
+        ..ToolPolicyConfig::default()
     });
     let ctx = build(&cfg).expect("组合根装配应成功");
     let req = DispatchRequest {
@@ -154,28 +215,20 @@ async fn declarative_deny_blocks_tool_at_policy_ring() {
         ),
         other => panic!("期望策略环拦截（DispatchError::Policy），实际: {other:?}"),
     }
-}
 
-/// deny 规则必须外科手术式：未匹配工具不受影响（防「一条规则 = 全局拒绝」回归）。
-#[tokio::test]
-async fn deny_rule_is_surgical() {
-    let cfg = config_with_policy(ToolPolicyConfig {
-        default_action: ToolPolicyAction::Allow,
-        rules: vec![deny_rule("repo.search")],
-    });
-    let ctx = build(&cfg).expect("组合根装配应成功");
-    let req = DispatchRequest {
-        tool_name: "text.echo".to_string(),
-        args_json: r#"{"text":"hi"}"#.to_string(),
-    };
+    // 同一份首装配置继续验证外科手术式：未匹配的只读工具仍可执行。
+    // WHY 合并用例：SharedToolPlane 是进程级 OnceLock，不能用不同配置重复首装。
     let outcome = ctx
         .tool_runtime
-        .dispatch(&req)
+        .dispatch(&DispatchRequest {
+            tool_name: "fs.list".to_string(),
+            args_json: r#"{"path":"."}"#.to_string(),
+        })
         .await
-        .expect("未被 deny 规则匹配的内置工具应照常执行");
+        .expect("未被 deny 规则匹配的只读工具应照常执行");
     assert!(
-        outcome.content_json.contains("hi"),
-        "text.echo 应回显参数，实际: {}",
+        !outcome.content_json.is_empty(),
+        "fs.list 应返回目录内容，实际: {}",
         outcome.content_json
     );
 }
@@ -248,6 +301,8 @@ fn empty_program_rule_is_skipped() {
             },
             deny_rule("rm"),
         ],
+        arbiter_total: None,
+        ..ToolPolicyConfig::default()
     });
     let (rules, _) = tool_runtime_policy(&cfg);
     assert_eq!(rules.len(), 1, "空 program 规则应被跳过，有效规则必须保留");

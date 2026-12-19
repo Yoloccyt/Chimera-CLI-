@@ -3,7 +3,7 @@
 //! # WHY 需要这个文件
 //!
 //! ADR-244 时代 `run --execute` 在**两处**独立分支（wrapper 与 `execute_with_ctx`）
-//! 恒返回 `NotImplemented`（E-1），`ToolRuntime::execute_batch` 在生产路径**零调用**
+//! 恒返回 `NotImplemented`（E-1），`SandBoxedDispatchChain::execute_batch` 在生产路径**零调用**
 //! （F-13/U-13——4.4× 并行加速只在 bench 成立）。ADR-247 闭环：
 //!
 //! 1. **授权前置（D1 fail-closed）**：`PermissionGate` 三态裁决 —— 非交互
@@ -252,6 +252,7 @@ fn outcome_with(results: Vec<Result<DispatchOutcome, DispatchError>>) -> BatchOu
 fn ok_outcome(content: &str) -> Result<DispatchOutcome, DispatchError> {
     Ok(DispatchOutcome {
         content_json: content.to_string(),
+        truncated: false,
     })
 }
 

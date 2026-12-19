@@ -4,7 +4,7 @@
 //! BACKEND:  fs
 //! PRODUCERS: 14 BudgetExceeded,ClaimIssued,ClaimRetracted,OperationTimedOut,ParentSelected…
 //! CONSUMERS: 0 -
-//! MATURITY: NOT-IMPL-CN|PLACEHOLDER-EN
+//! MATURITY: NOT-IMPL-CN
 //! CRATE-CONTRACT END
 //! Chimera CLI — NEXUS-OMEGA AI 编码代理的命令行入口
 //!
@@ -31,6 +31,14 @@
 //!
 //!   重载后通过 `event-bus` 广播 `ConfigReloaded` 事件,各子系统订阅并应用新配置。
 //!   当前 Week 8 已完成静态加载,热加载为未来增强项(优先级 P3)。
+//!
+//! ## 依赖面变更（ADR-367 / W-V7 D-17，2026-12-11）
+//! 本 crate 新增**一条外部依赖边**:`prometheus-client = { workspace = true }`
+//! —— 组合根需要 `&mut prometheus_client::registry::Registry` 才能把 L5 指标
+//! (`repo_wiki::metrics::registry::register_l5_metrics`)注册进生产 registry。
+//! 该外部 crate 早已由根 `Cargo.toml` 的 `[workspace.dependencies]` 声明(0.22)、
+//! 且 `event-bus`/`repo-wiki` 早已依赖同版本,故本次**无新包、无 feature flag、
+//! 无 crate 数变化**,仅新增一条 L10 → 外部 crate 依赖边。
 //!
 //! # 快速示例
 //! WHY 选此示例:展示最常用路径 —— `Cli::parse_from` 解析参数 + `ChimeraConfig::default` 内置默认,
@@ -69,6 +77,8 @@ pub mod commands;
 pub mod composition;
 /// Figment 多源配置加载
 pub mod config;
+/// L10 配置段 → L5 配置结构的生产映射出口（P1 配置面收敛，唯一映射边）
+pub mod config_mapping;
 /// 配置类型定义(B3/ADR-313:自 nexus-core 迁回,经 config.rs re-export 保持旧路径)
 pub mod config_types;
 /// 同步 DB 打开的同一出口(Phase 6A/§4.4 红线 2:rusqlite open 必走 blocking 池)
@@ -82,6 +92,9 @@ pub mod exec_plan;
 pub mod experience_loop;
 /// TUI ↔ 编排器协议握手服务端(Concord W10,ADR-082:TuiHello 应答 + SEC-4 一次性)
 pub mod handshake;
+/// L10 知识端口装配器(GATED;当前无生产消费者)
+pub mod knowledge_ports;
+mod l9_adapters;
 /// LLM 工具循环(Phase 7,ADR-232:模型 → 工具多轮闭环,默认关闭)
 pub mod llm;
 /// McpToolExecutor — `mcp.<server>.<tool>` 接入四环传输环(ADR-256:复合执行器
@@ -114,6 +127,14 @@ pub mod selector_orchestrator;
 pub mod spec;
 /// Tool execution plane 的 L10 provider 适配器 + env 配置（Phase 3）
 pub mod tool_plane;
+/// `WikiGenerator` 嵌入端口注入的迁移出口（W-V7 P4 依赖倒置；因本 crate 无
+/// `nmc-encoder` 依赖而简化为不引用 L2 类型的便利函数）
+pub mod wiki_compat;
+/// W-V8 P3：`FitnessEvaluate` 的分块 CPU 执行体适配器（`ChunkedCpuTask` 属 L5
+/// `repo-wiki`，本 crate 是 workspace 内唯一同时依赖 `repo-wiki` 与 `gsoe-evolution`
+/// 的落点 ⇒ 零新增依赖）。仅 `r2_unfreeze` 编译（gsoe 的 `workflow_adapter` 同门）。
+#[cfg(feature = "r2_unfreeze")]
+pub mod workflow_chunked;
 
 // === 公开 API 重导出 ===
 pub use cli::{Cli, Commands, ConfigAction, QuestAction};

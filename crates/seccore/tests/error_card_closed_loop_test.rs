@@ -1,8 +1,10 @@
 //! L4→L0→L3 错误签名闭环集成测试 — 提取→契约→持久化索引协同（Phase 4 Wave 4）
 //!
-//! 覆盖: L4 ErrorSignatureCollector 提取 → L0 ExperienceCard.error_signature 契约 →
+//! 覆盖: L4 extract 提取 → L0 ExperienceCard.error_signature 契约 →
 //! L3 ExperienceCardStorage.query_by_error_signature（idx_error_hash 索引）全链路闭环。
-//! 验证 D-3 哈希一致性（collector.compute_error_hash 与 L3 存储 error_hash 对齐）。
+//! 验证 D-3 哈希一致性（seccore::compute_error_hash 与 L3 存储 error_hash 对齐）。
+//! W3-B（L4 第二波，2026-11-22）：提取入口由 ErrorSignatureCollector 状态机
+//! 收敛为纯自由函数 extract，闭环断言不变。
 
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test/bench code idiom; E-5 targets production code
 #![forbid(unsafe_code)]
@@ -13,7 +15,7 @@ use nexus_contracts::experience_card::{
     AtomicOperator, CardMetadata, ExecutionStatus, ThreeFactorScore,
 };
 use nexus_contracts::ExperienceCard;
-use seccore::ErrorSignatureCollector;
+use seccore::extract;
 
 /// 构造带错误签名的经验卡片（从 collector 提取的签名注入 L0 契约）
 fn card_with_signature(
@@ -50,10 +52,8 @@ fn card_with_signature(
 #[tokio::test]
 async fn error_signature_l4_to_l3_closed_loop() {
     // 1. L4: 从执行输出提取错误签名
-    let mut collector = ErrorSignatureCollector::new();
-    let sig = collector
-        .extract("error[E0308]: mismatched types", "src/main.rs:42")
-        .expect("L4 应提取错误签名");
+    let sig =
+        extract("error[E0308]: mismatched types", "src/main.rs:42").expect("L4 应提取错误签名");
     let extracted_hash = sig.error_hash.to_string();
 
     // 2. L0: 签名注入 ExperienceCard 契约
@@ -88,14 +88,9 @@ async fn error_signature_l4_to_l3_closed_loop() {
 
 #[tokio::test]
 async fn hash_consistency_l4_extraction_matches_l3_index() {
-    let mut collector = ErrorSignatureCollector::new();
-    // 同一错误提取两次 → 相同哈希 → L3 聚类
-    let sig1 = collector
-        .extract("error[E0308]: mismatched types", "a.rs:1")
-        .expect("提取");
-    let sig2 = collector
-        .extract("error[E0308]: mismatched types", "b.rs:2")
-        .expect("提取");
+    // 同一错误提取两次 → 相同哈希 → L3 聚类（纯函数确定性）
+    let sig1 = extract("error[E0308]: mismatched types", "a.rs:1").expect("提取");
+    let sig2 = extract("error[E0308]: mismatched types", "b.rs:2").expect("提取");
     assert_eq!(
         sig1.error_hash, sig2.error_hash,
         "同错误应同哈希（去重聚类）"
@@ -128,13 +123,8 @@ async fn hash_consistency_l4_extraction_matches_l3_index() {
 
 #[tokio::test]
 async fn different_error_types_isolated_in_index() {
-    let mut collector = ErrorSignatureCollector::new();
-    let compile_sig = collector
-        .extract("error[E0308]: mismatched types", "a.rs")
-        .expect("提取");
-    let panic_sig = collector
-        .extract("thread 'main' panicked at x.rs:1, boom", "b.rs")
-        .expect("提取");
+    let compile_sig = extract("error[E0308]: mismatched types", "a.rs").expect("提取");
+    let panic_sig = extract("thread 'main' panicked at x.rs:1, boom", "b.rs").expect("提取");
     assert_ne!(
         compile_sig.error_hash, panic_sig.error_hash,
         "不同错误应不同哈希"
