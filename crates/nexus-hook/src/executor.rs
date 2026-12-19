@@ -18,6 +18,7 @@ use std::time::Duration;
 use futures::stream::{FuturesUnordered, StreamExt};
 
 use crate::audit::{make_entry, AuditSink, HookAudit, NoopAuditSink};
+use crate::policy::{HookDecision, HookPolicy};
 use crate::config::{HookConfig, HookSpec};
 use crate::lifecycle::LifecycleEvent;
 use seccore::os_backend::{ProcessFence, SandboxMode};
@@ -75,6 +76,8 @@ pub enum HookError {
 pub struct HookExecutor {
     /// 挂载配置
     config: HookConfig,
+    /// 程序白名单策略
+    policy: HookPolicy,
     /// 进程围栏（沙箱;default_secure 策略 + Standard 模式）
     ///
     /// WHY Mutex:ProcessFence::check 为 `&mut self`（内部统计 denied_ops）,无 Clone;
@@ -100,8 +103,10 @@ impl HookExecutor {
     /// 新建执行器（构造参数:配置 + 沙箱策略 + 审计;非 feature 标志——禁 feature 红线）
     #[must_use]
     pub fn new(config: HookConfig, fence: ProcessFence, audit: Arc<HookAudit>) -> Self {
+        let policy = HookPolicy::from_config(&config);
         Self {
             config,
+            policy,
             fence: std::sync::Mutex::new(fence),
             audit,
             sink: Arc::new(NoopAuditSink),
@@ -318,6 +323,24 @@ impl HookExecutor {
         }
         let program = tokens[0];
         let args: Vec<String> = tokens[1..].iter().map(|s| s.to_string()).collect();
+        if !matches!(self.policy.evaluate_program(program), HookDecision::Allow) {
+            let entry = make_entry(
+                event,
+                &spec.command,
+                None,
+                started.elapsed(),
+                event.interruptible(),
+                true,
+            );
+            self.audit.push(entry.clone());
+            self.sink.push_audit(&entry);
+            return HookResult {
+                command: spec.command.clone(),
+                exit_code: None,
+                interrupted: event.interruptible(),
+                sandbox_denied: true,
+            };
+        }
         // 2. 沙箱检查（逃逸拒绝:写 /etc、越界网络）
         {
             let mut fence = self.fence.lock().unwrap_or_else(|p| p.into_inner());

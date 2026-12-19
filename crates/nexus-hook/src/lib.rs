@@ -35,11 +35,13 @@ pub mod config;
 pub mod event_bridge;
 pub mod executor;
 pub mod lifecycle;
+pub mod policy;
 
 pub use audit::{AuditSink, HookAudit, HookAuditEntry, NoopAuditSink};
 pub use config::{HookConfig, HookSpec, TrustLevel};
 pub use executor::{HookError, HookExecutor, HookResult, HookTriggerOpts};
 pub use lifecycle::LifecycleEvent;
+pub use policy::{HookDecision, HookDenyReason, HookPolicy};
 
 /// 预导入模块 — 提供最常用类型
 pub mod prelude {

@@ -1,0 +1,106 @@
+//! Hook 程序策略 — 从挂载配置派生允许程序集合，拒绝路径穿越。
+
+use std::collections::BTreeSet;
+use std::path::{Component, Path};
+
+use crate::config::HookConfig;
+
+/// Hook 执行策略判定结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HookDecision {
+    /// 允许执行。
+    Allow,
+    /// 拒绝执行并携带原因。
+    Deny(HookDenyReason),
+}
+
+/// Hook 拒绝原因。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HookDenyReason {
+    /// 程序不在声明集合内。
+    ProgramNotAllowed,
+    /// 程序路径含父目录/非法组件。
+    InvalidProgram,
+}
+
+/// 允许执行的程序 basename 集合。
+#[derive(Debug, Clone, Default)]
+pub struct HookPolicy {
+    allowed_programs: BTreeSet<String>,
+}
+
+impl HookPolicy {
+    /// 从配置声明的全部 Hook 命令首 token 派生程序白名单。
+    pub fn from_config(config: &HookConfig) -> Self {
+        let mut allowed_programs = BTreeSet::new();
+        for specs in config.hooks.values() {
+            for spec in specs {
+                if let Some(program) = spec.command.split_whitespace().next() {
+                    if let Some(name) = Path::new(program)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                    {
+                        allowed_programs.insert(name.to_string());
+                    }
+                }
+            }
+        }
+        Self { allowed_programs }
+    }
+
+    /// 检查程序是否允许执行。
+    pub fn evaluate_program(&self, program: &str) -> HookDecision {
+        let path = Path::new(program);
+        if path
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+        {
+            return HookDecision::Deny(HookDenyReason::InvalidProgram);
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            return HookDecision::Deny(HookDenyReason::InvalidProgram);
+        };
+        if !self.allowed_programs.contains(name) {
+            return HookDecision::Deny(HookDenyReason::ProgramNotAllowed);
+        }
+        HookDecision::Allow
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{HookSpec, TrustLevel};
+    use crate::lifecycle::LifecycleEvent;
+    use std::collections::HashMap;
+
+    #[test]
+    fn parent_dir_program_is_rejected() {
+        let mut hooks = HashMap::new();
+        hooks.insert(
+            LifecycleEvent::PreToolUse,
+            vec![HookSpec {
+                command: "../sleep 1".into(),
+                timeout_ms: 100,
+            }],
+        );
+        let policy = HookPolicy::from_config(&HookConfig {
+            trust: TrustLevel::Trusted,
+            hooks,
+        });
+        assert_eq!(
+            policy.evaluate_program("../sleep"),
+            HookDecision::Deny(HookDenyReason::InvalidProgram)
+        );
+    }
+
+    #[test]
+    fn declared_program_is_allowed() {
+        let config = HookConfig::from_toml(
+            "trust = \"trusted\"\n[[pre_tool_use]]\ncommand = \"echo ok\"\n",
+        )
+        .unwrap();
+        let policy = HookPolicy::from_config(&config);
+        assert_eq!(policy.evaluate_program("echo"), HookDecision::Allow);
+    }
+}
