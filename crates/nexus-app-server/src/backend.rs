@@ -158,6 +158,27 @@ mod tests {
         assert!(items[1].payload.contains("quest_id"));
     }
 
+    #[tokio::test]
+    async fn with_engine_shares_registry_with_composition_root() {
+        let bus = EventBus::new();
+        let shared = QuestEngine::new(bus.clone());
+        let backend = QuestBackend::with_engine(shared.clone(), bus);
+        let thread = Thread::new(ThreadId::new("goal-share::run-1"), "goal-share", "run-1", 1);
+        let input = UserInput {
+            text: "共享引擎验证".into(),
+            extras: None,
+        };
+        backend
+            .submit_turn(&thread, &TurnId::new("turn-share"), &input)
+            .await
+            .unwrap();
+        assert_eq!(
+            shared.list_quests().len(),
+            1,
+            "宿主创建的 Quest 必须对共享组合根引擎可见"
+        );
+    }
+
     /// 中断确认 — 无运行中任务时仅确认（不报错）
     #[tokio::test]
     async fn quest_backend_interrupt() {
