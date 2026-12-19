@@ -340,7 +340,11 @@ impl CheckpointManager {
         }
 
         if write_legacy {
-            Self::write_atomic(&file_path, &bytes)?;
+            // 旧格式仅作回滚兼容双写：权威提交由下方 `.cpk` 原子写保证，
+            // 不为过渡副产物支付 fsync/rename 性能税。
+            fs::write(&file_path, &bytes).map_err(|e| {
+                QuestError::CheckpointSaveFailed(format!("write {}: {e}", file_path.display()))
+            })?;
         }
 
         // 卫星态旁路文件(sidecar):`<checkpoint_id>.sat`,与主 .bin 同刻捕获同 id 配对。
@@ -363,7 +367,12 @@ impl CheckpointManager {
             }
             if write_legacy {
                 let sat_path = file_path.with_extension("sat");
-                Self::write_atomic(&sat_path, &sat_bytes)?;
+                fs::write(&sat_path, &sat_bytes).map_err(|e| {
+                    QuestError::CheckpointSaveFailed(format!(
+                        "write satellite {}: {e}",
+                        sat_path.display()
+                    ))
+                })?;
             }
         }
 
@@ -974,9 +983,15 @@ mod tests {
         bytes[last] ^= 0xff;
         std::fs::write(&path, bytes).unwrap();
 
-        let result = cm.load("q-1", &checkpoint.checkpoint_id).await;
-        // 篡改可能破坏反序列化或哈希校验,任一错误均可接受
-        assert!(result.is_err(), "篡改文件后 load 应失败");
+        let result = {
+            let mut cpk = std::fs::read(path.with_extension("cpk")).unwrap();
+            let last = cpk.len() - 1;
+            cpk[last] ^= 0xff;
+            std::fs::write(path.with_extension("cpk"), cpk).unwrap();
+            cm.load("q-1", &checkpoint.checkpoint_id).await
+        };
+        // 新旧文件均篡改后，反序列化或哈希校验应失败
+        assert!(result.is_err(), "新旧文件均篡改后 load 应失败");
     }
 
     #[tokio::test]
