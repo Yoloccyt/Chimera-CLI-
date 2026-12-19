@@ -24,6 +24,9 @@ pub struct HookAuditEntry {
     pub sandbox_denied: bool,
 }
 
+/// 审计缓冲硬上限，防止长跑进程无界增长。
+const MAX_AUDIT_ENTRIES: usize = 4096;
+
 /// Hook 审计 — append-only 记录（线程安全）
 #[derive(Debug, Default)]
 pub struct HookAudit {
@@ -38,12 +41,16 @@ impl HookAudit {
         Self::default()
     }
 
-    /// 追加条目
+    /// 追加条目（有界：超过上限时丢弃最旧条目）
     pub fn push(&self, entry: HookAuditEntry) {
-        self.entries
+        let mut entries = self
+            .entries
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .push(entry);
+            .unwrap_or_else(|p| p.into_inner());
+        if entries.len() >= MAX_AUDIT_ENTRIES {
+            entries.remove(0);
+        }
+        entries.push(entry);
     }
 
     /// 条目数（诊断）

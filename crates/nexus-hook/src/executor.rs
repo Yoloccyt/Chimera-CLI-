@@ -167,7 +167,7 @@ impl HookExecutor {
                 .map(|spec| HookResult {
                     command: spec.command.clone(),
                     exit_code: None,
-                    interrupted: false,
+                    interrupted: event.interruptible(),
                     sandbox_denied: true,
                 })
                 .collect();
@@ -300,7 +300,7 @@ impl HookExecutor {
             return HookResult {
                 command: spec.command.clone(),
                 exit_code: None,
-                interrupted: false,
+                interrupted: event.interruptible(),
                 sandbox_denied: true,
             };
         }
@@ -316,7 +316,7 @@ impl HookExecutor {
                 return HookResult {
                     command: spec.command.clone(),
                     exit_code: None,
-                    interrupted: false,
+                    interrupted: event.interruptible(),
                     sandbox_denied: true,
                 };
             }
@@ -328,6 +328,13 @@ impl HookExecutor {
             .kill_on_drop(true)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
+        // 不继承父进程完整环境；仅保留程序运行必需的最小系统变量与 Hook 注入变量。
+        cmd.env_clear();
+        for key in ["PATH", "HOME", "SYSTEMROOT", "PATHEXT", "TEMP", "TMP", "TMPDIR"] {
+            if let Ok(value) = std::env::var(key) {
+                cmd.env(key, value);
+            }
+        }
         // 环境变量注入（WI-24:$TOOL_NAME/$SESSION_ID/$GOAL_ID）
         if let Some(v) = tool_name {
             cmd.env("TOOL_NAME", v);
@@ -349,7 +356,7 @@ impl HookExecutor {
                 return HookResult {
                     command: spec.command.clone(),
                     exit_code: None,
-                    interrupted: false,
+                    interrupted: event.interruptible(),
                     sandbox_denied: false,
                 };
             }
@@ -362,7 +369,7 @@ impl HookExecutor {
                 return HookResult {
                     command: spec.command.clone(),
                     exit_code: None,
-                    interrupted: false,
+                    interrupted: event.interruptible(),
                     sandbox_denied: false,
                 };
             }
@@ -574,7 +581,27 @@ mod tests {
         assert_eq!(ex.audit().len(), 1);
     }
 
-    /// 沙箱拒绝 — 逃逸命令（写 /etc）被拒
+    #[tokio::test]
+    async fn pre_single_timeout_fails_closed() {
+        let mut cfg = HookConfig::default();
+        cfg.trust = TrustLevel::Trusted;
+        cfg.hooks.insert(
+            LifecycleEvent::PreToolUse,
+            vec![HookSpec {
+                command: format!("{} 2", resolve("sleep")),
+                timeout_ms: 100,
+            }],
+        );
+        let ex = test_executor(cfg, &["sleep"]);
+        let results = ex
+            .trigger(LifecycleEvent::PreToolUse, None, None, None)
+            .await;
+        assert_eq!(results.len(), 1);
+        assert!(
+            results[0].interrupted,
+            "Pre 类单条超时必须 fail-closed 置 interrupted"
+        );
+    }
     ///
     /// 逃逸检测与 program 白名单无关（is_escape_attempt 先于策略校验）;
     /// sh 用于构造 `> /etc/` 写路径的 args（resolve 保证 spawn 可达,但不会执行）
