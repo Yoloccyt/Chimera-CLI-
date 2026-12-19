@@ -29,6 +29,7 @@ pub struct MonitorStats {
     rule_evaluations: AtomicU64,
     alerts_triggered: AtomicU64,
     jsonl_failures: AtomicU64,
+    jsonl_dropped: AtomicU64,
 }
 
 /// 监控自身统计快照。
@@ -42,6 +43,8 @@ pub struct MonitorStatsSnapshot {
     pub alerts_triggered: u64,
     /// 悖论 JSONL 落盘失败次数。
     pub jsonl_failures: u64,
+    /// 悖论 JSONL 队列满丢弃次数。
+    pub jsonl_dropped: u64,
 }
 
 impl MonitorStats {
@@ -61,12 +64,17 @@ impl MonitorStats {
         self.jsonl_failures.fetch_add(1, Ordering::Relaxed);
     }
 
+    fn record_jsonl_dropped(&self) {
+        self.jsonl_dropped.fetch_add(1, Ordering::Relaxed);
+    }
+
     fn snapshot(&self) -> MonitorStatsSnapshot {
         MonitorStatsSnapshot {
             observed_events: self.observed_events.load(Ordering::Relaxed),
             rule_evaluations: self.rule_evaluations.load(Ordering::Relaxed),
             alerts_triggered: self.alerts_triggered.load(Ordering::Relaxed),
             jsonl_failures: self.jsonl_failures.load(Ordering::Relaxed),
+            jsonl_dropped: self.jsonl_dropped.load(Ordering::Relaxed),
         }
     }
 }
@@ -129,36 +137,13 @@ fn paradox_log_path() -> std::path::PathBuf {
 ///
 /// 字段：timestamp(ISO8601)、session_id、ratio、cost_index、gain_index、
 /// threshold、severity="paradox"。追加失败仅 warn! 不 panic。
-fn append_paradox_jsonl(
+fn build_paradox_record(
     ratio: f64,
     cost_index: f64,
     gain_index: f64,
     threshold: f64,
     session_id: Option<&str>,
-) -> bool {
-    append_paradox_jsonl_at(
-        &paradox_log_path(),
-        ratio,
-        cost_index,
-        gain_index,
-        threshold,
-        session_id,
-    )
-}
-
-/// 将推理悖论记录追加到指定路径（可注入，便于测试）
-///
-/// OpenOptions create(true)+append(true)；写失败仅 warn! 不 panic。
-fn append_paradox_jsonl_at(
-    path: &std::path::Path,
-    ratio: f64,
-    cost_index: f64,
-    gain_index: f64,
-    threshold: f64,
-    session_id: Option<&str>,
-) -> bool {
-    use std::io::Write as _;
-
+) -> String {
     let record = serde_json::json!({
         "timestamp": chrono::Utc::now().to_rfc3339(),
         "session_id": session_id,
@@ -168,6 +153,11 @@ fn append_paradox_jsonl_at(
         "threshold": threshold,
         "severity": "paradox",
     });
+    record.to_string()
+}
+
+fn append_paradox_line_at(path: &std::path::Path, line: &str) -> bool {
+    use std::io::Write as _;
 
     let mut file = match std::fs::OpenOptions::new()
         .create(true)
@@ -184,7 +174,7 @@ fn append_paradox_jsonl_at(
             return false;
         }
     };
-    if let Err(e) = writeln!(file, "{record}") {
+    if let Err(e) = writeln!(file, "{line}") {
         warn!(
             error = %e,
             path = %path.display(),
@@ -193,6 +183,42 @@ fn append_paradox_jsonl_at(
         return false;
     }
     true
+}
+
+fn emit_paradox_jsonl(
+    tx: Option<&tokio::sync::mpsc::Sender<String>>,
+    stats: &MonitorStats,
+    ratio: f64,
+    cost_index: f64,
+    gain_index: f64,
+    threshold: f64,
+    session_id: Option<&str>,
+) {
+    let line = build_paradox_record(ratio, cost_index, gain_index, threshold, session_id);
+    if let Some(tx) = tx {
+        match tx.try_send(line) {
+            Ok(()) => {}
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => stats.record_jsonl_dropped(),
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => stats.record_jsonl_failure(),
+        }
+    } else if !append_paradox_line_at(&paradox_log_path(), &line) {
+        stats.record_jsonl_failure();
+    }
+}
+
+/// 将推理悖论记录追加到指定路径（可注入，便于测试）
+///
+/// OpenOptions create(true)+append(true)；写失败仅 warn! 不 panic。
+fn append_paradox_jsonl_at(
+    path: &std::path::Path,
+    ratio: f64,
+    cost_index: f64,
+    gain_index: f64,
+    threshold: f64,
+    session_id: Option<&str>,
+) -> bool {
+    let line = build_paradox_record(ratio, cost_index, gain_index, threshold, session_id);
+    append_paradox_line_at(path, &line)
 }
 
 /// 效率监控器 — 整合采集器、告警引擎与事件总线
@@ -226,6 +252,20 @@ pub struct EfficiencyMonitor {
     event_bus: Option<EventBus>,
     /// 监控自身统计
     stats: Arc<MonitorStats>,
+}
+
+/// 监控后台运行时句柄：可显式取消并等待订阅任务退出。
+pub struct MonitorRuntime {
+    shutdown: tokio::sync::watch::Sender<bool>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl MonitorRuntime {
+    /// 发送取消信号并等待订阅任务退出（带超时）。
+    pub async fn shutdown_and_wait(self, timeout: Duration) -> bool {
+        let _ = self.shutdown.send(true);
+        tokio::time::timeout(timeout, self.handle).await.is_ok()
+    }
 }
 
 impl EfficiencyMonitor {
@@ -308,7 +348,8 @@ impl EfficiencyMonitor {
     ///
     /// MCA 亲和事件(StreamSessionCompleted/AffinityCapabilityNegotiated/
     /// ProviderDegraded)同时喂入 affinity_metrics 采集器,更新每通道体验度量。
-    pub fn record_event(&self, event: &NexusEvent) {
+    /// 所有路径共用的纯观察入口：计数、抖动与亲和指标，不触发告警副作用。
+    pub fn observe(&self, event: &NexusEvent) {
         self.stats.record_observed();
         observe_event_sources(
             &self.collectors,
@@ -316,6 +357,11 @@ impl EfficiencyMonitor {
             &self.affinity_metrics,
             event,
         );
+    }
+
+    /// 同步记录事件并触发兼容告警/JSONL 副作用（规范观察入口为 [`Self::observe`]）。
+    pub fn record_event(&self, event: &NexusEvent) {
+        self.observe(event);
 
         // Critical 事件立即告警（绕过规则引擎，直接触发）
         if self.config.critical_instant_alert && is_critical_alert_event(event) {
@@ -343,16 +389,15 @@ impl EfficiencyMonitor {
                 self.collectors
                     .record_alert(AlertSeverity::Warning.as_str());
                 self.publish_paradox_risk_alert(*ratio, *threshold);
-                // 方向 E:通知之外的可检索 JSONL 落盘(append-only,失败仅 warn)
-                if !append_paradox_jsonl(
+                emit_paradox_jsonl(
+                    None,
+                    &self.stats,
                     *ratio,
                     *cost_index,
                     *gain_index,
                     *threshold,
                     metadata.correlation_id.as_deref(),
-                ) {
-                    self.stats.record_jsonl_failure();
-                }
+                );
             }
         }
     }
@@ -394,6 +439,11 @@ impl EfficiencyMonitor {
         alerts
     }
 
+    /// 规范入口：评估规则告警（兼容委托 `check_alerts`）。
+    pub fn evaluate_alerts(&self) -> Vec<AlertEvent> {
+        self.check_alerts()
+    }
+
     /// 渲染 Prometheus 文本格式的 /metrics 输出
     ///
     /// 输出格式遵循 Prometheus exposition format，包含：
@@ -411,11 +461,12 @@ impl EfficiencyMonitor {
         }
         let stats = self.stats.snapshot();
         event_metrics.push_str(&format!(
-            "nexus_monitor_observed_total {}\nnexus_monitor_rule_evaluations_total {}\nnexus_monitor_alerts_triggered_total {}\nnexus_monitor_jsonl_failures_total {}\n",
+            "nexus_monitor_observed_total {}\nnexus_monitor_rule_evaluations_total {}\nnexus_monitor_alerts_triggered_total {}\nnexus_monitor_jsonl_failures_total {}\nnexus_monitor_jsonl_dropped_total {}\n",
             stats.observed_events,
             stats.rule_evaluations,
             stats.alerts_triggered,
-            stats.jsonl_failures
+            stats.jsonl_failures,
+            stats.jsonl_dropped
         ));
         event_metrics
     }
@@ -447,7 +498,15 @@ impl EfficiencyMonitor {
     ///
     /// # 注意
     /// 调用方必须在 tokio runtime 上下文中调用此方法。
+    /// 兼容旧调用：启动后台订阅并分离生命周期（无法显式等待关闭）。
     pub fn start_event_subscriber(&self) -> Result<(), MonitorError> {
+        let runtime = self.start_event_runtime()?;
+        std::mem::forget(runtime);
+        Ok(())
+    }
+
+    /// 启动可取消的监控运行时。
+    pub fn start_event_runtime(&self) -> Result<MonitorRuntime, MonitorError> {
         let bus = self.event_bus.clone().ok_or_else(|| MonitorError::Config {
             reason: "未绑定 EventBus，无法启动事件订阅".into(),
         })?;
@@ -478,10 +537,25 @@ impl EfficiencyMonitor {
         let mut rx = bus.subscribe();
         let mut critical_rx = bus.subscribe_critical_events();
 
-        // WHY fire-and-forget（B-Min-2 评估）：事件订阅器为应用生命周期任务，
-        // 随进程退出自动终止。panic 时 tokio 运行时回收资源，不影响监控数据完整性
-        // （collectors 为 Arc 共享，下一轮订阅周期会重新记录）。
-        tokio::spawn(async move {
+        // 有界 JSONL 写入队列 + 独立阻塞写任务；满队列只计数不阻塞事件消费。
+        let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+        let queue_capacity = self.config.jsonl_queue_capacity.max(1);
+        let (jsonl_tx, mut jsonl_rx) = tokio::sync::mpsc::channel::<String>(queue_capacity);
+        let _jsonl_writer = tokio::spawn(async move {
+            while let Some(line) = jsonl_rx.recv().await {
+                let path = paradox_log_path();
+                let _ = tokio::task::spawn_blocking(move || {
+                    append_paradox_line_at(&path, &line);
+                })
+                .await;
+            }
+        });
+
+        // WHY 仍保留独立句柄：新入口可取消等待，旧 start_event_subscriber 包装为分离语义。
+        let handle = tokio::spawn(async move {
+            if *shutdown_rx.borrow() {
+                return;
+            }
             // P1-W2.2：周期性采样 Critical 旁路通道丢弃事件数
             // WHY tokio::time::interval：与事件接收并行，不阻塞 broadcast/mpsc 消费。
             // interval 第一次 tick 立即返回（采样初始值，通常为 0，无害），后续按
@@ -501,6 +575,11 @@ impl EfficiencyMonitor {
             // 仍需触发告警记录与 EfficiencyAlertTriggered 发布，确保运维感知
             loop {
                 tokio::select! {
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
                     // mpsc 旁路：Critical 安全告警事件（broadcast Lagged 兜底）
                     Some(critical_event) = critical_rx.recv() => {
                         handle_critical_event(
@@ -522,6 +601,7 @@ impl EfficiencyMonitor {
                                     &oscillation_detector,
                                     &affinity_metrics,
                                     &stats,
+                                    &jsonl_tx,
                                     &event,
                                 );
                             }
@@ -584,7 +664,10 @@ impl EfficiencyMonitor {
             }
         });
 
-        Ok(())
+        Ok(MonitorRuntime {
+            shutdown: shutdown_tx,
+            handle,
+        })
     }
 
     /// 获取配置引用
@@ -777,23 +860,26 @@ fn observe_event_sources(
     affinity_metrics.handle_mca_event(event);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_broadcast_event(
     collectors: &EventMetricCollector,
     bus: &EventBus,
     oscillation_detector: &PolicyOscillationDetector,
     affinity_metrics: &AffinityMetrics,
     stats: &MonitorStats,
+    jsonl_tx: &tokio::sync::mpsc::Sender<String>,
     event: &NexusEvent,
 ) {
     // broadcast 路径只观察；Critical 告警仍由 mpsc 单一触发，避免双计。
     observe_event_sources(collectors, oscillation_detector, affinity_metrics, event);
-    handle_paradox_event(collectors, bus, stats, event);
+    handle_paradox_event(collectors, bus, stats, Some(jsonl_tx), event);
 }
 
 fn handle_paradox_event(
     collectors: &EventMetricCollector,
     bus: &EventBus,
     stats: &MonitorStats,
+    jsonl_tx: Option<&tokio::sync::mpsc::Sender<String>>,
     event: &NexusEvent,
 ) {
     if let NexusEvent::CoordinationRatioReported {
@@ -809,15 +895,15 @@ fn handle_paradox_event(
         if *is_paradox_risk {
             collectors.record_alert(AlertSeverity::Warning.as_str());
             publish_paradox_alert_blocking(bus, *ratio, *threshold);
-            if !append_paradox_jsonl(
+            emit_paradox_jsonl(
+                jsonl_tx,
+                stats,
                 *ratio,
                 *cost_index,
                 *gain_index,
                 *threshold,
                 metadata.correlation_id.as_deref(),
-            ) {
-                stats.record_jsonl_failure();
-            }
+            );
         }
     }
 }

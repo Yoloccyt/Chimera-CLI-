@@ -83,7 +83,9 @@ pub use auditor::{
 pub use collectors::{EventMetricCollector, MetricCollector};
 pub use config::MonitorConfig;
 pub use error::MonitorError;
-pub use monitor::{EfficiencyMonitor, CRITICAL_DROPPED_METRIC_NAME};
+pub use monitor::{
+    EfficiencyMonitor, MonitorRuntime, MonitorStatsSnapshot, CRITICAL_DROPPED_METRIC_NAME,
+};
 pub use oscillation_detector::{
     OscillationConfig, OscillationReport, PolicyOscillationDetector, DEFAULT_HIGH_FREQ_THRESHOLD,
     DEFAULT_OSCILLATION_THRESHOLD, DEFAULT_SEVERITY_ALERT_THRESHOLD, DEFAULT_WINDOW_SECS,
