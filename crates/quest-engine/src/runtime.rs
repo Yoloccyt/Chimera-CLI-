@@ -130,6 +130,17 @@ impl QuestRuntime {
         engine: Arc<QuestEngine>,
         config: QuestRuntimeConfig,
     ) -> Self {
+        Self::start_with_ports(bus, engine, config, None, None)
+    }
+
+    /// 带停止策略与经验卡端口启动运行时后台任务。
+    pub fn start_with_ports(
+        bus: EventBus,
+        engine: Arc<QuestEngine>,
+        config: QuestRuntimeConfig,
+        stop_policy: Option<Arc<dyn StopPolicyPort>>,
+        card_source: Option<Arc<dyn ExperienceCardSource>>,
+    ) -> Self {
         let mut handles = Vec::new();
         if config.ambient {
             handles.push(crate::spawn_ambient_subscriber(
@@ -140,7 +151,10 @@ impl QuestRuntime {
             ));
         }
         if config.lifecycle_bridge {
-            handles.extend(spawn_quest_lifecycle_bridge(bus, engine).join_handles);
+            handles.extend(
+                spawn_quest_lifecycle_bridge_with_ports(bus, engine, stop_policy, card_source)
+                    .join_handles,
+            );
         }
         Self {
             handles: Mutex::new(handles),
