@@ -285,6 +285,36 @@ impl RootOrchestrator {
         self.agents.get(agent_id).map(|agent| agent.state())
     }
 
+    /// 启动持有 Agent：Idle → Running。
+    pub fn start_agent(&self, agent_id: &str) -> Result<()> {
+        let mut agent = self.agents.get_mut(agent_id).ok_or_else(|| {
+            MasError::AgentNotFound {
+                agent_id: agent_id.to_string(),
+            }
+        })?;
+        agent.start()
+    }
+
+    /// 标记持有 Agent 完成：Running → Completed。
+    pub fn complete_agent(&self, agent_id: &str) -> Result<()> {
+        let mut agent = self.agents.get_mut(agent_id).ok_or_else(|| {
+            MasError::AgentNotFound {
+                agent_id: agent_id.to_string(),
+            }
+        })?;
+        agent.complete()
+    }
+
+    /// 标记持有 Agent 失败：Running → Failed。
+    pub fn fail_agent(&self, agent_id: &str) -> Result<()> {
+        let mut agent = self.agents.get_mut(agent_id).ok_or_else(|| {
+            MasError::AgentNotFound {
+                agent_id: agent_id.to_string(),
+            }
+        })?;
+        agent.fail()
+    }
+
     /// 主动销毁一个持有 Agent（幂等终态）。
     pub fn destroy_agent(&self, agent_id: &str) -> Result<()> {
         {
@@ -863,6 +893,28 @@ mod tests {
             .await
             .expect("未接线委托语义不变");
         assert_eq!(handles.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_agent_lifecycle_and_drain_terminal() {
+        let orchestrator = RootOrchestrator::new(EventBus::new());
+        let handles = orchestrator
+            .delegate(make_delegate_task("t-lifecycle", TaskComplexity::Simple))
+            .await
+            .unwrap();
+        let agent_id = handles[0].agent_id.clone();
+        orchestrator.start_agent(&agent_id).unwrap();
+        assert_eq!(
+            orchestrator.agent_state(&agent_id),
+            Some(LifecycleState::Running)
+        );
+        orchestrator.complete_agent(&agent_id).unwrap();
+        assert!(orchestrator
+            .agent_state(&agent_id)
+            .unwrap()
+            .is_terminal());
+        assert_eq!(orchestrator.drain_terminal_agents(), 1);
+        assert_eq!(orchestrator.agent_count(), 0);
     }
 
     #[tokio::test]
