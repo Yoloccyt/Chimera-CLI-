@@ -41,6 +41,7 @@ L9 六个 crate 的层号与依赖方向长期为绿，但生产闭环存在四�
 - W9 冲突收口：C-01~C-10 逐条更新于本 ADR、v3.4 蓝图顶部注记与 `CODE_WIKI.md`（L9 依赖清单、Hook 声明式 argv/静态校验/有界审计、事件生产者与 `VariantApproved` 无合成路径，`wal.rs` 已物理退役；`long_term_credit.rs` 悬空章节引用已清理）。
 - 本机 `cargo bench -p quest-engine --bench checkpoint_bench --profile bench-lite`（sample=10, 1s）：`checkpoint_save/10` ≈ 6.3ms、`checkpoint_save/100` ≈ 6.7ms；仍高于历史旧格式基线，阈值需在稳定机器上重采校准，不得作为已达标性能结论。
 - 同轮 `dag_bench`/`ttg_select`（bench-lite）：`dag/topo_order` linear/1000 ≈ 228µs、diamond/1000 ≈ 886µs、fanout/1000 ≈ 162µs；`select_mode` simple/medium/complex ≈ 171ns/413ns/1.42µs；`evaluate_complexity/20` ≈ 1.37µs。仅作本机采样记录，不替代 CI 稳定基线。
+- 同轮 `gate_compute`（gea-activator, bench-lite）：`gate_compute_with_norms/512d_clv` ≈ 217ns、`activate_dense/128_experts_512d` ≈ 2.0µs、`activate_eviction_saturated` ≈ 6.69µs、`resolve_conflicts/128_mixed` ≈ 15.4µs、`resolve_conflicts/128_high_overlap` ≈ 19.2µs、`resolve_conflicts/512_high_overlap` ≈ 74.9µs；仅本机样本，未做与基线回退对比的门禁结论。
 
 ## 4. 取舍与后续
 
