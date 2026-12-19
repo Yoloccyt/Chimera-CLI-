@@ -280,6 +280,17 @@ impl RootOrchestrator {
         self.agents.len()
     }
 
+    /// 返回所有持有 Agent 的 `(agent_id, state)` 快照，按 ID 稳定排序。
+    pub fn agent_snapshots(&self) -> Vec<(String, LifecycleState)> {
+        let mut snapshots: Vec<_> = self
+            .agents
+            .iter()
+            .map(|entry| (entry.key().clone(), entry.value().state()))
+            .collect();
+        snapshots.sort_by(|a, b| a.0.cmp(&b.0));
+        snapshots
+    }
+
     /// 查询持有 Agent 的生命周期状态。
     pub fn agent_state(&self, agent_id: &str) -> Option<LifecycleState> {
         self.agents.get(agent_id).map(|agent| agent.state())
@@ -913,6 +924,10 @@ mod tests {
             .agent_state(&agent_id)
             .unwrap()
             .is_terminal());
+        assert_eq!(
+            orchestrator.agent_snapshots(),
+            vec![(agent_id.clone(), LifecycleState::Completed)]
+        );
         assert_eq!(orchestrator.drain_terminal_agents(), 1);
         assert_eq!(orchestrator.agent_count(), 0);
     }
