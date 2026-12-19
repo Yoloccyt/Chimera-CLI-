@@ -41,6 +41,10 @@ pub enum QuestError {
     #[error("checkpoint corrupted: hash mismatch")]
     CheckpointCorrupted,
 
+    /// 检查点信封版本不受支持 — 可能是更新版本写入的文件
+    #[error("checkpoint envelope unsupported schema version: {0}")]
+    CheckpointUnsupportedVersion(u16),
+
     /// 检查点保存失败 — IO 或序列化错误
     #[error("checkpoint save failed: {0}")]
     CheckpointSaveFailed(String),
@@ -99,6 +103,7 @@ impl Recoverable for QuestError {
             | Self::DecompositionFailed(_)
             | Self::SerializationError(_)
             | Self::CheckpointCorrupted
+            | Self::CheckpointUnsupportedVersion(_)
             | Self::CheckpointNotFound(_)
             | Self::TtgOverrideRejected { .. }
             | Self::TrajectoryExportFailed(_) => RecoveryStrategy::FailFast,

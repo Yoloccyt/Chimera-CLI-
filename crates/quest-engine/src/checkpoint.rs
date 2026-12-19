@@ -32,6 +32,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::error::QuestError;
+use crate::state::TerminalEmissionState;
 
 /// 检查点卫星态 — 与 Quest 本体检查点关联持久化的组件状态快照（卫星态接线工作包）
 ///
@@ -65,6 +66,12 @@ pub struct CheckpointEnvelope {
     pub satellite: Option<SatelliteState>,
     /// checkpoint + satellite 的 SHA-256 校验值。
     pub checksum: String,
+    /// L9 状态内核 revision 快照（可选兼容字段，不修改 L0 Checkpoint）。
+    #[serde(default)]
+    pub revision: u64,
+    /// L9 终态事件发布位图（用于重启后对账，非持久 outbox）。
+    #[serde(default)]
+    pub terminal_emission: Option<TerminalEmissionState>,
 }
 
 /// 检查点管理器 — 负责 Quest 状态的持久化与恢复
@@ -147,6 +154,18 @@ impl CheckpointManager {
         quest: Arc<Quest>,
         satellite: Option<&SatelliteState>,
     ) -> Result<Checkpoint, QuestError> {
+        self.save_with_satellite_meta(quest, satellite, 0, None)
+            .await
+    }
+
+    /// 保存检查点并携带 L9 状态元数据（revision / 终态发布位图）。
+    pub async fn save_with_satellite_meta(
+        &self,
+        quest: Arc<Quest>,
+        satellite: Option<&SatelliteState>,
+        revision: u64,
+        terminal_emission: Option<TerminalEmissionState>,
+    ) -> Result<Checkpoint, QuestError> {
         // UUIDv7 生成是 CPU-only 微开销操作,在 async 上下文中完成
         let checkpoint_id = format!("cp-{}", Uuid::now_v7());
 
@@ -154,8 +173,6 @@ impl CheckpointManager {
         let dir = self.checkpoint_dir.clone();
         let max_keep = self.max_keep;
         let write_legacy = self.write_legacy;
-        // WHY clone 为 owned:spawn_blocking 闭包 'static,借用无法跨越;
-        // 卫星态 bytes 为 KB 量级组件快照,克隆开销可忽略
         let satellite_owned = satellite.cloned();
 
         tokio::task::spawn_blocking(move || {
@@ -166,6 +183,8 @@ impl CheckpointManager {
                 max_keep,
                 satellite_owned.as_ref(),
                 write_legacy,
+                revision,
+                terminal_emission,
             )
         })
         .await
@@ -177,6 +196,7 @@ impl CheckpointManager {
     /// WHY 独立静态函数:与 save_blocking 同理由 — spawn_blocking 要求闭包
     /// Send + 'static,显式传参避免捕获 `&self`;编码与落盘合入同一闭包,
     /// 序列化 CPU 与磁盘 I/O 同批离开 async worker。
+    #[allow(clippy::too_many_arguments)]
     fn encode_and_save(
         quest: &Quest,
         checkpoint_id: String,
@@ -184,6 +204,8 @@ impl CheckpointManager {
         max_keep: usize,
         satellite: Option<&SatelliteState>,
         write_legacy: bool,
+        revision: u64,
+        terminal_emission: Option<TerminalEmissionState>,
     ) -> Result<Checkpoint, QuestError> {
         // 具名 map 编码(ADR-213 R7):数组形态把字段顺序钉成 wire 契约,同类型字段换序会
         // 静默改值;map 按 key 取值不受声明顺序影响。旧的位置式 blob 仍可被 from_slice
@@ -199,12 +221,14 @@ impl CheckpointManager {
             serialized_state,
         );
 
-        Self::save_blocking(
+        Self::save_blocking_with_meta(
             checkpoint,
             checkpoint_dir,
             max_keep,
             satellite,
             write_legacy,
+            revision,
+            terminal_emission,
         )
     }
 
@@ -277,37 +301,88 @@ impl CheckpointManager {
         Ok(compute_sha256_hex(&payload))
     }
 
-    fn encode_envelope(
+    fn encode_envelope_with_meta(
         checkpoint: &Checkpoint,
         satellite: Option<&SatelliteState>,
+        revision: u64,
+        terminal_emission: Option<TerminalEmissionState>,
     ) -> Result<Vec<u8>, QuestError> {
         let envelope = CheckpointEnvelope {
             schema_version: 2,
             checkpoint: checkpoint.clone(),
             satellite: satellite.cloned(),
             checksum: Self::envelope_checksum(checkpoint, satellite)?,
+            revision,
+            terminal_emission,
         };
         rmp_serde::to_vec_named(&envelope)
             .map_err(|e| QuestError::SerializationError(format!("msgpack encode envelope: {e}")))
     }
 
     fn decode_envelope(bytes: &[u8]) -> Result<(Checkpoint, Option<SatelliteState>), QuestError> {
+        let (checkpoint, satellite, _, _) = Self::decode_envelope_with_meta(bytes)?;
+        Ok((checkpoint, satellite))
+    }
+
+    fn decode_envelope_with_meta(
+        bytes: &[u8],
+    ) -> Result<
+        (
+            Checkpoint,
+            Option<SatelliteState>,
+            u64,
+            Option<TerminalEmissionState>,
+        ),
+        QuestError,
+    > {
         let envelope: CheckpointEnvelope = rmp_serde::from_slice(bytes)
             .map_err(|e| QuestError::SerializationError(format!("msgpack decode envelope: {e}")))?;
+        if envelope.schema_version != 2 {
+            return Err(QuestError::CheckpointUnsupportedVersion(
+                envelope.schema_version,
+            ));
+        }
         let expected = Self::envelope_checksum(&envelope.checkpoint, envelope.satellite.as_ref())?;
         if expected != envelope.checksum {
             return Err(QuestError::CheckpointCorrupted);
         }
-        Ok((envelope.checkpoint, envelope.satellite))
+        Ok((
+            envelope.checkpoint,
+            envelope.satellite,
+            envelope.revision,
+            envelope.terminal_emission,
+        ))
     }
 
     /// 将所需参数显式传入,避免捕获 `&self` 引发借用冲突。
+    #[cfg(test)]
     fn save_blocking(
         checkpoint: Checkpoint,
         checkpoint_dir: &Path,
         max_keep: usize,
         satellite: Option<&SatelliteState>,
         write_legacy: bool,
+    ) -> Result<Checkpoint, QuestError> {
+        Self::save_blocking_with_meta(
+            checkpoint,
+            checkpoint_dir,
+            max_keep,
+            satellite,
+            write_legacy,
+            0,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn save_blocking_with_meta(
+        checkpoint: Checkpoint,
+        checkpoint_dir: &Path,
+        max_keep: usize,
+        satellite: Option<&SatelliteState>,
+        write_legacy: bool,
+        revision: u64,
+        terminal_emission: Option<TerminalEmissionState>,
     ) -> Result<Checkpoint, QuestError> {
         let quest_id = checkpoint.quest_id.clone();
         let checkpoint_id_str = checkpoint.checkpoint_id.clone();
@@ -343,25 +418,11 @@ impl CheckpointManager {
             )));
         }
 
-        if write_legacy {
-            // 旧格式仅作回滚兼容双写：权威提交由下方 `.cpk` 原子写保证，
-            // 不为过渡副产物支付 fsync/rename 性能税。
-            fs::write(&file_path, &bytes).map_err(|e| {
-                QuestError::CheckpointSaveFailed(format!("write {}: {e}", file_path.display()))
-            })?;
-        }
-
-        // 卫星态旁路文件(sidecar):`<checkpoint_id>.sat`,与主 .bin 同刻捕获同 id 配对。
-        // WHY 扩展名 .sat 而非 .sat.bin:list_checkpoints / load_latest_blocking /
-        // prune_old_blocking 均按 extension=="bin" 过滤枚举,`.sat` 保证旁路文件
-        // 不被误当作检查点主文件加载与排序(细节见 SatelliteState 文档)。
-        if let Some(sat) = satellite {
+        // 卫星态先编码与敏感扫描，确保旧格式写入前已完成全部校验。
+        let sat_bytes = if let Some(sat) = satellite {
             let sat_bytes = rmp_serde::to_vec_named(sat).map_err(|e| {
                 QuestError::CheckpointSaveFailed(format!("msgpack encode satellite: {e}"))
             })?;
-            // R3-1 同边界扩展:sidecar 是检查点写边界的新产物,与主 .bin 同受
-            // 敏感硬载荷拦截(scan_policy 复用)—— 否则地图详情等自由文本字段
-            // 会成为绕过主检查点扫描的旁路
             if nexus_contracts::sensitive::scan(&String::from_utf8_lossy(&sat_bytes), &scan_policy)
                 .is_blocked()
             {
@@ -369,19 +430,33 @@ impl CheckpointManager {
                     "checkpoint {checkpoint_id_str} 卫星态含敏感硬载荷(私钥/凭证/令牌),拒绝落盘"
                 )));
             }
-            if write_legacy {
+            Some(sat_bytes)
+        } else {
+            None
+        };
+
+        if write_legacy {
+            // 过渡期旧格式双写：必须先写 `.sat` 再写 `.bin`。
+            // 这样崩溃在两次写之间时，旧读者只看到旧主文件/旧卫星态或孤立新 .sat，
+            // 不会出现“新 .bin + 旧/缺失 .sat”的可见错配。
+            // 旧格式仅作回滚兼容副产物，权威提交仍由下方 `.cpk` 原子写保证。
+            if let Some(sat_bytes) = sat_bytes.as_ref() {
                 let sat_path = file_path.with_extension("sat");
-                fs::write(&sat_path, &sat_bytes).map_err(|e| {
+                fs::write(&sat_path, sat_bytes).map_err(|e| {
                     QuestError::CheckpointSaveFailed(format!(
                         "write satellite {}: {e}",
                         sat_path.display()
                     ))
                 })?;
             }
+            fs::write(&file_path, &bytes).map_err(|e| {
+                QuestError::CheckpointSaveFailed(format!("write {}: {e}", file_path.display()))
+            })?;
         }
 
         // 单文件 envelope 为主提交产物；旧 .bin/.sat 已在上面过渡双写。
-        let envelope_bytes = Self::encode_envelope(&checkpoint, satellite)?;
+        let envelope_bytes =
+            Self::encode_envelope_with_meta(&checkpoint, satellite, revision, terminal_emission)?;
         Self::write_atomic(&cpk_path, &envelope_bytes)?;
 
         // 清理超出 max_keep 的旧检查点(失败不阻断保存,仅记录)
@@ -498,6 +573,52 @@ impl CheckpointManager {
         })
         .await
         .map_err(|e| QuestError::CheckpointReadFailed(format!("spawn_blocking join: {e}")))?
+    }
+
+    /// 加载最新检查点并额外返回 envelope 元数据（revision / 终态发布位图）。
+    #[allow(clippy::type_complexity)]
+    pub(crate) async fn load_latest_full_with_meta(
+        &self,
+        quest_id: &str,
+    ) -> Result<
+        Option<(
+            Checkpoint,
+            Quest,
+            Quest,
+            Option<SatelliteState>,
+            u64,
+            Option<TerminalEmissionState>,
+        )>,
+        QuestError,
+    > {
+        let base = self.load_latest_full(quest_id).await?;
+        let dir = self.checkpoint_dir.join(quest_id);
+        Ok(base.map(|(cp, registry_quest, quest, satellite)| {
+            let (revision, terminal_emission) =
+                Self::read_meta_for_checkpoint(&dir, &cp.checkpoint_id);
+            (
+                cp,
+                registry_quest,
+                quest,
+                satellite,
+                revision,
+                terminal_emission,
+            )
+        }))
+    }
+
+    fn read_meta_for_checkpoint(
+        quest_dir: &Path,
+        checkpoint_id: &str,
+    ) -> (u64, Option<TerminalEmissionState>) {
+        let cpk_path = quest_dir.join(format!("{checkpoint_id}.cpk"));
+        if let Ok(bytes) = fs::read(&cpk_path) {
+            if let Ok((_, _, revision, terminal_emission)) = Self::decode_envelope_with_meta(&bytes)
+            {
+                return (revision, terminal_emission);
+            }
+        }
+        (0, None)
     }
 
     fn read_satellite_for_checkpoint(
@@ -1313,6 +1434,70 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_legacy_satellite_write_precedes_bin_and_blocks_on_failure() {
+        let tmp = tempdir().unwrap();
+        let quest_dir = tmp.path().join("q-sat-order");
+        std::fs::create_dir_all(quest_dir.join("cp-sat-order.sat")).unwrap();
+        let checkpoint = Checkpoint::new("q-sat-order", "cp-sat-order", "hash", b"state".to_vec());
+        let satellite = SatelliteState {
+            tree: vec![1, 2, 3],
+            map: vec![4, 5, 6],
+        };
+
+        let result =
+            CheckpointManager::save_blocking(checkpoint, tmp.path(), 10, Some(&satellite), true);
+        assert!(result.is_err(), "卫星态写失败必须阻断本次保存");
+        assert!(
+            !quest_dir.join("cp-sat-order.bin").exists(),
+            "卫星态先写失败时不得留下新 .bin"
+        );
+        assert!(
+            !quest_dir.join("cp-sat-order.cpk").exists(),
+            "卫星态先写失败时不得留下新 .cpk"
+        );
+    }
+
+    #[test]
+    fn test_unsupported_envelope_schema_version_is_rejected() {
+        let tmp = tempdir().unwrap();
+        let checkpoint = Checkpoint::new("q-schema", "cp-schema", "hash", b"state".to_vec());
+        let checksum = CheckpointManager::envelope_checksum(&checkpoint, None).unwrap();
+        let envelope = CheckpointEnvelope {
+            schema_version: 99,
+            checkpoint,
+            satellite: None,
+            checksum,
+            revision: 0,
+            terminal_emission: None,
+        };
+        let path = tmp.path().join("cp-schema.cpk");
+        std::fs::write(&path, rmp_serde::to_vec_named(&envelope).unwrap()).unwrap();
+
+        let err = CheckpointManager::load_blocking(&path).unwrap_err();
+        assert!(matches!(err, QuestError::CheckpointUnsupportedVersion(99)));
+    }
+
+    #[tokio::test]
+    async fn test_envelope_metadata_roundtrip() {
+        let checkpoint = Checkpoint::new("q-meta", "cp-meta", "hash", b"state".to_vec());
+        let emission = TerminalEmissionState {
+            quest_cancelled_required: false,
+            quest_cancelled_sent: true,
+            execution_completed_sent: false,
+            quest_completed_sent: false,
+        };
+        let bytes =
+            CheckpointManager::encode_envelope_with_meta(&checkpoint, None, 7, Some(emission))
+                .unwrap();
+        let (decoded, satellite, revision, decoded_emission) =
+            CheckpointManager::decode_envelope_with_meta(&bytes).unwrap();
+        assert_eq!(decoded.checkpoint_id, checkpoint.checkpoint_id);
+        assert!(satellite.is_none());
+        assert_eq!(revision, 7);
+        assert_eq!(decoded_emission, Some(emission));
+    }
+
     #[tokio::test]
     async fn test_legacy_compat_disabled_writes_only_envelope() {
         let tmp = tempdir().unwrap();
@@ -1439,6 +1624,8 @@ mod tests {
             checkpoint: checkpoint.clone(),
             satellite: None,
             checksum: "00".repeat(32),
+            revision: 0,
+            terminal_emission: None,
         };
         std::fs::write(&cpk_path, rmp_serde::to_vec_named(&tampered).unwrap()).unwrap();
 

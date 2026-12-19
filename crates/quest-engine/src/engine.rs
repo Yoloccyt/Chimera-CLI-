@@ -352,8 +352,20 @@ impl QuestEngine {
             .ok_or_else(|| QuestError::QuestNotFound(quest_id.to_string()))?;
         // 卫星态注册表快照(无注册条目 → None,行为与历史等价)
         let satellite = self.satellite_state(quest_id);
+        let (revision, terminal_emission) = self
+            .slot(quest_id)
+            .map(|slot| {
+                let guard = Self::lock_slot(&slot);
+                (guard.revision, guard.terminal_emission)
+            })
+            .unwrap_or((0, None));
         let checkpoint = cm
-            .save_with_satellite(Arc::new(quest), satellite.as_ref())
+            .save_with_satellite_meta(
+                Arc::new(quest),
+                satellite.as_ref(),
+                revision,
+                terminal_emission,
+            )
             .await?;
 
         // 单调回写注册表中的最近检查点 ID(短临界区,无 await)。
@@ -400,10 +412,12 @@ impl QuestEngine {
             .checkpoint_manager
             .as_ref()
             .ok_or_else(|| QuestError::CheckpointNotFound("checkpoints disabled".into()))?;
-        let (checkpoint, mut registry_quest, mut quest, satellite) =
-            cm.load_latest_full(quest_id).await?.ok_or_else(|| {
-                QuestError::CheckpointNotFound(format!("no checkpoint for {quest_id}"))
-            })?;
+        let (checkpoint, mut registry_quest, mut quest, satellite, revision, terminal_emission) =
+            cm.load_latest_full_with_meta(quest_id)
+                .await?
+                .ok_or_else(|| {
+                    QuestError::CheckpointNotFound(format!("no checkpoint for {quest_id}"))
+                })?;
 
         // 用实际加载的检查点 ID 回填两个 Quest 副本:落盘快照的序列化早于
         // 新 checkpoint_id 生成,快照内字段可能滞后一代(见 save_checkpoint 注释)。
@@ -416,7 +430,11 @@ impl QuestEngine {
         // 此处仅所有权移动,async 线程零 payload 拷贝
         self.quests.insert(
             quest_id.to_string(),
-            Arc::new(Mutex::new(QuestSlot::restored(registry_quest))),
+            Arc::new(Mutex::new(QuestSlot::restored_with_emission(
+                registry_quest,
+                revision,
+                terminal_emission,
+            ))),
         );
 
         // 卫星态回填:Some 写入,None 清理(语义见方法 doc 步骤 3)
