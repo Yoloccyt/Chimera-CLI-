@@ -26,8 +26,12 @@ fn quest() -> Quest {
 #[tokio::main]
 async fn main() {
     let mut args = std::env::args().skip(1);
-    let dir = args.next().expect("missing checkpoint dir");
-    let marker = args.next().expect("missing marker path");
+    let Some(dir) = args.next() else {
+        return;
+    };
+    let Some(marker) = args.next() else {
+        return;
+    };
     let manager = CheckpointManager::with_max_keep(dir.into(), 64);
     let mut first = true;
     loop {
