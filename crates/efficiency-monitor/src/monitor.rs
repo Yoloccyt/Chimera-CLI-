@@ -524,6 +524,7 @@ impl EfficiencyMonitor {
                                     &bus_for_alerts,
                                     &oscillation_detector,
                                     &affinity_metrics,
+                                    &stats,
                                     &event,
                                 );
                             }
@@ -784,14 +785,20 @@ fn handle_broadcast_event(
     bus: &EventBus,
     oscillation_detector: &PolicyOscillationDetector,
     affinity_metrics: &AffinityMetrics,
+    stats: &MonitorStats,
     event: &NexusEvent,
 ) {
     // broadcast 路径只观察；Critical 告警仍由 mpsc 单一触发，避免双计。
     observe_event_sources(collectors, oscillation_detector, affinity_metrics, event);
-    handle_paradox_event(collectors, bus, event);
+    handle_paradox_event(collectors, bus, stats, event);
 }
 
-fn handle_paradox_event(collectors: &EventMetricCollector, bus: &EventBus, event: &NexusEvent) {
+fn handle_paradox_event(
+    collectors: &EventMetricCollector,
+    bus: &EventBus,
+    stats: &MonitorStats,
+    event: &NexusEvent,
+) {
     if let NexusEvent::CoordinationRatioReported {
         is_paradox_risk,
         ratio,
@@ -805,13 +812,15 @@ fn handle_paradox_event(collectors: &EventMetricCollector, bus: &EventBus, event
         if *is_paradox_risk {
             collectors.record_alert(AlertSeverity::Warning.as_str());
             publish_paradox_alert_blocking(bus, *ratio, *threshold);
-            append_paradox_jsonl(
+            if !append_paradox_jsonl(
                 *ratio,
                 *cost_index,
                 *gain_index,
                 *threshold,
                 metadata.correlation_id.as_deref(),
-            );
+            ) {
+                stats.record_jsonl_failure();
+            }
         }
     }
 }
