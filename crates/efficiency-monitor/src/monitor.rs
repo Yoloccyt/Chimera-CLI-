@@ -28,6 +28,7 @@ pub struct MonitorStats {
     observed_events: AtomicU64,
     rule_evaluations: AtomicU64,
     alerts_triggered: AtomicU64,
+    jsonl_failures: AtomicU64,
 }
 
 /// 监控自身统计快照。
@@ -39,6 +40,8 @@ pub struct MonitorStatsSnapshot {
     pub rule_evaluations: u64,
     /// 已触发规则/Critical 告警数。
     pub alerts_triggered: u64,
+    /// 悖论 JSONL 落盘失败次数。
+    pub jsonl_failures: u64,
 }
 
 impl MonitorStats {
@@ -54,11 +57,16 @@ impl MonitorStats {
         self.alerts_triggered.fetch_add(1, Ordering::Relaxed);
     }
 
+    fn record_jsonl_failure(&self) {
+        self.jsonl_failures.fetch_add(1, Ordering::Relaxed);
+    }
+
     fn snapshot(&self) -> MonitorStatsSnapshot {
         MonitorStatsSnapshot {
             observed_events: self.observed_events.load(Ordering::Relaxed),
             rule_evaluations: self.rule_evaluations.load(Ordering::Relaxed),
             alerts_triggered: self.alerts_triggered.load(Ordering::Relaxed),
+            jsonl_failures: self.jsonl_failures.load(Ordering::Relaxed),
         }
     }
 }
@@ -127,7 +135,7 @@ fn append_paradox_jsonl(
     gain_index: f64,
     threshold: f64,
     session_id: Option<&str>,
-) {
+) -> bool {
     append_paradox_jsonl_at(
         &paradox_log_path(),
         ratio,
@@ -135,7 +143,7 @@ fn append_paradox_jsonl(
         gain_index,
         threshold,
         session_id,
-    );
+    )
 }
 
 /// 将推理悖论记录追加到指定路径（可注入，便于测试）
@@ -148,7 +156,7 @@ fn append_paradox_jsonl_at(
     gain_index: f64,
     threshold: f64,
     session_id: Option<&str>,
-) {
+) -> bool {
     use std::io::Write as _;
 
     let record = serde_json::json!({
@@ -173,7 +181,7 @@ fn append_paradox_jsonl_at(
                 path = %path.display(),
                 "追加推理悖论 JSONL 失败（打开）"
             );
-            return;
+            return false;
         }
     };
     if let Err(e) = writeln!(file, "{record}") {
@@ -182,7 +190,9 @@ fn append_paradox_jsonl_at(
             path = %path.display(),
             "追加推理悖论 JSONL 失败（写入）"
         );
+        return false;
     }
+    true
 }
 
 /// 效率监控器 — 整合采集器、告警引擎与事件总线
@@ -337,13 +347,15 @@ impl EfficiencyMonitor {
                     .record_alert(AlertSeverity::Warning.as_str());
                 self.publish_paradox_risk_alert(*ratio, *threshold);
                 // 方向 E:通知之外的可检索 JSONL 落盘(append-only,失败仅 warn)
-                append_paradox_jsonl(
+                if !append_paradox_jsonl(
                     *ratio,
                     *cost_index,
                     *gain_index,
                     *threshold,
                     metadata.correlation_id.as_deref(),
-                );
+                ) {
+                    self.stats.record_jsonl_failure();
+                }
             }
         }
     }
@@ -402,8 +414,11 @@ impl EfficiencyMonitor {
         }
         let stats = self.stats.snapshot();
         event_metrics.push_str(&format!(
-            "nexus_monitor_observed_total {}\nnexus_monitor_rule_evaluations_total {}\nnexus_monitor_alerts_triggered_total {}\n",
-            stats.observed_events, stats.rule_evaluations, stats.alerts_triggered
+            "nexus_monitor_observed_total {}\nnexus_monitor_rule_evaluations_total {}\nnexus_monitor_alerts_triggered_total {}\nnexus_monitor_jsonl_failures_total {}\n",
+            stats.observed_events,
+            stats.rule_evaluations,
+            stats.alerts_triggered,
+            stats.jsonl_failures
         ));
         event_metrics
     }
@@ -1802,6 +1817,28 @@ mod tests {
     // ============================================================
     // 方向 E:推理悖论可检索 JSONL 落盘测试
     // ============================================================
+
+    #[test]
+    fn test_append_paradox_jsonl_at_failure_returns_false() {
+        let dir = std::env::temp_dir().join(format!(
+            "paradox_fail_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        assert!(!append_paradox_jsonl_at(
+            &dir,
+            1.0,
+            0.5,
+            0.5,
+            1.0,
+            None
+        ));
+        let _ = std::fs::remove_dir(&dir);
+    }
 
     #[test]
     fn test_append_paradox_jsonl_writes_parseable_record() {
