@@ -34,6 +34,7 @@ L9 六个 crate 的层号与依赖方向长期为绿，但生产闭环存在四�
 - `scripts/check_l9_contracts.py --selftest` 与真实检查通过；`scripts/gate_manifest.toml` 登记 G-176，`audit_gate_parity.py` 无 parity gap。
 - 六个 L9 crate 合并回归 0 失败（仅既有 ignored）；`quest-engine` checkpoint/runtime、`mas-sched` 确定性回放、`chimera-mas` 生命周期与关闭、`nexus-hook` 策略与审计测试均通过。
 - 本机 `cargo bench -p quest-engine --bench checkpoint_bench --profile bench-lite`（sample=10, 1s）：`checkpoint_save/10` ≈ 6.3ms、`checkpoint_save/100` ≈ 6.7ms；仍高于历史旧格式基线，阈值需在稳定机器上重采校准，不得作为已达标性能结论。
+- 同轮 `dag_bench`/`ttg_select`（bench-lite）：`dag/topo_order` linear/1000 ≈ 228µs、diamond/1000 ≈ 886µs、fanout/1000 ≈ 162µs；`select_mode` simple/medium/complex ≈ 171ns/413ns/1.42µs；`evaluate_complexity/20` ≈ 1.37µs。仅作本机采样记录，不替代 CI 稳定基线。
 
 ## 4. 取舍与后续
 
