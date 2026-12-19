@@ -1,6 +1,7 @@
 //! 调度器错误 — 库层 thiserror 标准（§4.1）
 
 use crate::types::TaskId;
+use nexus_contracts::safety::errors::{Recoverable, RecoveryStrategy};
 use thiserror::Error;
 
 /// mas-sched 错误
@@ -37,4 +38,13 @@ pub enum SchedError {
     /// 影子日志序列化失败
     #[error("shadow log encode/decode error: {0}")]
     ShadowLog(String),
+}
+
+impl Recoverable for SchedError {
+    fn recovery_strategy(&self) -> RecoveryStrategy {
+        match self {
+            Self::ShadowLog(_) => RecoveryStrategy::RetryWithBackoff,
+            _ => RecoveryStrategy::FailFast,
+        }
+    }
 }

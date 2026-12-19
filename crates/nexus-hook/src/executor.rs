@@ -72,6 +72,16 @@ pub enum HookError {
     Spawn(String),
 }
 
+impl nexus_contracts::safety::errors::Recoverable for HookError {
+    fn recovery_strategy(&self) -> nexus_contracts::safety::errors::RecoveryStrategy {
+        use nexus_contracts::safety::errors::RecoveryStrategy;
+        match self {
+            Self::Spawn(_) => RecoveryStrategy::RetryWithBackoff,
+            Self::SandboxDenied(_) => RecoveryStrategy::FailFast,
+        }
+    }
+}
+
 /// Hook 执行器 — 配置 + 沙箱 + 审计
 pub struct HookExecutor {
     /// 挂载配置
