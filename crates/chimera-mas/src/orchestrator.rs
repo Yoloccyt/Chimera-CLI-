@@ -259,7 +259,7 @@ impl RootOrchestrator {
 
     /// 请求停止 monitor 后台订阅任务；幂等。
     pub fn shutdown_monitor(&self) {
-        let _ = self.monitor_shutdown.send(true);
+        self.monitor_shutdown.send_replace(true);
     }
 
     /// 返回当前由协调器持有的 Agent 数量（诊断/测试用）。
@@ -541,6 +541,9 @@ impl RootOrchestrator {
         let mut shutdown_rx = self.monitor_shutdown.subscribe();
 
         let handle = tokio::spawn(async move {
+            if *shutdown_rx.borrow() {
+                return;
+            }
             loop {
                 let event = tokio::select! {
                     changed = shutdown_rx.changed() => {
@@ -847,6 +850,15 @@ mod tests {
             .await
             .expect("未接线委托语义不变");
         assert_eq!(handles.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_shutdown_before_monitor_stops_immediately() {
+        let orchestrator = RootOrchestrator::new(EventBus::new());
+        orchestrator.shutdown_monitor();
+        let handle = orchestrator.monitor().await.unwrap();
+        let stopped = tokio::time::timeout(std::time::Duration::from_secs(1), handle).await;
+        assert!(stopped.is_ok(), "启动前已请求关闭时 monitor 不应挂起等待");
     }
 
     #[tokio::test]
