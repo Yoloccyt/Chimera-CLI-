@@ -40,7 +40,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use event_bus::EventBus;
-use nexus_events::NexusEvent;
+use nexus_events::{EventMetadata, NexusEvent};
 use crate::{
     CreditStep, InMemoryExternalStorage, LongTaskMap, LongTermCreditAssigner, NoopMemorySyncHook,
     QuestEngine, QuestError, SatelliteState, SearchTreeManager, StepResult, TaskMapRef,
@@ -61,6 +61,37 @@ struct QuestBridgeState {
 pub struct QuestLoopHandles {
     /// 后台任务句柄
     pub join_handles: Vec<JoinHandle<()>>,
+}
+
+/// 停止策略评估上下文（L9 自有 DTO，不依赖 L8 类型）。
+#[derive(Debug, Clone)]
+pub struct StopContext {
+    /// Quest ID。
+    pub quest_id: String,
+    /// 终局奖励信号。
+    pub terminal_reward: f32,
+    /// 历史步骤奖励序列。
+    pub step_rewards: Vec<f32>,
+}
+
+/// 停止策略端口裁决。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StopDecision {
+    /// 继续（不发布停止裁决事件）。
+    Continue,
+    /// 停止并发布 `StopRulingIssued`。
+    Stop {
+        /// 停止原因。
+        reason: String,
+        /// 是否保留历史最佳。
+        preserve_best: bool,
+    },
+}
+
+/// 停止策略端口 — 由 L10 组合根注入 L8 适配器，L9 不直接依赖 L8。
+pub trait StopPolicyPort: Send + Sync {
+    /// 评估终局上下文并给出裁决。
+    fn evaluate(&self, context: &StopContext) -> StopDecision;
 }
 
 /// 无头运行时启动选项。
@@ -138,8 +169,18 @@ impl Drop for QuestRuntime {
 /// 订阅 QuestCreated/QuestProgressUpdated/QuestCompleted 三事件,
 /// 驱动 LongTaskMap/SearchTreeManager/LongTermCreditAssigner 真实运行。
 pub fn spawn_quest_lifecycle_bridge(bus: EventBus, engine: Arc<QuestEngine>) -> QuestLoopHandles {
+    spawn_quest_lifecycle_bridge_with_policy(bus, engine, None)
+}
+
+/// 带停止策略端口启动生命周期桥。
+pub fn spawn_quest_lifecycle_bridge_with_policy(
+    bus: EventBus,
+    engine: Arc<QuestEngine>,
+    stop_policy: Option<Arc<dyn StopPolicyPort>>,
+) -> QuestLoopHandles {
     // subscribe-before-spawn 红线:同步订阅后再 spawn
     let mut rx = bus.subscribe();
+    let policy_bus = bus.clone();
 
     let handle = tokio::spawn(async move {
         // 组件表:quest_id → 桥接状态(锁内短临界区,不跨 await)
@@ -292,6 +333,28 @@ pub fn spawn_quest_lifecycle_bridge(bus: EventBus, engine: Arc<QuestEngine>) -> 
                         terminal_reward,
                         "Quest 长时程信用分配完成,RLTrajectory 已导出(v4.0 预留)"
                     );
+                    if let Some(policy) = &stop_policy {
+                        let context = StopContext {
+                            quest_id: quest_id.clone(),
+                            terminal_reward,
+                            step_rewards: state.step_rewards.clone(),
+                        };
+                        if let StopDecision::Stop {
+                            reason,
+                            preserve_best,
+                        } = policy.evaluate(&context)
+                        {
+                            let event = NexusEvent::StopRulingIssued {
+                                metadata: EventMetadata::new("quest-engine"),
+                                quest_id: quest_id.clone(),
+                                reason,
+                                preserve_best,
+                            };
+                            if let Err(e) = policy_bus.publish(event).await {
+                                debug!(quest_id, error = %e, "StopRulingIssued 发布失败");
+                            }
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -540,7 +603,6 @@ fn make_terminal_card(
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use nexus_events::EventMetadata;
 
     #[tokio::test]
     async fn runtime_starts_and_shuts_down() {
@@ -551,6 +613,60 @@ mod tests {
         runtime.shutdown();
         assert_eq!(runtime.handle_count(), 0);
         runtime.shutdown();
+    }
+
+    struct AlwaysStopPolicy;
+    impl StopPolicyPort for AlwaysStopPolicy {
+        fn evaluate(&self, _context: &StopContext) -> StopDecision {
+            StopDecision::Stop {
+                reason: "test-stop".into(),
+                preserve_best: true,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_policy_port_publishes_stop_ruling() {
+        let bus = EventBus::new();
+        let engine = Arc::new(QuestEngine::new(bus.clone()));
+        let mut rx = bus.subscribe();
+        let _handles = spawn_quest_lifecycle_bridge_with_policy(
+            bus.clone(),
+            Arc::clone(&engine),
+            Some(Arc::new(AlwaysStopPolicy)),
+        );
+        let quest = engine.create_quest(make_intent()).await.unwrap();
+        engine
+            .update_task_status(&quest.quest_id, "task-0", nexus_contracts::TaskStatus::Running)
+            .await
+            .unwrap();
+        engine
+            .update_task_status(
+                &quest.quest_id,
+                "task-0",
+                nexus_contracts::TaskStatus::Completed,
+            )
+            .await
+            .unwrap();
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let event = tokio::time::timeout(remaining, rx.recv())
+                .await
+                .expect("等待 StopRulingIssued 超时")
+                .expect("接收事件失败");
+            if let NexusEvent::StopRulingIssued {
+                reason,
+                preserve_best,
+                ..
+            } = event
+            {
+                assert_eq!(reason, "test-stop");
+                assert!(preserve_best);
+                break;
+            }
+        }
     }
 
     #[tokio::test]
