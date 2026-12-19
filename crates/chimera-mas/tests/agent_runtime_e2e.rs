@@ -9,7 +9,7 @@ use std::time::Duration;
 use chimera_mas::agent::lifecycle::LifecycleState;
 use chimera_mas::delegation::{AgentRunner, DelegationExecutor};
 use chimera_mas::orchestrator::RootOrchestrator;
-use chimera_mas::{AgentTask, QualityLevel, TaskComplexity};
+use chimera_mas::{AgentTask, MasError, QualityLevel, TaskComplexity};
 use event_bus::EventBus;
 use futures::future::BoxFuture;
 use nexus_contracts::{Task, TaskStatus};
@@ -108,4 +108,14 @@ async fn explicit_runner_port_drives_delegation() {
     assert_eq!(results.len(), 1);
     assert!(results[0].success);
     assert!(results[0].summary.contains("runner-done-t-runner"));
+}
+
+#[tokio::test]
+async fn missing_runner_returns_runner_not_configured() {
+    let executor = DelegationExecutor::unconfigured(EventBus::new(), Duration::from_secs(5));
+    let error = executor
+        .execute_delegation("parent", vec![task("t-missing-runner")])
+        .await
+        .expect_err("未注入 runner 不得默认成功");
+    assert!(matches!(error, MasError::RunnerNotConfigured));
 }

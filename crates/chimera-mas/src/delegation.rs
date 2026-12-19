@@ -18,7 +18,7 @@
 //! - `Medium` → `ThinkingMode::Standard`(标准深度)
 //! - `Complex` / `VeryComplex` → `ThinkingMode::Deep`(深度推理)
 
-use crate::error::Result;
+use crate::error::{MasError, Result};
 use event_bus::EventBus;
 use futures::future::BoxFuture;
 use futures::stream::{FuturesUnordered, StreamExt};
@@ -398,8 +398,8 @@ pub struct DelegationExecutor {
     event_bus: EventBus,
     /// 默认超时(子任务 acceptable_latency 为 0 时回退使用)
     default_timeout: Duration,
-    /// 任务执行端口(注入实际执行逻辑,默认总是成功)
-    task_runner: Arc<dyn AgentRunner>,
+    /// 任务执行端口(注入实际执行逻辑；None 表示未配置，执行时返回 RunnerNotConfigured)
+    task_runner: Option<Arc<dyn AgentRunner>>,
     /// 批次最大在飞子任务数（Phase 5；默认 8，钳到 ≥1）
     max_concurrency: usize,
     /// GEA 门控激活器句柄(M12 / ADR-185 D1;None = 未接线,回填跳过)
@@ -414,9 +414,9 @@ pub struct DelegationExecutor {
 impl DelegationExecutor {
     /// 创建新的委托执行器(使用默认成功 runner)
     ///
-    /// 默认 runner 总是返回 `Ok("default-{task_id}")`,适用于:
-    /// - 仅需验证委托调度/超时/事件发布逻辑的场景
-    /// - 测试中通过 `with_runner` 替换为自定义 runner
+    /// 兼容旧调用方：默认 runner 总是返回 `Ok("default-{task_id}")`。
+    /// 生产路径必须使用 [`Self::with_required_runner`] 注入显式 `AgentRunner`；
+    /// 该默认 mock 路径仅保留一个发布周期，随后移除。
     ///
     /// ## 参数
     /// - `event_bus`: 事件总线(发布 AgentTaskCompleted / AgentTaskFailed)
@@ -425,9 +425,20 @@ impl DelegationExecutor {
         Self {
             event_bus,
             default_timeout,
-            task_runner: Arc::new(FnTaskRunner(default_task_runner())),
+            task_runner: Some(Arc::new(FnTaskRunner(default_task_runner()))),
             // 进程级默认上限（`CHIMERA_DELEGATION_MAX_CONCURRENT` 覆盖，启动期一次读取）；
             // `with_max_concurrency` 可对单个执行器显式收窄（本 Spec Phase 5 契约）。
+            max_concurrency: delegation_max_concurrent(),
+            gea: None,
+        }
+    }
+
+    /// 创建未配置执行端口的委托执行器；任何执行调用返回 `RunnerNotConfigured`。
+    pub fn unconfigured(event_bus: EventBus, default_timeout: Duration) -> Self {
+        Self {
+            event_bus,
+            default_timeout,
+            task_runner: None,
             max_concurrency: delegation_max_concurrent(),
             gea: None,
         }
@@ -466,7 +477,7 @@ impl DelegationExecutor {
         Self {
             event_bus,
             default_timeout,
-            task_runner,
+            task_runner: Some(task_runner),
             max_concurrency: delegation_max_concurrent(),
             gea: None,
         }
@@ -624,6 +635,10 @@ impl DelegationExecutor {
         agent_id_infix: &str,
         err_label: &str,
     ) -> Result<Vec<TaskResult>> {
+        let runner = self
+            .task_runner
+            .as_ref()
+            .ok_or(MasError::RunnerNotConfigured)?;
         // 空任务列表直接返回空 Vec(避免无意义的 spawn 与零样本事件)
         if tasks.is_empty() {
             return Ok(Vec::new());
@@ -659,7 +674,7 @@ impl DelegationExecutor {
         let mut futures = FuturesUnordered::new();
 
         for task in tasks {
-            let runner = Arc::clone(&self.task_runner);
+            let runner = Arc::clone(runner);
             let bus = self.event_bus.clone();
             let gea = self.gea.clone();
             let timeout = effective_timeout(&task, self.default_timeout);
@@ -750,7 +765,7 @@ impl std::fmt::Debug for DelegationExecutor {
         f.debug_struct("DelegationExecutor")
             .field("default_timeout", &self.default_timeout)
             .field("subscriber_count", &self.event_bus.subscriber_count())
-            .field("task_runner", &"<closure>")
+            .field("task_runner_configured", &self.task_runner.is_some())
             .field("gea_wired", &self.gea.is_some())
             .finish()
     }

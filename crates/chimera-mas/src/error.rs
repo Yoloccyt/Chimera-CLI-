@@ -567,6 +567,10 @@ pub enum MasError {
     },
 
     // === 系统兜底(1 个)===
+    /// AgentRunner 未配置 — 生产委托执行前必须显式注入执行端口
+    #[error("AgentRunner not configured: inject an explicit runner before delegation")]
+    RunnerNotConfigured,
+
     /// 内部错误 — 兜底变体,用于未分类的内部错误
     ///
     /// 触发场景:不应发生的内部不变量违反、状态机不一致等。
@@ -651,6 +655,7 @@ impl MasError {
             | Self::R2FreezeViolation { .. }
             | Self::R1ShadowRollbackFailed { .. }
             | Self::ProviderAlreadyRegistered { .. }
+            | Self::RunnerNotConfigured
             | Self::Internal(_) => false,
         }
     }
