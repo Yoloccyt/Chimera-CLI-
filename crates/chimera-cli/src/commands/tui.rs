@@ -108,7 +108,7 @@ fn assemble_quest_stack(
     ctx: &AppContext,
     checkpoint_dir: std::path::PathBuf,
 ) -> (Arc<quest_engine::QuestEngine>, tokio::task::JoinHandle<()>) {
-    let engine = crate::composition::build_checkpoint_engine(&ctx.bus, checkpoint_dir);
+    let engine = Arc::new(ctx.engine.with_checkpoint_capability(checkpoint_dir));
     let control_handle =
         quest_engine::spawn_control_subscriber(Arc::clone(&engine), ctx.bus.clone());
     (engine, control_handle)

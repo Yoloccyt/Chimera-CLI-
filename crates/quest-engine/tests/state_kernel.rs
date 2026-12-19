@@ -11,6 +11,7 @@ use nexus_contracts::{MultimodalInput, TaskStatus, UserIntent};
 use nexus_events::{NexusEvent, QuestStatus};
 use nexus_contracts::safety::errors::{Recoverable, RecoveryStrategy};
 use quest_engine::{QuestEngine, QuestError};
+use tempfile::tempdir;
 use tokio::sync::Barrier;
 
 fn intent() -> UserIntent {
@@ -32,6 +33,24 @@ async fn drain_events(rx: &mut EventReceiver) -> Vec<NexusEvent> {
         }
     }
     events
+}
+
+#[tokio::test]
+async fn checkpoint_capability_view_shares_registry() {
+    let tmp = tempdir().unwrap();
+    let base = QuestEngine::new(EventBus::new());
+    let quest = base.create_quest(intent()).await.unwrap();
+    let view = base.with_checkpoint_capability(tmp.path().to_path_buf());
+    view.save_checkpoint(&quest.quest_id).await.unwrap();
+
+    assert!(view.get_quest(&quest.quest_id).is_some());
+    assert!(
+        base.get_quest(&quest.quest_id)
+            .unwrap()
+            .checkpoint_id
+            .is_some(),
+        "检查点视图回写必须对共享基础引擎可见"
+    );
 }
 
 #[test]

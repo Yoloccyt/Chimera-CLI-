@@ -219,6 +219,18 @@ impl QuestEngine {
         }
     }
 
+    /// 在已有引擎视图上挂载检查点能力，共享同一 Quest 注册表与事件总线。
+    ///
+    /// 供 TUI/宿主在组合根裸引擎上增加持久化而不创建第二个空状态源。
+    pub fn with_checkpoint_capability(&self, checkpoint_dir: PathBuf) -> Self {
+        let mut view = self.clone();
+        view.checkpoint_manager = Some(
+            CheckpointManager::new(checkpoint_dir)
+                .with_legacy_compat(checkpoint_legacy_compat_enabled()),
+        );
+        view
+    }
+
     /// 注入 TTG 治理器(延迟绑定场景)
     ///
     /// WHY:某些初始化流程中 TtgGovernor 在 QuestEngine 之后才构造,
