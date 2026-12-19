@@ -533,21 +533,29 @@ impl CheckpointManager {
         for id in &ids {
             let cpk_path = quest_dir.join(format!("{id}.cpk"));
             let bin_path = quest_dir.join(format!("{id}.bin"));
-            let file_path = if cpk_path.exists() {
-                cpk_path
-            } else {
-                bin_path
-            };
-            match Self::load_blocking(&file_path) {
-                Ok(cp) => checkpoints.push(cp),
-                Err(e) => {
-                    tracing::warn!(
-                        quest_id = quest_id,
-                        checkpoint_id = %id,
-                        error = %e,
-                        "加载检查点失败,跳过(可能已损坏)"
-                    );
+            let mut loaded = None;
+            for candidate in [&cpk_path, &bin_path] {
+                if !candidate.exists() {
+                    continue;
                 }
+                match Self::load_blocking(candidate) {
+                    Ok(cp) => {
+                        loaded = Some(cp);
+                        break;
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            quest_id = quest_id,
+                            checkpoint_id = %id,
+                            file = %candidate.display(),
+                            error = %e,
+                            "加载检查点候选失败,尝试回退"
+                        );
+                    }
+                }
+            }
+            if let Some(cp) = loaded {
+                checkpoints.push(cp);
             }
         }
         // O(n) 替代 O(n log n): 仅需最大值,无需全排序

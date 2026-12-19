@@ -60,3 +60,22 @@ async fn save_writes_envelope_and_keeps_legacy_files_for_rollback() {
         .expect("应能读回最新检查点");
     assert_eq!(loaded.checkpoint_id, checkpoint.checkpoint_id);
 }
+
+#[tokio::test]
+async fn corrupt_envelope_falls_back_to_legacy_bin() {
+    let tmp = tempdir().unwrap();
+    let manager = CheckpointManager::new(tmp.path().to_path_buf());
+    let checkpoint = manager.save(Arc::new(quest("q-fallback"))).await.unwrap();
+    let cpk = tmp
+        .path()
+        .join("q-fallback")
+        .join(format!("{}.cpk", checkpoint.checkpoint_id));
+    std::fs::write(&cpk, b"not-a-valid-envelope").unwrap();
+
+    let loaded = manager
+        .load_latest("q-fallback")
+        .await
+        .unwrap()
+        .expect("新格式损坏应回退旧 .bin");
+    assert_eq!(loaded.checkpoint_id, checkpoint.checkpoint_id);
+}
