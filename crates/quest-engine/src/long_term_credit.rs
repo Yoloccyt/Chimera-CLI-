@@ -93,7 +93,7 @@ impl LongTermCreditAssigner {
         }
     }
 
-    /// 折扣累积回报分配（规范 §14.4 统计版基础方法）
+    /// 折扣累积回报分配（本模块统计版基础方法）
     ///
     /// 反向遍历，终局奖励注入末步：`G_t = r_t + γ·G_{t+1}`，
     /// 末步 `G_n = r_n + terminal_reward`。credit 取折扣回报与即时奖励之差
@@ -129,7 +129,7 @@ impl LongTermCreditAssigner {
             .collect()
     }
 
-    /// Shapley 时间归因（规范 §14.4 SHARP 统计版精确方法）
+    /// Shapley 时间归因（本模块 SHARP 统计版精确方法）
     ///
     /// 将终局奖励视为"全体步骤协作"的总价值，按 Shapley 值分配各步骤的
     /// 边际贡献。步骤子集的价值 `v(S)` 定义为子集内即时奖励之和按折扣

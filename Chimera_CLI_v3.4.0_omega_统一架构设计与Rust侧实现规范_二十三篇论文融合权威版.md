@@ -1,5 +1,13 @@
 # Chimera CLI v3.4.0-omega 统一架构设计与Rust侧实现规范 —— 二十三篇前沿论文融合权威版
 
+> **L9 冲突收口注记（2026-12-19，ADR-400）**：本蓝图与代码的 C-01~C-10 冲突已按 `docs/architecture/ADR-400-l9-state-runtime-persistence-hook-policy.md` 裁决：
+> §4.1 L9 九 crate 提法作废（现行 6 crate，Ambient/SearchTree/LongTermCredit 为 `quest-engine` 内嵌模块）；
+> §14 缺失的 §14.4 及 `long_term_credit.rs` 悬空章节引用已清理，能力以代码为准；
+> §16.4 `StopRuling` 实名 `StopRulingIssued`，由 `quest-engine::runtime` 经注入端口发布；`ParentSelected`/`VariantApproved` 无真实输入不发布、不再由 L10 合成；
+> §9.1 `paddock_sandbox.rs` 在盘不存在，实存 `seccore` `sandbox.rs`/`os_backend.rs`；
+> `nexus-hook` 为声明式 argv 直接 exec（非 shell）、`ProcessFence` 仅静态校验非 OS 沙箱，默认 feature 关闭；
+> 依赖清单以各 crate `Cargo.toml` 为准；未接线的 `CheckpointWal` 已退役，检查点主格式为 `.cpk` 原子信封并过渡双写旧格式。
+
 > **⚠ v3.5 追加标注（2026-10-08，与本文现有横幅同一意图，不另立口径）**：本文属**历史设计蓝图**，不得照单施工；具体作废项：
 > §4.1 各层括号内约 40 个新 crate 提案（已全部作废或已以模块落地，现 39 crate）、§18.1 “十层防御矩阵”（防御面唯一权威源 =
 > `docs/architecture/nine-layer-defense-map.md`）、§18.2 `FUSION_UNLEARNABLE_RULES` 19 条（仓内实存 6 条且有 `len()==6` 断言门）、

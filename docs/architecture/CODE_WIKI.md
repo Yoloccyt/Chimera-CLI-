@@ -768,12 +768,12 @@ L1   Core ─────── nexus-core · event-bus · nexus-events · nexus
 | 项 | 说明 |
 | ---------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **架构层** | L9 Quest(v2.28 新增,workspace 第 42 个 crate;ADR-146 裁决挂靠 Quest 生命周期) |
-| **核心职责** | 用户可编程生命周期 Hook 系统:13+ `LifecycleEvent`(PreToolUse/PostToolUse/PreQuestTurn/PostQuestTurn 等);TOML 配置挂载 shell 命令 + 环境变量注入($TOOL\_NAME/$SESSION\_ID/$GOAL\_ID);PreToolUse 类 hook 非零退出码可拒否该次工具调用;hook 命令执行前经 seccore `ProcessFence` 沙箱校验(逃逸拒绝:写 /etc、越界网络)+ 项目信任提示(TrustLevel)+ 超时熔断(默认 5s,不阻主流程);每条触发记 `HookAudit`(可接 session-store) |
+| **核心职责** | 用户可编程生命周期 Hook 系统:13+ `LifecycleEvent`(PreToolUse/PostToolUse/PreQuestTurn/PostQuestTurn 等);TOML 配置挂载声明式 argv 命令（直接 exec，非 shell）+ 最小环境白名单与 `$TOOL\_NAME/$SESSION\_ID/$GOAL\_ID`;PreToolUse 类 hook 超时、spawn 失败、信任拒绝与策略拒绝均 fail-closed;命令执行前经 seccore `ProcessFence` 静态校验(注意：非 OS 沙箱) + 项目信任提示(TrustLevel);每条触发记有界 `HookAudit`（默认 4096，含 dropped 计数；生产注入 `TracingAuditSink`） |
 | **关键文件** | [lib.rs](file:///d:/Chimera%20CLI/crates/nexus-hook/src/lib.rs) · [lifecycle.rs](file:///d:/Chimera%20CLI/crates/nexus-hook/src/lifecycle.rs) · [config.rs](file:///d:/Chimera%20CLI/crates/nexus-hook/src/config.rs) · [executor.rs](file:///d:/Chimera%20CLI/crates/nexus-hook/src/executor.rs) · [audit.rs](file:///d:/Chimera%20CLI/crates/nexus-hook/src/audit.rs) · [event\_bridge.rs](file:///d:/Chimera%20CLI/crates/nexus-hook/src/event_bridge.rs)(P4-T3 hook.\* 双轨注册,WI-21 联动) |
 | **关键类型** | `LifecycleEvent`(13+) · `HookConfig` · `HookExecutor` · `HookAudit` · `TrustLevel` · `HookEventBridge` |
 | **关键方法** | `HookExecutor::trigger()`(`crates/nexus-hook/src/executor.rs:110`,async) · `HookEventBridge::register_all()` |
 | **主要依赖** | tokio · serde · toml · thiserror · nexus-contracts · event-bus · seccore(ProcessFence 沙箱) |
-| **设计模式** | 生命周期挂载点 · 同步 shell hook · 沙箱栅栏 + 信任分级 + 超时熔断 · 全量审计 |
+| **设计模式** | 生命周期挂载点 · 声明式 argv 直接 exec（非 shell） · ProcessFence 静态校验 + 信任分级 + Pre 超时 fail-closed · 有界审计 |
 | **ADR 来源** | ADR-146(层归属 D-P4 定案);对应 v4.0 WI-24、九源手册 W16、Phase 3 T3 |
 | **装配态（v3.5 C-48 订正，2026-10-10；L9 批复核 2026-12-19）** | 上表能力面**已在 crate 内实装并有测**。生产宿主面为 `chimera-cli` 的 `hooks` feature：经 `tool_plane/hooked_provider.rs` 在 GATED feature 下构造并调用 Hook 执行链；默认构建该 feature 关闭，生产默认二进制仍不启用。审计缓冲有界 4096，`with_config` 默认注入 `TracingAuditSink`（结构化日志，不再静默 Noop）。`gated_wiring_baseline.txt` 仍登记 GATED，任何默认开启变更需安全评审与独立 ADR。 |
 
