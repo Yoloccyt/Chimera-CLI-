@@ -695,7 +695,7 @@ L1   Core ─────── nexus-core · event-bus · nexus-events · nexus
 | **关键文件** | [lib.rs](file:///d:/Chimera%20CLI/crates/quest-engine/src/lib.rs) · [engine.rs](file:///d:/Chimera%20CLI/crates/quest-engine/src/engine.rs) · [dag.rs](file:///d:/Chimera%20CLI/crates/quest-engine/src/dag.rs) · [checkpoint.rs](file:///d:/Chimera%20CLI/crates/quest-engine/src/checkpoint.rs) · [ttg.rs](file:///d:/Chimera%20CLI/crates/quest-engine/src/ttg.rs) · [arbitration.rs](file:///d:/Chimera%20CLI/crates/quest-engine/src/arbitration.rs) · [control.rs](file:///d:/Chimera%20CLI/crates/quest-engine/src/control.rs) · [metrics\_sync.rs](file:///d:/Chimera%20CLI/crates/quest-engine/src/metrics_sync.rs)(v2.10.0+) |
 | **关键类型** | `QuestEngine` · `LongTaskMap` · `CheckpointManager` · `TtgGovernor` · `ArbitrationLayer` · `PendingCoordSample`(v2.10.0+) |
 | **关键方法** | `QuestEngine::create_quest()` · `CheckpointManager::save()` · `TtgGovernor::select_mode()` |
-| **主要依赖** | tokio · serde · rmp-serde · rusqlite · dashmap · sha2 · hex · chrono · uuid · tracing · nexus-core · event-bus |
+| **主要依赖** | tokio · serde · serde_json · rmp-serde · dashmap · sha2 · hex · chrono · uuid · tracing · thiserror · nexus-core · nexus-contracts · event-bus · nexus-events（以 `crates/quest-engine/Cargo.toml` 为准；无 rusqlite 生产依赖） |
 | **v2.10.0-omega 关键变化** | (1) `complete_quest` 经既有 builder 填充 `parliament_debate_latency_ms` / `delegation_overhead_ms` / `consensus_quality`;(2) `cancel_quest` 清理 `PendingCoordSample` 防泄漏;(3) 修复 TTG 切换延迟硬编码 0.0 缺口;(4) 修复 `with_metrics_config` 静默断开 EventBus 绑定的缺陷 |
 | **v2.11.0-omega 关键变化** | (1) `PendingCoordSample` 同步消费 `ConsensusQualityMetrics` 多维字段(divergence / abstention\_rate / consensus\_margin),仅观测不影响 `InferenceGainSample` 主 proxy 口径 |
 
@@ -755,11 +755,11 @@ L1   Core ─────── nexus-core · event-bus · nexus-events · nexus
 | 项 | 说明 |
 | ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | **架构层** | L9 Quest(v2.28 新增,workspace 第 41 个 crate;ADR-145 裁决从 chimera-mas strangler 拆出,控制面/执行面分离) |
-| **核心职责** | 多代理调度器**控制面**(纯调度,不碰工具执行):`PeerScheduler` trait 四原语 claim/renew\_lease/handoff/should\_run;`SimplePeerScheduler` 内存实现(租约表+配额+优先级);`ShadowScheduler` 影子包装(只决策不执行,决策日志 100% 可回放,逐位一致,Ω₂ 确定性);与 nexus-subagent 分工:Claim 管长任务租约(TodoClaim/Lease/Quota/Handoff),Auction 管短任务派发 |
+| **核心职责** | 多代理调度器**控制面**(纯调度,不碰工具执行):`PeerScheduler` trait 四原语 claim/renew\_lease/handoff/should\_run;`SimplePeerScheduler` 内存实现(租约表+配额+优先级);`ShadowScheduler` 影子包装(只决策不执行,良构序列可回放；四类非良构决策计入 `ReplayReport::mismatched` 显式暴露);与 nexus-subagent 分工:Claim 管长任务租约(TodoClaim/Lease/Quota/Handoff),Auction 管短任务派发 |
 | **关键文件** | [lib.rs](file:///d:/Chimera%20CLI/crates/mas-sched/src/lib.rs) · [scheduler.rs](file:///d:/Chimera%20CLI/crates/mas-sched/src/scheduler.rs) · [shadow.rs](file:///d:/Chimera%20CLI/crates/mas-sched/src/shadow.rs) · [types.rs](file:///d:/Chimera%20CLI/crates/mas-sched/src/types.rs) · [error.rs](file:///d:/Chimera%20CLI/crates/mas-sched/src/error.rs) |
 | **关键类型** | `PeerScheduler`(trait) · `SimplePeerScheduler` · `ShadowScheduler`/`ShadowLog` · `TodoClaim` · `Lease` · `Quota` · `Handoff` |
 | **关键方法** | `claim()` · `renew_lease()` · `handoff()` · `should_run()` · `ShadowLog::replay()` |
-| **主要依赖** | tokio · serde · thiserror · **仅 L0/L1**(nexus-contracts/nexus-core/event-bus,内部依赖 ≤3 门禁) |
+| **主要依赖** | nexus-contracts · thiserror · serde · serde_json（生产仅 L0；dev：proptest · tokio；以 `crates/mas-sched/Cargo.toml` 为准） |
 | **设计模式** | strangler 拆分 · 控制面/执行面分离 · 影子模式可回放 · 无自旋(Instant 时间戳非忙等) · 禁 feature 标志 |
 | **ADR 来源** | ADR-145(层归属 D-P3 定案);对应 v4.0 WI-29、九源手册 W16、Phase 3 T2 |
 
@@ -775,7 +775,7 @@ L1   Core ─────── nexus-core · event-bus · nexus-events · nexus
 | **主要依赖** | tokio · serde · toml · thiserror · nexus-contracts · event-bus · seccore(ProcessFence 沙箱) |
 | **设计模式** | 生命周期挂载点 · 同步 shell hook · 沙箱栅栏 + 信任分级 + 超时熔断 · 全量审计 |
 | **ADR 来源** | ADR-146(层归属 D-P4 定案);对应 v4.0 WI-24、九源手册 W16、Phase 3 T3 |
-| **装配态（v3.5 C-48 订正，2026-10-10）** | 上表能力面**已在 crate 内实装并有测**，但**生产宿主零构造**：除自身外的 `crates/*/src` 对 `nexus_hook` 全库 **0 引用**（A 级现取），`gated_wiring_baseline.txt` 在册 DECORATIVE，仅在 `chimera-cli` 以 optional 依赖声明一条 GATED 边 ⇒ **PreToolUse 拒否链与审计链在今天的生产路径上不可达**。ADR-188 决策 3 曾把"真接线"写作既定动作，已按其 §5 追加更正**撤回为未排期规划项**（接线需新 ADR 定宿主与生命周期语义，不得为让主张成立而造构造点） |
+| **装配态（v3.5 C-48 订正，2026-10-10；L9 批复核 2026-12-19）** | 上表能力面**已在 crate 内实装并有测**。生产宿主面为 `chimera-cli` 的 `hooks` feature：经 `tool_plane/hooked_provider.rs` 在 GATED feature 下构造并调用 Hook 执行链；默认构建该 feature 关闭，生产默认二进制仍不启用。审计缓冲有界 4096，`with_config` 默认注入 `TracingAuditSink`（结构化日志，不再静默 Noop）。`gated_wiring_baseline.txt` 仍登记 GATED，任何默认开启变更需安全评审与独立 ADR。 |
 
 ***
 
