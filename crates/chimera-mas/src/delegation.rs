@@ -1026,6 +1026,33 @@ mod tests {
         assert_eq!(timeout, Duration::from_secs(30));
     }
 
+    #[tokio::test]
+    async fn test_required_runner_port_drives_delegation() {
+        struct CustomRunner;
+        impl AgentRunner for CustomRunner {
+            fn run(
+                &self,
+                task: AgentTask,
+            ) -> BoxFuture<'static, std::result::Result<String, String>> {
+                Box::pin(async move { Ok(format!("custom-{}", task.inner.task_id)) })
+            }
+        }
+
+        let executor = DelegationExecutor::with_required_runner(
+            EventBus::new(),
+            Duration::from_secs(10),
+            Arc::new(CustomRunner),
+        );
+        let task = make_test_task(TaskComplexity::Simple, Duration::ZERO);
+        let results = executor
+            .execute_delegation("parent-runner", vec![task])
+            .await
+            .expect("委托执行应成功");
+        assert_eq!(results.len(), 1);
+        assert!(results[0].success);
+        assert_eq!(results[0].summary, "custom-t-1");
+    }
+
     #[test]
     fn test_effective_timeout_medium() {
         // Medium → default_timeout
