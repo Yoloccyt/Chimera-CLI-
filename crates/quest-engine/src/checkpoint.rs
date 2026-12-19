@@ -1285,6 +1285,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_envelope_checksum_mismatch_is_rejected() {
+        let tmp = tempdir().unwrap();
+        let cm = CheckpointManager::new(tmp.path().to_path_buf());
+        let checkpoint = cm
+            .save(Arc::new(make_quest("q-bad-checksum", 1)))
+            .await
+            .unwrap();
+        let cpk_path = tmp
+            .path()
+            .join("q-bad-checksum")
+            .join(format!("{}.cpk", checkpoint.checkpoint_id));
+        let tampered = CheckpointEnvelope {
+            schema_version: 2,
+            checkpoint: checkpoint.clone(),
+            satellite: None,
+            checksum: "00".repeat(32),
+        };
+        std::fs::write(
+            &cpk_path,
+            rmp_serde::to_vec_named(&tampered).unwrap(),
+        )
+        .unwrap();
+
+        let err = CheckpointManager::load_blocking(&cpk_path).unwrap_err();
+        assert!(matches!(err, QuestError::CheckpointCorrupted));
+        let loaded = cm
+            .load_latest("q-bad-checksum")
+            .await
+            .unwrap()
+            .expect("损坏 envelope 应回退旧 .bin");
+        assert_eq!(loaded.checkpoint_id, checkpoint.checkpoint_id);
+    }
+
+    #[tokio::test]
     async fn test_corrupt_latest_falls_back_to_previous_valid() {
         let tmp = tempdir().unwrap();
         let cm = CheckpointManager::new(tmp.path().to_path_buf());
