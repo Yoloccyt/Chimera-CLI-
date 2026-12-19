@@ -1339,6 +1339,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_legacy_disabled_still_roundtrips_satellite_from_envelope() {
+        let tmp = tempdir().unwrap();
+        let cm = CheckpointManager::new(tmp.path().to_path_buf()).with_legacy_compat(false);
+        let satellite = SatelliteState {
+            tree: vec![3, 2, 1],
+            map: vec![6, 5, 4],
+        };
+        let cp = cm
+            .save_with_satellite(Arc::new(make_quest("q-cpk-sat-only", 1)), Some(&satellite))
+            .await
+            .unwrap();
+        let dir = tmp.path().join("q-cpk-sat-only");
+        assert!(dir.join(format!("{}.cpk", cp.checkpoint_id)).exists());
+        assert!(!dir.join(format!("{}.sat", cp.checkpoint_id)).exists());
+        assert!(!dir.join(format!("{}.bin", cp.checkpoint_id)).exists());
+
+        let (_, _, _, restored) = cm
+            .load_latest_full("q-cpk-sat-only")
+            .await
+            .unwrap()
+            .unwrap();
+        let restored = restored.expect("单文件 envelope 应含卫星态");
+        assert_eq!(restored.tree, satellite.tree);
+        assert_eq!(restored.map, satellite.map);
+    }
+
+    #[tokio::test]
     async fn test_envelope_checksum_mismatch_is_rejected() {
         let tmp = tempdir().unwrap();
         let cm = CheckpointManager::new(tmp.path().to_path_buf());
