@@ -100,7 +100,9 @@ pub use coordination_metrics::{
 pub use engine::QuestEngine;
 pub use error::QuestError;
 pub use state::{QuestLifecycleState, QuestSlot, TerminalReason};
-pub use runtime::{spawn_quest_lifecycle_bridge, QuestLoopHandles};
+pub use runtime::{
+    spawn_quest_lifecycle_bridge, QuestLoopHandles, QuestRuntime, QuestRuntimeConfig,
+};
 // Phase 9 §14.2: 长任务地图公开 API 重导出
 pub use long_task_map::{
     ExternalStorage, InMemoryExternalStorage, LongTaskMap, NodeStatus, StepResult, TaskEdge,

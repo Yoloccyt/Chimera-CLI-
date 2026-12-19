@@ -294,7 +294,7 @@ pub async fn execute_with_ctx(
     // Quest 生命周期组件桥。WHY 抽成 spawn_l9_sidecars：本函数是组合根装配序列，
     // 直接内联已把长度顶到 §6.1 的 200 行红线；这两条链路自成一组（只依赖 bus+engine），
     // 移出后调用处一眼可读，句柄仍由本作用域持有到函数结束。
-    let (_ambient_handle, _quest_loop) = spawn_l9_sidecars(&bus, &engine);
+    let _runtime = spawn_l9_sidecars(&bus, &engine);
 
     // Concord W10 T10.2(ADR-082):启动协议握手应答器 — 响应 TUI 启动时
     // 发布的 TuiHello,协商兼容级别并回 TuiHelloAck(SEC-4 一次性);
@@ -407,19 +407,12 @@ async fn execute_protocol_tui(
 fn spawn_l9_sidecars(
     bus: &event_bus::EventBus,
     engine: &Arc<quest_engine::QuestEngine>,
-) -> (
-    tokio::task::JoinHandle<()>,
-    crate::quest_loop::QuestLoopHandles,
-) {
-    let ambient = quest_engine::spawn_ambient_subscriber(
+) -> quest_engine::QuestRuntime {
+    quest_engine::QuestRuntime::start(
         bus.clone(),
         Arc::clone(engine),
-        quest_engine::AmbientModeConfig::default(),
-        Arc::new(quest_engine::NoopTidyHook),
-    );
-    let quest_loop =
-        crate::quest_loop::spawn_quest_lifecycle_bridge(bus.clone(), Arc::clone(engine));
-    (ambient, quest_loop)
+        quest_engine::QuestRuntimeConfig::default(),
+    )
 }
 
 /// v3-engine M2(ADR-061):CLI flag 优先,设置 env var 让 TuiApp 在渲染时

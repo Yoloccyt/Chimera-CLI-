@@ -63,6 +63,70 @@ pub struct QuestLoopHandles {
     pub join_handles: Vec<JoinHandle<()>>,
 }
 
+/// 无头运行时启动选项。
+#[derive(Debug, Clone, Copy)]
+pub struct QuestRuntimeConfig {
+    /// 是否启动 Ambient 后台订阅者。
+    pub ambient: bool,
+    /// 是否启动 Quest 生命周期组件桥。
+    pub lifecycle_bridge: bool,
+}
+
+impl Default for QuestRuntimeConfig {
+    fn default() -> Self {
+        Self {
+            ambient: true,
+            lifecycle_bridge: true,
+        }
+    }
+}
+
+/// L9 无头运行时：统一持有 Ambient 与生命周期桥后台任务，支持整体取消。
+pub struct QuestRuntime {
+    handles: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl QuestRuntime {
+    /// 启动运行时后台任务（subscribe-before-spawn 在各子构造内保证）。
+    pub fn start(
+        bus: EventBus,
+        engine: Arc<QuestEngine>,
+        config: QuestRuntimeConfig,
+    ) -> Self {
+        let mut handles = Vec::new();
+        if config.ambient {
+            handles.push(crate::spawn_ambient_subscriber(
+                bus.clone(),
+                Arc::clone(&engine),
+                crate::AmbientModeConfig::default(),
+                Arc::new(crate::NoopTidyHook),
+            ));
+        }
+        if config.lifecycle_bridge {
+            handles.extend(spawn_quest_lifecycle_bridge(bus, engine).join_handles);
+        }
+        Self {
+            handles: Mutex::new(handles),
+        }
+    }
+
+    /// 当前由运行时持有的后台任务数（诊断/测试用）。
+    pub fn handle_count(&self) -> usize {
+        self.handles
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .len()
+    }
+
+    /// 取消全部后台任务；幂等。
+    pub fn shutdown(&self) {
+        let mut handles = self.handles.lock().unwrap_or_else(|p| p.into_inner());
+        for handle in handles.drain(..) {
+            handle.abort();
+        }
+    }
+}
+
 /// 装配 Quest 生命周期组件桥(§16.1 L9 节点接线)
 ///
 /// 订阅 QuestCreated/QuestProgressUpdated/QuestCompleted 三事件,
@@ -471,6 +535,17 @@ fn make_terminal_card(
 mod tests {
     use super::*;
     use nexus_events::EventMetadata;
+
+    #[tokio::test]
+    async fn runtime_starts_and_shuts_down() {
+        let bus = EventBus::new();
+        let engine = Arc::new(QuestEngine::new(bus.clone()));
+        let runtime = QuestRuntime::start(bus, engine, QuestRuntimeConfig::default());
+        assert_eq!(runtime.handle_count(), 2);
+        runtime.shutdown();
+        assert_eq!(runtime.handle_count(), 0);
+        runtime.shutdown();
+    }
 
     #[tokio::test]
     async fn bridge_wires_quest_lifecycle_to_l9_components() {
