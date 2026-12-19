@@ -29,6 +29,7 @@
 //! - `#![forbid(unsafe_code)]` 保持(chimera-mas crate 级)
 
 use crate::agent::factory::{Agent, AgentFactory};
+use crate::agent::lifecycle::LifecycleState;
 use crate::agent::meta::AgentType;
 use crate::delegation::{AgentTask, TaskComplexity};
 use crate::error::{MasError, Result};
@@ -255,6 +256,28 @@ impl RootOrchestrator {
     /// 返回当前由协调器持有的 Agent 数量（诊断/测试用）。
     pub fn agent_count(&self) -> usize {
         self.agents.len()
+    }
+
+    /// 查询持有 Agent 的生命周期状态。
+    pub fn agent_state(&self, agent_id: &str) -> Option<LifecycleState> {
+        self.agents.get(agent_id).map(|agent| agent.state())
+    }
+
+    /// 主动销毁一个持有 Agent（幂等终态）。
+    pub fn destroy_agent(&self, agent_id: &str) -> Result<()> {
+        let mut agent = self.agents.get_mut(agent_id).ok_or_else(|| {
+            MasError::AgentNotFound {
+                agent_id: agent_id.to_string(),
+            }
+        })?;
+        agent.destroy()
+    }
+
+    /// 清理所有终态 Agent，返回清理数量。
+    pub fn drain_terminal_agents(&self) -> usize {
+        let before = self.agents.len();
+        self.agents.retain(|_, agent| !agent.state().is_terminal());
+        before - self.agents.len()
     }
 
     /// 返回稳定性守护器引用(供外部校验零孤儿终态 / 故障隔离,Task 19 §19.10)
