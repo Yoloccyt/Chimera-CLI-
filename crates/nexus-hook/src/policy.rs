@@ -73,6 +73,16 @@ impl HookPolicy {
         &self.env_allowlist
     }
 
+    /// 覆盖默认环境白名单（例如 Windows/Unix 宿主按需附加系统变量）。
+    pub fn with_env_allowlist<I, S>(mut self, keys: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.env_allowlist = keys.into_iter().map(Into::into).collect();
+        self
+    }
+
     /// 检查程序是否允许执行。
     pub fn evaluate_program(&self, program: &str) -> HookDecision {
         let path = Path::new(program);
@@ -126,6 +136,12 @@ mod tests {
         let list = policy.env_allowlist();
         assert!(list.iter().any(|key| key == "PATH"));
         assert!(!list.iter().any(|key| key == "AWS_SECRET_ACCESS_KEY"));
+    }
+
+    #[test]
+    fn env_allowlist_can_be_overridden() {
+        let policy = HookPolicy::default().with_env_allowlist(["CUSTOM_ENV"]);
+        assert_eq!(policy.env_allowlist(), ["CUSTOM_ENV".to_string()]);
     }
 
     #[test]
