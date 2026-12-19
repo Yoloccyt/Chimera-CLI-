@@ -21,7 +21,7 @@ L9 六个 crate 的层号与依赖方向长期为绿，但生产闭环存在四�
 - **D4 运行时归位**：生命周期桥实现迁入 `quest-engine::runtime`，L10 `quest_loop.rs` 仅保留兼容 re-export；`QuestRuntime` 统一持有 Ambient 与生命周期桥句柄并支持 `shutdown`/`Drop` 取消；TUI、`run`、`nexus-app-server` 启动该运行时。生产路径不再合成 `ParentSelected`/`VariantApproved`；停止裁决经 `StopPolicyPort`、`ParentSelected` 经 `ExperienceCardSource` 注入，无真实输入不发布 growth 事件。`quest-engine` 不新增对 L8 的生产依赖。
 - **D5 Hook 策略**：Pre 类超时、spawn 失败、sandbox/信任拒绝均为 fail-closed（`interrupted=true`）；执行前清理父环境并仅注入最小系统变量与 Hook 变量；审计缓冲有界（4096）；信任拒绝也写审计；`HookPolicy` 从配置派生程序白名单并拒绝父目录穿越。`hooks` 默认仍关闭，不宣称 `ProcessFence` 是 OS 沙箱。
 - **D6 错误与监控**：`QuestError` 复用 L0 `Recoverable`/`RecoveryStrategy`，新增 `CheckpointReadFailed` 区分离线读失败与保存失败；监控订阅路径统一 `observe_event_sources`，悖论事件在订阅路径触发 Warning 告警与 JSONL，周期 tick 评估规则告警，Critical 仍只由 mpsc 旁路触发。
-- **D7 GEA/MAS**：GEA 专家画像与范数合并为单 `RwLock` 一致快照；`RootOrchestrator` 持有创建的 Agent 实例并提供状态查询/销毁/终态清理；`quest_exec` 按 Quest 优先级映射调度优先级。
+- **D7 GEA/MAS/调度/可观测性**：GEA 专家画像与范数合并为单 `RwLock` 一致快照；`RootOrchestrator` 持有创建的 Agent 实例并提供状态推进/销毁/终态清理、monitor 可取消关闭；`DelegationExecutor` 提供 `AgentRunner` 显式端口；`quest_exec` 按 Quest 优先级映射调度优先级；`ShadowDecision` 记录 claim 完整输入、renew peer 与相对时间，回放复用 `SimplePeerScheduler`；`MonitorStats` 输出观察/规则评估/告警/JSONL 失败计数。`scripts/check_l9_contracts.py` 登记为 G-176 并由 manifest runner 接入 CI。
 
 ## 3. 验证证据
 
@@ -31,6 +31,8 @@ L9 六个 crate 的层号与依赖方向长期为绿，但生产闭环存在四�
 - `nexus-hook` 32 项测试（含 Pre 单条超时 fail-closed、信任拒绝审计、路径穿越拒绝）。
 - `cargo test -p quest-engine -p efficiency-monitor -p mas-sched -p gea-activator -p nexus-hook` 0 失败；`nexus-app-server` 测试通过；`cargo check -p chimera-cli --tests` 通过。
 - 修改过的 L9/app-server crate `clippy -D warnings` 通过；`scripts/check_dependency_rules.sh` 通过（48/48、向上 0、`chimera-mas` 11/16）。
+- `scripts/check_l9_contracts.py --selftest` 与真实检查通过；`scripts/gate_manifest.toml` 登记 G-176，`audit_gate_parity.py` 无 parity gap。
+- 六个 L9 crate 合并回归 0 失败（仅既有 ignored）；`quest-engine` checkpoint/runtime、`mas-sched` 确定性回放、`chimera-mas` 生命周期与关闭、`nexus-hook` 策略与审计测试均通过。
 
 ## 4. 取舍与后续
 
