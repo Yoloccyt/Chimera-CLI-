@@ -222,18 +222,9 @@ async fn complete_quest_for_missing_quest_does_not_fabricate_quest_completed() {
 
     engine.complete_quest("ghost-quest").await.unwrap();
     let events = drain_events(&mut rx).await;
-    assert_eq!(
-        events
-            .iter()
-            .filter(|e| matches!(e, NexusEvent::ExecutionCompleted { .. }))
-            .count(),
-        1
-    );
     assert!(
-        !events
-            .iter()
-            .any(|e| matches!(e, NexusEvent::QuestCompleted { .. })),
-        "Quest 不在注册表时不得伪造 QuestCompleted"
+        events.is_empty(),
+        "Quest 不在注册表时不得伪造任何终态事件,实际: {events:?}"
     );
 }
 

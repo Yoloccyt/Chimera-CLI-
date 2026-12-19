@@ -46,6 +46,48 @@ pub enum TerminalReason {
     BudgetExhausted,
 }
 
+/// 终态事件发布位图：状态提交与事件发布分离，失败可重试且不重复。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TerminalEmissionState {
+    /// 是否由显式 `cancel_quest` 进入取消终态（需要额外发 `QuestCancelled`）。
+    pub quest_cancelled_required: bool,
+    /// `QuestCancelled` 是否已成功发布。
+    pub quest_cancelled_sent: bool,
+    /// `ExecutionCompleted` 是否已成功发布。
+    pub execution_completed_sent: bool,
+    /// `QuestCompleted` 是否已成功发布。
+    pub quest_completed_sent: bool,
+}
+
+impl TerminalEmissionState {
+    pub fn for_cancel() -> Self {
+        Self {
+            quest_cancelled_required: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn for_completion() -> Self {
+        Self::default()
+    }
+
+    pub fn is_complete(&self) -> bool {
+        if self.quest_cancelled_required {
+            self.quest_cancelled_sent && self.quest_completed_sent
+        } else {
+            self.execution_completed_sent && self.quest_completed_sent
+        }
+    }
+}
+
+/// 终态事件种类；顺序由 `pending_terminal_events` 固定。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalEventKind {
+    QuestCancelled,
+    ExecutionCompleted,
+    QuestCompleted,
+}
+
 /// 单个 Quest 的唯一可变槽位。
 #[derive(Debug, Clone)]
 pub struct QuestSlot {
@@ -53,8 +95,8 @@ pub struct QuestSlot {
     pub state: QuestLifecycleState,
     pub revision: u64,
     pub terminal: Option<TerminalReason>,
-    /// 进程内终态事件是否已预留/发布，防止并发路径重复发事件。
-    pub terminal_emitted: bool,
+    /// 终态事件发布位图；`None` 表示尚未进入终态。
+    pub terminal_emission: Option<TerminalEmissionState>,
 }
 
 /// 一次任务状态更新的结果。
@@ -76,7 +118,7 @@ impl QuestSlot {
             state: QuestLifecycleState::Created,
             revision: 0,
             terminal: None,
-            terminal_emitted: false,
+            terminal_emission: None,
         }
     }
 
@@ -95,12 +137,82 @@ impl QuestSlot {
         } else {
             QuestLifecycleState::Created
         };
+        let terminal_emission = all_terminal.then(|| TerminalEmissionState {
+            quest_cancelled_required: false,
+            quest_cancelled_sent: true,
+            execution_completed_sent: true,
+            quest_completed_sent: true,
+        });
         Self {
             quest,
             state,
             revision: 0,
             terminal: None,
-            terminal_emitted: all_terminal,
+            terminal_emission,
+        }
+    }
+
+    /// 恢复并携带持久化元数据（revision / 终态事件位图），用于跨重启对账。
+    pub fn restored_with_emission(
+        quest: Quest,
+        revision: u64,
+        emission: Option<TerminalEmissionState>,
+    ) -> Self {
+        let mut slot = Self::restored(quest);
+        slot.revision = revision;
+        if let Some(emission) = emission {
+            slot.terminal_emission = Some(emission);
+        }
+        slot
+    }
+
+    pub fn terminal_status(&self) -> Option<QuestStatus> {
+        match self.state {
+            QuestLifecycleState::Completed => Some(QuestStatus::Completed),
+            QuestLifecycleState::Failed => Some(QuestStatus::Failed),
+            QuestLifecycleState::Cancelled => Some(QuestStatus::Cancelled),
+            QuestLifecycleState::Created
+            | QuestLifecycleState::Running
+            | QuestLifecycleState::Paused => None,
+        }
+    }
+
+    pub fn pending_terminal_events(&self) -> Vec<TerminalEventKind> {
+        let Some(emission) = self.terminal_emission else {
+            return Vec::new();
+        };
+        if emission.is_complete() {
+            return Vec::new();
+        }
+        let mut pending = Vec::new();
+        if emission.quest_cancelled_required {
+            if !emission.quest_cancelled_sent {
+                pending.push(TerminalEventKind::QuestCancelled);
+            }
+        } else if !emission.execution_completed_sent {
+            pending.push(TerminalEventKind::ExecutionCompleted);
+        }
+        if !emission.quest_completed_sent {
+            pending.push(TerminalEventKind::QuestCompleted);
+        }
+        pending
+    }
+
+    /// 标记单个终态事件已发布；返回是否首次置位（幂等）。
+    pub fn mark_terminal_event_sent(&mut self, kind: TerminalEventKind) -> bool {
+        let Some(emission) = self.terminal_emission.as_mut() else {
+            return false;
+        };
+        let target = match kind {
+            TerminalEventKind::QuestCancelled => &mut emission.quest_cancelled_sent,
+            TerminalEventKind::ExecutionCompleted => &mut emission.execution_completed_sent,
+            TerminalEventKind::QuestCompleted => &mut emission.quest_completed_sent,
+        };
+        if *target {
+            false
+        } else {
+            *target = true;
+            true
         }
     }
 
@@ -127,7 +239,7 @@ impl QuestSlot {
         let total = self.quest.tasks.len() as u32;
 
         // 终态 Quest 只允许同态幂等更新（既有回归测试依赖此行为）。
-        if self.state.is_terminal() || self.terminal_emitted {
+        if self.state.is_terminal() || self.terminal_emission.is_some() {
             if old_status == status {
                 let completed = count_completed(&self.quest.tasks);
                 return Ok(TaskUpdateOutcome {
@@ -168,15 +280,13 @@ impl QuestSlot {
                 } else {
                     QuestLifecycleState::Running
                 };
-            } else if self.state == QuestLifecycleState::Paused
-                && status == TaskStatus::Running
-            {
+            } else if self.state == QuestLifecycleState::Paused && status == TaskStatus::Running {
                 self.state = QuestLifecycleState::Running;
             }
         }
 
         let mut terminal_status = None;
-        if all_terminal && transitioned && !self.terminal_emitted {
+        if all_terminal && transitioned && self.terminal_emission.is_none() {
             let status = derive_quest_status(&self.quest.tasks);
             self.reserve_terminal(status);
             terminal_status = Some(status);
@@ -193,7 +303,7 @@ impl QuestSlot {
     }
 
     pub fn reserve_completion(&mut self) -> Option<QuestStatus> {
-        if self.terminal_emitted {
+        if self.terminal_emission.is_some() {
             return None;
         }
         let status = derive_quest_status(&self.quest.tasks);
@@ -202,7 +312,7 @@ impl QuestSlot {
     }
 
     fn reserve_terminal(&mut self, status: QuestStatus) {
-        self.terminal_emitted = true;
+        self.terminal_emission = Some(TerminalEmissionState::for_completion());
         self.state = QuestLifecycleState::from_quest_status(status);
         self.revision += 1;
         self.terminal = Some(match status {
@@ -237,7 +347,7 @@ impl QuestSlot {
         self.terminal = Some(TerminalReason::Cancelled {
             reason: requested_by.to_string(),
         });
-        self.terminal_emitted = true;
+        self.terminal_emission = Some(TerminalEmissionState::for_cancel());
         self.revision += 1;
         Ok(true)
     }
@@ -382,10 +492,22 @@ mod tests {
 
     #[test]
     fn paused_transitions_are_valid_and_terminal_is_irreversible() {
-        assert!(is_valid_task_transition(TaskStatus::Running, TaskStatus::Paused));
-        assert!(is_valid_task_transition(TaskStatus::Paused, TaskStatus::Running));
-        assert!(is_valid_task_transition(TaskStatus::Paused, TaskStatus::Completed));
-        assert!(!is_valid_task_transition(TaskStatus::Completed, TaskStatus::Paused));
+        assert!(is_valid_task_transition(
+            TaskStatus::Running,
+            TaskStatus::Paused
+        ));
+        assert!(is_valid_task_transition(
+            TaskStatus::Paused,
+            TaskStatus::Running
+        ));
+        assert!(is_valid_task_transition(
+            TaskStatus::Paused,
+            TaskStatus::Completed
+        ));
+        assert!(!is_valid_task_transition(
+            TaskStatus::Completed,
+            TaskStatus::Paused
+        ));
     }
 
     #[test]
@@ -414,5 +536,53 @@ mod tests {
         assert_eq!(derive_quest_status(&q.tasks), QuestStatus::Cancelled);
         q.tasks[0].status = TaskStatus::Failed;
         assert_eq!(derive_quest_status(&q.tasks), QuestStatus::Failed);
+    }
+
+    #[test]
+    fn completion_emission_bitmap_tracks_pending_events() {
+        let mut slot = QuestSlot::new(quest());
+        slot.update_task("task-0", TaskStatus::Running).unwrap();
+        slot.update_task("task-0", TaskStatus::Completed).unwrap();
+        assert_eq!(
+            slot.pending_terminal_events(),
+            vec![
+                TerminalEventKind::ExecutionCompleted,
+                TerminalEventKind::QuestCompleted
+            ]
+        );
+        assert!(slot.mark_terminal_event_sent(TerminalEventKind::ExecutionCompleted));
+        assert!(!slot.mark_terminal_event_sent(TerminalEventKind::ExecutionCompleted));
+        assert_eq!(
+            slot.pending_terminal_events(),
+            vec![TerminalEventKind::QuestCompleted]
+        );
+        assert!(slot.mark_terminal_event_sent(TerminalEventKind::QuestCompleted));
+        assert!(slot.pending_terminal_events().is_empty());
+        assert!(slot.terminal_emission.is_some_and(|e| e.is_complete()));
+    }
+
+    #[test]
+    fn cancel_emission_requires_quest_cancelled_then_completed() {
+        let mut slot = QuestSlot::new(quest());
+        assert!(slot.cancel("user").unwrap());
+        assert_eq!(
+            slot.pending_terminal_events(),
+            vec![
+                TerminalEventKind::QuestCancelled,
+                TerminalEventKind::QuestCompleted
+            ]
+        );
+        assert!(!slot
+            .pending_terminal_events()
+            .contains(&TerminalEventKind::ExecutionCompleted));
+    }
+
+    #[test]
+    fn restored_terminal_slot_has_no_pending_events() {
+        let mut q = quest();
+        q.tasks[0].status = TaskStatus::Completed;
+        let slot = QuestSlot::restored(q);
+        assert!(slot.pending_terminal_events().is_empty());
+        assert!(slot.terminal_emission.is_some_and(|e| e.is_complete()));
     }
 }

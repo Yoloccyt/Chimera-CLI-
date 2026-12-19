@@ -42,7 +42,7 @@ use crate::dag::{sort_tasks_topologically, validate_dag};
 use crate::decompose::dependency_inference;
 use crate::error::QuestError;
 use crate::metrics_sync::PendingCoordSample;
-use crate::state::{QuestLifecycleState, QuestSlot};
+use crate::state::{QuestLifecycleState, QuestSlot, TerminalEventKind, TerminalReason};
 use crate::ttg::TtgGovernor;
 
 /// Quest Engine — 长期任务分解与生命周期管理
@@ -102,6 +102,8 @@ pub struct QuestEngine {
     /// WHY Arc<DashMap>:与 pending_samples 同款浅共享内核(ADR-257),
     /// Clone 视图对同一注册表可见。
     satellites: Arc<DashMap<String, SatelliteState>>,
+    /// 终态事件发布串行锁（锁外发布，防止并发 flush 重复发同一事件）。
+    terminal_flush_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 fn checkpoint_legacy_compat_enabled() -> bool {
@@ -112,7 +114,9 @@ fn checkpoint_legacy_compat_enabled() -> bool {
 
 impl QuestEngine {
     fn slot(&self, quest_id: &str) -> Option<Arc<Mutex<QuestSlot>>> {
-        self.quests.get(quest_id).map(|entry| Arc::clone(entry.value()))
+        self.quests
+            .get(quest_id)
+            .map(|entry| Arc::clone(entry.value()))
     }
 
     fn lock_slot(slot: &Arc<Mutex<QuestSlot>>) -> MutexGuard<'_, QuestSlot> {
@@ -141,6 +145,7 @@ impl QuestEngine {
             ),
             pending_samples: Arc::new(DashMap::new()),
             satellites: Arc::new(DashMap::new()),
+            terminal_flush_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -164,6 +169,7 @@ impl QuestEngine {
             metrics: CoordinationMetricsCollector::new(),
             pending_samples: Arc::new(DashMap::new()),
             satellites: Arc::new(DashMap::new()),
+            terminal_flush_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -186,6 +192,7 @@ impl QuestEngine {
             metrics: CoordinationMetricsCollector::new(),
             pending_samples: Arc::new(DashMap::new()),
             satellites: Arc::new(DashMap::new()),
+            terminal_flush_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -216,6 +223,7 @@ impl QuestEngine {
             metrics: CoordinationMetricsCollector::new(),
             pending_samples: Arc::new(DashMap::new()),
             satellites: Arc::new(DashMap::new()),
+            terminal_flush_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -633,14 +641,20 @@ impl QuestEngine {
             "Task 状态已更新"
         );
 
-        // 5. 发布 QuestProgressUpdated 事件
+        // 5. 发布 QuestProgressUpdated 事件（进度通知失败不得阻断终态事件 flush）
         let event = NexusEvent::QuestProgressUpdated {
             metadata: EventMetadata::new("quest-engine"),
             quest_id: quest_id_owned.clone(),
             completed,
             total,
         };
-        self.event_bus.publish(event).await?;
+        if let Err(e) = self.event_bus.publish(event).await {
+            warn!(
+                quest_id = %quest_id_owned,
+                error = %e,
+                "QuestProgressUpdated 事件发布失败(状态已提交,终态事件仍将继续 flush)"
+            );
+        }
 
         // 6. 自动检查点:Task 完成 + interval>0 + 完成数是 interval 倍数
         //    WHY:仅 Completed 触发(非 Failed),Failed 由上层决定是否回滚
@@ -681,9 +695,14 @@ impl QuestEngine {
             }
         }
 
-        if let Some(terminal_status) = terminal_status {
-            self.emit_terminal_events(&quest_id_owned, Some(terminal_status))
-                .await?;
+        if terminal_status.is_some() || all_terminal {
+            if let Err(e) = self.flush_pending_terminal_events(&quest_id_owned).await {
+                warn!(
+                    quest_id = %quest_id_owned,
+                    error = %e,
+                    "终态事件发布失败(状态已提交,待 reconcile 重试)"
+                );
+            }
         }
 
         Ok(())
@@ -701,54 +720,126 @@ impl QuestEngine {
     /// WHY:result_hash 使用 Quest 标题的简单哈希作为占位,
     /// 后续阶段由 GQEP 执行器提供真实产出哈希
     pub async fn complete_quest(&self, quest_id: &str) -> Result<(), QuestError> {
+        // Q-1: 不存在 Quest 不伪造 ExecutionCompleted；状态是权威源。
         let Some(slot) = self.slot(quest_id) else {
-            return self.emit_terminal_events(quest_id, None).await;
-        };
-        let terminal_status = {
-            let mut slot = Self::lock_slot(&slot);
-            slot.reserve_completion()
-        };
-        if terminal_status.is_none() {
             return Ok(());
+        };
+        {
+            let mut slot = Self::lock_slot(&slot);
+            let _ = slot.reserve_completion();
         }
-        self.emit_terminal_events(quest_id, terminal_status).await
+        if let Err(e) = self.flush_pending_terminal_events(quest_id).await {
+            warn!(
+                quest_id = %quest_id,
+                error = %e,
+                "终态事件发布失败(状态已提交,等待 reconcile 重试)"
+            );
+        }
+        Ok(())
     }
 
-    async fn emit_terminal_events(
-        &self,
-        quest_id: &str,
-        terminal_status: Option<QuestStatus>,
-    ) -> Result<(), QuestError> {
-        // P2-1: 测量 Event Bus 发布延迟(协调成本的核心组成部分)
-        let publish_start = Instant::now();
-
-        let result_hash = simple_hash(quest_id);
-        let event = NexusEvent::ExecutionCompleted {
-            metadata: EventMetadata::new("quest-engine"),
-            quest_id: quest_id.to_string(),
-            result_hash,
+    /// 按位重试单个 Quest 的 pending 终态事件；已发送事件不会重复发布。
+    pub async fn flush_pending_terminal_events(&self, quest_id: &str) -> Result<usize, QuestError> {
+        let Some(slot) = self.slot(quest_id) else {
+            return Ok(0);
         };
-        self.event_bus.publish(event).await?;
-        let event_bus_latency_ms = publish_start.elapsed().as_secs_f64() * 1000.0;
+        // 串行化发布，避免并发 flush 在“读 pending→发布→标记”间重复发送。
+        let _flush_guard = self.terminal_flush_lock.lock().await;
+        let mut emitted = 0usize;
+        let mut execution_latency_ms: Option<f64> = None;
 
-        // 终态契约双写:排在 ExecutionCompleted 之后,既有订阅者(按旧顺序消费)零破坏。
-        // 发布失败只告警:状态已提交且旧事件已发,不回滚、不返回 Err(见方法文档)。
-        if let Some(status) = terminal_status {
-            let event = NexusEvent::QuestCompleted {
-                metadata: EventMetadata::new("quest-engine"),
-                quest_id: quest_id.to_string(),
-                status,
+        loop {
+            let (pending, status, requested_by) = {
+                let slot_guard = Self::lock_slot(&slot);
+                let pending = slot_guard.pending_terminal_events();
+                let requested_by = match &slot_guard.terminal {
+                    Some(TerminalReason::Cancelled { reason }) => Some(reason.clone()),
+                    _ => None,
+                };
+                (pending, slot_guard.terminal_status(), requested_by)
             };
-            if let Err(e) = self.event_bus.publish(event).await {
-                warn!(
-                    quest_id = %quest_id,
-                    ?status,
-                    error = %e,
-                    "QuestCompleted 事件发布失败(状态已提交,不回滚;避免返回 Err 诱发重复发布 ExecutionCompleted)"
-                );
+            if pending.is_empty() {
+                break;
+            }
+            for kind in pending {
+                let publish_start = Instant::now();
+                let event = match kind {
+                    TerminalEventKind::QuestCancelled => NexusEvent::QuestCancelled {
+                        metadata: EventMetadata::new("quest-engine"),
+                        quest_id: quest_id.to_string(),
+                        requested_by: requested_by
+                            .clone()
+                            .unwrap_or_else(|| "quest-engine".to_string()),
+                    },
+                    TerminalEventKind::ExecutionCompleted => NexusEvent::ExecutionCompleted {
+                        metadata: EventMetadata::new("quest-engine"),
+                        quest_id: quest_id.to_string(),
+                        result_hash: simple_hash(quest_id),
+                    },
+                    TerminalEventKind::QuestCompleted => NexusEvent::QuestCompleted {
+                        metadata: EventMetadata::new("quest-engine"),
+                        quest_id: quest_id.to_string(),
+                        status: status.unwrap_or(QuestStatus::Completed),
+                    },
+                };
+                match self.event_bus.publish(event).await {
+                    Ok(()) => {
+                        if kind == TerminalEventKind::ExecutionCompleted {
+                            execution_latency_ms =
+                                Some(publish_start.elapsed().as_secs_f64() * 1000.0);
+                        }
+                        let mut slot_guard = Self::lock_slot(&slot);
+                        if slot_guard.mark_terminal_event_sent(kind) {
+                            emitted += 1;
+                        }
+                    }
+                    Err(e) => {
+                        warn!(
+                            quest_id = %quest_id,
+                            kind = ?kind,
+                            error = %e,
+                            "终态事件发布失败,保留 pending 等待 reconcile 重试"
+                        );
+                        return Err(QuestError::EventBusError(e));
+                    }
+                }
             }
         }
 
+        let all_done = {
+            let slot_guard = Self::lock_slot(&slot);
+            slot_guard
+                .terminal_emission
+                .is_some_and(|emission| emission.is_complete())
+        };
+        if all_done {
+            if let Some(latency_ms) = execution_latency_ms {
+                self.record_terminal_metrics(quest_id, latency_ms);
+            }
+            // 取消不发 ExecutionCompleted，但终局后缓存/卫星态不再参与恢复。
+            self.pending_samples.remove(quest_id);
+            self.satellites.remove(quest_id);
+        }
+        Ok(emitted)
+    }
+
+    /// 扫描全部 Quest 槽位并重试 pending 终态事件；返回本轮实际补发数量。
+    pub async fn reconcile_pending_terminal_events(&self) -> usize {
+        let ids: Vec<String> = self
+            .quests
+            .iter()
+            .map(|entry| entry.key().clone())
+            .collect();
+        let mut emitted = 0usize;
+        for quest_id in ids {
+            if let Ok(count) = self.flush_pending_terminal_events(&quest_id).await {
+                emitted += count;
+            }
+        }
+        emitted
+    }
+
+    fn record_terminal_metrics(&self, quest_id: &str, event_bus_latency_ms: f64) {
         // P2-1: 记录协调成本/推理增益比值(若 Quest 存在于注册表)
         // WHY 仅在 Quest 存在时记录:complete_quest 是 pub 方法,可能被外部直接调用,
         // 此时 Quest 可能不在注册表中(如测试场景),保持向后兼容不返回错误。
@@ -764,25 +855,15 @@ impl QuestEngine {
             } else {
                 0.0
             };
-            // P1-5: 在 drop(quest) 前获取复杂度评分(用于自适应基线)
-            // WHY evaluate_complexity:TTG Governor 是 Quest 复杂度的权威评估者,
-            // 基于任务数、依赖深度和描述长度计算。当 ttg_governor=None 时使用 None。
             let complexity = self
                 .ttg_governor
                 .as_ref()
                 .map(|g| g.evaluate_complexity(&quest));
-
-            // 协调度量接线闭环:take 待合并样本(remove 防泄漏,缺失时用默认空样本)
-            // 缓存由 metrics_sync 订阅器从 DebateCompleted/DelegationCompleted 事件填充,
-            // 尚未接线/事件丢失时各字段保持 None(尽力合并语义,不阻塞)。
             let pending = self
                 .pending_samples
                 .remove(quest_id)
                 .map(|(_, sample)| sample)
                 .unwrap_or_default();
-
-            // 构造协调成本样本:Event Bus 延迟 + TTG 切换延迟(缓存累加值)
-            // + 议会审议延迟 / 委托开销(Option,经 builder 按需填充)
             let mut cost = CoordinationCostSample::new(
                 event_bus_latency_ms,
                 pending.ttg_switch_latency_ms.unwrap_or(0.0),
@@ -793,18 +874,11 @@ impl QuestEngine {
             if let Some(overhead) = pending.delegation_overhead_ms {
                 cost = cost.with_delegation_overhead(overhead);
             }
-
-            // 构造推理增益样本:任务成功率 + 共识质量 proxy
-            // (加权赞成率,来自 DebateCompleted;无审议时保持 None,
-            // total_gain 权重自动归一化到 task_success_rate)
             let mut gain = InferenceGainSample::new(task_success_rate);
             if let Some(quality) = pending.consensus_quality {
                 gain = gain.with_consensus_quality(quality);
             }
-
-            // 记录并计算协调成本/推理增益比值(EWMA 增量更新,含 P1-5 自适应基线)
             let ratio = self.metrics.record_and_compute(&cost, &gain, complexity);
-
             info!(
                 quest_id = %quest_id,
                 task_total = total,
@@ -818,15 +892,6 @@ impl QuestEngine {
         } else {
             info!(quest_id = %quest_id, "ExecutionCompleted 事件已发布(Quest 不在注册表,跳过度量记录)");
         }
-
-        // 卫星态生命周期清理:终局后组件态不再参与恢复(kill -9 后恢复已终局
-        // 的 Quest 无意义),防注册表泄漏。镜像上方 pending_samples 的 take 语义。
-        // WHY 时机安全:终态转换路径中 update_task_status 先同步 save_checkpoint
-        // (durability 关键点,此时卫星态仍在注册表、随终态检查点落盘),之后才进
-        // 本方法——终态检查点必然携带卫星态,此处清理不影响其完整性。
-        self.satellites.remove(quest_id);
-
-        Ok(())
     }
 
     /// 切换思考模式 — 发布 ThinkingModeSwitched 事件
@@ -1070,28 +1135,21 @@ impl QuestEngine {
             slot.cancel(requested_by)?
         };
         if !changed {
+            // 已取消但有 pending 事件时仍允许补发；无 pending 时幂等返回。
+            if let Err(e) = self.flush_pending_terminal_events(quest_id).await {
+                warn!(quest_id = %quest_id, error = %e, "取消终态事件补发失败");
+            }
             return Ok(());
         }
 
-        // 先发既有 QuestCancelled，兼容旧订阅者；再按终态契约补 QuestCompleted{Cancelled}。
-        let event = NexusEvent::QuestCancelled {
-            metadata: EventMetadata::new("quest-engine"),
-            quest_id: quest_id.to_string(),
-            requested_by: requested_by.to_string(),
-        };
-        self.event_bus.publish(event).await?;
-        let terminal = NexusEvent::QuestCompleted {
-            metadata: EventMetadata::new("quest-engine"),
-            quest_id: quest_id.to_string(),
-            status: QuestStatus::Cancelled,
-        };
-        if let Err(e) = self.event_bus.publish(terminal).await {
-            warn!(quest_id = %quest_id, error = %e, "QuestCompleted{{Cancelled}} 发布失败");
+        if let Err(e) = self.flush_pending_terminal_events(quest_id).await {
+            warn!(
+                quest_id = %quest_id,
+                error = %e,
+                "取消终态事件发布失败(状态已提交,等待 reconcile 重试)"
+            );
         }
 
-        // 取消不发 ExecutionCompleted，但清理仅对活跃执行有意义的缓存。
-        self.pending_samples.remove(quest_id);
-        self.satellites.remove(quest_id);
         info!(quest_id = %quest_id, "Quest 已取消");
         Ok(())
     }
@@ -1954,5 +2012,55 @@ mod tests {
         assert!(is_valid_transition(Running, Cancelled));
         assert!(is_valid_transition(Cancelled, Cancelled));
         assert!(!is_valid_transition(Completed, Running));
+    }
+
+    #[tokio::test]
+    async fn pending_terminal_events_resume_without_duplicating_sent_events() {
+        let bus = EventBus::new();
+        let engine = QuestEngine::new(bus.clone());
+        let quest = engine
+            .create_quest(make_intent("单任务。"))
+            .await
+            .expect("quest");
+        let mut rx = bus.subscribe();
+        let slot = engine.slot(&quest.quest_id).expect("slot");
+        {
+            let mut guard = QuestEngine::lock_slot(&slot);
+            for task in &mut guard.quest.tasks {
+                task.status = TaskStatus::Completed;
+            }
+            guard.reserve_completion().expect("reserve terminal");
+            // 模拟 ExecutionCompleted 已成功发布，仅剩 QuestCompleted pending。
+            assert!(guard.mark_terminal_event_sent(TerminalEventKind::ExecutionCompleted));
+        }
+
+        let emitted = engine
+            .flush_pending_terminal_events(&quest.quest_id)
+            .await
+            .expect("flush");
+        assert_eq!(emitted, 1);
+        let event = tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv())
+            .await
+            .expect("应收到补发事件")
+            .expect("recv");
+        assert!(
+            matches!(
+                event,
+                NexusEvent::QuestCompleted {
+                    status: QuestStatus::Completed,
+                    ..
+                }
+            ),
+            "只应补发未发送的 QuestCompleted,实际: {event:?}"
+        );
+        assert_eq!(
+            engine
+                .flush_pending_terminal_events(&quest.quest_id)
+                .await
+                .unwrap(),
+            0,
+            "重复 flush 不得重复发布"
+        );
+        assert_eq!(engine.reconcile_pending_terminal_events().await, 0);
     }
 }
