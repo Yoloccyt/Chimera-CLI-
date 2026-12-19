@@ -1285,6 +1285,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_envelope_preferred_over_corrupt_legacy() {
+        let tmp = tempdir().unwrap();
+        let cm = CheckpointManager::new(tmp.path().to_path_buf());
+        let quest = make_quest("q-crash-mixed", 1);
+        let satellite = SatelliteState {
+            tree: vec![7, 8, 9],
+            map: vec![10, 11],
+        };
+        let checkpoint = cm
+            .save_with_satellite(Arc::new(quest), Some(&satellite))
+            .await
+            .unwrap();
+        let dir = tmp.path().join("q-crash-mixed");
+        std::fs::write(
+            dir.join(format!("{}.bin", checkpoint.checkpoint_id)),
+            b"corrupt-legacy-bin",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join(format!("{}.sat", checkpoint.checkpoint_id)),
+            b"corrupt-legacy-sat",
+        )
+        .unwrap();
+
+        let (loaded, _, _, restored_sat) =
+            cm.load_latest_full("q-crash-mixed").await.unwrap().unwrap();
+        assert_eq!(loaded.checkpoint_id, checkpoint.checkpoint_id);
+        let restored_sat = restored_sat.expect("应优先从完整 .cpk 恢复卫星态");
+        assert_eq!(restored_sat.tree, satellite.tree);
+        assert_eq!(restored_sat.map, satellite.map);
+    }
+
+    #[tokio::test]
     async fn test_load_by_id_reads_envelope_after_legacy_removed() {
         let tmp = tempdir().unwrap();
         let cm = CheckpointManager::new(tmp.path().to_path_buf());
