@@ -680,6 +680,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn runtime_start_with_ports_keeps_single_bridge() {
+        let bus = EventBus::new();
+        let engine = Arc::new(QuestEngine::new(bus.clone()));
+        let runtime = QuestRuntime::start_with_ports(
+            bus,
+            engine,
+            QuestRuntimeConfig {
+                ambient: false,
+                lifecycle_bridge: true,
+            },
+            Some(Arc::new(AlwaysStopPolicy)),
+            Some(Arc::new(OneCardSource)),
+        );
+        assert_eq!(runtime.handle_count(), 1);
+        runtime.shutdown();
+        assert_eq!(runtime.handle_count(), 0);
+    }
+
+    #[tokio::test]
     async fn bridge_wires_quest_lifecycle_to_l9_components() {
         // 端到端:QuestCreated → QuestProgressUpdated → QuestCompleted
         // 驱动 LongTaskMap/SearchTreeManager/LongTermCreditAssigner 真实运行
