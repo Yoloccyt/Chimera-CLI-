@@ -758,7 +758,7 @@ L1   Core ─────── nexus-core · event-bus · nexus-events · nexus
 | **核心职责** | 多代理调度器**控制面**(纯调度,不碰工具执行):`PeerScheduler` trait 四原语 claim/renew\_lease/handoff/should\_run;`SimplePeerScheduler` 内存实现(租约表+配额+优先级);`ShadowScheduler` 影子包装(只决策不执行,良构序列可回放;旧日志缺完整输入计入 `ReplayReport::unreplayable` 并置 `replayable=false`,非良构决策计入 `mismatched` 显式暴露);与 nexus-subagent 分工:Claim 管长任务租约(TodoClaim/Lease/Quota/Handoff),Auction 管短任务派发 |
 | **关键文件** | [lib.rs](file:///d:/Chimera%20CLI/crates/mas-sched/src/lib.rs) · [scheduler.rs](file:///d:/Chimera%20CLI/crates/mas-sched/src/scheduler.rs) · [shadow.rs](file:///d:/Chimera%20CLI/crates/mas-sched/src/shadow.rs) · [types.rs](file:///d:/Chimera%20CLI/crates/mas-sched/src/types.rs) · [error.rs](file:///d:/Chimera%20CLI/crates/mas-sched/src/error.rs) |
 | **关键类型** | `PeerScheduler`(trait) · `SimplePeerScheduler` · `ShadowScheduler`/`ShadowLog` · `TodoClaim` · `Lease` · `Quota` · `Handoff` |
-| **关键方法** | `claim()` · `renew_lease()` · `handoff()` · `should_run()` · `ShadowLog::replay()` |
+| **关键方法** | `claim()` · `renew_lease()` · `handoff()` · `should_run()` · `ShadowLog::replay()` · `SimplePeerScheduler::stats_snapshot()` |
 | **主要依赖** | nexus-contracts · thiserror · serde · serde_json（生产仅 L0；dev：proptest · tokio；以 `crates/mas-sched/Cargo.toml` 为准） |
 | **设计模式** | strangler 拆分 · 控制面/执行面分离 · 影子模式可回放 · 无自旋(Instant 时间戳非忙等) · 禁 feature 标志 |
 | **ADR 来源** | ADR-145(层归属 D-P3 定案);对应 v4.0 WI-29、九源手册 W16、Phase 3 T2 |

@@ -62,6 +62,66 @@ pub trait PeerScheduler: Send + Sync {
 ///
 /// WHY 不维护独立 `peer_concurrency` 计数表：活跃数直接由 `leases` 中**未过期**租约
 /// 现算，结构上消除"租约表与计数表漂移"整类缺陷（释放/移交/过期无需双表同步）。
+/// 调度控制面统计快照（可观测性消费；所有计数在状态锁内更新）
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SchedulerStats {
+    /// 成功授予的 claim 数
+    pub claims_granted: u64,
+    /// 被拒绝的 claim 总数
+    pub claims_denied: u64,
+    /// 因任务已被占用拒绝
+    pub denied_task_claimed: u64,
+    /// 因 peer 并发配额拒绝
+    pub denied_quota_exceeded: u64,
+    /// 因预估时长超过配额拒绝
+    pub denied_duration_exceeds_quota: u64,
+    /// 因频率护栏拒绝
+    pub denied_rate_limited: u64,
+    /// 成功续期数
+    pub renewals_renewed: u64,
+    /// 续期发现租约过期数
+    pub renewals_expired: u64,
+    /// 续期因不可续拒绝数
+    pub renewals_not_renewable: u64,
+    /// 成功 handoff（含幂等同持有者）数
+    pub handoffs_ok: u64,
+    /// HANDOFF 哨兵释放租约数
+    pub handoffs_released: u64,
+    /// handoff 因任务不存在拒绝数
+    pub handoffs_not_found: u64,
+    /// handoff 因租约过期拒绝数
+    pub handoffs_expired: u64,
+    /// handoff 因目标配额拒绝数
+    pub handoffs_quota_exceeded: u64,
+    /// reap 回收的过期租约数
+    pub expired_reaped: u64,
+    /// 快照时租约表总条目数
+    pub total_leases: usize,
+    /// 快照时未过期租约数
+    pub active_leases: usize,
+    /// 快照时已声明的 peer 上限条目数（随成功 claim 的 distinct peer 增长，当前无硬上限）
+    pub declared_peer_limits: usize,
+}
+
+#[derive(Debug, Default)]
+struct SchedulerCounters {
+    claims_granted: u64,
+    claims_denied: u64,
+    denied_task_claimed: u64,
+    denied_quota_exceeded: u64,
+    denied_duration_exceeds_quota: u64,
+    denied_rate_limited: u64,
+    renewals_renewed: u64,
+    renewals_expired: u64,
+    renewals_not_renewable: u64,
+    handoffs_ok: u64,
+    handoffs_released: u64,
+    handoffs_not_found: u64,
+    handoffs_expired: u64,
+    handoffs_quota_exceeded: u64,
+    expired_reaped: u64,
+}
+
 #[derive(Debug, Default)]
 struct SchedulerState {
     /// 租约表（task_id → 租约；过期条目在 claim 接管、HANDOFF 或 reap 时移除）
@@ -75,7 +135,10 @@ struct SchedulerState {
     /// 否则空闲 peer 的声明被清除后可被连续 handoff 突破原上限（0→1 放行、1→2 因无条目
     /// 再次放行）。条目规模只随"曾成功 claim 的 distinct peer"增长（成功 claim 才写入），
     /// 不同于 `ClaimRateGovernor` 按任意尝试 peer_id 建条目，不构成输入放大。
+    /// 当前未设硬容量上限，后续需按 peer 生命周期/上限淘汰策略治理（AD-4 登记）。
     peer_limits: HashMap<String, usize>,
+    /// 拒绝/过期/配额统计计数（单锁内与状态同事务）
+    counters: SchedulerCounters,
 }
 
 impl SchedulerState {
@@ -101,6 +164,7 @@ impl SchedulerState {
                 removed.push(task_id.to_string());
             }
         }
+        self.counters.expired_reaped += removed.len() as u64;
         removed
     }
 }
@@ -132,6 +196,38 @@ impl SimplePeerScheduler {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 返回调度控制面统计快照（拒绝原因/过期/配额/租约规模，可观测性消费）。
+    #[must_use]
+    pub fn stats_snapshot(&self) -> SchedulerStats {
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let now = Instant::now();
+        let c = &state.counters;
+        SchedulerStats {
+            claims_granted: c.claims_granted,
+            claims_denied: c.claims_denied,
+            denied_task_claimed: c.denied_task_claimed,
+            denied_quota_exceeded: c.denied_quota_exceeded,
+            denied_duration_exceeds_quota: c.denied_duration_exceeds_quota,
+            denied_rate_limited: c.denied_rate_limited,
+            renewals_renewed: c.renewals_renewed,
+            renewals_expired: c.renewals_expired,
+            renewals_not_renewable: c.renewals_not_renewable,
+            handoffs_ok: c.handoffs_ok,
+            handoffs_released: c.handoffs_released,
+            handoffs_not_found: c.handoffs_not_found,
+            handoffs_expired: c.handoffs_expired,
+            handoffs_quota_exceeded: c.handoffs_quota_exceeded,
+            expired_reaped: c.expired_reaped,
+            total_leases: state.leases.len(),
+            active_leases: state
+                .leases
+                .values()
+                .filter(|lease| lease.lease_until > now)
+                .count(),
+            declared_peer_limits: state.peer_limits.len(),
+        }
     }
 
     /// 新建**带认领频率硬上限**的调度器（v2.3 §(b.4)(2) broker 护栏）。
@@ -178,10 +274,16 @@ impl SimplePeerScheduler {
         // 1. 时长上限（纯字段比较，不触碰状态/限流窗口）；同时校验到期时刻可表示，
         //    极端 max_duration_ms 溢出按超配额拒绝（先于限流扣费：不 panic、不误计费）
         if claim.est_duration_ms > claim.quota.max_duration_ms {
+            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            state.counters.claims_denied += 1;
+            state.counters.denied_duration_exceeds_quota += 1;
             return ClaimOutcome::Denied(DenyReason::DurationExceedsQuota);
         }
         let Some(lease_until) = now.checked_add(Duration::from_millis(claim.quota.max_duration_ms))
         else {
+            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            state.counters.claims_denied += 1;
+            state.counters.denied_duration_exceeds_quota += 1;
             return ClaimOutcome::Denied(DenyReason::DurationExceedsQuota);
         };
 
@@ -190,18 +292,24 @@ impl SimplePeerScheduler {
         // 2. 同任务已有租约：未过期拒绝；已过期留待本次覆盖（过期租约不占配额）
         if let Some(existing) = state.leases.get(&claim.task_id) {
             if existing.lease_until > now {
+                state.counters.claims_denied += 1;
+                state.counters.denied_task_claimed += 1;
                 return ClaimOutcome::Denied(DenyReason::TaskClaimed);
             }
         }
 
         // 3. peer 并发配额（显式声明的 max_concurrent；只统计未过期租约）
         if state.active_leases(&claim.peer_id, now) >= claim.quota.max_concurrent {
+            state.counters.claims_denied += 1;
+            state.counters.denied_quota_exceeded += 1;
             return ClaimOutcome::Denied(DenyReason::QuotaExceeded);
         }
 
         // 4. 所有状态校验通过后才扣频率配额（被拒请求不误计费）。
         // 锁序固定 state → rate_governor（全模块唯一取用顺序，无反向路径）。
         if let Err(reason) = self.check_rate_limit(&claim.peer_id) {
+            state.counters.claims_denied += 1;
+            state.counters.denied_rate_limited += 1;
             return ClaimOutcome::Denied(reason);
         }
 
@@ -217,6 +325,7 @@ impl SimplePeerScheduler {
             .peer_limits
             .insert(claim.peer_id.clone(), claim.quota.max_concurrent);
         state.leases.insert(claim.task_id.clone(), lease.clone());
+        state.counters.claims_granted += 1;
         ClaimOutcome::Granted(lease)
     }
 
@@ -242,13 +351,16 @@ impl SimplePeerScheduler {
         // 回编排层：释放租约（HANDOFF 哨兵）；含已过期租约，单表移除即完成
         if to_peer == HANDOFF {
             return if state.leases.remove(&key).is_some() {
+                state.counters.handoffs_released += 1;
                 Ok(())
             } else {
+                state.counters.handoffs_not_found += 1;
                 Err(SchedError::TaskNotFound(key))
             };
         }
 
         let Some(lease) = state.leases.get(&key) else {
+            state.counters.handoffs_not_found += 1;
             return Err(SchedError::TaskNotFound(key));
         };
         let (old_peer, lease_until) = (lease.peer_id.clone(), lease.lease_until);
@@ -256,9 +368,11 @@ impl SimplePeerScheduler {
         // 具名目标：过期租约不可移交（拒绝路径零副作用；即使目标为当前持有者；
         // 过期租约由 claim 接管或 reap 清理）
         if lease_until <= now {
+            state.counters.handoffs_expired += 1;
             return Err(SchedError::LeaseExpired(key));
         }
         if old_peer == to_peer {
+            state.counters.handoffs_ok += 1;
             return Ok(());
         }
 
@@ -267,6 +381,7 @@ impl SimplePeerScheduler {
         if let Some(&limit) = state.peer_limits.get(to_peer) {
             let active = state.active_leases(to_peer, now);
             if active >= limit {
+                state.counters.handoffs_quota_exceeded += 1;
                 return Err(SchedError::HandoffQuotaExceeded {
                     task_id: key,
                     peer_id: to_peer.to_string(),
@@ -279,6 +394,7 @@ impl SimplePeerScheduler {
         if let Some(lease) = state.leases.get_mut(&key) {
             lease.peer_id = to_peer.to_string();
         }
+        state.counters.handoffs_ok += 1;
         Ok(())
     }
 }
@@ -329,18 +445,22 @@ impl SimplePeerScheduler {
             ));
         }
         if !lease.renewable {
+            state.counters.renewals_not_renewable += 1;
             return Ok(RenewOutcome::NotRenewable);
         }
         if lease.lease_until <= now {
+            state.counters.renewals_expired += 1;
             return Ok(RenewOutcome::Expired);
         }
         let Some(extended) = lease
             .lease_until
             .checked_add(Duration::from_millis(lease.duration_ms))
         else {
+            state.counters.renewals_not_renewable += 1;
             return Ok(RenewOutcome::NotRenewable);
         };
         lease.lease_until = extended;
+        state.counters.renewals_renewed += 1;
         Ok(RenewOutcome::Renewed)
     }
 
@@ -1254,5 +1374,57 @@ mod tests {
             ClaimOutcome::Granted(_) => assert!(representable, "不可表示的到期时刻必须拒绝"),
             other => panic!("意外结果: {other:?}"),
         }
+    }
+
+    #[test]
+    fn stats_snapshot_counts_denials_expiry_and_quota() {
+        let s = SimplePeerScheduler::new();
+        let base = Instant::now();
+
+        let mut first = claim("t1", "p1");
+        first.est_duration_ms = 0;
+        first.quota = short_quota(1, 100);
+        assert!(matches!(s.claim_at(&first, base), ClaimOutcome::Granted(_)));
+
+        let duplicate = claim("t1", "p2");
+        assert_eq!(
+            s.claim_at(&duplicate, base),
+            ClaimOutcome::Denied(DenyReason::TaskClaimed)
+        );
+
+        let mut quota_denied = claim("t3", "p1");
+        quota_denied.est_duration_ms = 0;
+        quota_denied.quota = short_quota(1, 100);
+        assert_eq!(
+            s.claim_at(&quota_denied, base),
+            ClaimOutcome::Denied(DenyReason::QuotaExceeded)
+        );
+
+        let mut duration_denied = claim("t4", "p2");
+        duration_denied.est_duration_ms = 200;
+        duration_denied.quota = short_quota(1, 100);
+        assert_eq!(
+            s.claim_at(&duration_denied, base),
+            ClaimOutcome::Denied(DenyReason::DurationExceedsQuota)
+        );
+
+        let expired_at = base + Duration::from_millis(150);
+        assert_eq!(
+            s.handoff_at("t1", "p2", expired_at),
+            Err(SchedError::LeaseExpired(TaskId::from("t1")))
+        );
+        assert_eq!(s.reap_expired_at(expired_at), vec!["t1".to_string()]);
+
+        let stats = s.stats_snapshot();
+        assert_eq!(stats.claims_granted, 1);
+        assert_eq!(stats.claims_denied, 3);
+        assert_eq!(stats.denied_task_claimed, 1);
+        assert_eq!(stats.denied_quota_exceeded, 1);
+        assert_eq!(stats.denied_duration_exceeds_quota, 1);
+        assert_eq!(stats.handoffs_expired, 1);
+        assert_eq!(stats.expired_reaped, 1);
+        assert_eq!(stats.total_leases, 0);
+        assert_eq!(stats.active_leases, 0);
+        assert_eq!(stats.declared_peer_limits, 1);
     }
 }
