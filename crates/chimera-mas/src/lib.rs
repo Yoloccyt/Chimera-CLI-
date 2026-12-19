@@ -4,7 +4,7 @@
 //! BACKEND:  memory
 //! PRODUCERS: 9 AgentConsultRequested,AgentContextOverflow,AgentTaskCompleted,AgentTaskDelegated,AgentTaskFailed…
 //! CONSUMERS: 1 chimera-cli
-//! MATURITY: NOT-IMPL-CN|PLACEHOLDER-CN|SIMPLIFIED-CN
+//! MATURITY: TRUE
 //! CRATE-CONTRACT END
 //! CHIMERA Multi-Agent Synergy (MAS) 子系统
 //!

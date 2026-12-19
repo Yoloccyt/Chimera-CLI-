@@ -1,4 +1,4 @@
-//! 委托执行 — 占位实现(Task 11 + Task 13 将完善)
+//! 委托执行 — 多子任务并行委托、上下文隔离与 Runner 注入
 //!
 //! 本文件定义 MAS 子系统的委托执行类型:
 //! - `AgentTask`: 任务 wrapper,包装 `nexus_contracts::domain::Task` 并扩展 MAS 特有字段

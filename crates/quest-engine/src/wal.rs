@@ -1,8 +1,8 @@
-//! 检查点写前日志(WAL)— 外环持久状态强一致(P2-W7.2.4, §9.1)
+//! 检查点写前日志(WAL)— **历史未接线模块**
 //!
-//! 对应架构层:L9 Quest(quest-engine 持久化深化)
-//! 对应设计源:spec.md L255 "外环持久状态强一致（Checkpoint/Quest 走 WAL + MessagePack）"
-//!             ADR-004(MessagePack 序列化协议,不变)
+//! 当前生产持久化走 `checkpoint.rs` 的原子 `.cpk` envelope（临时文件 + fsync +
+//! rename + 旧格式回退），不使用本模块；以下协议说明仅描述该历史实现，不得作为
+//! 当前行为依据。若未来确需 WAL 语义，应先立 ADR 并接入生产调用点。
 //!
 //! # 核心职责
 //! 在 Checkpoint 写入磁盘**前**,先将完整数据追加到 WAL 日志文件。
