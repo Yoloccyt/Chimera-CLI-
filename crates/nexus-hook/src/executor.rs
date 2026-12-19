@@ -140,10 +140,15 @@ impl HookExecutor {
     /// 便捷构造 — 默认围栏 + 独立审计
     #[must_use]
     pub fn with_config(config: HookConfig) -> Self {
-        let fence = ProcessFence::new(
-            Arc::new(nexus_contracts::command_validation::CommandPolicy::default()),
-            SandboxMode::Standard,
-        );
+        let mut command_policy = nexus_contracts::command_validation::CommandPolicy::new();
+        for specs in config.hooks.values() {
+            for spec in specs {
+                if let Some(program) = spec.command.split_whitespace().next() {
+                    command_policy = command_policy.allow_command(program);
+                }
+            }
+        }
+        let fence = ProcessFence::new(Arc::new(command_policy), SandboxMode::Standard);
         Self::new(config, fence, Arc::new(HookAudit::new()))
             .with_audit_sink(Arc::new(TracingAuditSink))
     }
@@ -632,6 +637,29 @@ mod tests {
         );
         assert_eq!(results[0].exit_code, None, "超时熔断 exit_code=None");
         assert_eq!(ex.audit().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn configured_git_command_is_allowed_by_default_fence() {
+        let mut cfg = HookConfig::default();
+        cfg.trust = TrustLevel::Trusted;
+        cfg.hooks.insert(
+            LifecycleEvent::PostToolUse,
+            vec![HookSpec {
+                command: "git --version".into(),
+                timeout_ms: 3_000,
+            }],
+        );
+        let ex = HookExecutor::with_config(cfg);
+        let results = ex
+            .trigger(LifecycleEvent::PostToolUse, None, None, None)
+            .await;
+        assert_eq!(results.len(), 1);
+        assert!(
+            !results[0].sandbox_denied,
+            "配置声明的 git 不应被默认 coreutils 白名单拒绝"
+        );
+        assert_eq!(results[0].exit_code, Some(0), "git --version 应成功退出");
     }
 
     #[tokio::test]
