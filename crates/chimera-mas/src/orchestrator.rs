@@ -273,6 +273,7 @@ impl RootOrchestrator {
             })?;
             agent.destroy()?;
         }
+        self.agents.remove(agent_id);
         self.factory.unregister(agent_id);
         Ok(())
     }
@@ -829,5 +830,29 @@ mod tests {
             .await
             .expect("未接线委托语义不变");
         assert_eq!(handles.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_destroy_agent_cleans_registry_and_allows_recreate() {
+        let bus = EventBus::new();
+        let orchestrator = RootOrchestrator::new(bus);
+        let handles = orchestrator
+            .delegate(make_delegate_task("t-cleanup", TaskComplexity::Simple))
+            .await
+            .unwrap();
+        let agent_id = handles[0].agent_id.clone();
+        assert_eq!(orchestrator.agent_count(), 1);
+        assert!(orchestrator.agent_state(&agent_id).is_some());
+
+        orchestrator.destroy_agent(&agent_id).unwrap();
+        assert_eq!(orchestrator.agent_count(), 0);
+        assert!(orchestrator.agent_state(&agent_id).is_none());
+        assert!(
+            orchestrator
+                .factory()
+                .create_agent(handles[0].agent_type.clone(), &agent_id)
+                .is_ok(),
+            "销毁后应释放工厂注册项，允许复用 ID"
+        );
     }
 }
