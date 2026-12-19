@@ -635,6 +635,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn injected_policy_denies_undeclared_program() {
+        let mut cfg = HookConfig::default();
+        cfg.trust = TrustLevel::Trusted;
+        cfg.hooks.insert(
+            LifecycleEvent::PreToolUse,
+            vec![HookSpec {
+                command: "echo hello".into(),
+                timeout_ms: 100,
+            }],
+        );
+        let ex = HookExecutor::with_config(cfg).with_policy(HookPolicy::default());
+        let results = ex
+            .trigger(LifecycleEvent::PreToolUse, None, None, None)
+            .await;
+        assert_eq!(results.len(), 1);
+        assert!(results[0].sandbox_denied);
+        assert!(results[0].interrupted, "Pre 类策略拒绝必须 fail-closed");
+        assert_eq!(ex.audit().len(), 1);
+    }
+
+    #[tokio::test]
     async fn pre_single_timeout_fails_closed() {
         let mut cfg = HookConfig::default();
         cfg.trust = TrustLevel::Trusted;
