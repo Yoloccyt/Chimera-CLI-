@@ -483,6 +483,15 @@ pub async fn execute_with_ctx(
     //    事件(M2 本层超时兜底,engine 只消费不持有发布权)。
     let bus = &ctx.bus;
     let engine = &ctx.engine;
+    // 无头单次运行也使用同一 L9 生命周期桥；Ambient 留给长驻 TUI/宿主。
+    let _l9_runtime = quest_engine::QuestRuntime::start(
+        bus.clone(),
+        std::sync::Arc::new(engine.clone()),
+        quest_engine::QuestRuntimeConfig {
+            ambient: false,
+            lifecycle_bridge: true,
+        },
+    );
 
     // 2. 封装 UserIntent(UUIDv7 时间有序,便于审计追溯)
     let intent = UserIntent {
