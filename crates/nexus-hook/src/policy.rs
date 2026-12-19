@@ -23,10 +23,27 @@ pub enum HookDenyReason {
     InvalidProgram,
 }
 
-/// 允许执行的程序 basename 集合。
-#[derive(Debug, Clone, Default)]
+/// 允许执行的程序 basename 集合与最小环境变量白名单。
+#[derive(Debug, Clone)]
 pub struct HookPolicy {
     allowed_programs: BTreeSet<String>,
+    env_allowlist: Vec<String>,
+}
+
+impl Default for HookPolicy {
+    fn default() -> Self {
+        Self {
+            allowed_programs: BTreeSet::new(),
+            env_allowlist: default_env_allowlist(),
+        }
+    }
+}
+
+fn default_env_allowlist() -> Vec<String> {
+    ["PATH", "HOME", "SYSTEMROOT", "PATHEXT", "TEMP", "TMP", "TMPDIR"]
+        .into_iter()
+        .map(str::to_string)
+        .collect()
 }
 
 impl HookPolicy {
@@ -45,7 +62,15 @@ impl HookPolicy {
                 }
             }
         }
-        Self { allowed_programs }
+        Self {
+            allowed_programs,
+            ..Self::default()
+        }
+    }
+
+    /// 允许从父进程继承的最小环境变量名。
+    pub fn env_allowlist(&self) -> &[String] {
+        &self.env_allowlist
     }
 
     /// 检查程序是否允许执行。
@@ -93,6 +118,14 @@ mod tests {
             policy.evaluate_program("../sleep"),
             HookDecision::Deny(HookDenyReason::InvalidProgram)
         );
+    }
+
+    #[test]
+    fn env_allowlist_is_minimal() {
+        let policy = HookPolicy::default();
+        let list = policy.env_allowlist();
+        assert!(list.iter().any(|key| key == "PATH"));
+        assert!(!list.iter().any(|key| key == "AWS_SECRET_ACCESS_KEY"));
     }
 
     #[test]

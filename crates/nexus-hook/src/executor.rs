@@ -366,7 +366,7 @@ impl HookExecutor {
             .stderr(std::process::Stdio::null());
         // 不继承父进程完整环境；仅保留程序运行必需的最小系统变量与 Hook 注入变量。
         cmd.env_clear();
-        for key in ["PATH", "HOME", "SYSTEMROOT", "PATHEXT", "TEMP", "TMP", "TMPDIR"] {
+        for key in self.policy.env_allowlist() {
             if let Ok(value) = std::env::var(key) {
                 cmd.env(key, value);
             }
