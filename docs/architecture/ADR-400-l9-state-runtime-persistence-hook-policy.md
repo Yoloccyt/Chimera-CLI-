@@ -37,6 +37,7 @@ L9 六个 crate 的层号与依赖方向长期为绿，但生产闭环存在四�
 - 新增 `crates/chimera-mas/tests/agent_runtime_e2e.rs`：spawn→start→complete→drain、cancel 后 Terminated 可查询再清理、monitor 取消可等待、显式 `AgentRunner` 驱动委托、未注入 runner 返回 `MasError::RunnerNotConfigured`；`chimera-cli` 测试验证组合根共享协调器上 spawn/inspect/list/cancel 读写真实快照。
 - 稳定性复跑：`process_crash` 20/20 通过；`agent_runtime_e2e` 20/20 通过（2026-12-19 本机）。
 - 覆盖率采集尝试：`cargo llvm-cov -p quest-engine --lib --tests --jobs 2 --no-report` 在本机 Windows GNU 失败（构建脚本无法执行，`os error 193`），未取得本地覆盖率；由 CI 覆盖率 job 裁决，不伪造百分比。
+- W7 旧日志边界：`ShadowDecision::Claim.input`/`Renew.peer_id` 缺失时保持 `None`，`ReplayReport` 输出 `unreplayable` 与 `replayable=false`；`legacy_log_without_claim_input_reports_not_replayable` 与 `mas-sched` 全套（42 单测 + 8 属性 + 6 不变量）通过。
 - W9 冲突收口：C-01~C-10 逐条更新于本 ADR、v3.4 蓝图顶部注记与 `CODE_WIKI.md`（L9 依赖清单、Hook 声明式 argv/静态校验/有界审计、事件生产者与 `VariantApproved` 无合成路径，`wal.rs` 已物理退役；`long_term_credit.rs` 悬空章节引用已清理）。
 - 本机 `cargo bench -p quest-engine --bench checkpoint_bench --profile bench-lite`（sample=10, 1s）：`checkpoint_save/10` ≈ 6.3ms、`checkpoint_save/100` ≈ 6.7ms；仍高于历史旧格式基线，阈值需在稳定机器上重采校准，不得作为已达标性能结论。
 - 同轮 `dag_bench`/`ttg_select`（bench-lite）：`dag/topo_order` linear/1000 ≈ 228µs、diamond/1000 ≈ 886µs、fanout/1000 ≈ 162µs；`select_mode` simple/medium/complex ≈ 171ns/413ns/1.42µs；`evaluate_complexity/20` ≈ 1.37µs。仅作本机采样记录，不替代 CI 稳定基线。
