@@ -355,6 +355,20 @@ impl TaskResult {
 pub type TaskRunner =
     Arc<dyn Fn(AgentTask) -> BoxFuture<'static, std::result::Result<String, String>> + Send + Sync>;
 
+/// 显式 Agent 执行端口 — 生产宿主注入真实执行器，测试可注入受控实现。
+pub trait AgentRunner: Send + Sync {
+    /// 执行单个子任务并返回摘要或错误文本。
+    fn run(&self, task: AgentTask) -> BoxFuture<'static, std::result::Result<String, String>>;
+}
+
+struct FnTaskRunner(TaskRunner);
+
+impl AgentRunner for FnTaskRunner {
+    fn run(&self, task: AgentTask) -> BoxFuture<'static, std::result::Result<String, String>> {
+        (self.0)(task)
+    }
+}
+
 /// 委托执行器 — 并行执行多个子任务并聚集结果
 ///
 /// ADR-026 决策 5: 用 `tokio::time::timeout` 包装超时(零孤儿调用,§6.1 红线)。
@@ -384,8 +398,8 @@ pub struct DelegationExecutor {
     event_bus: EventBus,
     /// 默认超时(子任务 acceptable_latency 为 0 时回退使用)
     default_timeout: Duration,
-    /// 任务执行闭包(注入实际执行逻辑,默认总是成功)
-    task_runner: TaskRunner,
+    /// 任务执行端口(注入实际执行逻辑,默认总是成功)
+    task_runner: Arc<dyn AgentRunner>,
     /// 批次最大在飞子任务数（Phase 5；默认 8，钳到 ≥1）
     max_concurrency: usize,
     /// GEA 门控激活器句柄(M12 / ADR-185 D1;None = 未接线,回填跳过)
@@ -411,7 +425,7 @@ impl DelegationExecutor {
         Self {
             event_bus,
             default_timeout,
-            task_runner: default_task_runner(),
+            task_runner: Arc::new(FnTaskRunner(default_task_runner())),
             // 进程级默认上限（`CHIMERA_DELEGATION_MAX_CONCURRENT` 覆盖，启动期一次读取）；
             // `with_max_concurrency` 可对单个执行器显式收窄（本 Spec Phase 5 契约）。
             max_concurrency: delegation_max_concurrent(),
@@ -435,6 +449,19 @@ impl DelegationExecutor {
         event_bus: EventBus,
         default_timeout: Duration,
         task_runner: TaskRunner,
+    ) -> Self {
+        Self::with_required_runner(
+            event_bus,
+            default_timeout,
+            Arc::new(FnTaskRunner(task_runner)),
+        )
+    }
+
+    /// 显式注入 `AgentRunner` 端口（生产路径推荐入口）。
+    pub fn with_required_runner(
+        event_bus: EventBus,
+        default_timeout: Duration,
+        task_runner: Arc<dyn AgentRunner>,
     ) -> Self {
         Self {
             event_bus,
@@ -843,7 +870,7 @@ fn default_task_runner() -> TaskRunner {
 /// gea 侧 confidence 加权门控影响后续激活,闭合 Ω-Evolve 闭环。
 async fn execute_single_task(
     task: AgentTask,
-    runner: TaskRunner,
+    runner: Arc<dyn AgentRunner>,
     bus: EventBus,
     gea: Option<Arc<gea_activator::GeaActivator>>,
     timeout: Duration,
@@ -873,7 +900,7 @@ async fn execute_single_task(
     //    AgentTaskCompleted/AgentTaskFailed(Critical mpsc)事件面亦不可由
     //    GatherCompleted/OrphanCallDetected 替代。
     // 故选择自管超时(SubTask 13.4 决策)
-    let outcome = tokio::time::timeout(timeout, runner(task)).await;
+    let outcome = tokio::time::timeout(timeout, runner.run(task)).await;
 
     let duration = start.elapsed();
 
