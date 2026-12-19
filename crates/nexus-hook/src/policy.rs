@@ -28,6 +28,8 @@ pub enum HookDenyReason {
 pub struct HookPolicy {
     allowed_programs: BTreeSet<String>,
     env_allowlist: Vec<String>,
+    #[cfg(test)]
+    allow_absolute_paths: bool,
 }
 
 impl Default for HookPolicy {
@@ -35,15 +37,25 @@ impl Default for HookPolicy {
         Self {
             allowed_programs: BTreeSet::new(),
             env_allowlist: default_env_allowlist(),
+            #[cfg(test)]
+            allow_absolute_paths: false,
         }
     }
 }
 
 fn default_env_allowlist() -> Vec<String> {
-    ["PATH", "HOME", "SYSTEMROOT", "PATHEXT", "TEMP", "TMP", "TMPDIR"]
-        .into_iter()
-        .map(str::to_string)
-        .collect()
+    [
+        "PATH",
+        "HOME",
+        "SYSTEMROOT",
+        "PATHEXT",
+        "TEMP",
+        "TMP",
+        "TMPDIR",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect()
 }
 
 impl HookPolicy {
@@ -53,10 +65,7 @@ impl HookPolicy {
         for specs in config.hooks.values() {
             for spec in specs {
                 if let Some(program) = spec.command.split_whitespace().next() {
-                    if let Some(name) = Path::new(program)
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                    {
+                    if let Some(name) = Path::new(program).file_name().and_then(|n| n.to_str()) {
                         allowed_programs.insert(name.to_string());
                     }
                 }
@@ -84,21 +93,51 @@ impl HookPolicy {
     }
 
     /// 检查程序是否允许执行。
+    ///
+    /// 生产默认只接受单段 bare basename：拒绝绝对路径、Windows prefix、`/`/`\\`、
+    /// `.`/`..` 与未声明程序。测试可在显式 `#[cfg(test)]` 构造下放行平台命令绝对路径。
     pub fn evaluate_program(&self, program: &str) -> HookDecision {
+        if program.is_empty() || program == "." || program == ".." {
+            return HookDecision::Deny(HookDenyReason::InvalidProgram);
+        }
         let path = Path::new(program);
         if path
             .components()
             .any(|component| matches!(component, Component::ParentDir))
+            || path.is_absolute()
+            || program.contains('/')
+            || program.contains('\\')
         {
+            #[cfg(test)]
+            if self.allow_absolute_paths && path.is_absolute() && !program.contains("..") {
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    return HookDecision::Deny(HookDenyReason::InvalidProgram);
+                };
+                return if self.allowed_programs.contains(name) {
+                    HookDecision::Allow
+                } else {
+                    HookDecision::Deny(HookDenyReason::ProgramNotAllowed)
+                };
+            }
             return HookDecision::Deny(HookDenyReason::InvalidProgram);
         }
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        let mut components = path.components();
+        let Some(Component::Normal(_)) = components.next() else {
             return HookDecision::Deny(HookDenyReason::InvalidProgram);
         };
-        if !self.allowed_programs.contains(name) {
+        if components.next().is_some() {
+            return HookDecision::Deny(HookDenyReason::InvalidProgram);
+        }
+        if !self.allowed_programs.contains(program) {
             return HookDecision::Deny(HookDenyReason::ProgramNotAllowed);
         }
         HookDecision::Allow
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_absolute_paths_for_tests(mut self) -> Self {
+        self.allow_absolute_paths = true;
+        self
     }
 }
 
@@ -146,11 +185,44 @@ mod tests {
 
     #[test]
     fn declared_program_is_allowed() {
-        let config = HookConfig::from_toml(
-            "trust = \"trusted\"\n[[pre_tool_use]]\ncommand = \"echo ok\"\n",
-        )
-        .unwrap();
+        let config =
+            HookConfig::from_toml("trust = \"trusted\"\n[[pre_tool_use]]\ncommand = \"echo ok\"\n")
+                .unwrap();
         let policy = HookPolicy::from_config(&config);
         assert_eq!(policy.evaluate_program("echo"), HookDecision::Allow);
+    }
+
+    #[test]
+    fn absolute_and_separator_paths_are_rejected() {
+        let policy = HookPolicy::default();
+        for program in [
+            "/bin/sh",
+            "C:\\Windows\\System32\\cmd.exe",
+            "./sleep",
+            "sub/sleep",
+            "sub\\sleep",
+            ".",
+            "..",
+            "C:",
+        ] {
+            assert_eq!(
+                policy.evaluate_program(program),
+                HookDecision::Deny(HookDenyReason::InvalidProgram),
+                "program={program} 必须被策略拒绝"
+            );
+        }
+    }
+
+    #[test]
+    fn absolute_path_is_denied_even_if_basename_was_declared() {
+        let config =
+            HookConfig::from_toml("trust = \"trusted\"\n[[pre_tool_use]]\ncommand = \"echo ok\"\n")
+                .unwrap();
+        let policy = HookPolicy::from_config(&config);
+        assert_eq!(policy.evaluate_program("echo"), HookDecision::Allow);
+        assert_eq!(
+            policy.evaluate_program("/bin/echo"),
+            HookDecision::Deny(HookDenyReason::InvalidProgram)
+        );
     }
 }

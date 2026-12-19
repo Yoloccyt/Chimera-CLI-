@@ -10,17 +10,17 @@
 //!    环境变量注入 `$TOOL_NAME` / `$SESSION_ID` / `$GOAL_ID`;
 //! 4. **中断判定**:可中断事件（Pre 类）非零退出码 → `interrupted = true`
 //!    （调用方据此拒否该次工具调用）;
-//! 5. **审计**:全量记录进 [`HookAudit`]。
+//! 5. **审计**:有界记录（容量 4096，满淘汰计数）并汇出显式 sink。
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use futures::stream::{FuturesUnordered, StreamExt};
 
-use crate::audit::{make_entry, AuditSink, HookAudit, NoopAuditSink, TracingAuditSink};
-use crate::policy::{HookDecision, HookPolicy};
+use crate::audit::{make_entry, AuditSink, HookAudit, TracingAuditSink};
 use crate::config::{HookConfig, HookSpec};
 use crate::lifecycle::LifecycleEvent;
+use crate::policy::{HookDecision, HookPolicy};
 use seccore::os_backend::{ProcessFence, SandboxMode};
 use thiserror::Error;
 
@@ -59,6 +59,44 @@ impl Default for HookTriggerOpts {
             total_timeout_ms: 30_000,
         }
     }
+}
+
+/// 直接 argv 解析（非 shell）：支持单/双引号包裹与空白分隔，不解释元字符。
+fn parse_command_tokens(command: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut has_token = false;
+    for ch in command.chars() {
+        match quote {
+            Some(q) if ch == q => {
+                quote = None;
+                has_token = true;
+            }
+            Some(_) => {
+                current.push(ch);
+                has_token = true;
+            }
+            None if ch == '"' || ch == '\'' => {
+                quote = Some(ch);
+                has_token = true;
+            }
+            None if ch.is_whitespace() => {
+                if has_token {
+                    tokens.push(std::mem::take(&mut current));
+                    has_token = false;
+                }
+            }
+            None => {
+                current.push(ch);
+                has_token = true;
+            }
+        }
+    }
+    if has_token || !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
 }
 
 /// 执行错误 — 库层 thiserror（§4.1）
@@ -119,7 +157,7 @@ impl HookExecutor {
             policy,
             fence: std::sync::Mutex::new(fence),
             audit,
-            sink: Arc::new(NoopAuditSink),
+            sink: Arc::new(TracingAuditSink),
         }
     }
 
@@ -234,6 +272,7 @@ impl HookExecutor {
             tokio::time::Instant::now() + Duration::from_millis(opts.total_timeout_ms.max(1));
         let mut results = Vec::with_capacity(specs.len());
         for spec in specs {
+            let started = std::time::Instant::now();
             match tokio::time::timeout_at(
                 deadline,
                 self.run_one(event, spec, tool_name, session_id, goal_id),
@@ -241,13 +280,25 @@ impl HookExecutor {
             .await
             {
                 Ok(result) => results.push(result),
-                Err(_) => results.push(HookResult {
-                    command: spec.command.clone(),
-                    exit_code: None,
-                    // Pre 类超时 fail-closed；Post/观测类只记录。
-                    interrupted: event.interruptible(),
-                    sandbox_denied: false,
-                }),
+                Err(_) => {
+                    let entry = make_entry(
+                        event,
+                        &spec.command,
+                        None,
+                        started.elapsed(),
+                        event.interruptible(),
+                        false,
+                    );
+                    self.audit.push(entry.clone());
+                    self.sink.push_audit(&entry);
+                    results.push(HookResult {
+                        command: spec.command.clone(),
+                        exit_code: None,
+                        // Pre 类超时 fail-closed；Post/观测类只记录。
+                        interrupted: event.interruptible(),
+                        sandbox_denied: false,
+                    });
+                }
             }
         }
         results
@@ -262,6 +313,7 @@ impl HookExecutor {
         goal_id: Option<&str>,
         opts: HookTriggerOpts,
     ) -> Vec<HookResult> {
+        let started = std::time::Instant::now();
         let deadline =
             tokio::time::Instant::now() + Duration::from_millis(opts.total_timeout_ms.max(1));
         let max_parallel = opts.max_parallel.max(1);
@@ -297,11 +349,23 @@ impl HookExecutor {
             .into_iter()
             .enumerate()
             .map(|(index, result)| {
-                result.unwrap_or_else(|| HookResult {
-                    command: specs[index].command.clone(),
-                    exit_code: None,
-                    interrupted: false,
-                    sandbox_denied: false,
+                result.unwrap_or_else(|| {
+                    let entry = make_entry(
+                        event,
+                        &specs[index].command,
+                        None,
+                        started.elapsed(),
+                        event.interruptible(),
+                        false,
+                    );
+                    self.audit.push(entry.clone());
+                    self.sink.push_audit(&entry);
+                    HookResult {
+                        command: specs[index].command.clone(),
+                        exit_code: None,
+                        interrupted: event.interruptible(),
+                        sandbox_denied: false,
+                    }
                 })
             })
             .collect()
@@ -334,9 +398,19 @@ impl HookExecutor {
         goal_id: Option<&str>,
     ) -> HookResult {
         let started = std::time::Instant::now();
-        // 1. 命令解析（空白拆分:首个 token = program,其余 = args）
-        let tokens: Vec<&str> = spec.command.split_whitespace().collect();
+        // 1. 直接 argv 解析（支持简单引号，不经过 shell）
+        let tokens = parse_command_tokens(&spec.command);
         if tokens.is_empty() {
+            let entry = make_entry(
+                event,
+                &spec.command,
+                None,
+                started.elapsed(),
+                event.interruptible(),
+                true,
+            );
+            self.audit.push(entry.clone());
+            self.sink.push_audit(&entry);
             return HookResult {
                 command: spec.command.clone(),
                 exit_code: None,
@@ -344,8 +418,8 @@ impl HookExecutor {
                 sandbox_denied: true,
             };
         }
-        let program = tokens[0];
-        let args: Vec<String> = tokens[1..].iter().map(|s| s.to_string()).collect();
+        let program = tokens[0].as_str();
+        let args: Vec<String> = tokens[1..].to_vec();
         if !matches!(self.policy.evaluate_program(program), HookDecision::Allow) {
             let entry = make_entry(
                 event,
@@ -368,7 +442,14 @@ impl HookExecutor {
         {
             let mut fence = self.fence.lock().unwrap_or_else(|p| p.into_inner());
             if let Err(_e) = fence.check(program, &args) {
-                let entry = make_entry(event, &spec.command, None, started.elapsed(), false, true);
+                let entry = make_entry(
+                    event,
+                    &spec.command,
+                    None,
+                    started.elapsed(),
+                    event.interruptible(),
+                    true,
+                );
                 self.audit.push(entry.clone());
                 self.sink.push_audit(&entry);
                 return HookResult {
@@ -407,7 +488,14 @@ impl HookExecutor {
             Ok(Ok(out)) => out,
             Ok(Err(e)) => {
                 // 启动失败:记录审计（不 panic,不阻主流程）
-                let entry = make_entry(event, &spec.command, None, started.elapsed(), false, false);
+                let entry = make_entry(
+                    event,
+                    &spec.command,
+                    None,
+                    started.elapsed(),
+                    event.interruptible(),
+                    false,
+                );
                 self.audit.push(entry.clone());
                 self.sink.push_audit(&entry);
                 tracing::warn!(command = %spec.command, error = %e, "hook spawn failed");
@@ -420,7 +508,14 @@ impl HookExecutor {
             }
             Err(_) => {
                 // 超时熔断:kill 子进程,记录审计（不阻主流程）
-                let entry = make_entry(event, &spec.command, None, started.elapsed(), false, false);
+                let entry = make_entry(
+                    event,
+                    &spec.command,
+                    None,
+                    started.elapsed(),
+                    event.interruptible(),
+                    false,
+                );
                 self.audit.push(entry.clone());
                 self.sink.push_audit(&entry);
                 tracing::warn!(command = %spec.command, timeout_ms = spec.timeout_ms, "hook timed out");
@@ -499,7 +594,8 @@ mod tests {
             policy = policy.allow_command(resolve(c));
         }
         let fence = ProcessFence::new(Arc::new(policy), SandboxMode::Standard);
-        HookExecutor::new(cfg, fence, Arc::new(HookAudit::new()))
+        let hook_policy = HookPolicy::from_config(&cfg).with_absolute_paths_for_tests();
+        HookExecutor::new(cfg, fence, Arc::new(HookAudit::new())).with_policy(hook_policy)
     }
 
     /// 空配置 — 无 hook 触发零结果（空载 = 现状,回退路径）
