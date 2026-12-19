@@ -89,10 +89,10 @@ members = [
 resolver = "2"
 
 [workspace.package]
-# v2.29.0-omega: 四维深审运行期质量批次 + mlc L2 分层检索（ADR-192）+ 治理门双源同构自修
-#   收口上一发布 v2.28.2-omega(2026-09-08)后的在途全部批次；
+# v2.9.30-omega: L9 Quest 层深度重构与运行时加固（ADR-400/401）+ SchedulerStats 接入 /metrics 与 TUI
+#   收口上一发布 v2.29.0-omega(2026-09-27)后的在途全部批次；
 #   版本号唯一权威源 = 本字段，派生文档(CODE_WIKI / nuxus规则 / CHANGELOG 节标题)须与之同批同步。
-version = "2.29.0-omega"
+version = "2.9.30-omega"
 edition = "2021"
 # MSRV floor（工程工单 C1 裁决，2026-11-08）：与 CI 钉定 dtolnay/rust-toolchain@1.97.1
 # 对齐（ci.yml 等 16 处；1.97.1 含 LLVM miscompilation 修复）。edition 维持 2021——

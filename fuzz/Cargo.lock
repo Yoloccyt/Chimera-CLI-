@@ -273,7 +273,7 @@ dependencies = [
 
 [[package]]
 name = "chimera-cli"
-version = "2.29.0-omega"
+version = "2.9.30-omega"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -341,7 +341,7 @@ dependencies = [
 
 [[package]]
 name = "chimera-mas"
-version = "2.29.0-omega"
+version = "2.9.30-omega"
 dependencies = [
  "chrono",
  "dashmap",
@@ -369,7 +369,7 @@ dependencies = [
 
 [[package]]
 name = "chimera-tui"
-version = "2.29.0-omega"
+version = "2.9.30-omega"
 dependencies = [
  "chrono",
  "crossterm 0.28.1",
@@ -457,7 +457,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "cmt-tiering"
-version = "2.29.0-omega"
+version = "2.9.30-omega"
 dependencies = [
  "chrono",
  "dashmap",
@@ -713,7 +713,7 @@ dependencies = [
 
 [[package]]
 name = "decay-engine"
-version = "2.29.0-omega"
+version = "2.9.30-omega"
 dependencies = [
  "chrono",
  "dashmap",
@@ -728,14 +728,13 @@ dependencies = [
 
 [[package]]
 name = "decb-governor"
-version = "2.29.0-omega"
+version = "2.9.30-omega"
 dependencies = [
  "chrono",
  "event-bus",
  "nexus-contracts",
  "nexus-events",
  "serde",
- "serde_json",
  "thiserror 1.0.69",
  "tokio",
  "tracing",
@@ -779,7 +778,7 @@ checksum = "4c3cf4824e2d5f025c7b531afcb2325364084a16806f6d47fbc1f5fbd9960590"
 
 [[package]]
 name = "efficiency-monitor"
-version = "2.29.0-omega"
+version = "2.9.30-omega"
 dependencies = [
  "chrono",
  "dashmap",
@@ -868,7 +867,7 @@ dependencies = [
 
 [[package]]
 name = "event-bus"
-version = "2.29.0-omega"
+version = "2.9.30-omega"
 dependencies = [
  "arc-swap",
  "chrono",
@@ -1057,7 +1056,7 @@ dependencies = [
 
 [[package]]
 name = "gea-activator"
-version = "2.29.0-omega"
+version = "2.9.30-omega"
 dependencies = [
  "dashmap",
  "event-bus",
@@ -1128,7 +1127,7 @@ checksum = "1033caf0b349c518623b5396bfb2cf0bddf44f0306d543a250e5743297aafd10"
 
 [[package]]
 name = "gqep-executor"
-version = "2.29.0-omega"
+version = "2.9.30-omega"
 dependencies = [
  "async-trait",
  "event-bus",
@@ -1149,7 +1148,7 @@ dependencies = [
 
 [[package]]
 name = "gsoe-evolution"
-version = "2.29.0-omega"
+version = "2.9.30-omega"
 dependencies = [
  "async-trait",
  "chrono",
@@ -1228,7 +1227,7 @@ dependencies = [
 
 [[package]]
 name = "hcw-window"
-version = "2.29.0-omega"
+version = "2.9.30-omega"
 dependencies = [
  "chrono",
  "dashmap",
@@ -1688,7 +1687,7 @@ dependencies = [
 
 [[package]]
 name = "kvbsr-router"
-version = "2.29.0-omega"
+version = "2.9.30-omega"
 dependencies = [
  "dashmap",
  "event-bus",
@@ -1800,7 +1799,7 @@ dependencies = [
 
 [[package]]
 name = "mas-sched"
-version = "2.29.0-omega"
+version = "2.9.30-omega"
 dependencies = [
  "nexus-contracts",
  "serde",
@@ -1829,7 +1828,7 @@ dependencies = [
 
 [[package]]
 name = "mca-gateway"
-version = "2.29.0-omega"
+version = "2.9.30-omega"
 dependencies = [
  "arc-swap",
  "chrono",
@@ -1854,7 +1853,7 @@ dependencies = [
 
 [[package]]
 name = "mcp-mesh"
-version = "2.29.0-omega"
+version = "2.9.30-omega"
 dependencies = [
  "chrono",
  "dashmap",
@@ -1905,7 +1904,7 @@ dependencies = [
 
 [[package]]
 name = "mlc-engine"
-version = "2.29.0-omega"
+version = "2.9.30-omega"
 dependencies = [
  "chrono",
  "dashmap",
@@ -1974,7 +1973,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-app-server"
-version = "2.29.0-omega"
+version = "2.9.30-omega"
 dependencies = [
  "async-trait",
  "chrono",
@@ -1995,7 +1994,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-compute"
-version = "2.29.0-omega"
+version = "2.9.30-omega"
 dependencies = [
  "arc-swap",
  "event-bus",
@@ -2014,7 +2013,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-contracts"
-version = "2.29.0-omega"
+version = "2.9.30-omega"
 dependencies = [
  "chrono",
  "nexus-contracts-core",
@@ -2030,7 +2029,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-contracts-core"
-version = "2.29.0-omega"
+version = "2.9.30-omega"
 dependencies = [
  "chrono",
  "serde",
@@ -2039,14 +2038,14 @@ dependencies = [
 
 [[package]]
 name = "nexus-contracts-mca"
-version = "2.29.0-omega"
+version = "2.9.30-omega"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "nexus-contracts-memory"
-version = "2.29.0-omega"
+version = "2.9.30-omega"
 dependencies = [
  "chrono",
  "nexus-contracts-core",
@@ -2058,7 +2057,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-contracts-safety"
-version = "2.29.0-omega"
+version = "2.9.30-omega"
 dependencies = [
  "serde",
  "thiserror 1.0.69",
@@ -2066,21 +2065,21 @@ dependencies = [
 
 [[package]]
 name = "nexus-contracts-seams"
-version = "2.29.0-omega"
+version = "2.9.30-omega"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "nexus-contracts-sparse"
-version = "2.29.0-omega"
+version = "2.9.30-omega"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "nexus-core"
-version = "2.29.0-omega"
+version = "2.9.30-omega"
 dependencies = [
  "event-bus",
  "hex",
@@ -2097,7 +2096,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-events"
-version = "2.29.0-omega"
+version = "2.9.30-omega"
 dependencies = [
  "chrono",
  "nexus-contracts",
@@ -2106,7 +2105,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-subagent"
-version = "2.29.0-omega"
+version = "2.9.30-omega"
 dependencies = [
  "nexus-contracts",
  "serde",
@@ -2118,7 +2117,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-telemetry"
-version = "2.29.0-omega"
+version = "2.9.30-omega"
 dependencies = [
  "event-bus",
  "nexus-events",
@@ -2284,7 +2283,7 @@ dependencies = [
 
 [[package]]
 name = "osa-coordinator"
-version = "2.29.0-omega"
+version = "2.9.30-omega"
 dependencies = [
  "event-bus",
  "hex",
@@ -2324,10 +2323,8 @@ dependencies = [
 
 [[package]]
 name = "parliament"
-version = "2.29.0-omega"
+version = "2.9.30-omega"
 dependencies = [
- "async-trait",
- "crossbeam-deque",
  "event-bus",
  "futures",
  "hex",
@@ -2469,7 +2466,7 @@ dependencies = [
 
 [[package]]
 name = "pvl-layer"
-version = "2.29.0-omega"
+version = "2.9.30-omega"
 dependencies = [
  "chrono",
  "event-bus",
@@ -2486,7 +2483,7 @@ dependencies = [
 
 [[package]]
 name = "qeep-protocol"
-version = "2.29.0-omega"
+version = "2.9.30-omega"
 dependencies = [
  "chrono",
  "dashmap",
@@ -2497,7 +2494,7 @@ dependencies = [
 
 [[package]]
 name = "quest-engine"
-version = "2.29.0-omega"
+version = "2.9.30-omega"
 dependencies = [
  "chrono",
  "dashmap",
@@ -2736,7 +2733,7 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
 name = "repo-wiki"
-version = "2.29.0-omega"
+version = "2.9.30-omega"
 dependencies = [
  "chrono",
  "event-bus",
@@ -2958,7 +2955,7 @@ dependencies = [
 
 [[package]]
 name = "scc-cache"
-version = "2.29.0-omega"
+version = "2.9.30-omega"
 dependencies = [
  "chrono",
  "dashmap",
@@ -2989,7 +2986,7 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
 name = "seccore"
-version = "2.29.0-omega"
+version = "2.9.30-omega"
 dependencies = [
  "chrono",
  "event-bus",
@@ -3117,7 +3114,7 @@ dependencies = [
 
 [[package]]
 name = "session-store"
-version = "2.29.0-omega"
+version = "2.9.30-omega"
 dependencies = [
  "futures",
  "nexus-contracts",

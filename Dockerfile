@@ -63,7 +63,7 @@ ENV RUST_LOG=info
 # ⚠ 本默认值需在每次升 version 时同步(当前 = Cargo.toml workspace.package.version);
 #   release.yml 的 docker job 始终传 --build-arg VERSION=${github_ref_name},不依赖此默认值;
 #   受影响的是本地 `docker build -t chimera-cli:rc .`(发布检查单第 10 项)不带参数时会烧进此值。
-ARG VERSION=2.29.0-omega
+ARG VERSION=2.9.30-omega
 
 # OCI 标准 LABELS:镜像元数据,便于镜像仓库(GHCR/Docker Hub)索引与运维检索
 # WHY 缺失 LABELS 的镜像在仓库中无法被搜索/过滤,违反 OCI 镜像规范的可发现性要求;
