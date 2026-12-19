@@ -3,6 +3,7 @@
 //! 遵循 §4.1:库层用自定义 thiserror enum,应用层才用 anyhow
 //! 对应架构层:L9 Quest
 
+use nexus_contracts::safety::errors::{Recoverable, RecoveryStrategy};
 use thiserror::Error;
 
 /// Quest Engine 错误枚举 — 覆盖 DAG 校验、任务生命周期、检查点与事件总线
@@ -44,6 +45,10 @@ pub enum QuestError {
     #[error("checkpoint save failed: {0}")]
     CheckpointSaveFailed(String),
 
+    /// 检查点读取失败 — IO/阻塞任务错误（与保存失败区分）
+    #[error("checkpoint read failed: {0}")]
+    CheckpointReadFailed(String),
+
     /// 检查点不存在 — 按 checkpoint_id 查找时未找到
     #[error("checkpoint not found: {0}")]
     CheckpointNotFound(String),
@@ -78,6 +83,27 @@ pub enum QuestError {
     /// 触发场景:Checkpoint 序列化状态损坏、Quest 字段缺失等。
     #[error("trajectory export failed: {0}")]
     TrajectoryExportFailed(String),
+}
+
+impl Recoverable for QuestError {
+    fn recovery_strategy(&self) -> RecoveryStrategy {
+        match self {
+            Self::CheckpointSaveFailed(_) | Self::WalError(_) | Self::EventBusError(_) => {
+                RecoveryStrategy::RetryWithBackoff
+            }
+            Self::CheckpointReadFailed(_) => RecoveryStrategy::RetryWithBackoff,
+            Self::CyclicDependency
+            | Self::TaskNotFound(_)
+            | Self::QuestNotFound(_)
+            | Self::InvalidStatus(_)
+            | Self::DecompositionFailed(_)
+            | Self::SerializationError(_)
+            | Self::CheckpointCorrupted
+            | Self::CheckpointNotFound(_)
+            | Self::TtgOverrideRejected { .. }
+            | Self::TrajectoryExportFailed(_) => RecoveryStrategy::FailFast,
+        }
+    }
 }
 
 /// 从 serde_json 错误转换 — 检查点序列化等场景

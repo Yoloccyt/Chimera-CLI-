@@ -20,7 +20,7 @@
 //! - 持锁状态下不可 await,避免死锁与长时间持锁
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 use dashmap::DashMap;
@@ -42,6 +42,7 @@ use crate::dag::{sort_tasks_topologically, validate_dag};
 use crate::decompose::dependency_inference;
 use crate::error::QuestError;
 use crate::metrics_sync::PendingCoordSample;
+use crate::state::{QuestLifecycleState, QuestSlot};
 use crate::ttg::TtgGovernor;
 
 /// Quest Engine — 长期任务分解与生命周期管理
@@ -53,20 +54,15 @@ use crate::ttg::TtgGovernor;
 ///
 /// # Clone 语义（ADR-257 D1 案 β：浅共享）
 ///
-/// Clone 产生**同一引擎状态的两个视图**（非独立副本）：`quests`/`paused_quests`
-/// /`pending_samples` 为 Arc 分片容器（共享）、`event_bus` Clone=Arc（共享）、
+/// Clone 产生**同一引擎状态的两个视图**（非独立副本）：`quests`/`pending_samples`
+/// 等为 Arc 分片容器（共享）、`event_bus` Clone=Arc（共享）、
 /// `metrics`/`ttg_governor`/`checkpoint_manager` 经 Arc 内化共享（ADR-257），
 /// 仅 `config` 为值快照复制。与 [`SubAgentQuestEngine`](nexus_app_server)
 /// 「共享 QuestEngine」的装配语义一致——两个视图对同一 Quest 注册表可见。
 #[derive(Clone)]
 pub struct QuestEngine {
-    /// Quest 注册表(quest_id → Quest),DashMap 分片锁支持并发读写
-    quests: Arc<DashMap<String, Quest>>,
-    /// 已暂停 Quest 集合(quest_id → ())
-    ///
-    /// WHY M4:Quest 结构体本身无 paused 字段(避免修改 nexus-core),
-    /// 由 quest-engine 维护独立的暂停状态表,供控制事件消费。
-    paused_quests: Arc<DashMap<String, ()>>,
+    /// Quest 注册表(quest_id → 单写者槽位)
+    quests: Arc<DashMap<String, Arc<Mutex<QuestSlot>>>>,
     /// 事件总线(基于 Arc,Clone 廉价)
     event_bus: EventBus,
     /// 引擎配置
@@ -109,6 +105,14 @@ pub struct QuestEngine {
 }
 
 impl QuestEngine {
+    fn slot(&self, quest_id: &str) -> Option<Arc<Mutex<QuestSlot>>> {
+        self.quests.get(quest_id).map(|entry| Arc::clone(entry.value()))
+    }
+
+    fn lock_slot(slot: &Arc<Mutex<QuestSlot>>) -> MutexGuard<'_, QuestSlot> {
+        slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     /// 创建 QuestEngine,使用默认配置(不启用检查点与 TTG)
     pub fn new(event_bus: EventBus) -> Self {
         Self::with_config(event_bus, QuestConfig::default())
@@ -121,7 +125,6 @@ impl QuestEngine {
         let metrics_bus = event_bus.clone();
         Self {
             quests: Arc::new(DashMap::new()),
-            paused_quests: Arc::new(DashMap::new()),
             event_bus,
             config,
             checkpoint_manager: None,
@@ -145,7 +148,6 @@ impl QuestEngine {
     ) -> Self {
         Self {
             quests: Arc::new(DashMap::new()),
-            paused_quests: Arc::new(DashMap::new()),
             event_bus,
             config,
             checkpoint_manager: Some(CheckpointManager::new(checkpoint_dir)),
@@ -165,7 +167,6 @@ impl QuestEngine {
     ) -> Self {
         Self {
             quests: Arc::new(DashMap::new()),
-            paused_quests: Arc::new(DashMap::new()),
             event_bus,
             config,
             checkpoint_manager: Some(CheckpointManager::with_max_keep(checkpoint_dir, max_keep)),
@@ -193,7 +194,6 @@ impl QuestEngine {
         ttg_governor.set_event_bus(event_bus.clone());
         Self {
             quests: Arc::new(DashMap::new()),
-            paused_quests: Arc::new(DashMap::new()),
             event_bus,
             config,
             checkpoint_manager: Some(CheckpointManager::new(checkpoint_dir)),
@@ -325,14 +325,9 @@ impl QuestEngine {
         // WHY 单调:UUIDv7 生成的 `cp-*` ID 字典序即时间序,后台保存与显式保存
         // 交错完成时,只允许更大的 ID 覆盖,防止旧快照 ID 回退最新指针。
         // 前提:同进程/时钟不回拨;跨进程时钟回拨与事件顺序单调由 S4 持久化 v2 处理。
-        if let Some(mut entry) = self.quests.get_mut(quest_id) {
-            let should_update = entry
-                .checkpoint_id
-                .as_deref()
-                .is_none_or(|current| checkpoint.checkpoint_id.as_str() > current);
-            if should_update {
-                entry.checkpoint_id = Some(checkpoint.checkpoint_id.clone());
-            }
+        if let Some(slot) = self.slot(quest_id) {
+            let mut slot = Self::lock_slot(&slot);
+            slot.set_checkpoint_id(&checkpoint.checkpoint_id);
         }
 
         // 发布 CheckpointSaved 事件(Critical,EventBus 据此优先投递)
@@ -384,7 +379,10 @@ impl QuestEngine {
         // 存入注册表(若已存在则覆盖,模拟"崩溃后重启"场景)
         // WHY 无 clone:注册表副本已在阻塞池内克隆完毕(见 load_latest_full),
         // 此处仅所有权移动,async 线程零 payload 拷贝
-        self.quests.insert(quest_id.to_string(), registry_quest);
+        self.quests.insert(
+            quest_id.to_string(),
+            Arc::new(Mutex::new(QuestSlot::restored(registry_quest))),
+        );
 
         // 卫星态回填:Some 写入,None 清理(语义见方法 doc 步骤 3)
         match satellite {
@@ -486,7 +484,10 @@ impl QuestEngine {
         }
 
         // 7. 存入注册表
-        self.quests.insert(quest_id.clone(), quest.clone());
+        self.quests.insert(
+            quest_id.clone(),
+            Arc::new(Mutex::new(QuestSlot::new(quest.clone()))),
+        );
         debug!(
             quest_id = %quest_id,
             task_count,
@@ -582,46 +583,20 @@ impl QuestEngine {
         task_id: &str,
         status: TaskStatus,
     ) -> Result<(), QuestError> {
-        // 1. 查找 Quest(DashMap entry 持有写锁,原子完成查找+更新)
-        let mut entry = self
-            .quests
-            .get_mut(quest_id)
+        let slot = self
+            .slot(quest_id)
             .ok_or_else(|| QuestError::QuestNotFound(quest_id.to_string()))?;
-
-        // 2. 查找 Task
-        let task = entry
-            .tasks
-            .iter_mut()
-            .find(|t| t.task_id == task_id)
-            .ok_or_else(|| QuestError::TaskNotFound(task_id.to_string()))?;
-
-        // 3. 校验状态转换合法性
-        let old_status = task.status;
-        if !is_valid_transition(old_status, status) {
-            return Err(QuestError::InvalidStatus(format!(
-                "{old_status:?}->{status:?}"
-            )));
-        }
-
-        // 4. 更新状态
-        task.status = status;
-        // 幂等守卫:`Pending→Pending`/`Completed→Completed` 等合法同态转换不得重复触发终态事件。
-        let transitioned = old_status != status;
+        let outcome = {
+            let mut slot = Self::lock_slot(&slot);
+            slot.update_task(task_id, status)?
+        };
+        let old_status = outcome.old_status;
+        let transitioned = outcome.transitioned;
+        let completed = outcome.completed;
+        let total = outcome.total;
+        let all_terminal = outcome.all_terminal;
+        let terminal_status = outcome.terminal_status;
         let quest_id_owned = quest_id.to_string();
-        let total = entry.tasks.len() as u32;
-        let completed = entry
-            .tasks
-            .iter()
-            .filter(|t| t.status == TaskStatus::Completed)
-            .count() as u32;
-        let all_terminal = entry.tasks.iter().all(|t| {
-            matches!(
-                t.status,
-                TaskStatus::Completed | TaskStatus::Failed | TaskStatus::Cancelled
-            )
-        });
-        // 释放 entry 锁,避免持锁发布事件(防止死锁与长时间持锁)
-        drop(entry);
 
         debug!(
             quest_id = %quest_id_owned,
@@ -647,7 +622,8 @@ impl QuestEngine {
         //    前的最后一次检查点**恒同步**(durability 关键点:complete_quest
         //    发布终态事件后上层可能立即销毁 Quest,后台任务来不及
         //    快照就丢终态)。checkpoint_async=false 回滚为内联 await(历史行为)。
-        if status == TaskStatus::Completed
+        if transitioned
+            && status == TaskStatus::Completed
             && self.config.checkpoint_interval > 0
             && completed > 0
             && completed.is_multiple_of(self.config.checkpoint_interval)
@@ -678,9 +654,9 @@ impl QuestEngine {
             }
         }
 
-        // 7. 若本次确实推进到所有 Task 终态,完成 Quest(同态幂等更新不重复触发)
-        if all_terminal && transitioned {
-            self.complete_quest(&quest_id_owned).await?;
+        if let Some(terminal_status) = terminal_status {
+            self.emit_terminal_events(&quest_id_owned, Some(terminal_status))
+                .await?;
         }
 
         Ok(())
@@ -698,14 +674,26 @@ impl QuestEngine {
     /// WHY:result_hash 使用 Quest 标题的简单哈希作为占位,
     /// 后续阶段由 GQEP 执行器提供真实产出哈希
     pub async fn complete_quest(&self, quest_id: &str) -> Result<(), QuestError> {
+        let Some(slot) = self.slot(quest_id) else {
+            return self.emit_terminal_events(quest_id, None).await;
+        };
+        let terminal_status = {
+            let mut slot = Self::lock_slot(&slot);
+            slot.reserve_completion()
+        };
+        if terminal_status.is_none() {
+            return Ok(());
+        }
+        self.emit_terminal_events(quest_id, terminal_status).await
+    }
+
+    async fn emit_terminal_events(
+        &self,
+        quest_id: &str,
+        terminal_status: Option<QuestStatus>,
+    ) -> Result<(), QuestError> {
         // P2-1: 测量 Event Bus 发布延迟(协调成本的核心组成部分)
         let publish_start = Instant::now();
-
-        // 发布前以短读锁派生终态(锁不跨 await):Quest 不在注册表 → None。
-        let terminal_status = self
-            .quests
-            .get(quest_id)
-            .map(|quest| derive_quest_status(&quest.tasks));
 
         let result_hash = simple_hash(quest_id);
         let event = NexusEvent::ExecutionCompleted {
@@ -737,7 +725,7 @@ impl QuestEngine {
         // P2-1: 记录协调成本/推理增益比值(若 Quest 存在于注册表)
         // WHY 仅在 Quest 存在时记录:complete_quest 是 pub 方法,可能被外部直接调用,
         // 此时 Quest 可能不在注册表中(如测试场景),保持向后兼容不返回错误。
-        if let Some(quest) = self.quests.get(quest_id) {
+        if let Some(quest) = self.get_quest(quest_id) {
             let total = quest.tasks.len();
             let completed = quest
                 .tasks
@@ -756,7 +744,6 @@ impl QuestEngine {
                 .ttg_governor
                 .as_ref()
                 .map(|g| g.evaluate_complexity(&quest));
-            drop(quest); // 释放 DashMap 读锁,遵循 §4.4 反模式 #1(不持锁跨 await)
 
             // 协调度量接线闭环:take 待合并样本(remove 防泄漏,缺失时用默认空样本)
             // 缓存由 metrics_sync 订阅器从 DebateCompleted/DelegationCompleted 事件填充,
@@ -846,23 +833,24 @@ impl QuestEngine {
         }
 
         // 无 TTG 路径:原有手动切换逻辑
-        let mut entry = self
-            .quests
-            .get_mut(quest_id)
+        let slot = self
+            .slot(quest_id)
             .ok_or_else(|| QuestError::QuestNotFound(quest_id.to_string()))?;
-
-        let from_mode = entry.thinking_mode;
-        if from_mode == new_mode {
-            warn!(
-                quest_id = %quest_id,
-                ?new_mode,
-                "思考模式未变化,跳过切换"
-            );
-            return Ok(());
-        }
-        entry.thinking_mode = new_mode;
+        let from_mode = {
+            let mut slot = Self::lock_slot(&slot);
+            let from_mode = slot.quest.thinking_mode;
+            if from_mode == new_mode {
+                warn!(
+                    quest_id = %quest_id,
+                    ?new_mode,
+                    "思考模式未变化,跳过切换"
+                );
+                return Ok(());
+            }
+            slot.set_thinking_mode(new_mode);
+            from_mode
+        };
         let quest_id_owned = quest_id.to_string();
-        drop(entry);
 
         let event = NexusEvent::ThinkingModeSwitched {
             metadata: EventMetadata::new("quest-engine"),
@@ -888,11 +876,11 @@ impl QuestEngine {
     /// WHY:TTG 治理器维护独立的模式注册表,但 Quest 结构体的 thinking_mode
     /// 字段需要同步更新,供 Parliament 等直接读取 Quest 的消费方使用。
     fn apply_thinking_mode(&self, quest_id: &str, mode: ThinkingMode) -> Result<(), QuestError> {
-        let mut entry = self
-            .quests
-            .get_mut(quest_id)
+        let slot = self
+            .slot(quest_id)
             .ok_or_else(|| QuestError::QuestNotFound(quest_id.to_string()))?;
-        entry.thinking_mode = mode;
+        let mut slot = Self::lock_slot(&slot);
+        slot.set_thinking_mode(mode);
         Ok(())
     }
 
@@ -961,12 +949,29 @@ impl QuestEngine {
 
     /// 按 ID 获取 Quest 克隆(不存在返回 None)
     pub fn get_quest(&self, quest_id: &str) -> Option<Quest> {
-        self.quests.get(quest_id).map(|r| r.clone())
+        let slot = self.slot(quest_id)?;
+        let quest = Self::lock_slot(&slot).snapshot_quest();
+        Some(quest)
     }
 
-    /// 列出所有 Quest(无序)
+    /// 列出所有 Quest(无序，含已取消终态 tombstone)
     pub fn list_quests(&self) -> Vec<Quest> {
-        self.quests.iter().map(|r| r.clone()).collect()
+        let slots: Vec<_> = self
+            .quests
+            .iter()
+            .map(|entry| Arc::clone(entry.value()))
+            .collect();
+        slots
+            .into_iter()
+            .map(|slot| Self::lock_slot(&slot).snapshot_quest())
+            .collect()
+    }
+
+    /// 查询 Quest 生命周期状态（兼容只读诊断面）。
+    pub fn quest_state(&self, quest_id: &str) -> Option<QuestLifecycleState> {
+        let slot = self.slot(quest_id)?;
+        let state = Self::lock_slot(&slot).state;
+        Some(state)
     }
 
     /// 暂停指定 Quest,并发布 QuestPaused 状态变更事件
@@ -974,10 +979,16 @@ impl QuestEngine {
     /// WHY M4:消费 TUI 发布的 QuestPauseRequested 请求,将 Quest 标记为暂停,
     /// 并通过 EventBus 反馈状态变更,完成双向控制闭环。
     pub async fn pause_quest(&self, quest_id: &str, requested_by: &str) -> Result<(), QuestError> {
-        if !self.quests.contains_key(quest_id) {
-            return Err(QuestError::QuestNotFound(quest_id.to_string()));
+        let slot = self
+            .slot(quest_id)
+            .ok_or_else(|| QuestError::QuestNotFound(quest_id.to_string()))?;
+        let changed = {
+            let mut slot = Self::lock_slot(&slot);
+            slot.pause()?
+        };
+        if !changed {
+            return Ok(());
         }
-        self.paused_quests.insert(quest_id.to_string(), ());
         let event = NexusEvent::QuestPaused {
             metadata: EventMetadata::new("quest-engine"),
             quest_id: quest_id.to_string(),
@@ -990,10 +1001,16 @@ impl QuestEngine {
 
     /// 恢复指定 Quest,并发布 QuestResumed 状态变更事件
     pub async fn resume_quest(&self, quest_id: &str, requested_by: &str) -> Result<(), QuestError> {
-        if !self.quests.contains_key(quest_id) {
-            return Err(QuestError::QuestNotFound(quest_id.to_string()));
+        let slot = self
+            .slot(quest_id)
+            .ok_or_else(|| QuestError::QuestNotFound(quest_id.to_string()))?;
+        let changed = {
+            let mut slot = Self::lock_slot(&slot);
+            slot.resume()?
+        };
+        if !changed {
+            return Ok(());
         }
-        self.paused_quests.remove(quest_id);
         let event = NexusEvent::QuestResumed {
             metadata: EventMetadata::new("quest-engine"),
             quest_id: quest_id.to_string(),
@@ -1014,29 +1031,40 @@ impl QuestEngine {
     /// (Quest 不存在)在 ID 缺失时已经达成,视为幂等成功,不影响其他 Quest。
     /// 这与 resume_quest 中 `remove` 的幂等性一致,避免上层重试时误报失败。
     pub async fn cancel_quest(&self, quest_id: &str, requested_by: &str) -> Result<(), QuestError> {
-        // 从注册表移除 Quest(remove 原子返回 Option<Quest>,不持锁跨 await)
-        if self.quests.remove(quest_id).is_none() {
-            // 幂等语义:取消不存在的 Quest 视为成功,目标状态(Quest 不存在)已达成,
-            // 不影响其他 Quest,避免上层重试时误报失败
+        let Some(slot) = self.slot(quest_id) else {
             warn!(
                 quest_id = %quest_id,
                 "取消请求针对不存在的 Quest,视为幂等成功"
             );
             return Ok(());
+        };
+        let changed = {
+            let mut slot = Self::lock_slot(&slot);
+            slot.cancel(requested_by)?
+        };
+        if !changed {
+            return Ok(());
         }
-        // 清理可能的暂停状态标记(避免遗留状态,remove 幂等)
-        self.paused_quests.remove(quest_id);
-        // 协调度量接线闭环:清理待合并样本缓存(Quest 不会再 complete,防泄漏)
-        self.pending_samples.remove(quest_id);
-        // 卫星态生命周期清理:取消后组件态不再参与恢复,防注册表泄漏
-        self.satellites.remove(quest_id);
 
+        // 先发既有 QuestCancelled，兼容旧订阅者；再按终态契约补 QuestCompleted{Cancelled}。
         let event = NexusEvent::QuestCancelled {
             metadata: EventMetadata::new("quest-engine"),
             quest_id: quest_id.to_string(),
             requested_by: requested_by.to_string(),
         };
         self.event_bus.publish(event).await?;
+        let terminal = NexusEvent::QuestCompleted {
+            metadata: EventMetadata::new("quest-engine"),
+            quest_id: quest_id.to_string(),
+            status: QuestStatus::Cancelled,
+        };
+        if let Err(e) = self.event_bus.publish(terminal).await {
+            warn!(quest_id = %quest_id, error = %e, "QuestCompleted{{Cancelled}} 发布失败");
+        }
+
+        // 取消不发 ExecutionCompleted，但清理仅对活跃执行有意义的缓存。
+        self.pending_samples.remove(quest_id);
+        self.satellites.remove(quest_id);
         info!(quest_id = %quest_id, "Quest 已取消");
         Ok(())
     }
@@ -1055,14 +1083,13 @@ impl QuestEngine {
         new_priority: u8,
         requested_by: &str,
     ) -> Result<(), QuestError> {
-        // 在 DashMap 写锁内修改 priority(§4.4 反模式 #1:禁止持锁跨 .await)
-        let mut entry = self
-            .quests
-            .get_mut(quest_id)
+        let slot = self
+            .slot(quest_id)
             .ok_or_else(|| QuestError::QuestNotFound(quest_id.to_string()))?;
-        entry.priority = new_priority;
-        // 显式释放写锁后再 publish,避免持锁 await 导致死锁(与 switch_thinking_mode 一致)
-        drop(entry);
+        {
+            let mut slot = Self::lock_slot(&slot);
+            slot.set_priority(new_priority);
+        }
 
         let event = NexusEvent::QuestPriorityAdjusted {
             metadata: EventMetadata::new("quest-engine"),
@@ -1081,7 +1108,8 @@ impl QuestEngine {
 
     /// 查询 Quest 是否处于暂停状态
     pub fn is_paused(&self, quest_id: &str) -> bool {
-        self.paused_quests.contains_key(quest_id)
+        self.quest_state(quest_id)
+            .is_some_and(|state| state == QuestLifecycleState::Paused)
     }
 
     /// 获取配置引用(用于测试与调试)
@@ -1090,49 +1118,10 @@ impl QuestEngine {
     }
 }
 
-/// 根据任务终态派生 Quest 终态状态。
-///
-/// 判定优先级(与 `QuestStatus` 三态契约一致):
-/// 1. 任一任务 `Failed` → `Failed`(失败优先,不掩盖);
-/// 2. 否则任一任务 `Cancelled` → `Cancelled`;
-/// 3. 否则非空且全部任务 `Completed` → `Completed`;
-/// 4. 其余(空任务集合,或含 `Pending`/`Running`/`Paused` 等未终态——仅
-///    `complete_quest` 被直接调用时可见) → `Failed`,避免把未完成工作虚报为成功交付。
-fn derive_quest_status(tasks: &[Task]) -> QuestStatus {
-    use TaskStatus::*;
-    if tasks.iter().any(|t| t.status == Failed) {
-        QuestStatus::Failed
-    } else if tasks.iter().any(|t| t.status == Cancelled) {
-        QuestStatus::Cancelled
-    } else if !tasks.is_empty() && tasks.iter().all(|t| t.status == Completed) {
-        QuestStatus::Completed
-    } else {
-        QuestStatus::Failed
-    }
-}
-
-/// 校验状态转换合法性 — 允许 Pending→Running/Failed/Cancelled、Running→Completed/Failed/Cancelled
-///
-/// 终态(Completed/Failed/Cancelled)不可再转换(同态幂等由 `is_valid_transition` 放行);
-/// Running 不可回退到 Pending
+/// 校验状态转换合法性 — 委托纯状态机实现，保留模块内测试调用面。
+#[cfg(test)]
 fn is_valid_transition(from: TaskStatus, to: TaskStatus) -> bool {
-    use TaskStatus::*;
-    matches!(
-        (from, to),
-        (Pending, Running)
-            | (Running, Completed)
-            | (Running, Failed)
-            // Phase 5 / ADR-231:调度器可在任务启动前失败/取消，也可取消运行中任务。
-            | (Pending, Failed)
-            | (Pending, Cancelled)
-            | (Running, Cancelled)
-            // 幂等转换:同状态视为合法(避免重复触发报错)
-            | (Pending, Pending)
-            | (Running, Running)
-            | (Completed, Completed)
-            | (Failed, Failed)
-            | (Cancelled, Cancelled)
-    )
+    crate::state::is_valid_task_transition(from, to)
 }
 
 /// 句子切分 — 按 `。!?.?`(中英文句末标点)切分,保留非空句子
@@ -1178,6 +1167,7 @@ fn simple_hash(input: &str) -> String {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::state::derive_quest_status;
     use nexus_contracts::MultimodalInput;
 
     fn make_intent(text: &str) -> UserIntent {
@@ -1278,7 +1268,10 @@ mod tests {
         let future_id = "cp-ffffffff-ffff-7fff-ffff-ffffffffffff".to_string();
         let mut stored = engine.get_quest(&quest.quest_id).unwrap();
         stored.checkpoint_id = Some(future_id.clone());
-        engine.quests.insert(quest.quest_id.clone(), stored);
+        engine.quests.insert(
+            quest.quest_id.clone(),
+            Arc::new(Mutex::new(QuestSlot::new(stored))),
+        );
 
         let saved = engine.save_checkpoint(&quest.quest_id).await.unwrap();
         assert_ne!(saved.checkpoint_id, future_id);
@@ -1678,8 +1671,11 @@ mod tests {
             .await
             .unwrap();
 
-        // Quest 应已从注册表移除
-        assert!(engine.get_quest(&quest.quest_id).is_none());
+        // Quest 应保留为 Cancelled tombstone
+        assert_eq!(
+            engine.quest_state(&quest.quest_id),
+            Some(QuestLifecycleState::Cancelled)
+        );
 
         // 应发布 QuestCancelled 事件
         let event = rx.recv().await.unwrap();
@@ -1730,9 +1726,12 @@ mod tests {
             .unwrap();
         let _ = rx.recv().await.unwrap(); // QuestCancelled
 
-        // 取消后暂停标记应被清理(虽然 Quest 已移除,is_paused 也应返回 false)
+        // 取消后暂停标记应被清理(quest 保留为 Cancelled tombstone,但不再处于暂停态)
         assert!(!engine.is_paused(&quest.quest_id));
-        assert!(engine.get_quest(&quest.quest_id).is_none());
+        assert_eq!(
+            engine.quest_state(&quest.quest_id),
+            Some(QuestLifecycleState::Cancelled)
+        );
     }
 
     #[tokio::test]

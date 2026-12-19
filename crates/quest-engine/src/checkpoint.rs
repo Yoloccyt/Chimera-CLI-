@@ -282,7 +282,7 @@ impl CheckpointManager {
 
         tokio::task::spawn_blocking(move || Self::load_blocking(&file_path))
             .await
-            .map_err(|e| QuestError::CheckpointSaveFailed(format!("spawn_blocking join: {e}")))?
+            .map_err(|e| QuestError::CheckpointReadFailed(format!("spawn_blocking join: {e}")))?
     }
 
     /// 检查点加载的阻塞部分 — 磁盘读取 + 反序列化 + 完整性校验
@@ -340,7 +340,7 @@ impl CheckpointManager {
             }
         })
         .await
-        .map_err(|e| QuestError::CheckpointSaveFailed(format!("spawn_blocking join: {e}")))?
+        .map_err(|e| QuestError::CheckpointReadFailed(format!("spawn_blocking join: {e}")))?
     }
 
     /// 读取检查点的卫星态旁路文件 — 缺失/损坏返回 None(降级语义,不报错)
@@ -390,7 +390,7 @@ impl CheckpointManager {
 
         tokio::task::spawn_blocking(move || Self::load_latest_blocking(&dir, &quest_id))
             .await
-            .map_err(|e| QuestError::CheckpointSaveFailed(format!("spawn_blocking join: {e}")))?
+            .map_err(|e| QuestError::CheckpointReadFailed(format!("spawn_blocking join: {e}")))?
     }
 
     /// 加载最新检查点的阻塞部分 — 列出 + 逐个加载 + 排序
