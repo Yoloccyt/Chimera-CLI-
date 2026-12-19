@@ -163,6 +163,11 @@ impl AgentFactory {
 
         Ok(agent)
     }
+
+    /// 释放已销毁/终态清理的 Agent ID，允许后续复用并防止注册表只增不减。
+    pub fn unregister(&self, agent_id: &str) -> bool {
+        self.registry.remove(agent_id).is_some()
+    }
 }
 
 impl std::fmt::Debug for AgentFactory {

@@ -265,19 +265,31 @@ impl RootOrchestrator {
 
     /// 主动销毁一个持有 Agent（幂等终态）。
     pub fn destroy_agent(&self, agent_id: &str) -> Result<()> {
-        let mut agent = self.agents.get_mut(agent_id).ok_or_else(|| {
-            MasError::AgentNotFound {
-                agent_id: agent_id.to_string(),
-            }
-        })?;
-        agent.destroy()
+        {
+            let mut agent = self.agents.get_mut(agent_id).ok_or_else(|| {
+                MasError::AgentNotFound {
+                    agent_id: agent_id.to_string(),
+                }
+            })?;
+            agent.destroy()?;
+        }
+        self.factory.unregister(agent_id);
+        Ok(())
     }
 
     /// 清理所有终态 Agent，返回清理数量。
     pub fn drain_terminal_agents(&self) -> usize {
-        let before = self.agents.len();
-        self.agents.retain(|_, agent| !agent.state().is_terminal());
-        before - self.agents.len()
+        let terminal_ids: Vec<String> = self
+            .agents
+            .iter()
+            .filter(|entry| entry.value().state().is_terminal())
+            .map(|entry| entry.key().clone())
+            .collect();
+        for agent_id in &terminal_ids {
+            self.agents.remove(agent_id);
+            self.factory.unregister(agent_id);
+        }
+        terminal_ids.len()
     }
 
     /// 返回稳定性守护器引用(供外部校验零孤儿终态 / 故障隔离,Task 19 §19.10)
