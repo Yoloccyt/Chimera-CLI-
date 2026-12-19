@@ -273,6 +273,9 @@ impl RootOrchestrator {
         for agent_id in agents {
             let _ = self.destroy_agent(&agent_id);
         }
+        if let Ok(mut heartbeats) = self.heartbeats.try_lock() {
+            heartbeats.clear();
+        }
     }
 
     /// 返回当前由协调器持有的 Agent 数量（诊断/测试用）。
