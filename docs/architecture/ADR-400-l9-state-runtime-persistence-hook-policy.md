@@ -18,7 +18,7 @@ L9 六个 crate 的层号与依赖方向长期为绿，但生产闭环存在四�
 - **D1 状态内核（`quest-engine::state`）**：每个 Quest 一个 `Mutex<QuestSlot>`；状态转换在锁内完成，`revision` 单调递增，终态用 `terminal_emitted` 预留；释放锁后才发布事件。取消保留 `Cancelled` tombstone，不再删除记录；`QuestEngine` 保留现有公开方法作为兼容门面。
 - **D2 事件语义**：`EventBus::publish` 当前无持久失败面，不建设持久 outbox；只承诺进程内终态事件恰好一次，跨崩溃由状态快照/revision 对账。`cancel_quest` 发布 `QuestCancelled` 后补 `QuestCompleted{Cancelled}`，不新增事件变体。
 - **D3 检查点原子化**：以单文件 `.cpk` `CheckpointEnvelope`（checkpoint + satellite + SHA-256 checksum）为主格式；同目录临时文件 + fsync + rename；`quest_id` 拒绝空值、路径分隔符、绝对路径与 `.`/`..`。读取优先 `.cpk`，失败回退同 ID 旧 `.bin`，最终回退上一个有效检查点；过渡期双写 `.bin/.sat`。**退役未接线的 `CheckpointWal`**，不实现第二套日志。
-- **D4 运行时归位**：生命周期桥实现迁入 `quest-engine::runtime`，L10 `quest_loop.rs` 仅保留兼容 re-export；`QuestRuntime` 统一持有 Ambient 与生命周期桥句柄并支持 `shutdown`/`Drop` 取消；TUI、`run`、`nexus-app-server` 启动该运行时。生产路径不再合成 `ParentSelected`/`VariantApproved`，无真实输入不发布 growth 事件。`quest-engine` 不新增对 L8 的生产依赖。
+- **D4 运行时归位**：生命周期桥实现迁入 `quest-engine::runtime`，L10 `quest_loop.rs` 仅保留兼容 re-export；`QuestRuntime` 统一持有 Ambient 与生命周期桥句柄并支持 `shutdown`/`Drop` 取消；TUI、`run`、`nexus-app-server` 启动该运行时。生产路径不再合成 `ParentSelected`/`VariantApproved`；停止裁决经 `StopPolicyPort`、`ParentSelected` 经 `ExperienceCardSource` 注入，无真实输入不发布 growth 事件。`quest-engine` 不新增对 L8 的生产依赖。
 - **D5 Hook 策略**：Pre 类超时、spawn 失败、sandbox/信任拒绝均为 fail-closed（`interrupted=true`）；执行前清理父环境并仅注入最小系统变量与 Hook 变量；审计缓冲有界（4096）；信任拒绝也写审计；`HookPolicy` 从配置派生程序白名单并拒绝父目录穿越。`hooks` 默认仍关闭，不宣称 `ProcessFence` 是 OS 沙箱。
 - **D6 错误与监控**：`QuestError` 复用 L0 `Recoverable`/`RecoveryStrategy`，新增 `CheckpointReadFailed` 区分离线读失败与保存失败；监控订阅路径统一 `observe_event_sources`，悖论事件在订阅路径触发 Warning 告警与 JSONL，周期 tick 评估规则告警，Critical 仍只由 mpsc 旁路触发。
 - **D7 GEA/MAS**：GEA 专家画像与范数合并为单 `RwLock` 一致快照；`RootOrchestrator` 持有创建的 Agent 实例并提供状态查询/销毁/终态清理；`quest_exec` 按 Quest 优先级映射调度优先级。
@@ -34,7 +34,7 @@ L9 六个 crate 的层号与依赖方向长期为绿，但生产闭环存在四�
 
 ## 4. 取舍与后续
 
-- 未把持久 outbox、独立 `QuestCommand` 公共命令枚举、StopPolicyPort/ExperienceCardSource 端口落入本 ADR 的实施切片之外；这些属于后续 W3/W4 完整运行时的增量。
+- 未把持久 outbox 与独立 `QuestCommand` 公共命令枚举落入本 ADR 的实施切片；`StopPolicyPort` 与 `ExperienceCardSource` 已作为 L9 端口落地并由运行时按注入结果发布事件，后续仅剩宿主完整接线。三入口仍各自构造其所需引擎视图（TUI 带检查点），完全单引擎统一属后续增量。
 - 未改动 L0 `Quest` 字段、未新增 `NexusEvent` 变体、未触碰 `UNLEARNABLE_SECURITY_RULES`。
 - 回滚：各实施提交独立；检查点过渡双写允许旧二进制回退；状态/调度/GEA/Hook 改动无磁盘格式依赖。
 
