@@ -224,8 +224,7 @@ impl GeaActivator {
             }
 
             // 步骤 4:冲突消解(复用同一读锁 + 预计算范数,避免二次加锁与重算)
-            let resolved =
-                resolve_conflicts_with_norms(candidates, registry, norms, &self.config)?;
+            let resolved = resolve_conflicts_with_norms(candidates, registry, norms, &self.config)?;
             (resolved, load_factor, threshold)
         }; // 读锁在此释放,后续 await 不持锁
 
@@ -284,9 +283,11 @@ impl GeaActivator {
         (0.6 * scale + 0.4 * miss_rate).clamp(0.0, 1.0)
     }
 
-    /// 写缓存,执行 LRU 驱逐
+    /// 写缓存；先清理 TTL 过期条目，容量满时按采样最旧驱逐。
     fn write_cache(&self, key: TaskProfile, result: ActivationResult) {
-        // LRU 驱逐:超过容量时移除最早的条目
+        let ttl = Duration::from_secs(self.config.cache_ttl_secs);
+        self.activation_cache
+            .retain(|_, (_, written_at)| written_at.elapsed() < ttl);
         if self.activation_cache.len() >= self.config.cache_capacity {
             self.evict_oldest();
         }

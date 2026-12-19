@@ -41,6 +41,7 @@ pub mod broker_guardrail;
 #[cfg(feature = "claim_pilot")]
 pub mod claim_pilot;
 pub mod error;
+pub mod plan;
 pub mod scheduler;
 pub mod shadow;
 pub mod types;

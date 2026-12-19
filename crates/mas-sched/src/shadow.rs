@@ -210,14 +210,20 @@ impl ShadowLog {
             .collect()
     }
 
-    /// 回放 — 逐条重放并逐位比对
-    ///
-    /// 回放语义：使用与生产相同的 `SimplePeerScheduler` 控制面消费日志，
-    /// 逐条比对记录输出；旧日志缺输入（`None`）或无法构造时间时计入
-    /// `unreplayable` 并置 `replayable=false`，不静默按默认值重放。
-    /// `original` 参数保留用于接口兼容，当前不与重放状态共享。
+    /// 回放 — 兼容入口；`original` 参数只为接口兼容保留，不参与重放状态。
+    /// 规范入口为 [`Self::replay_deterministic`]。
     #[must_use]
     pub fn replay(&self, original: &dyn PeerScheduler) -> ReplayReport {
+        let _ = original;
+        self.replay_deterministic()
+    }
+
+    /// 确定性回放 — 用独立生产控制面逐条重放并逐位比对。
+    ///
+    /// 旧日志缺输入（`None`）或无法构造时间时计入 `unreplayable` 并置
+    /// `replayable=false`，不静默按默认值重放。
+    #[must_use]
+    pub fn replay_deterministic(&self) -> ReplayReport {
         let snap = self.snapshot();
         let mut matched = 0usize;
         let mut mismatched = 0usize;
@@ -302,8 +308,6 @@ impl ShadowLog {
                 None => unreplayable += 1,
             }
         }
-        // 与原调度器比对:同输入同输出（双跑验证,Ω₂）
-        let _ = original;
         ReplayReport {
             total: snap.len(),
             matched,

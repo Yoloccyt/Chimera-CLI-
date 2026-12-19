@@ -41,8 +41,8 @@ use event_bus::{EventBus, EventBusError};
 use nexus_events::{EventTopic, NexusEvent};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tokio::sync::Mutex;
 use tracing::{debug, warn};
 
 /// 最大委托深度 — ADR-026 决策 1
@@ -168,10 +168,14 @@ pub struct RootOrchestrator {
     agents: Arc<DashMap<String, Agent>>,
     /// 事件总线(monitor 订阅 AgentHeartbeat)
     event_bus: EventBus,
-    /// 心跳注册表(monitor 后台任务写入,Arc<Mutex> 跨任务共享)
-    heartbeats: Arc<Mutex<HashMap<String, HeartbeatInfo>>>,
+    /// 心跳注册表(monitor 后台任务写入,短锁同步清理)
+    heartbeats: Arc<std::sync::Mutex<HashMap<String, HeartbeatInfo>>>,
     /// monitor 后台任务取消信号。
     monitor_shutdown: Arc<tokio::sync::watch::Sender<bool>>,
+    /// monitor 退出完成信号。
+    monitor_stopped: Arc<tokio::sync::watch::Sender<bool>>,
+    /// 是否曾启动 monitor（shutdown_and_wait 前置判断）。
+    monitor_started: Arc<AtomicBool>,
     /// 稳定性守护器(零孤儿终态保证 + 故障隔离,Task 19 §19.10)
     ///
     /// WHY Arc 包装:monitor() 后台任务需要共享 StabilityGuard,
@@ -209,13 +213,16 @@ impl RootOrchestrator {
         let clamped_depth = max_depth.max(1);
         let factory = AgentFactory::new(event_bus.clone());
         let (monitor_shutdown, _) = tokio::sync::watch::channel(false);
+        let (monitor_stopped, _) = tokio::sync::watch::channel(false);
         Self {
             max_depth: clamped_depth,
             factory,
             agents: Arc::new(DashMap::new()),
             event_bus,
-            heartbeats: Arc::new(Mutex::new(HashMap::new())),
+            heartbeats: Arc::new(std::sync::Mutex::new(HashMap::new())),
             monitor_shutdown: Arc::new(monitor_shutdown),
+            monitor_stopped: Arc::new(monitor_stopped),
+            monitor_started: Arc::new(AtomicBool::new(false)),
             stability_guard: Arc::new(StabilityGuard::new()),
             // M12:默认未接线——RootOrchestrator::new 行为与接线前完全一致
             gea: None,
@@ -273,9 +280,33 @@ impl RootOrchestrator {
         for agent_id in agents {
             let _ = self.destroy_agent(&agent_id);
         }
-        if let Ok(mut heartbeats) = self.heartbeats.try_lock() {
-            heartbeats.clear();
+        self.clear_heartbeats();
+    }
+
+    /// 停止 monitor 并等待其退出（带超时）；未启动 monitor 时立即完成。
+    pub async fn shutdown_and_wait(&self, timeout: std::time::Duration) -> bool {
+        self.shutdown();
+        if !self.monitor_started.load(Ordering::Relaxed) {
+            return true;
         }
+        let mut rx = self.monitor_stopped.subscribe();
+        if *rx.borrow() {
+            return true;
+        }
+        let wait = async {
+            let _ = rx.wait_for(|stopped| *stopped).await;
+        };
+        tokio::time::timeout(timeout, wait).await.is_ok()
+    }
+
+    fn clear_heartbeats(&self) {
+        let mut heartbeats = self.heartbeats.lock().unwrap_or_else(|p| p.into_inner());
+        heartbeats.clear();
+    }
+
+    fn remove_heartbeat(&self, agent_id: &str) {
+        let mut heartbeats = self.heartbeats.lock().unwrap_or_else(|p| p.into_inner());
+        heartbeats.remove(agent_id);
     }
 
     /// 返回当前由协调器持有的 Agent 数量（诊断/测试用）。
@@ -341,7 +372,10 @@ impl RootOrchestrator {
             .ok_or_else(|| MasError::AgentNotFound {
                 agent_id: agent_id.to_string(),
             })?;
-        agent.destroy()
+        agent.destroy()?;
+        drop(agent);
+        self.remove_heartbeat(agent_id);
+        Ok(())
     }
 
     /// 主动销毁一个持有 Agent（幂等终态）。
@@ -357,6 +391,7 @@ impl RootOrchestrator {
         }
         self.agents.remove(agent_id);
         self.factory.unregister(agent_id);
+        self.remove_heartbeat(agent_id);
         Ok(())
     }
 
@@ -371,6 +406,7 @@ impl RootOrchestrator {
         for agent_id in &terminal_ids {
             self.agents.remove(agent_id);
             self.factory.unregister(agent_id);
+            self.remove_heartbeat(agent_id);
         }
         terminal_ids.len()
     }
@@ -612,9 +648,12 @@ impl RootOrchestrator {
         // `stability_guard()` 访问器查询(零拷贝,无锁一致)
         let stability_guard = self.stability_guard.clone();
         let mut shutdown_rx = self.monitor_shutdown.subscribe();
+        let monitor_stopped = self.monitor_stopped.clone();
+        self.monitor_started.store(true, Ordering::Relaxed);
 
         let handle = tokio::spawn(async move {
             if *shutdown_rx.borrow() {
+                monitor_stopped.send_replace(true);
                 return;
             }
             loop {
@@ -666,11 +705,10 @@ impl RootOrchestrator {
                             memory_usage_mb,
                             received_at: Utc::now(),
                         };
-                        // WHY 先 await lock 再 insert:HashMap 无并发安全版本,
-                        // 必须持锁修改。lock().await 不会跨 await 持锁(insert 后立即释放)
-                        let mut guard = heartbeats.lock().await;
+                        let mut guard = heartbeats.lock().unwrap_or_else(|p| p.into_inner());
                         // 同 agent_id 覆盖(保留最新心跳状态)
                         guard.insert(from.clone(), info);
+                        drop(guard);
                         debug!(agent_id = %from, "monitor 收到 AgentHeartbeat");
                     }
                     NexusEvent::AgentTaskCompleted { task_id, .. } => {
@@ -680,6 +718,12 @@ impl RootOrchestrator {
                         if let Err(e) = stability_guard.ensure_terminal_state(&task_id) {
                             warn!(task_id = %task_id, error = %e, "零孤儿校验失败:AgentTaskCompleted 注册后仍报孤儿(不应发生)");
                         }
+                        heartbeats
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .retain(|_, info| {
+                                info.current_task.as_deref() != Some(task_id.as_str())
+                            });
                         debug!(task_id = %task_id, "monitor 收到 AgentTaskCompleted,已注册终态");
                     }
                     NexusEvent::AgentTaskFailed { task_id, .. } => {
@@ -690,6 +734,12 @@ impl RootOrchestrator {
                         if let Err(e) = stability_guard.ensure_terminal_state(&task_id) {
                             warn!(task_id = %task_id, error = %e, "零孤儿校验失败:AgentTaskFailed 注册后仍报孤儿(不应发生)");
                         }
+                        heartbeats
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .retain(|_, info| {
+                                info.current_task.as_deref() != Some(task_id.as_str())
+                            });
                         debug!(task_id = %task_id, "monitor 收到 AgentTaskFailed,已注册终态");
                     }
                     _ => {
@@ -700,6 +750,7 @@ impl RootOrchestrator {
                     }
                 }
             }
+            monitor_stopped.send_replace(true);
         });
 
         Ok(handle)
@@ -729,9 +780,9 @@ impl RootOrchestrator {
 
     /// 返回当前已收集的心跳数量
     ///
-    /// 供测试与监控指标使用。async 方法因 `Mutex::lock().await`。
+    /// 供测试与监控指标使用。
     pub async fn heartbeat_count(&self) -> usize {
-        let guard = self.heartbeats.lock().await;
+        let guard = self.heartbeats.lock().unwrap_or_else(|p| p.into_inner());
         guard.len()
     }
 
@@ -744,7 +795,7 @@ impl RootOrchestrator {
     /// - `Some(HeartbeatInfo)`: 存在心跳记录
     /// - `None`: 未收到该 Agent 的心跳
     pub async fn get_heartbeat(&self, agent_id: &str) -> Option<HeartbeatInfo> {
-        let guard = self.heartbeats.lock().await;
+        let guard = self.heartbeats.lock().unwrap_or_else(|p| p.into_inner());
         guard.get(agent_id).cloned()
     }
 }
