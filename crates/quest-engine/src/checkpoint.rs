@@ -1339,6 +1339,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_concurrent_saves_leave_loadable_latest() {
+        let tmp = tempdir().unwrap();
+        let cm = Arc::new(CheckpointManager::with_max_keep(
+            tmp.path().to_path_buf(),
+            8,
+        ));
+        let mut tasks = Vec::new();
+        for _ in 0..4 {
+            let cm = Arc::clone(&cm);
+            tasks.push(tokio::spawn(async move {
+                cm.save(Arc::new(make_quest("q-race", 1)))
+                    .await
+                    .unwrap();
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap();
+        }
+        let ids = cm.list_checkpoints("q-race").unwrap();
+        assert_eq!(ids.len(), 4, "四个并发保存应产生四个独立检查点");
+        let loaded = cm.load_latest("q-race").await.unwrap();
+        assert!(loaded.is_some(), "并发保存后必须能加载最新检查点");
+    }
+
+    #[tokio::test]
     async fn test_legacy_disabled_still_roundtrips_satellite_from_envelope() {
         let tmp = tempdir().unwrap();
         let cm = CheckpointManager::new(tmp.path().to_path_buf()).with_legacy_compat(false);
