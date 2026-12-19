@@ -1173,9 +1173,9 @@ pub enum EventSeverity {
 
 | 事件 | 域归属 | 发布方→订阅方 | 载荷关键字段 | Wave |
 | ----------------------------------- | --------------- | --------------------------------------------------------------------------------------------- | ------------------------------------------------------ | ---- |
-| `StopRulingIssued` \[Critical] | L9 Quest 停止姿态 | `chimera-cli/quest_loop.rs` (ThreeFactorAdjudicator)→`quest-engine/control.rs`(cancel\_quest) | quest\_id, reason, payload | W4 |
-| `VariantApproved` | L5 GSOE 变体批准 | `quest_loop.rs`→`gsoe-evolution/operators/variant_subscriber.rs`(批准注册表) | variant\_id, approval | W4 |
-| `ParentSelected` | L9 终局父本 | `quest_loop.rs`→`gsoe-evolution/operators/variant_subscriber.rs`(register\_visit 同步 UCB) | parent\_id, child | W4 |
+| `StopRulingIssued` \[Critical] | L9 Quest 停止姿态 | `quest-engine/runtime.rs`（经注入的 `StopPolicyPort` 裁决）→`quest-engine/control.rs`(cancel\_quest) | quest\_id, reason, payload | W4 |
+| `VariantApproved` | L5 GSOE 变体批准 | 当前无生产发布点（合成路径已移除，待 L5 真实基线与独立 ADR 接线） | variant\_id, approval | — |
+| `ParentSelected` | L9 终局父本 | `quest-engine/runtime.rs`（仅 `ExperienceCardSource` 注入真实经验卡时发布）→`gsoe-evolution/operators/variant_subscriber.rs`(register\_visit 同步 UCB) | parent\_id, child | W4 |
 | `TokenLedgerRecorded` | L1 token 账本 | token\_ledger 记录路径→L3 持久化 | ledger\_id, delta | W4 |
 | `AssessmentUpdated` | L9 自我评估 | RuntimeAuditor 周期报告(组合根装配)→L9 策略调整 | assessment, score | W4 |
 | `BusThroughputReported` | L1 EventBus 吞吐量 | `event-bus/bus.rs::spawn_throughput_reporter`→订阅器 | published\_total, rate | W6 |
