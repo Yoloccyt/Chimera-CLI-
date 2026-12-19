@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use futures::stream::{FuturesUnordered, StreamExt};
 
-use crate::audit::{make_entry, AuditSink, HookAudit, NoopAuditSink};
+use crate::audit::{make_entry, AuditSink, HookAudit, NoopAuditSink, TracingAuditSink};
 use crate::policy::{HookDecision, HookPolicy};
 use crate::config::{HookConfig, HookSpec};
 use crate::lifecycle::LifecycleEvent;
@@ -128,6 +128,7 @@ impl HookExecutor {
             SandboxMode::Standard,
         );
         Self::new(config, fence, Arc::new(HookAudit::new()))
+            .with_audit_sink(Arc::new(TracingAuditSink))
     }
 
     /// 触发事件 — 执行全部挂载 hook,返回结果列表

@@ -114,6 +114,24 @@ impl AuditSink for NoopAuditSink {
     fn push_audit(&self, _entry: &HookAuditEntry) {}
 }
 
+/// 结构化日志审计汇出 — `with_config` 生产便捷构造的默认落点。
+#[derive(Debug, Default)]
+pub struct TracingAuditSink;
+
+impl AuditSink for TracingAuditSink {
+    fn push_audit(&self, entry: &HookAuditEntry) {
+        tracing::info!(
+            event = ?entry.event,
+            command = %entry.command,
+            exit_code = ?entry.exit_code,
+            duration_ms = entry.duration_ms,
+            interrupted = entry.interrupted,
+            sandbox_denied = entry.sandbox_denied,
+            "hook audit"
+        );
+    }
+}
+
 /// 审计条目构造辅助（executor 内部使用）
 pub(crate) fn make_entry(
     event: crate::lifecycle::LifecycleEvent,

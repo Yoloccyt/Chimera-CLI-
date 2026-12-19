@@ -37,7 +37,7 @@ pub mod executor;
 pub mod lifecycle;
 pub mod policy;
 
-pub use audit::{AuditSink, HookAudit, HookAuditEntry, NoopAuditSink};
+pub use audit::{AuditSink, HookAudit, HookAuditEntry, NoopAuditSink, TracingAuditSink};
 pub use config::{HookConfig, HookSpec, TrustLevel};
 pub use executor::{HookError, HookExecutor, HookResult, HookTriggerOpts};
 pub use lifecycle::LifecycleEvent;
