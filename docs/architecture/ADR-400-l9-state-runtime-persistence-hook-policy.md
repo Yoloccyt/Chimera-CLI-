@@ -33,6 +33,7 @@ L9 六个 crate 的层号与依赖方向长期为绿，但生产闭环存在四�
 - 修改过的 L9/app-server crate `clippy -D warnings` 通过；`scripts/check_dependency_rules.sh` 通过（48/48、向上 0、`chimera-mas` 11/16）。
 - `scripts/check_l9_contracts.py --selftest` 与真实检查通过；`scripts/gate_manifest.toml` 登记 G-176，`audit_gate_parity.py` 无 parity gap。
 - 六个 L9 crate 合并回归 0 失败（仅既有 ignored）；`quest-engine` checkpoint/runtime、`mas-sched` 确定性回放、`chimera-mas` 生命周期与关闭、`nexus-hook` 策略与审计测试均通过。
+- 本机 `cargo bench -p quest-engine --bench checkpoint_bench --profile bench-lite`（sample=10, 1s）：`checkpoint_save/10` ≈ 6.3ms、`checkpoint_save/100` ≈ 6.7ms；仍高于历史旧格式基线，阈值需在稳定机器上重采校准，不得作为已达标性能结论。
 
 ## 4. 取舍与后续
 
