@@ -82,15 +82,15 @@ impl CacheStats {
 /// - `expert_registry` 用 `RwLock` 保护,读多写少
 /// - `activation_cache` 用 `DashMap`,支持并发读写
 /// - `cache_stats` 用原子计数器,无锁统计
+#[derive(Default)]
+struct ExpertTable {
+    profiles: HashMap<ExpertId, ExpertProfile>,
+    norms: HashMap<ExpertId, ExpertNorm>,
+}
+
 pub struct GeaActivator {
-    /// 专家注册表(读多写少,用 RwLock)
-    expert_registry: RwLock<HashMap<ExpertId, ExpertProfile>>,
-    /// 专家向量范数缓存(注册时预计算,门控热路径避免重复范数计算)
-    ///
-    /// WHY 独立缓存而非存入 ExpertProfile:保持 ExpertProfile 序列化
-    /// 结构稳定(serde roundtrip 兼容),范数属派生数据,随注册表读写同步。
-    /// 同时供冲突消解复用(高密度专家池下候选构建免 O(n·d) 重算)。
-    expert_norms: RwLock<HashMap<ExpertId, ExpertNorm>>,
+    /// 专家注册表与范数在同一把读多写少锁下保持一致快照。
+    experts: RwLock<ExpertTable>,
     /// GEA 配置
     config: GeaConfig,
     /// 事件总线(跨层通信唯一通道)
@@ -117,8 +117,7 @@ impl GeaActivator {
         // 在 config 移入结构体前提取阈值位(规避 E0382 moved value)
         let threshold_bits = config.activation_threshold.to_bits();
         Ok(Self {
-            expert_registry: RwLock::new(HashMap::new()),
-            expert_norms: RwLock::new(HashMap::new()),
+            experts: RwLock::new(ExpertTable::default()),
             config,
             event_bus,
             activation_cache: DashMap::new(),
@@ -132,39 +131,26 @@ impl GeaActivator {
     ///
     /// 若专家 ID 已存在,覆盖旧画像。
     pub fn register_expert(&self, profile: ExpertProfile) {
-        // P2-2: PoisonError 恢复 — 与 decay-engine learner_holder 模式一致
-        // (§4.1 红线:避免 expect(),用 unwrap_or_else 处理锁 poison)
-        let mut registry = self.expert_registry.write().unwrap_or_else(|p| {
-            warn!("expert_registry write lock poisoned, recovering with inner data");
-            p.into_inner()
-        });
-        // 同步预计算专家向量范数(门控热路径复用,避免每次激活重复计算)
         let norm = ExpertNorm::from_vector(&profile.expert_vector);
         let expert_id = profile.expert_id.clone();
-        registry.insert(expert_id.clone(), profile);
-        drop(registry); // 释放注册表写锁,再更新范数缓存(避免嵌套持锁)
-        let mut norms = self.expert_norms.write().unwrap_or_else(|p| {
-            warn!("expert_norms write lock poisoned, recovering with inner data");
+        let mut table = self.experts.write().unwrap_or_else(|p| {
+            warn!("experts write lock poisoned, recovering with inner data");
             p.into_inner()
         });
-        norms.insert(expert_id, norm);
+        table.norms.insert(expert_id.clone(), norm);
+        table.profiles.insert(expert_id, profile);
     }
 
     /// 注销专家
     ///
     /// 若专家不存在,静默忽略(幂等)。
     pub fn unregister_expert(&self, expert_id: &ExpertId) {
-        let mut registry = self.expert_registry.write().unwrap_or_else(|p| {
-            warn!("expert_registry write lock poisoned, recovering with inner data");
+        let mut table = self.experts.write().unwrap_or_else(|p| {
+            warn!("experts write lock poisoned, recovering with inner data");
             p.into_inner()
         });
-        registry.remove(expert_id);
-        drop(registry);
-        let mut norms = self.expert_norms.write().unwrap_or_else(|p| {
-            warn!("expert_norms write lock poisoned, recovering with inner data");
-            p.into_inner()
-        });
-        norms.remove(expert_id);
+        table.profiles.remove(expert_id);
+        table.norms.remove(expert_id);
     }
 
     /// 激活专家:门控计算 → 冲突消解 → 发布事件
@@ -198,14 +184,12 @@ impl GeaActivator {
         // 步骤 2-4:持读锁完成门控计算与冲突消解
         // WHY 块作用域:确保 RwLockReadGuard 在 await 之前释放(clippy::await_holding_lock)
         let (result, load_factor, threshold) = {
-            let registry = self.expert_registry.read().unwrap_or_else(|p| {
-                warn!("expert_registry read lock poisoned, recovering with inner data");
+            let table = self.experts.read().unwrap_or_else(|p| {
+                warn!("experts read lock poisoned, recovering with inner data");
                 p.into_inner()
             });
-            let norms = self.expert_norms.read().unwrap_or_else(|p| {
-                warn!("expert_norms read lock poisoned, recovering with inner data");
-                p.into_inner()
-            });
+            let registry = &table.profiles;
+            let norms = &table.norms;
 
             // 动态阈值:基于当前注册表规模 + 缓存命中率估算负载因子
             let load_factor = self.estimate_load_factor(registry.len());
@@ -415,12 +399,13 @@ impl GeaActivator {
 
     /// 获取当前注册专家数(测试与监控用)
     pub fn expert_count(&self) -> usize {
-        self.expert_registry
+        self.experts
             .read()
             .unwrap_or_else(|p| {
-                warn!("expert_registry read lock poisoned, recovering with inner data");
+                warn!("experts read lock poisoned, recovering with inner data");
                 p.into_inner()
             })
+            .profiles
             .len()
     }
 
@@ -432,22 +417,22 @@ impl GeaActivator {
     ///
     /// 专家不存在时静默忽略(幂等,注册表为读多写少场景,不为此加锁热路径)。
     pub fn record_expert_outcome(&self, expert_id: &ExpertId, success: bool, latency_ms: f32) {
-        let mut registry = self.expert_registry.write().unwrap_or_else(|p| {
-            warn!("expert_registry write lock poisoned, recovering with inner data");
+        let mut table = self.experts.write().unwrap_or_else(|p| {
+            warn!("experts write lock poisoned, recovering with inner data");
             p.into_inner()
         });
-        if let Some(profile) = registry.get_mut(expert_id) {
+        if let Some(profile) = table.profiles.get_mut(expert_id) {
             profile.record_outcome(success, latency_ms);
         }
     }
 
     /// 查询专家历史成功率(测试与监控用);专家不存在返回 None
     pub fn expert_success_rate(&self, expert_id: &ExpertId) -> Option<f32> {
-        let registry = self.expert_registry.read().unwrap_or_else(|p| {
-            warn!("expert_registry read lock poisoned, recovering with inner data");
+        let table = self.experts.read().unwrap_or_else(|p| {
+            warn!("experts read lock poisoned, recovering with inner data");
             p.into_inner()
         });
-        registry.get(expert_id).map(|p| p.success_rate())
+        table.profiles.get(expert_id).map(|p| p.success_rate())
     }
 }
 
