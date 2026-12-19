@@ -511,6 +511,7 @@ impl EfficiencyMonitor {
                             &collectors,
                             &bus_for_alerts,
                             critical_enabled,
+                            &stats,
                             &critical_event,
                         );
                     }
@@ -871,12 +872,14 @@ fn handle_critical_event(
     collectors: &EventMetricCollector,
     bus: &EventBus,
     critical_enabled: bool,
+    stats: &MonitorStats,
     event: &NexusEvent,
 ) {
     // mpsc 旁路投递的是 bus.rs 侧 CRITICAL_MPSC_VARIANTS 全集（现取 18 类，不是 4 类）；本处对到达旁路的**每一个** Critical 事件都记一次 critical 告警并即时发布
     // （C-64b 起 `SandboxViolation` 也在此列——沙箱拦截必须可观测，见 ADR-225 M49）。
     // WHY 不调用 record_event：避免与 broadcast 主流 double-count event 指标
     if critical_enabled {
+        stats.record_alert_triggered();
         collectors.record_alert(AlertSeverity::Critical.as_str());
         publish_critical_alert_blocking(bus, event);
     }
