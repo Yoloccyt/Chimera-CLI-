@@ -101,7 +101,7 @@ pub use error::QuestError;
 pub use runtime::{
     spawn_quest_lifecycle_bridge, spawn_quest_lifecycle_bridge_with_policy,
     spawn_quest_lifecycle_bridge_with_ports, ExperienceCardSource, QuestLoopHandles, QuestRuntime,
-    QuestRuntimeConfig, StopContext, StopDecision, StopPolicyPort,
+    QuestRuntimeConfig, QuestRuntimePorts, RuntimeStats, StopContext, StopDecision, StopPolicyPort,
 };
 pub use state::{
     QuestLifecycleState, QuestSlot, TerminalEmissionState, TerminalEventKind, TerminalReason,

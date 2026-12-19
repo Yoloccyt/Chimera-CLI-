@@ -294,7 +294,10 @@ pub async fn execute_with_ctx(
     // Quest 生命周期组件桥。WHY 抽成 spawn_l9_sidecars：本函数是组合根装配序列，
     // 直接内联已把长度顶到 §6.1 的 200 行红线；这两条链路自成一组（只依赖 bus+engine），
     // 移出后调用处一眼可读，句柄仍由本作用域持有到函数结束。
-    let _runtime = spawn_l9_sidecars(&bus, &engine);
+    let card_bus = experience_loop_handles
+        .as_ref()
+        .map(|handles| Arc::clone(&handles.card_bus));
+    let _runtime = spawn_l9_sidecars(&bus, &engine, card_bus);
 
     // Concord W10 T10.2(ADR-082):启动协议握手应答器 — 响应 TUI 启动时
     // 发布的 TuiHello,协商兼容级别并回 TuiHelloAck(SEC-4 一次性);
@@ -407,11 +410,13 @@ async fn execute_protocol_tui(
 fn spawn_l9_sidecars(
     bus: &event_bus::EventBus,
     engine: &Arc<quest_engine::QuestEngine>,
+    card_bus: Option<Arc<event_bus::ExperienceCardBus>>,
 ) -> quest_engine::QuestRuntime {
-    quest_engine::QuestRuntime::start(
+    quest_engine::QuestRuntime::start_with_ports(
         bus.clone(),
         Arc::clone(engine),
         quest_engine::QuestRuntimeConfig::default(),
+        crate::composition::default_quest_runtime_ports(card_bus),
     )
 }
 

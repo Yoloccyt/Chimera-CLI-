@@ -1962,6 +1962,24 @@ fn session_dir_from(override_dir: Option<std::ffi::OsString>) -> std::path::Path
 /// 装配协议宿主 AppServer（真实核心后端，C1）
 ///
 /// 与 `AppServer::new`（InMemoryBackend 桩）的目标差异：
+/// 组合根默认 L9 运行时端口：L10 适配 L8 停止裁决与可选 L1 经验卡总线。
+pub fn default_quest_runtime_ports(
+    card_bus: Option<Arc<event_bus::ExperienceCardBus>>,
+) -> quest_engine::QuestRuntimePorts {
+    let mut ports = quest_engine::QuestRuntimePorts {
+        stop_policy: Some(Arc::new(
+            crate::l9_adapters::ParliamentStopPolicyAdapter::default(),
+        )),
+        ..Default::default()
+    };
+    if let Some(bus) = card_bus {
+        ports.card_source = Some(Arc::new(crate::l9_adapters::ExperienceCardBusSource::new(
+            bus,
+        )));
+    }
+    ports
+}
+
 /// `QuestBackend::with_engine` 包装真实 L9 QuestEngine——`TurnSubmit`
 /// 产出含真实 `quest_id` 的 `quest_state` Item。
 ///
@@ -1982,7 +2000,10 @@ fn session_dir_from(override_dir: Option<std::ffi::OsString>) -> std::path::Path
 /// 上传，磁盘不可写就会把整个协议宿主打死，而持久化的业务语义是
 /// **best-effort 可观测**（replay 能力降级，但 turn 不失败）。
 pub async fn build_app_server(ctx: AppContext) -> AppServer {
-    let backend = Box::new(QuestBackend::with_engine(ctx.engine, ctx.bus));
+    let ports = default_quest_runtime_ports(None);
+    let backend = Box::new(QuestBackend::with_engine_and_ports(
+        ctx.engine, ctx.bus, ports,
+    ));
     let store_dir = session_store_dir();
     match session_store::CbmrWriter::open(session_store::StoreConfig::with_dir(&store_dir)).await {
         Ok(store) => AppServer::with_session_store(ctx.server_config, backend, store),

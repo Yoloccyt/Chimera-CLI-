@@ -16,7 +16,7 @@ use async_trait::async_trait;
 use event_bus::EventBus;
 use nexus_contracts::app::{Item, ItemId, ItemStatus, Thread, TurnId, UserInput};
 use nexus_contracts::UserIntent;
-use quest_engine::{QuestEngine, QuestRuntime, QuestRuntimeConfig};
+use quest_engine::{QuestEngine, QuestRuntime, QuestRuntimeConfig, QuestRuntimePorts};
 use std::sync::Arc;
 
 use crate::server::{BackendError, CoreBackend};
@@ -32,15 +32,22 @@ pub struct QuestBackend {
 }
 
 fn try_start_runtime(bus: &EventBus, engine: &QuestEngine) -> Option<QuestRuntime> {
-    tokio::runtime::Handle::try_current()
-        .is_ok()
-        .then(|| {
-            QuestRuntime::start(
-                bus.clone(),
-                Arc::new(engine.clone()),
-                QuestRuntimeConfig::default(),
-            )
-        })
+    try_start_runtime_with_ports(bus, engine, QuestRuntimePorts::default())
+}
+
+fn try_start_runtime_with_ports(
+    bus: &EventBus,
+    engine: &QuestEngine,
+    ports: QuestRuntimePorts,
+) -> Option<QuestRuntime> {
+    tokio::runtime::Handle::try_current().is_ok().then(|| {
+        QuestRuntime::start_with_ports(
+            bus.clone(),
+            Arc::new(engine.clone()),
+            QuestRuntimeConfig::default(),
+            ports,
+        )
+    })
 }
 
 impl std::fmt::Debug for QuestBackend {
@@ -67,6 +74,21 @@ impl QuestBackend {
     #[must_use]
     pub fn with_engine(engine: QuestEngine, bus: EventBus) -> Self {
         let runtime = try_start_runtime(&bus, &engine);
+        Self {
+            engine,
+            _bus: bus,
+            _runtime: runtime,
+        }
+    }
+
+    /// 新建后端并注入 L9 运行时端口（生产组合根路径）。
+    #[must_use]
+    pub fn with_engine_and_ports(
+        engine: QuestEngine,
+        bus: EventBus,
+        ports: QuestRuntimePorts,
+    ) -> Self {
+        let runtime = try_start_runtime_with_ports(&bus, &engine, ports);
         Self {
             engine,
             _bus: bus,
