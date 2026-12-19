@@ -400,16 +400,27 @@ impl CheckpointManager {
     ) -> Result<Checkpoint, QuestError> {
         let bin_path = self.checkpoint_path(quest_id, checkpoint_id);
         let cpk_path = bin_path.with_extension("cpk");
+        let checkpoint_id_owned = checkpoint_id.to_string();
 
         tokio::task::spawn_blocking(move || {
-            if bin_path.exists() {
-                Self::load_blocking(&bin_path)
-            } else {
-                Self::load_blocking(&cpk_path)
+            let mut last_err = None;
+            for path in [&bin_path, &cpk_path] {
+                if !path.exists() {
+                    continue;
+                }
+                match Self::load_blocking(path) {
+                    Ok(checkpoint) => return Ok(checkpoint),
+                    Err(err) => last_err = Some(err),
+                }
             }
+            Err(last_err.unwrap_or_else(|| {
+                QuestError::CheckpointNotFound(format!(
+                    "checkpoint {checkpoint_id_owned} not found"
+                ))
+            }))
         })
-            .await
-            .map_err(|e| QuestError::CheckpointReadFailed(format!("spawn_blocking join: {e}")))?
+        .await
+        .map_err(|e| QuestError::CheckpointReadFailed(format!("spawn_blocking join: {e}")))?
     }
 
     /// 检查点加载的阻塞部分 — 磁盘读取 + 反序列化 + 完整性校验
@@ -1282,6 +1293,27 @@ mod tests {
             .join(format!("{}.bin", checkpoint.checkpoint_id))
             .exists());
         assert!(cm.load_latest("q-cpk-only").await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn test_load_by_id_falls_back_to_envelope_when_bin_corrupt() {
+        let tmp = tempdir().unwrap();
+        let cm = CheckpointManager::new(tmp.path().to_path_buf());
+        let checkpoint = cm
+            .save(Arc::new(make_quest("q-load-corrupt-bin", 1)))
+            .await
+            .unwrap();
+        let bin = tmp
+            .path()
+            .join("q-load-corrupt-bin")
+            .join(format!("{}.bin", checkpoint.checkpoint_id));
+        std::fs::write(&bin, b"corrupt-legacy-bin").unwrap();
+
+        let loaded = cm
+            .load("q-load-corrupt-bin", &checkpoint.checkpoint_id)
+            .await
+            .unwrap();
+        assert_eq!(loaded.checkpoint_id, checkpoint.checkpoint_id);
     }
 
     #[tokio::test]
