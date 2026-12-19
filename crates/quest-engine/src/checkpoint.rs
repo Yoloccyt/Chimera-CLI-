@@ -438,8 +438,8 @@ impl CheckpointManager {
                         })?;
                     // 双副本均在阻塞池内克隆(见方法 WHY),async 线程只做所有权移动
                     let registry_copy = quest.clone();
-                    // 卫星态旁路读取:缺失/损坏 → None(降级语义,read_satellite_blocking 内部已记日志)
-                    let satellite = Self::read_satellite_blocking(&dir, &cp.checkpoint_id);
+                    // 卫星态优先从单文件 envelope 读取，失败再回退旧 .sat。
+                    let satellite = Self::read_satellite_for_checkpoint(&dir, &cp.checkpoint_id);
                     Ok(Some((cp, registry_copy, quest, satellite)))
                 }
                 None => Ok(None),
@@ -447,6 +447,19 @@ impl CheckpointManager {
         })
         .await
         .map_err(|e| QuestError::CheckpointReadFailed(format!("spawn_blocking join: {e}")))?
+    }
+
+    fn read_satellite_for_checkpoint(
+        quest_dir: &Path,
+        checkpoint_id: &str,
+    ) -> Option<SatelliteState> {
+        let cpk_path = quest_dir.join(format!("{checkpoint_id}.cpk"));
+        if let Ok(bytes) = fs::read(&cpk_path) {
+            if let Ok((_, Some(satellite))) = Self::decode_envelope(&bytes) {
+                return Some(satellite);
+            }
+        }
+        Self::read_satellite_blocking(quest_dir, checkpoint_id)
     }
 
     /// 读取检查点的卫星态旁路文件 — 缺失/损坏返回 None(降级语义,不报错)
@@ -1210,6 +1223,35 @@ mod tests {
     // 卫星态接线工作包:save→restore 往返 / 旧 checkpoint 兼容 / 降级语义
     // ============================================================
 
+    #[tokio::test]
+    async fn test_envelope_restores_satellite_without_legacy_sidecar() {
+        let tmp = tempdir().unwrap();
+        let cm = CheckpointManager::new(tmp.path().to_path_buf());
+        let quest = make_quest("q-cpk-sat", 1);
+        let satellite = SatelliteState {
+            tree: vec![1, 2, 3],
+            map: vec![4, 5, 6],
+        };
+        let checkpoint = cm
+            .save_with_satellite(Arc::new(quest), Some(&satellite))
+            .await
+            .unwrap();
+        let sat_path = tmp
+            .path()
+            .join("q-cpk-sat")
+            .join(format!("{}.sat", checkpoint.checkpoint_id));
+        std::fs::remove_file(&sat_path).unwrap();
+
+        let (_, _, _, restored) = cm
+            .load_latest_full("q-cpk-sat")
+            .await
+            .unwrap()
+            .expect("应加载最新检查点");
+        let restored = restored.expect("单文件 envelope 应恢复卫星态");
+        assert_eq!(restored.tree, satellite.tree);
+        assert_eq!(restored.map, satellite.map);
+    }
+
     /// 卫星态 save→restore 往返(需求 5):Quest + 卫星态逐字段还原。
     /// sidecar 与主检查点同 id 配对落盘;from_bytes_with 注入重建后
     /// 树(节点/深度/best/路径)与地图(节点/边/摘要/状态)逐字段一致。
@@ -1333,7 +1375,12 @@ mod tests {
             .await
             .unwrap();
 
-        // 手工写坏 sidecar(非法 msgpack)
+        // 模拟仅有旧格式的检查点：移除 envelope，再写坏 .sat 旁路文件
+        let cpk_path = tmp
+            .path()
+            .join("q-corrupt-sat")
+            .join(format!("{}.cpk", checkpoint.checkpoint_id));
+        std::fs::remove_file(&cpk_path).unwrap();
         let sat_path = tmp
             .path()
             .join("q-corrupt-sat")
