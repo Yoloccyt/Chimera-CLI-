@@ -94,6 +94,12 @@ pub trait StopPolicyPort: Send + Sync {
     fn evaluate(&self, context: &StopContext) -> StopDecision;
 }
 
+/// 经验卡端口 — 由 L5 适配器注入；未注入或无卡片时不发布 `ParentSelected`。
+pub trait ExperienceCardSource: Send + Sync {
+    /// 返回某 Quest 的真实经验卡。
+    fn cards_for(&self, quest_id: &str) -> Vec<nexus_contracts::ExperienceCard>;
+}
+
 /// 无头运行时启动选项。
 #[derive(Debug, Clone, Copy)]
 pub struct QuestRuntimeConfig {
@@ -177,6 +183,16 @@ pub fn spawn_quest_lifecycle_bridge_with_policy(
     bus: EventBus,
     engine: Arc<QuestEngine>,
     stop_policy: Option<Arc<dyn StopPolicyPort>>,
+) -> QuestLoopHandles {
+    spawn_quest_lifecycle_bridge_with_ports(bus, engine, stop_policy, None)
+}
+
+/// 带停止策略与经验卡端口启动生命周期桥。
+pub fn spawn_quest_lifecycle_bridge_with_ports(
+    bus: EventBus,
+    engine: Arc<QuestEngine>,
+    stop_policy: Option<Arc<dyn StopPolicyPort>>,
+    card_source: Option<Arc<dyn ExperienceCardSource>>,
 ) -> QuestLoopHandles {
     // subscribe-before-spawn 红线:同步订阅后再 spawn
     let mut rx = bus.subscribe();
@@ -297,7 +313,12 @@ pub fn spawn_quest_lifecycle_bridge_with_policy(
                         }
                     }
                 }
-                NexusEvent::QuestCompleted { quest_id, status, .. } => {
+                NexusEvent::QuestCompleted {
+                    quest_id,
+                    status,
+                    metadata,
+                    ..
+                } => {
                     // QuestCompleted → 搜索树终局节点 + 长时程信用分配 + 轨迹导出
                     let state = {
                         let mut table = states.lock().unwrap_or_else(|e| e.into_inner());
@@ -314,6 +335,25 @@ pub fn spawn_quest_lifecycle_bridge_with_policy(
                     let terminal_card = make_terminal_card(&quest_id, &root_id, terminal_reward);
                     if let Err(e) = state.tree.expand_node(&root_id, terminal_card) {
                         debug!(quest_id, error = %e, "终局节点扩展失败(深度门控)");
+                    }
+                    if let Some(source) = &card_source {
+                        if let Some(card) = source
+                            .cards_for(&quest_id)
+                            .into_iter()
+                            .max_by(|a, b| a.score.total_cmp(&b.score))
+                        {
+                            let event = NexusEvent::ParentSelected {
+                                metadata: EventMetadata::child_of(&metadata, "quest-engine"),
+                                task_id: quest_id.clone(),
+                                parent_node_id: card.node_id.to_string(),
+                                quality: card.three_factor.quality,
+                                progress: card.three_factor.progress,
+                                novelty: card.three_factor.novelty,
+                            };
+                            if let Err(e) = policy_bus.publish(event).await {
+                                debug!(quest_id, error = %e, "ParentSelected 发布失败");
+                            }
+                        }
                     }
                     // 长时程信用分配:进度步骤序列 + 终局奖励
                     let credit_steps: Vec<CreditStep> = state
@@ -664,6 +704,58 @@ mod tests {
             {
                 assert_eq!(reason, "test-stop");
                 assert!(preserve_best);
+                break;
+            }
+        }
+    }
+
+    struct OneCardSource;
+    impl ExperienceCardSource for OneCardSource {
+        fn cards_for(&self, quest_id: &str) -> Vec<nexus_contracts::ExperienceCard> {
+            vec![make_terminal_card(quest_id, "source-parent", 0.8)]
+        }
+    }
+
+    #[tokio::test]
+    async fn experience_card_source_publishes_parent_selected() {
+        let bus = EventBus::new();
+        let engine = Arc::new(QuestEngine::new(bus.clone()));
+        let mut rx = bus.subscribe();
+        let _handles = spawn_quest_lifecycle_bridge_with_ports(
+            bus.clone(),
+            Arc::clone(&engine),
+            None,
+            Some(Arc::new(OneCardSource)),
+        );
+        let quest = engine.create_quest(make_intent()).await.unwrap();
+        engine
+            .update_task_status(&quest.quest_id, "task-0", nexus_contracts::TaskStatus::Running)
+            .await
+            .unwrap();
+        engine
+            .update_task_status(
+                &quest.quest_id,
+                "task-0",
+                nexus_contracts::TaskStatus::Completed,
+            )
+            .await
+            .unwrap();
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let event = tokio::time::timeout(remaining, rx.recv())
+                .await
+                .expect("等待 ParentSelected 超时")
+                .expect("接收事件失败");
+            if let NexusEvent::ParentSelected {
+                parent_node_id,
+                quality,
+                ..
+            } = event
+            {
+                assert!(parent_node_id.starts_with("terminal_"));
+                assert!((quality - 0.8).abs() < f32::EPSILON);
                 break;
             }
         }

@@ -100,7 +100,8 @@ pub use engine::QuestEngine;
 pub use error::QuestError;
 pub use state::{QuestLifecycleState, QuestSlot, TerminalReason};
 pub use runtime::{
-    spawn_quest_lifecycle_bridge, spawn_quest_lifecycle_bridge_with_policy, QuestLoopHandles,
+    spawn_quest_lifecycle_bridge, spawn_quest_lifecycle_bridge_with_policy,
+    spawn_quest_lifecycle_bridge_with_ports, ExperienceCardSource, QuestLoopHandles,
     QuestRuntime, QuestRuntimeConfig, StopContext, StopDecision, StopPolicyPort,
 };
 // Phase 9 §14.2: 长任务地图公开 API 重导出
