@@ -73,21 +73,21 @@ impl CacheStats {
     }
 }
 
-/// GEA 激活器 — 门控专家激活调度核心
-///
-/// 维护专家注册表,接收任务画像,计算门控值并冲突消解,
-/// 返回 Top-K 激活专家列表,同时发布事件通知订阅者。
-///
-/// # 线程安全
-/// - `expert_registry` 用 `RwLock` 保护,读多写少
-/// - `activation_cache` 用 `DashMap`,支持并发读写
-/// - `cache_stats` 用原子计数器,无锁统计
 #[derive(Default)]
 struct ExpertTable {
     profiles: HashMap<ExpertId, ExpertProfile>,
     norms: HashMap<ExpertId, ExpertNorm>,
 }
 
+/// GEA 激活器 — 门控专家激活调度核心
+///
+/// 维护专家注册表,接收任务画像,计算门控值并冲突消解,
+/// 返回 Top-K 激活专家列表,同时发布事件通知订阅者。
+///
+/// # 线程安全
+/// - `experts` 单 `RwLock` 保护专家画像与预计算范数一致快照
+/// - `activation_cache` 用 `DashMap`,支持并发读写
+/// - `cache_stats` 用原子计数器,无锁统计
 pub struct GeaActivator {
     /// 专家注册表与范数在同一把读多写少锁下保持一致快照。
     experts: RwLock<ExpertTable>,
