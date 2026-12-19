@@ -106,6 +106,7 @@ fn arb_decision() -> impl Strategy<Value = ShadowDecision> {
             ShadowDecision::Claim {
                 task_id,
                 peer_id,
+                input: Default::default(),
                 outcome,
             }
         }),
@@ -314,7 +315,13 @@ proptest! {
             "应记录 Claim 决策,got {:?}",
             snap[0]
         );
-        if let ShadowDecision::Claim { task_id, peer_id, outcome } = &snap[0] {
+        if let ShadowDecision::Claim {
+            task_id,
+            peer_id,
+            outcome,
+            ..
+        } = &snap[0]
+        {
             prop_assert_eq!(task_id.as_str(), task.as_str());
             prop_assert_eq!(peer_id, &peer);
             // 内部真实决策入日志(不被影子的 ShadowReject 掩盖)

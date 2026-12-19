@@ -14,9 +14,31 @@
 use crate::error::SchedError;
 use crate::scheduler::PeerScheduler;
 use crate::types::{
-    ClaimOutcome, DenyReason, Lease, RenewOutcome, ShouldRunVerdict, TaskId, TodoClaim,
+    ClaimOutcome, DenyReason, Lease, Priority, Quota, RenewOutcome, ShouldRunVerdict, TaskId,
+    TodoClaim,
 };
 use serde::{Deserialize, Serialize};
+
+/// claim 决策的完整输入摘要（旧日志缺省时回退历史默认值）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ShadowClaimInput {
+    /// 申请优先级。
+    pub priority: Priority,
+    /// 预估执行时长（ms）。
+    pub est_duration_ms: u64,
+    /// 申请配额。
+    pub quota: Quota,
+}
+
+impl Default for ShadowClaimInput {
+    fn default() -> Self {
+        Self {
+            priority: Priority::Medium,
+            est_duration_ms: 10_000,
+            quota: Quota::default(),
+        }
+    }
+}
 
 /// 影子决策条目 — 输入 + 输出完整快照（可回放的最小闭环）
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -27,6 +49,9 @@ pub enum ShadowDecision {
         task_id: TaskId,
         /// 申请 peer
         peer_id: String,
+        /// 完整输入快照（缺省兼容旧日志）
+        #[serde(default)]
+        input: ShadowClaimInput,
         /// 决策输出
         outcome: ShadowClaimOutcome,
     },
@@ -195,14 +220,16 @@ impl ShadowLog {
                 ShadowDecision::Claim {
                     task_id,
                     peer_id,
+                    input,
                     outcome,
                 } => {
-                    let claim = TodoClaim::new(
-                        task_id.to_string(),
-                        peer_id.clone(),
-                        crate::types::Priority::Medium,
-                        10_000,
-                    );
+                    let claim = TodoClaim {
+                        task_id: task_id.clone(),
+                        peer_id: peer_id.clone(),
+                        priority: input.priority,
+                        est_duration_ms: input.est_duration_ms,
+                        quota: input.quota,
+                    };
                     let actual = replay_sched.claim(&claim);
                     let expected = shadow_claim_outcome_of(outcome);
                     // 重放侧以 ShadowReject 表达「授予」决策（影子语义:不真正授予）
@@ -304,6 +331,11 @@ impl<T: PeerScheduler> PeerScheduler for ShadowScheduler<T> {
         self.log.push(ShadowDecision::Claim {
             task_id: claim.task_id.clone(),
             peer_id: claim.peer_id.clone(),
+            input: ShadowClaimInput {
+                priority: claim.priority,
+                est_duration_ms: claim.est_duration_ms,
+                quota: claim.quota,
+            },
             outcome: shadow_outcome,
         });
         // 影子期:即使内部授予也对外 ShadowReject（只决策不执行）
@@ -559,6 +591,7 @@ mod tests {
         let d = ShadowDecision::Claim {
             task_id: "t1".into(),
             peer_id: "p1".into(),
+            input: ShadowClaimInput::default(),
             outcome: ShadowClaimOutcome::Denied(DenyReason::QuotaExceeded),
         };
         let json = serde_json::to_string(&d).expect("编码必须成功");
