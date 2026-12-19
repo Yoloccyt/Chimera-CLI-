@@ -130,6 +130,13 @@ impl HookExecutor {
         self
     }
 
+    /// 替换程序/环境策略（组合根装配或测试注入）。
+    #[must_use]
+    pub fn with_policy(mut self, policy: HookPolicy) -> Self {
+        self.policy = policy;
+        self
+    }
+
     /// 便捷构造 — 默认围栏 + 独立审计
     #[must_use]
     pub fn with_config(config: HookConfig) -> Self {
