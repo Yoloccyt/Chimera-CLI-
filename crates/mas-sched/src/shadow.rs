@@ -14,8 +14,7 @@
 use crate::error::SchedError;
 use crate::scheduler::PeerScheduler;
 use crate::types::{
-    ClaimOutcome, DenyReason, Lease, Priority, Quota, RenewOutcome, ShouldRunVerdict, TaskId,
-    TodoClaim,
+    ClaimOutcome, DenyReason, Priority, Quota, RenewOutcome, ShouldRunVerdict, TaskId, TodoClaim,
 };
 use serde::{Deserialize, Serialize};
 
@@ -59,6 +58,9 @@ pub enum ShadowDecision {
     Renew {
         /// 任务 ID
         task_id: TaskId,
+        /// 续期请求 peer（旧日志缺省）
+        #[serde(default)]
+        peer_id: Option<String>,
         /// 结果
         outcome: RenewOutcome,
     },
@@ -197,24 +199,16 @@ impl ShadowLog {
 
     /// 回放 — 逐条重放并逐位比对
     ///
-    /// 回放语义:以重放模式构造的影子调度器（`ShadowReplayScheduler`）消费日志。
-    /// **良构决策序列**下每条输出与原始日志逐位一致（Ω₂ 确定性;W16 门禁 100% 可回放）。
-    /// 良构 = claim 内部必授予 ∧ renew 由原持有者发起 ∧ handoff 移交具名 peer ∧ 租约未过期。
-    ///
-    /// WHY 断言带前置条件（2026-09-21 由 `tests/proptest.rs` 两个见证测试量出,非推断）:
-    /// 重放侧是**独立状态机**——claim 恒回 `ShadowReject`、handoff 恒 `Ok`、
-    /// `should_run` 只看本次重放是否出现过 claim。故以下四类决策必然不可复现:
-    /// ① 内部以非 `ShadowReject` 原因拒绝的 claim（配额/独占/时长）;
-    /// ② 重放侧查无此任务的 renew（内部 `Err` 被降级记为 `NotRenewable`）;
-    /// ③ 内部失败的 handoff;④ 租约被 `HANDOFF` 哨兵释放后的 should_run。
-    /// 它们被计入 `ReplayReport::mismatched` 而非静默丢弃 ⇒ 门禁失败是响亮的。
+    /// 回放语义：使用与生产相同的 `SimplePeerScheduler` 控制面消费日志，
+    /// 逐条比对记录输出；旧日志缺输入或非确定场景计入 `mismatched`，不静默丢弃。
+    /// `original` 参数保留用于接口兼容，当前不与重放状态共享。
     #[must_use]
     pub fn replay(&self, original: &dyn PeerScheduler) -> ReplayReport {
         let snap = self.snapshot();
         let mut matched = 0usize;
         let mut mismatched = 0usize;
-        // 重放用独立调度器（不污染原调度器状态）
-        let replay_sched = ShadowReplayScheduler::new();
+        // 重放用独立调度器（不污染原调度器状态），复用同一控制面实现。
+        let replay_sched = crate::scheduler::SimplePeerScheduler::new();
         for entry in &snap {
             let ok = match entry {
                 ShadowDecision::Claim {
@@ -231,18 +225,25 @@ impl ShadowLog {
                         quota: input.quota,
                     };
                     let actual = replay_sched.claim(&claim);
-                    let expected = shadow_claim_outcome_of(outcome);
-                    // 重放侧以 ShadowReject 表达「授予」决策（影子语义:不真正授予）
-                    let expected_replay = match expected {
-                        ClaimOutcome::Granted(_) => ClaimOutcome::Denied(DenyReason::ShadowReject),
-                        other => other,
-                    };
-                    actual == expected_replay
+                    match (outcome, actual) {
+                        (
+                            ShadowClaimOutcome::Granted { duration_ms },
+                            ClaimOutcome::Granted(lease),
+                        ) => lease.duration_ms == *duration_ms,
+                        (ShadowClaimOutcome::Denied(expected), ClaimOutcome::Denied(actual)) => {
+                            expected == &actual
+                        }
+                        _ => false,
+                    }
                 }
-                ShadowDecision::Renew { task_id, outcome } => replay_sched
-                    .renew_lease(task_id, "replay")
+                ShadowDecision::Renew {
+                    task_id,
+                    peer_id,
+                    outcome,
+                } => replay_sched
+                    .renew_lease(task_id, peer_id.as_deref().unwrap_or(""))
                     .map(|o| o == *outcome)
-                    .unwrap_or(false),
+                    .unwrap_or(*outcome == RenewOutcome::NotRenewable),
                 ShadowDecision::Handoff {
                     task_id,
                     to_peer,
@@ -350,6 +351,7 @@ impl<T: PeerScheduler> PeerScheduler for ShadowScheduler<T> {
         let outcome = real.clone().unwrap_or(RenewOutcome::NotRenewable);
         self.log.push(ShadowDecision::Renew {
             task_id: TaskId::from(task_id),
+            peer_id: Some(peer_id.to_string()),
             outcome,
         });
         real
@@ -378,83 +380,6 @@ impl<T: PeerScheduler> PeerScheduler for ShadowScheduler<T> {
     fn lease_count(&self) -> usize {
         // 影子期不产生租约,恒 0（只决策不执行）
         0
-    }
-}
-
-/// 回放专用调度器 — 独立状态机消费日志（不污染原调度器）
-///
-/// 语义对齐:影子期 claim 一律 ShadowReject,回放同口径。
-#[derive(Debug, Default)]
-struct ShadowReplayScheduler {
-    /// 回放状态:任务 → 有效标志（should_run 依赖）
-    tasks: std::sync::RwLock<std::collections::HashMap<TaskId, bool>>,
-}
-
-impl ShadowReplayScheduler {
-    #[must_use]
-    fn new() -> Self {
-        Self::default()
-    }
-}
-
-impl PeerScheduler for ShadowReplayScheduler {
-    fn claim(&self, claim: &TodoClaim) -> ClaimOutcome {
-        // 回放口径:影子期不真正授予,记录任务存在性（should_run 依赖）
-        self.tasks
-            .write()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(claim.task_id.clone(), true);
-        ClaimOutcome::Denied(DenyReason::ShadowReject)
-    }
-
-    fn renew_lease(&self, task_id: &str, _peer_id: &str) -> Result<RenewOutcome, SchedError> {
-        // 回放口径:任务存在即可续（影子期续期成功语义）
-        if self
-            .tasks
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .contains_key(task_id)
-        {
-            Ok(RenewOutcome::Renewed)
-        } else {
-            Err(SchedError::TaskNotFound(TaskId::from(task_id)))
-        }
-    }
-
-    fn handoff(&self, _task_id: &str, _to_peer: &str) -> Result<(), SchedError> {
-        // 回放口径:影子期 handoff 成功（不维护真实状态）
-        Ok(())
-    }
-
-    fn should_run(&self, task_id: &str) -> ShouldRunVerdict {
-        if self
-            .tasks
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .contains_key(task_id)
-        {
-            ShouldRunVerdict::Run
-        } else {
-            ShouldRunVerdict::NoActionableWork
-        }
-    }
-
-    fn lease_count(&self) -> usize {
-        0
-    }
-}
-
-/// 辅助:ShadowClaimOutcome → ClaimOutcome（回放比对用）
-fn shadow_claim_outcome_of(o: &ShadowClaimOutcome) -> ClaimOutcome {
-    match o {
-        ShadowClaimOutcome::Granted { duration_ms } => ClaimOutcome::Granted(Lease {
-            task_id: TaskId::from(""),
-            peer_id: String::new(),
-            lease_until: std::time::Instant::now(),
-            renewable: true,
-            duration_ms: *duration_ms,
-        }),
-        ShadowClaimOutcome::Denied(r) => ClaimOutcome::Denied(*r),
     }
 }
 
