@@ -262,6 +262,19 @@ impl RootOrchestrator {
         self.monitor_shutdown.send_replace(true);
     }
 
+    /// 统一关闭：停止 monitor 并销毁所有持有 Agent。
+    pub fn shutdown(&self) {
+        self.shutdown_monitor();
+        let agents: Vec<String> = self
+            .agents
+            .iter()
+            .map(|entry| entry.key().clone())
+            .collect();
+        for agent_id in agents {
+            let _ = self.destroy_agent(&agent_id);
+        }
+    }
+
     /// 返回当前由协调器持有的 Agent 数量（诊断/测试用）。
     pub fn agent_count(&self) -> usize {
         self.agents.len()
@@ -850,6 +863,23 @@ mod tests {
             .await
             .expect("未接线委托语义不变");
         assert_eq!(handles.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_shutdown_stops_monitor_and_clears_agents() {
+        let orchestrator = RootOrchestrator::new(EventBus::new());
+        let handle = orchestrator.monitor().await.unwrap();
+        let _handles = orchestrator
+            .delegate(make_delegate_task("t-shutdown", TaskComplexity::Simple))
+            .await
+            .unwrap();
+        assert_eq!(orchestrator.agent_count(), 1);
+
+        orchestrator.shutdown();
+
+        assert_eq!(orchestrator.agent_count(), 0);
+        let stopped = tokio::time::timeout(std::time::Duration::from_secs(1), handle).await;
+        assert!(stopped.is_ok(), "shutdown 应停止 monitor 任务");
     }
 
     #[tokio::test]
