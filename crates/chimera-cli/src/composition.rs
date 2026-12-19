@@ -1616,11 +1616,11 @@ pub fn build_with_sharding(
     // WHY 传组合根这唯一 bus 实例（clone 共享同一 broadcast 通道）：wiki 写线程
     // 据此真实投递 `WikiUpdated`，auditor 的经验沉淀率分子才有真值
     // （ADR-357 DEC-L5-17）。禁止在此新建第二个 bus。
-    let workflow_bus = bus.clone(); let (strategy_cap, background_tasks) = build_strategy_cap_guard(config, &bus);
+    let workflow_bus = bus.clone();
+    let (strategy_cap, background_tasks) = build_strategy_cap_guard(config, &bus);
     let gea = Arc::new(gea);
-    let orchestrator = Arc::new(
-        chimera_mas::RootOrchestrator::new(bus.clone()).with_gea(Arc::clone(&gea)),
-    );
+    let orchestrator =
+        Arc::new(chimera_mas::RootOrchestrator::new(bus.clone()).with_gea(Arc::clone(&gea)));
     Ok(AppContext {
         bus,
         engine,
@@ -1646,7 +1646,8 @@ pub fn build_with_sharding(
         evolution_orchestrator,
         #[cfg(not(feature = "r2_unfreeze"))]
         _evolution_orchestrator_placeholder: std::marker::PhantomData,
-        strategy_cap, background_tasks,
+        strategy_cap,
+        background_tasks,
     })
 }
 

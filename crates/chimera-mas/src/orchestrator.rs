@@ -301,53 +301,58 @@ impl RootOrchestrator {
 
     /// 启动持有 Agent：Idle → Running。
     pub fn start_agent(&self, agent_id: &str) -> Result<()> {
-        let mut agent = self.agents.get_mut(agent_id).ok_or_else(|| {
-            MasError::AgentNotFound {
+        let mut agent = self
+            .agents
+            .get_mut(agent_id)
+            .ok_or_else(|| MasError::AgentNotFound {
                 agent_id: agent_id.to_string(),
-            }
-        })?;
+            })?;
         agent.start()
     }
 
     /// 标记持有 Agent 完成：Running → Completed。
     pub fn complete_agent(&self, agent_id: &str) -> Result<()> {
-        let mut agent = self.agents.get_mut(agent_id).ok_or_else(|| {
-            MasError::AgentNotFound {
+        let mut agent = self
+            .agents
+            .get_mut(agent_id)
+            .ok_or_else(|| MasError::AgentNotFound {
                 agent_id: agent_id.to_string(),
-            }
-        })?;
+            })?;
         agent.complete()
     }
 
     /// 标记持有 Agent 失败：Running → Failed。
     pub fn fail_agent(&self, agent_id: &str) -> Result<()> {
-        let mut agent = self.agents.get_mut(agent_id).ok_or_else(|| {
-            MasError::AgentNotFound {
+        let mut agent = self
+            .agents
+            .get_mut(agent_id)
+            .ok_or_else(|| MasError::AgentNotFound {
                 agent_id: agent_id.to_string(),
-            }
-        })?;
+            })?;
         agent.fail()
     }
 
     /// 取消持有 Agent：状态置为 Terminated 但保留在持有表中，供取消后查询。
     /// 资源回收由 `destroy_agent` 或 `drain_terminal_agents` 显式完成。
     pub fn cancel_agent(&self, agent_id: &str) -> Result<()> {
-        let mut agent = self.agents.get_mut(agent_id).ok_or_else(|| {
-            MasError::AgentNotFound {
+        let mut agent = self
+            .agents
+            .get_mut(agent_id)
+            .ok_or_else(|| MasError::AgentNotFound {
                 agent_id: agent_id.to_string(),
-            }
-        })?;
+            })?;
         agent.destroy()
     }
 
     /// 主动销毁一个持有 Agent（幂等终态）。
     pub fn destroy_agent(&self, agent_id: &str) -> Result<()> {
         {
-            let mut agent = self.agents.get_mut(agent_id).ok_or_else(|| {
-                MasError::AgentNotFound {
-                    agent_id: agent_id.to_string(),
-                }
-            })?;
+            let mut agent =
+                self.agents
+                    .get_mut(agent_id)
+                    .ok_or_else(|| MasError::AgentNotFound {
+                        agent_id: agent_id.to_string(),
+                    })?;
             agent.destroy()?;
         }
         self.agents.remove(agent_id);
@@ -934,10 +939,7 @@ mod tests {
             Some(LifecycleState::Running)
         );
         orchestrator.complete_agent(&agent_id).unwrap();
-        assert!(orchestrator
-            .agent_state(&agent_id)
-            .unwrap()
-            .is_terminal());
+        assert!(orchestrator.agent_state(&agent_id).unwrap().is_terminal());
         assert_eq!(
             orchestrator.agent_snapshots(),
             vec![(agent_id.clone(), LifecycleState::Completed)]

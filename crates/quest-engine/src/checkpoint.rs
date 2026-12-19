@@ -199,7 +199,13 @@ impl CheckpointManager {
             serialized_state,
         );
 
-        Self::save_blocking(checkpoint, checkpoint_dir, max_keep, satellite, write_legacy)
+        Self::save_blocking(
+            checkpoint,
+            checkpoint_dir,
+            max_keep,
+            satellite,
+            write_legacy,
+        )
     }
 
     /// 检查点保存的阻塞部分 — 磁盘写入 + 卫星态旁路写入 + 旧检查点清理
@@ -236,9 +242,7 @@ impl CheckpointManager {
             .map_err(|e| {
                 QuestError::CheckpointSaveFailed(format!("open tmp {}: {e}", tmp_path.display()))
             })?;
-        let write_result = file
-            .write_all(bytes)
-            .and_then(|()| file.sync_all());
+        let write_result = file.write_all(bytes).and_then(|()| file.sync_all());
         drop(file);
         if let Err(e) = write_result {
             let _ = fs::remove_file(&tmp_path);
@@ -437,7 +441,8 @@ impl CheckpointManager {
         let bytes = fs::read(file_path).map_err(|e| {
             QuestError::CheckpointNotFound(format!("read {}: {e}", file_path.display()))
         })?;
-        let checkpoint: Checkpoint = if file_path.extension().and_then(|s| s.to_str()) == Some("cpk")
+        let checkpoint: Checkpoint = if file_path.extension().and_then(|s| s.to_str())
+            == Some("cpk")
         {
             Self::decode_envelope(&bytes)?.0
         } else {
@@ -1292,6 +1297,22 @@ mod tests {
         assert!(leftovers.is_empty(), "失败后不得遗留临时文件");
     }
 
+    #[test]
+    fn test_legacy_write_failure_preserves_no_new_envelope() {
+        let tmp = tempdir().unwrap();
+        let quest_dir = tmp.path().join("q-legacy-fail");
+        std::fs::create_dir_all(quest_dir.join("cp-legacy-fail.bin")).unwrap();
+        let checkpoint =
+            Checkpoint::new("q-legacy-fail", "cp-legacy-fail", "hash", b"state".to_vec());
+
+        let result = CheckpointManager::save_blocking(checkpoint, tmp.path(), 10, None, true);
+        assert!(result.is_err(), "旧格式写失败必须显式报错");
+        assert!(
+            !quest_dir.join("cp-legacy-fail.cpk").exists(),
+            "旧格式失败时不得单独写出新信封"
+        );
+    }
+
     #[tokio::test]
     async fn test_legacy_compat_disabled_writes_only_envelope() {
         let tmp = tempdir().unwrap();
@@ -1348,9 +1369,7 @@ mod tests {
             !dir.join(format!("{}.cpk", first.checkpoint_id)).exists(),
             "旧 .cpk 应随 prune 删除"
         );
-        assert!(dir
-            .join(format!("{}.cpk", second.checkpoint_id))
-            .exists());
+        assert!(dir.join(format!("{}.cpk", second.checkpoint_id)).exists());
     }
 
     #[tokio::test]
@@ -1364,9 +1383,7 @@ mod tests {
         for _ in 0..4 {
             let cm = Arc::clone(&cm);
             tasks.push(tokio::spawn(async move {
-                cm.save(Arc::new(make_quest("q-race", 1)))
-                    .await
-                    .unwrap();
+                cm.save(Arc::new(make_quest("q-race", 1))).await.unwrap();
             }));
         }
         for task in tasks {
@@ -1423,11 +1440,7 @@ mod tests {
             satellite: None,
             checksum: "00".repeat(32),
         };
-        std::fs::write(
-            &cpk_path,
-            rmp_serde::to_vec_named(&tampered).unwrap(),
-        )
-        .unwrap();
+        std::fs::write(&cpk_path, rmp_serde::to_vec_named(&tampered).unwrap()).unwrap();
 
         let err = CheckpointManager::load_blocking(&cpk_path).unwrap_err();
         assert!(matches!(err, QuestError::CheckpointCorrupted));

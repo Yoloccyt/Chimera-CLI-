@@ -325,7 +325,14 @@ async fn inspect_agent(orchestrator: &RootOrchestrator, agent_id: &str, json: bo
         );
         println!("Token 使用: {token_usage}");
         println!("内存使用: {memory_usage_mb} MB");
-        println!("心跳时间: {}", if received_at.is_empty() { "无" } else { &received_at });
+        println!(
+            "心跳时间: {}",
+            if received_at.is_empty() {
+                "无"
+            } else {
+                &received_at
+            }
+        );
         Ok(())
     })
 }

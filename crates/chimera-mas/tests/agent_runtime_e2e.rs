@@ -32,10 +32,7 @@ fn task(task_id: &str) -> AgentTask {
 struct RecordingRunner;
 
 impl AgentRunner for RecordingRunner {
-    fn run(
-        &self,
-        task: AgentTask,
-    ) -> BoxFuture<'static, Result<String, String>> {
+    fn run(&self, task: AgentTask) -> BoxFuture<'static, Result<String, String>> {
         Box::pin(async move { Ok(format!("runner-done-{}", task.inner.task_id)) })
     }
 }
