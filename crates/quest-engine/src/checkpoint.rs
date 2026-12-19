@@ -379,9 +379,16 @@ impl CheckpointManager {
         quest_id: &str,
         checkpoint_id: &str,
     ) -> Result<Checkpoint, QuestError> {
-        let file_path = self.checkpoint_path(quest_id, checkpoint_id);
+        let bin_path = self.checkpoint_path(quest_id, checkpoint_id);
+        let cpk_path = bin_path.with_extension("cpk");
 
-        tokio::task::spawn_blocking(move || Self::load_blocking(&file_path))
+        tokio::task::spawn_blocking(move || {
+            if bin_path.exists() {
+                Self::load_blocking(&bin_path)
+            } else {
+                Self::load_blocking(&cpk_path)
+            }
+        })
             .await
             .map_err(|e| QuestError::CheckpointReadFailed(format!("spawn_blocking join: {e}")))?
     }
@@ -1238,6 +1245,27 @@ mod tests {
             .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp-"))
             .collect();
         assert!(leftovers.is_empty(), "失败后不得遗留临时文件");
+    }
+
+    #[tokio::test]
+    async fn test_load_by_id_reads_envelope_after_legacy_removed() {
+        let tmp = tempdir().unwrap();
+        let cm = CheckpointManager::new(tmp.path().to_path_buf());
+        let checkpoint = cm
+            .save(Arc::new(make_quest("q-load-cpk", 1)))
+            .await
+            .unwrap();
+        let bin = tmp
+            .path()
+            .join("q-load-cpk")
+            .join(format!("{}.bin", checkpoint.checkpoint_id));
+        std::fs::remove_file(&bin).unwrap();
+
+        let loaded = cm
+            .load("q-load-cpk", &checkpoint.checkpoint_id)
+            .await
+            .unwrap();
+        assert_eq!(loaded.checkpoint_id, checkpoint.checkpoint_id);
     }
 
     #[tokio::test]
