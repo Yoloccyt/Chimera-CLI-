@@ -114,17 +114,22 @@ fn arb_decision() -> impl Strategy<Value = ShadowDecision> {
             .prop_map(|(task_id, outcome)| ShadowDecision::Renew {
                 task_id,
                 peer_id: None,
+                elapsed_ms: 0,
                 outcome,
             }),
         (arb_task_id(), arb_id(), any::<bool>()).prop_map(|(task_id, to_peer, ok)| {
             ShadowDecision::Handoff {
                 task_id,
                 to_peer,
+                elapsed_ms: 0,
                 ok,
             }
         }),
-        (arb_task_id(), arb_verdict())
-            .prop_map(|(task_id, verdict)| ShadowDecision::ShouldRun { task_id, verdict }),
+        (arb_task_id(), arb_verdict()).prop_map(|(task_id, verdict)| ShadowDecision::ShouldRun {
+            task_id,
+            elapsed_ms: 0,
+            verdict,
+        }),
     ]
 }
 

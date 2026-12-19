@@ -27,6 +27,9 @@ pub struct ShadowClaimInput {
     pub est_duration_ms: u64,
     /// 申请配额。
     pub quota: Quota,
+    /// 相对 ShadowScheduler 创建时刻的决策时间（ms，确定性回放用）。
+    #[serde(default)]
+    pub elapsed_ms: u64,
 }
 
 impl Default for ShadowClaimInput {
@@ -35,6 +38,7 @@ impl Default for ShadowClaimInput {
             priority: Priority::Medium,
             est_duration_ms: 10_000,
             quota: Quota::default(),
+            elapsed_ms: 0,
         }
     }
 }
@@ -61,6 +65,9 @@ pub enum ShadowDecision {
         /// 续期请求 peer（旧日志缺省）
         #[serde(default)]
         peer_id: Option<String>,
+        /// 相对调度器创建时刻的决策时间（ms）。
+        #[serde(default)]
+        elapsed_ms: u64,
         /// 结果
         outcome: RenewOutcome,
     },
@@ -70,6 +77,9 @@ pub enum ShadowDecision {
         task_id: TaskId,
         /// 目标 peer
         to_peer: String,
+        /// 相对调度器创建时刻的决策时间（ms）。
+        #[serde(default)]
+        elapsed_ms: u64,
         /// 结果
         ok: bool,
     },
@@ -77,6 +87,9 @@ pub enum ShadowDecision {
     ShouldRun {
         /// 任务 ID
         task_id: TaskId,
+        /// 相对调度器创建时刻的决策时间（ms）。
+        #[serde(default)]
+        elapsed_ms: u64,
         /// 裁决
         verdict: ShouldRunVerdict,
     },
@@ -209,6 +222,10 @@ impl ShadowLog {
         let mut mismatched = 0usize;
         // 重放用独立调度器（不污染原调度器状态），复用同一控制面实现。
         let replay_sched = crate::scheduler::SimplePeerScheduler::new();
+        let replay_base = std::time::Instant::now();
+        let at = |elapsed_ms: u64| {
+            replay_base.checked_add(std::time::Duration::from_millis(elapsed_ms))
+        };
         for entry in &snap {
             let ok = match entry {
                 ShadowDecision::Claim {
@@ -216,42 +233,59 @@ impl ShadowLog {
                     peer_id,
                     input,
                     outcome,
-                } => {
-                    let claim = TodoClaim {
-                        task_id: task_id.clone(),
-                        peer_id: peer_id.clone(),
-                        priority: input.priority,
-                        est_duration_ms: input.est_duration_ms,
-                        quota: input.quota,
-                    };
-                    let actual = replay_sched.claim(&claim);
-                    match (outcome, actual) {
-                        (
-                            ShadowClaimOutcome::Granted { duration_ms },
-                            ClaimOutcome::Granted(lease),
-                        ) => lease.duration_ms == *duration_ms,
-                        (ShadowClaimOutcome::Denied(expected), ClaimOutcome::Denied(actual)) => {
-                            expected == &actual
+                } => match at(input.elapsed_ms) {
+                    Some(now) => {
+                        let claim = TodoClaim {
+                            task_id: task_id.clone(),
+                            peer_id: peer_id.clone(),
+                            priority: input.priority,
+                            est_duration_ms: input.est_duration_ms,
+                            quota: input.quota,
+                        };
+                        let actual = replay_sched.claim_at(&claim, now);
+                        match (outcome, actual) {
+                            (
+                                ShadowClaimOutcome::Granted { duration_ms },
+                                ClaimOutcome::Granted(lease),
+                            ) => lease.duration_ms == *duration_ms,
+                            (
+                                ShadowClaimOutcome::Denied(expected),
+                                ClaimOutcome::Denied(actual),
+                            ) => expected == &actual,
+                            _ => false,
                         }
-                        _ => false,
                     }
-                }
+                    None => false,
+                },
                 ShadowDecision::Renew {
                     task_id,
                     peer_id,
+                    elapsed_ms,
                     outcome,
-                } => replay_sched
-                    .renew_lease(task_id, peer_id.as_deref().unwrap_or(""))
-                    .map(|o| o == *outcome)
-                    .unwrap_or(*outcome == RenewOutcome::NotRenewable),
+                } => match at(*elapsed_ms) {
+                    Some(now) => replay_sched
+                        .renew_lease_at(task_id, peer_id.as_deref().unwrap_or(""), now)
+                        .map(|o| o == *outcome)
+                        .unwrap_or(*outcome == RenewOutcome::NotRenewable),
+                    None => false,
+                },
                 ShadowDecision::Handoff {
                     task_id,
                     to_peer,
+                    elapsed_ms,
                     ok,
-                } => replay_sched.handoff(task_id, to_peer).is_ok() == *ok,
-                ShadowDecision::ShouldRun { task_id, verdict } => {
-                    replay_sched.should_run(task_id) == *verdict
-                }
+                } => match at(*elapsed_ms) {
+                    Some(now) => replay_sched.handoff_at(task_id, to_peer, now).is_ok() == *ok,
+                    None => false,
+                },
+                ShadowDecision::ShouldRun {
+                    task_id,
+                    elapsed_ms,
+                    verdict,
+                } => match at(*elapsed_ms) {
+                    Some(now) => replay_sched.should_run_at(task_id, now) == *verdict,
+                    None => false,
+                },
             };
             if ok {
                 matched += 1;
@@ -301,6 +335,8 @@ pub struct ShadowScheduler<T: PeerScheduler> {
     inner: T,
     /// 决策日志（append-only）
     log: ShadowLog,
+    /// 相对时间基准。
+    created_at: std::time::Instant,
 }
 
 impl<T: PeerScheduler> ShadowScheduler<T> {
@@ -310,6 +346,7 @@ impl<T: PeerScheduler> ShadowScheduler<T> {
         Self {
             inner,
             log: ShadowLog::new(),
+            created_at: std::time::Instant::now(),
         }
     }
 
@@ -317,6 +354,10 @@ impl<T: PeerScheduler> ShadowScheduler<T> {
     #[must_use]
     pub fn log(&self) -> &ShadowLog {
         &self.log
+    }
+
+    fn elapsed_ms(&self) -> u64 {
+        self.created_at.elapsed().as_millis() as u64
     }
 }
 
@@ -336,6 +377,7 @@ impl<T: PeerScheduler> PeerScheduler for ShadowScheduler<T> {
                 priority: claim.priority,
                 est_duration_ms: claim.est_duration_ms,
                 quota: claim.quota,
+                elapsed_ms: self.elapsed_ms(),
             },
             outcome: shadow_outcome,
         });
@@ -352,6 +394,7 @@ impl<T: PeerScheduler> PeerScheduler for ShadowScheduler<T> {
         self.log.push(ShadowDecision::Renew {
             task_id: TaskId::from(task_id),
             peer_id: Some(peer_id.to_string()),
+            elapsed_ms: self.elapsed_ms(),
             outcome,
         });
         real
@@ -363,6 +406,7 @@ impl<T: PeerScheduler> PeerScheduler for ShadowScheduler<T> {
         self.log.push(ShadowDecision::Handoff {
             task_id: TaskId::from(task_id),
             to_peer: to_peer.to_string(),
+            elapsed_ms: self.elapsed_ms(),
             ok,
         });
         real
@@ -372,6 +416,7 @@ impl<T: PeerScheduler> PeerScheduler for ShadowScheduler<T> {
         let v = self.inner.should_run(task_id);
         self.log.push(ShadowDecision::ShouldRun {
             task_id: TaskId::from(task_id),
+            elapsed_ms: self.elapsed_ms(),
             verdict: v,
         });
         v
@@ -446,6 +491,7 @@ mod tests {
         for i in 0..5 {
             log.push(ShadowDecision::ShouldRun {
                 task_id: TaskId::from(format!("t{i}").as_str()),
+                elapsed_ms: 0,
                 verdict: ShouldRunVerdict::Run,
             });
         }
@@ -474,10 +520,12 @@ mod tests {
         let log = ShadowLog::with_capacity(0);
         log.push(ShadowDecision::ShouldRun {
             task_id: TaskId::from("t0"),
+            elapsed_ms: 0,
             verdict: ShouldRunVerdict::Run,
         });
         log.push(ShadowDecision::ShouldRun {
             task_id: TaskId::from("t1"),
+            elapsed_ms: 0,
             verdict: ShouldRunVerdict::Run,
         });
         assert_eq!(log.len(), 1);

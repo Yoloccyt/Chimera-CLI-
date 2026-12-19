@@ -174,7 +174,7 @@ impl SimplePeerScheduler {
     /// 频率护栏 → 提交。频率护栏放最后：被任务独占/配额/时长拒绝的请求不得消耗认领
     /// 窗口配额；限流命中也不修改任何状态。全部状态在同一 `Mutex` 内提交，不存在跨临界区
     /// 的中间窗口；本模块无 async，无持锁跨 await。
-    fn claim_at(&self, claim: &TodoClaim, now: Instant) -> ClaimOutcome {
+    pub(crate) fn claim_at(&self, claim: &TodoClaim, now: Instant) -> ClaimOutcome {
         // 1. 时长上限（纯字段比较，不触碰状态/限流窗口）；同时校验到期时刻可表示，
         //    极端 max_duration_ms 溢出按超配额拒绝（先于限流扣费：不 panic、不误计费）
         if claim.est_duration_ms > claim.quota.max_duration_ms {
@@ -230,7 +230,12 @@ impl SimplePeerScheduler {
     /// 5. 目标 peer 已声明上限且活跃租约已满 → [`SchedError::HandoffQuotaExceeded`]，
     ///    **零状态副作用**；未声明上限的 peer 不设配额拒绝；
     /// 6. 更新租约归属 `peer_id = to_peer`。
-    fn handoff_at(&self, task_id: &str, to_peer: &str, now: Instant) -> Result<(), SchedError> {
+    pub(crate) fn handoff_at(
+        &self,
+        task_id: &str,
+        to_peer: &str,
+        now: Instant,
+    ) -> Result<(), SchedError> {
         let key = TaskId::from(task_id);
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
 
@@ -284,34 +289,7 @@ impl PeerScheduler for SimplePeerScheduler {
     }
 
     fn renew_lease(&self, task_id: &str, peer_id: &str) -> Result<RenewOutcome, SchedError> {
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let lease = state
-            .leases
-            .get_mut(task_id)
-            .ok_or_else(|| SchedError::TaskNotFound(TaskId::from(task_id)))?;
-        // 主体校验:仅持有者可续期
-        if lease.peer_id != peer_id {
-            return Err(SchedError::LeaseHolderMismatch(
-                TaskId::from(task_id),
-                lease.peer_id.clone(),
-                peer_id.to_string(),
-            ));
-        }
-        if !lease.renewable {
-            return Ok(RenewOutcome::NotRenewable);
-        }
-        if lease.lease_until <= Instant::now() {
-            return Ok(RenewOutcome::Expired);
-        }
-        // 续期:延长一个租约时长；到期时刻不可表示时按不可续处理（持锁路径不 panic）
-        let Some(extended) = lease
-            .lease_until
-            .checked_add(Duration::from_millis(lease.duration_ms))
-        else {
-            return Ok(RenewOutcome::NotRenewable);
-        };
-        lease.lease_until = extended;
-        Ok(RenewOutcome::Renewed)
+        self.renew_lease_at(task_id, peer_id, Instant::now())
     }
 
     fn handoff(&self, task_id: &str, to_peer: &str) -> Result<(), SchedError> {
@@ -319,15 +297,7 @@ impl PeerScheduler for SimplePeerScheduler {
     }
 
     fn should_run(&self, task_id: &str) -> ShouldRunVerdict {
-        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        match state.leases.get(task_id) {
-            // 无租约 = 无已受理工作 → 无可行工作（记分卡语义）
-            None => ShouldRunVerdict::NoActionableWork,
-            // 有租约且未过期 = 应运行
-            Some(lease) if lease.lease_until > Instant::now() => ShouldRunVerdict::Run,
-            // 有租约但已过期 = 延后（需重新 claim）
-            Some(_) => ShouldRunVerdict::Defer,
-        }
+        self.should_run_at(task_id, Instant::now())
     }
 
     fn lease_count(&self) -> usize {
@@ -340,6 +310,49 @@ impl PeerScheduler for SimplePeerScheduler {
 }
 
 impl SimplePeerScheduler {
+    pub(crate) fn renew_lease_at(
+        &self,
+        task_id: &str,
+        peer_id: &str,
+        now: Instant,
+    ) -> Result<RenewOutcome, SchedError> {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let lease = state
+            .leases
+            .get_mut(task_id)
+            .ok_or_else(|| SchedError::TaskNotFound(TaskId::from(task_id)))?;
+        if lease.peer_id != peer_id {
+            return Err(SchedError::LeaseHolderMismatch(
+                TaskId::from(task_id),
+                lease.peer_id.clone(),
+                peer_id.to_string(),
+            ));
+        }
+        if !lease.renewable {
+            return Ok(RenewOutcome::NotRenewable);
+        }
+        if lease.lease_until <= now {
+            return Ok(RenewOutcome::Expired);
+        }
+        let Some(extended) = lease
+            .lease_until
+            .checked_add(Duration::from_millis(lease.duration_ms))
+        else {
+            return Ok(RenewOutcome::NotRenewable);
+        };
+        lease.lease_until = extended;
+        Ok(RenewOutcome::Renewed)
+    }
+
+    pub(crate) fn should_run_at(&self, task_id: &str, now: Instant) -> ShouldRunVerdict {
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        match state.leases.get(task_id) {
+            None => ShouldRunVerdict::NoActionableWork,
+            Some(lease) if lease.lease_until > now => ShouldRunVerdict::Run,
+            Some(_) => ShouldRunVerdict::Defer,
+        }
+    }
+
     /// 回收过期租约（Phase 5）— 单临界区原子移除；活跃数由租约表现算，无需额外同步。
     ///
     /// 返回被移除的 task_id（按哈希表遍历序，调用方不应依赖顺序）。
