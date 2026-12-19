@@ -27,6 +27,7 @@ use tracing::warn;
 pub struct MonitorStats {
     observed_events: AtomicU64,
     rule_evaluations: AtomicU64,
+    alerts_triggered: AtomicU64,
 }
 
 /// 监控自身统计快照。
@@ -36,6 +37,8 @@ pub struct MonitorStatsSnapshot {
     pub observed_events: u64,
     /// 规则引擎评估次数。
     pub rule_evaluations: u64,
+    /// 已触发规则/Critical 告警数。
+    pub alerts_triggered: u64,
 }
 
 impl MonitorStats {
@@ -47,10 +50,15 @@ impl MonitorStats {
         self.rule_evaluations.fetch_add(1, Ordering::Relaxed);
     }
 
+    fn record_alert_triggered(&self) {
+        self.alerts_triggered.fetch_add(1, Ordering::Relaxed);
+    }
+
     fn snapshot(&self) -> MonitorStatsSnapshot {
         MonitorStatsSnapshot {
             observed_events: self.observed_events.load(Ordering::Relaxed),
             rule_evaluations: self.rule_evaluations.load(Ordering::Relaxed),
+            alerts_triggered: self.alerts_triggered.load(Ordering::Relaxed),
         }
     }
 }
@@ -363,6 +371,7 @@ impl EfficiencyMonitor {
         // 对每个触发的告警，记录计数并发布事件
         for alert in &alerts {
             if let Some((metric_name, severity)) = self.alert_engine.get_rule_info(&alert.rule_id) {
+                self.stats.record_alert_triggered();
                 self.collectors.record_alert(severity.as_str());
                 self.publish_rule_alert(
                     &alert.rule_id,
@@ -393,8 +402,8 @@ impl EfficiencyMonitor {
         }
         let stats = self.stats.snapshot();
         event_metrics.push_str(&format!(
-            "nexus_monitor_observed_total {}\nnexus_monitor_rule_evaluations_total {}\n",
-            stats.observed_events, stats.rule_evaluations
+            "nexus_monitor_observed_total {}\nnexus_monitor_rule_evaluations_total {}\nnexus_monitor_alerts_triggered_total {}\n",
+            stats.observed_events, stats.rule_evaluations, stats.alerts_triggered
         ));
         event_metrics
     }
@@ -523,6 +532,7 @@ impl EfficiencyMonitor {
                             if let Some((metric_name, severity)) =
                                 alert_engine.get_rule_info(&alert.rule_id)
                             {
+                                stats.record_alert_triggered();
                                 collectors.record_alert(severity.as_str());
                                 publish_rule_alert_blocking(
                                     &bus_for_alerts,
@@ -910,11 +920,19 @@ mod tests {
         let monitor = EfficiencyMonitor::new(MonitorConfig::default());
         monitor.record_event(&make_cache_hit());
         assert_eq!(monitor.stats_snapshot().observed_events, 1);
+        monitor.add_alert_rule(AlertRule::new(
+            "stats-alert",
+            "nexus_event_total",
+            0.5,
+            crate::types::Comparison::GreaterThan,
+            AlertSeverity::Warning,
+        ));
         let _ = monitor.check_alerts();
         assert_eq!(monitor.stats_snapshot().rule_evaluations, 1);
+        assert_eq!(monitor.stats_snapshot().alerts_triggered, 1);
         assert!(monitor
             .render_metrics()
-            .contains("nexus_monitor_observed_total 1"));
+            .contains("nexus_monitor_alerts_triggered_total 1"));
     }
 
     fn make_skeptic_veto() -> NexusEvent {
