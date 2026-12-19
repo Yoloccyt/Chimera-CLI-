@@ -144,6 +144,8 @@ pub struct TuiApp {
     /// WHY 挂在 `TuiApp`：进程级 AtomicU64 句柄（非 Clone 序列化参与方），
     /// 与 `pending_export`/`approval_rx` 同仓先例一致。
     hook_audit_provider: Option<std::sync::Arc<dyn crate::panels::HookAuditStatsProvider>>,
+    /// 调度控制面统计提供者（组合根注入；未注入时状态栏零渲染段）
+    scheduler_stats_provider: Option<std::sync::Arc<dyn crate::panels::SchedulerStatsProvider>>,
     /// 待答的写工具审批：`call_id` → 一次性回执发送端（第三波 B 批）
     ///
     /// WHY 单独一张表而不是把 sender 塞进弹窗：`PopupKind` 要能序列化，sender 不能。
@@ -377,6 +379,7 @@ impl TuiApp {
             pending_export: None,
             approval_rx: None,
             hook_audit_provider: None,
+            scheduler_stats_provider: None,
             pending_approvals: Default::default(),
             export_dir: None,
         };
@@ -478,6 +481,14 @@ impl TuiApp {
         provider: std::sync::Arc<dyn crate::panels::HookAuditStatsProvider>,
     ) {
         self.hook_audit_provider = Some(provider);
+    }
+
+    /// 安装调度控制面统计提供者（状态栏追加调度段；未注入时零渲染段）。
+    pub fn install_scheduler_stats_provider(
+        &mut self,
+        provider: std::sync::Arc<dyn crate::panels::SchedulerStatsProvider>,
+    ) {
+        self.scheduler_stats_provider = Some(provider);
     }
 
     /// 返回配置引用

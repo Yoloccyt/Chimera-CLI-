@@ -686,6 +686,16 @@ impl TuiApp {
                     .add_modifier(Modifier::BOLD),
             ));
         }
+        if let Some(provider) = &self.scheduler_stats_provider {
+            let stats = provider.scheduler_stats();
+            line_spans.push(Span::styled(
+                crate::panels::scheduler_stats::status_segment(stats),
+                Style::default()
+                    .fg(fg)
+                    .bg(self.theme_accent())
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
         let line = Line::from(line_spans);
         let paragraph = Paragraph::new(line);
         paragraph.render(area, buf);

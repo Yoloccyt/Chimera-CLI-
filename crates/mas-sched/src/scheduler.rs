@@ -103,6 +103,87 @@ pub struct SchedulerStats {
     pub declared_peer_limits: usize,
 }
 
+impl SchedulerStats {
+    /// 渲染为 Prometheus 文本（供 L10 `/metrics` 聚合；不带 `# EOF`）。
+    #[must_use]
+    pub fn render_prometheus(&self) -> String {
+        format!(
+            "# HELP nexus_mas_sched_claims_granted_total Granted claims\n\
+             # TYPE nexus_mas_sched_claims_granted_total counter\n\
+             nexus_mas_sched_claims_granted_total {}\n\
+             # HELP nexus_mas_sched_claims_denied_total Denied claims\n\
+             # TYPE nexus_mas_sched_claims_denied_total counter\n\
+             nexus_mas_sched_claims_denied_total {}\n\
+             # HELP nexus_mas_sched_denied_task_claimed_total Denied: task claimed\n\
+             # TYPE nexus_mas_sched_denied_task_claimed_total counter\n\
+             nexus_mas_sched_denied_task_claimed_total {}\n\
+             # HELP nexus_mas_sched_denied_quota_exceeded_total Denied: quota exceeded\n\
+             # TYPE nexus_mas_sched_denied_quota_exceeded_total counter\n\
+             nexus_mas_sched_denied_quota_exceeded_total {}\n\
+             # HELP nexus_mas_sched_denied_duration_exceeds_quota_total Denied: duration\n\
+             # TYPE nexus_mas_sched_denied_duration_exceeds_quota_total counter\n\
+             nexus_mas_sched_denied_duration_exceeds_quota_total {}\n\
+             # HELP nexus_mas_sched_denied_rate_limited_total Denied: rate limited\n\
+             # TYPE nexus_mas_sched_denied_rate_limited_total counter\n\
+             nexus_mas_sched_denied_rate_limited_total {}\n\
+             # HELP nexus_mas_sched_renewals_renewed_total Renewed leases\n\
+             # TYPE nexus_mas_sched_renewals_renewed_total counter\n\
+             nexus_mas_sched_renewals_renewed_total {}\n\
+             # HELP nexus_mas_sched_renewals_expired_total Renew expired\n\
+             # TYPE nexus_mas_sched_renewals_expired_total counter\n\
+             nexus_mas_sched_renewals_expired_total {}\n\
+             # HELP nexus_mas_sched_renewals_not_renewable_total Renew not renewable\n\
+             # TYPE nexus_mas_sched_renewals_not_renewable_total counter\n\
+             nexus_mas_sched_renewals_not_renewable_total {}\n\
+             # HELP nexus_mas_sched_handoffs_ok_total Handoffs ok\n\
+             # TYPE nexus_mas_sched_handoffs_ok_total counter\n\
+             nexus_mas_sched_handoffs_ok_total {}\n\
+             # HELP nexus_mas_sched_handoffs_released_total Handoffs released\n\
+             # TYPE nexus_mas_sched_handoffs_released_total counter\n\
+             nexus_mas_sched_handoffs_released_total {}\n\
+             # HELP nexus_mas_sched_handoffs_not_found_total Handoffs not found\n\
+             # TYPE nexus_mas_sched_handoffs_not_found_total counter\n\
+             nexus_mas_sched_handoffs_not_found_total {}\n\
+             # HELP nexus_mas_sched_handoffs_expired_total Handoffs expired\n\
+             # TYPE nexus_mas_sched_handoffs_expired_total counter\n\
+             nexus_mas_sched_handoffs_expired_total {}\n\
+             # HELP nexus_mas_sched_handoffs_quota_exceeded_total Handoffs quota exceeded\n\
+             # TYPE nexus_mas_sched_handoffs_quota_exceeded_total counter\n\
+             nexus_mas_sched_handoffs_quota_exceeded_total {}\n\
+             # HELP nexus_mas_sched_expired_reaped_total Expired leases reaped\n\
+             # TYPE nexus_mas_sched_expired_reaped_total counter\n\
+             nexus_mas_sched_expired_reaped_total {}\n\
+             # HELP nexus_mas_sched_total_leases Total leases\n\
+             # TYPE nexus_mas_sched_total_leases gauge\n\
+             nexus_mas_sched_total_leases {}\n\
+             # HELP nexus_mas_sched_active_leases Active leases\n\
+             # TYPE nexus_mas_sched_active_leases gauge\n\
+             nexus_mas_sched_active_leases {}\n\
+             # HELP nexus_mas_sched_declared_peer_limits Declared peer limits\n\
+             # TYPE nexus_mas_sched_declared_peer_limits gauge\n\
+             nexus_mas_sched_declared_peer_limits {}\n",
+            self.claims_granted,
+            self.claims_denied,
+            self.denied_task_claimed,
+            self.denied_quota_exceeded,
+            self.denied_duration_exceeds_quota,
+            self.denied_rate_limited,
+            self.renewals_renewed,
+            self.renewals_expired,
+            self.renewals_not_renewable,
+            self.handoffs_ok,
+            self.handoffs_released,
+            self.handoffs_not_found,
+            self.handoffs_expired,
+            self.handoffs_quota_exceeded,
+            self.expired_reaped,
+            self.total_leases,
+            self.active_leases,
+            self.declared_peer_limits
+        )
+    }
+}
+
 #[derive(Debug, Default)]
 struct SchedulerCounters {
     claims_granted: u64,
@@ -1426,5 +1507,10 @@ mod tests {
         assert_eq!(stats.total_leases, 0);
         assert_eq!(stats.active_leases, 0);
         assert_eq!(stats.declared_peer_limits, 1);
+        let text = stats.render_prometheus();
+        assert!(text.contains("nexus_mas_sched_claims_granted_total 1"));
+        assert!(text.contains("nexus_mas_sched_claims_denied_total 3"));
+        assert!(text.contains("nexus_mas_sched_declared_peer_limits 1"));
+        assert!(!text.contains("# EOF"));
     }
 }

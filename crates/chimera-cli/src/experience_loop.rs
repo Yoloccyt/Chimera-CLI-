@@ -209,6 +209,29 @@ pub async fn spawn_experience_loop_with_l5_metrics(
     evolution: crate::composition::EvolutionFeedbackPlane,
     l5_source: Option<crate::composition::L5RegistrySource>,
 ) -> anyhow::Result<ExperienceLoopHandles> {
+    spawn_experience_loop_with_scheduler(
+        nexus_bus,
+        engine,
+        enable_strategy_cap,
+        sandbox_owner,
+        evolution,
+        l5_source,
+        None,
+    )
+    .await
+}
+
+/// 同 [`spawn_experience_loop_with_l5_metrics`]，额外注入调度控制面以写入 `/metrics` 文本。
+#[allow(clippy::too_many_arguments)]
+pub async fn spawn_experience_loop_with_scheduler(
+    nexus_bus: EventBus,
+    engine: Arc<QuestEngine>,
+    enable_strategy_cap: bool,
+    sandbox_owner: Arc<crate::tool_plane::sandbox_owner::SandboxOwner>,
+    evolution: crate::composition::EvolutionFeedbackPlane,
+    l5_source: Option<crate::composition::L5RegistrySource>,
+    scheduler: Option<Arc<mas_sched::SimplePeerScheduler>>,
+) -> anyhow::Result<ExperienceLoopHandles> {
     let mut join_handles: Vec<JoinHandle<()>> = Vec::new();
 
     // 1. L1 卡片总线(闭环心脏)
@@ -238,6 +261,7 @@ pub async fn spawn_experience_loop_with_l5_metrics(
         Arc::clone(&sandbox_owner),
         Arc::clone(&evolution.state),
         l5_source,
+        scheduler,
     );
 
     // 5. 并行汇合:storage 打开 ↔ 订阅器群装配(任一失败即整装配失败)。
@@ -288,6 +312,7 @@ async fn spawn_bus_sidecars(
     feedback_state: Arc<std::sync::Mutex<EvolutionFeedbackState>>,
     // W-V8 P5 / ADR-372：L5 指标 registry 只读句柄（落盘导出追加编码用）。
     l5_source: Option<crate::composition::L5RegistrySource>,
+    scheduler: Option<Arc<mas_sched::SimplePeerScheduler>>,
 ) -> anyhow::Result<(Arc<efficiency_monitor::RuntimeAuditor>, Vec<JoinHandle<()>>)> {
     let mut handles: Vec<JoinHandle<()>> = Vec::new();
 
@@ -323,7 +348,7 @@ async fn spawn_bus_sidecars(
         }
     }));
 
-    attach_observability(&nexus_bus, l5_source, &mut handles);
+    attach_observability(&nexus_bus, l5_source, scheduler, &mut handles);
     handles.push(quest_engine::spawn_metrics_subscriber(
         Arc::clone(&engine),
         &nexus_bus,
@@ -544,6 +569,16 @@ pub fn compose_metrics_dump<W: std::fmt::Write>(
     l5_registry: Option<&prometheus_client::registry::Registry>,
     bus_text: &str,
 ) -> Result<(), MetricsDumpError> {
+    compose_metrics_dump_with_scheduler(out, l5_registry, None, bus_text)
+}
+
+/// 在 L5 段之后、BusLogger 段（含 `# EOF`）之前追加调度控制面统计。
+pub fn compose_metrics_dump_with_scheduler<W: std::fmt::Write>(
+    out: &mut W,
+    l5_registry: Option<&prometheus_client::registry::Registry>,
+    scheduler_stats: Option<&mas_sched::SchedulerStats>,
+    bus_text: &str,
+) -> Result<(), MetricsDumpError> {
     match l5_registry {
         Some(registry) => {
             prometheus_client::encoding::text::encode_registry(out, registry)?;
@@ -551,6 +586,9 @@ pub fn compose_metrics_dump<W: std::fmt::Write>(
         None => {
             out.write_str(L5_SECTION_UNAVAILABLE_MARKER)?;
         }
+    }
+    if let Some(stats) = scheduler_stats {
+        out.write_str(&stats.render_prometheus())?;
     }
     out.write_str(bus_text)?;
     Ok(())
@@ -569,6 +607,15 @@ pub async fn dump_metrics_once(
     nexus_bus: &EventBus,
     l5_source: Option<&crate::composition::L5RegistrySource>,
 ) -> Result<bool, MetricsDumpError> {
+    dump_metrics_once_with_scheduler(nexus_bus, l5_source, None).await
+}
+
+/// 同 [`dump_metrics_once`]，额外抓取调度控制面统计写入 `/metrics` 文本。
+pub async fn dump_metrics_once_with_scheduler(
+    nexus_bus: &EventBus,
+    l5_source: Option<&crate::composition::L5RegistrySource>,
+    scheduler: Option<&mas_sched::SimplePeerScheduler>,
+) -> Result<bool, MetricsDumpError> {
     let Ok(dump_path) = std::env::var("CHIMERA_METRICS_DUMP_PATH") else {
         return Ok(false);
     };
@@ -577,8 +624,14 @@ pub async fn dump_metrics_once(
     let Some(bus_text) = nexus_bus.logger().map(|logger| logger.render_metrics()) else {
         return Ok(false);
     };
-    let mut text = String::with_capacity(bus_text.len() + 4096);
-    compose_metrics_dump(&mut text, l5_source.and_then(|s| s.registry()), &bus_text)?;
+    let scheduler_stats = scheduler.map(|s| s.stats_snapshot());
+    let mut text = String::with_capacity(bus_text.len() + 8192);
+    compose_metrics_dump_with_scheduler(
+        &mut text,
+        l5_source.and_then(|s| s.registry()),
+        scheduler_stats.as_ref(),
+        &bus_text,
+    )?;
     tokio::fs::write(&dump_path, text)
         .await
         .map_err(|source| MetricsDumpError::Write {
@@ -595,6 +648,7 @@ pub async fn dump_metrics_once(
 fn attach_observability(
     nexus_bus: &EventBus,
     l5_source: Option<crate::composition::L5RegistrySource>,
+    scheduler: Option<Arc<mas_sched::SimplePeerScheduler>>,
     join_handles: &mut Vec<JoinHandle<()>>,
 ) {
     // 5b. EfficiencyMonitor:闭合 ADR-191 D3 —— 周期采样 Critical 旁路丢弃计数,
@@ -623,13 +677,20 @@ fn attach_observability(
     //     本任务打开时下一 tick 自动带上 L5 段(未打开则写显式降级标记)。
     if std::env::var("CHIMERA_METRICS_DUMP_PATH").is_ok() {
         let dump_bus = nexus_bus.clone();
+        let dump_scheduler = scheduler;
         join_handles.push(tokio::spawn(async move {
             let mut it = tokio::time::interval(Duration::from_secs(5));
             it.tick().await; // 首个 tick 立即返回，跳过
             loop {
                 it.tick().await;
                 // 编码/落盘失败显式可观测(重构前 `let _ =` 把磁盘满/无权限吞成静默丢数)
-                if let Err(error) = dump_metrics_once(&dump_bus, l5_source.as_ref()).await {
+                if let Err(error) = dump_metrics_once_with_scheduler(
+                    &dump_bus,
+                    l5_source.as_ref(),
+                    dump_scheduler.as_deref(),
+                )
+                .await
+                {
                     warn!(error = %error, "Prometheus 指标落盘导出失败(本轮跳过)");
                 }
             }

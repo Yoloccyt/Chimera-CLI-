@@ -87,6 +87,27 @@ impl chimera_tui::panels::ExperienceCardStatsProvider for MlcCardStatsProvider {
     }
 }
 
+/// 调度控制面统计适配器：把 `mas-sched` 快照映射为 TUI 状态栏自足类型。
+#[derive(Debug)]
+struct TuiSchedulerStatsProvider(std::sync::Arc<mas_sched::SimplePeerScheduler>);
+
+impl chimera_tui::panels::SchedulerStatsProvider for TuiSchedulerStatsProvider {
+    fn scheduler_stats(&self) -> chimera_tui::panels::SchedulerMetrics {
+        let stats = self.0.stats_snapshot();
+        chimera_tui::panels::SchedulerMetrics {
+            claims_granted: stats.claims_granted,
+            claims_denied: stats.claims_denied,
+            denied_quota_exceeded: stats.denied_quota_exceeded,
+            denied_rate_limited: stats.denied_rate_limited,
+            expired_reaped: stats.expired_reaped,
+            handoffs_ok: stats.handoffs_ok,
+            active_leases: stats.active_leases,
+            total_leases: stats.total_leases,
+            declared_peer_limits: stats.declared_peer_limits,
+        }
+    }
+}
+
 /// tui 臂 Quest 栈装配（M9 装配收敛）— 从共享 AppContext 派生会话引擎 + 控制订阅者
 ///
 /// # 参数
@@ -234,7 +255,7 @@ pub async fn execute_with_ctx(
     // (与 TuiBible 回退同款错误处理准则)。
     let (pipeline, experience_result) = tokio::join!(
         build_data_pipeline(subscriber, &tui_config),
-        crate::experience_loop::spawn_experience_loop_with_l5_metrics(
+        crate::experience_loop::spawn_experience_loop_with_scheduler(
             bus.clone(),
             Arc::clone(&engine),
             config.enable_strategy_cap,
@@ -248,6 +269,7 @@ pub async fn execute_with_ctx(
             // CHIMERA_METRICS_DUMP_PATH 落盘路径追加编码 L5 段（D-17 残留闭合）。
             // 句柄不触发惰性打开：wiki 平面未开时落盘写显式降级标记。
             Some(ctx.workflow.l5_registry_source()),
+            Some(Arc::clone(&ctx.sched)),
         )
     );
     // WHY 下划线前缀持有:绑定存活至函数结束,保持后台任务与 Arc 句柄生命周期。
@@ -282,6 +304,9 @@ pub async fn execute_with_ctx(
             &handles.mlc,
         ))));
     }
+    app.install_scheduler_stats_provider(Arc::new(TuiSchedulerStatsProvider(Arc::clone(
+        &ctx.sched,
+    ))));
 
     // W-H-TUI（ADR-327）：hook 审计计数注入状态栏（--features hooks 门控；
     // 非 hooks 构建零代码零符号——状态栏零变化）。与 protocol 分支同源装配。
@@ -372,6 +397,9 @@ async fn execute_protocol_tui(
     app.install_bench_provider(std::sync::Arc::new(
         crate::bench_provider::StaticBenchProvider,
     ));
+    app.install_scheduler_stats_provider(Arc::new(TuiSchedulerStatsProvider(Arc::clone(
+        &ctx.sched,
+    ))));
     #[cfg(feature = "hooks")]
     app.install_hook_audit_provider(std::sync::Arc::new(
         crate::tool_plane::hooked_provider::TuiHookAuditStatsProvider,

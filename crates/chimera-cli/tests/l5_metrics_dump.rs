@@ -29,7 +29,8 @@ use tokio::sync::{Mutex, MutexGuard};
 
 use chimera_cli::composition::build;
 use chimera_cli::experience_loop::{
-    compose_metrics_dump, dump_metrics_once, MetricsDumpError, L5_SECTION_UNAVAILABLE_MARKER,
+    compose_metrics_dump, compose_metrics_dump_with_scheduler, dump_metrics_once, MetricsDumpError,
+    L5_SECTION_UNAVAILABLE_MARKER,
 };
 use chimera_cli::ChimeraConfig;
 use repo_wiki::metrics::registry::L5_METRIC_NAMES;
@@ -258,4 +259,38 @@ fn encode_failure_is_propagated_not_swallowed() {
         matches!(degrade_error, MetricsDumpError::Encode(_)),
         "降级标记写入失败必须上抛，实得 {degrade_error:?}"
     );
+}
+
+#[test]
+fn metrics_dump_includes_scheduler_stats_before_eof() {
+    let stats = mas_sched::SchedulerStats {
+        claims_granted: 7,
+        claims_denied: 2,
+        denied_quota_exceeded: 1,
+        active_leases: 3,
+        total_leases: 4,
+        ..Default::default()
+    };
+    let mut out = String::new();
+    compose_metrics_dump_with_scheduler(
+        &mut out,
+        None,
+        Some(&stats),
+        "# TYPE nexus_event counter\nnexus_event_total 1\n# EOF\n",
+    )
+    .expect("调度指标组合应成功");
+    assert!(
+        out.contains("nexus_mas_sched_claims_granted_total 7"),
+        "必须包含调度 granted 指标:\n{out}"
+    );
+    assert!(
+        out.contains("nexus_mas_sched_denied_quota_exceeded_total 1"),
+        "必须包含调度配额拒绝指标:\n{out}"
+    );
+    assert!(out.trim_end().ends_with("# EOF"), "EOF 必须仍在末尾");
+    let sched_pos = out
+        .find("nexus_mas_sched_claims_granted_total")
+        .expect("调度段存在");
+    let eof_pos = out.find("# EOF").expect("EOF 存在");
+    assert!(sched_pos < eof_pos, "调度段必须在 EOF 之前");
 }
