@@ -1285,6 +1285,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_prune_removes_envelope_files_too() {
+        let tmp = tempdir().unwrap();
+        let cm = CheckpointManager::with_max_keep(tmp.path().to_path_buf(), 1);
+        let first = cm
+            .save(Arc::new(make_quest("q-prune-cpk", 1)))
+            .await
+            .unwrap();
+        let second = cm
+            .save(Arc::new(make_quest("q-prune-cpk", 1)))
+            .await
+            .unwrap();
+        let dir = tmp.path().join("q-prune-cpk");
+        assert!(
+            !dir.join(format!("{}.cpk", first.checkpoint_id)).exists(),
+            "旧 .cpk 应随 prune 删除"
+        );
+        assert!(dir
+            .join(format!("{}.cpk", second.checkpoint_id))
+            .exists());
+    }
+
+    #[tokio::test]
     async fn test_envelope_checksum_mismatch_is_rejected() {
         let tmp = tempdir().unwrap();
         let cm = CheckpointManager::new(tmp.path().to_path_buf());
