@@ -329,6 +329,17 @@ impl RootOrchestrator {
         agent.fail()
     }
 
+    /// 取消持有 Agent：状态置为 Terminated 但保留在持有表中，供取消后查询。
+    /// 资源回收由 `destroy_agent` 或 `drain_terminal_agents` 显式完成。
+    pub fn cancel_agent(&self, agent_id: &str) -> Result<()> {
+        let mut agent = self.agents.get_mut(agent_id).ok_or_else(|| {
+            MasError::AgentNotFound {
+                agent_id: agent_id.to_string(),
+            }
+        })?;
+        agent.destroy()
+    }
+
     /// 主动销毁一个持有 Agent（幂等终态）。
     pub fn destroy_agent(&self, agent_id: &str) -> Result<()> {
         {

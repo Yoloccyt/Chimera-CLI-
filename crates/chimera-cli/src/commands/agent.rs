@@ -19,7 +19,6 @@
 //! - **`agent cancel` 触发 permission prompt**:取消 Agent 可能影响正在执行的任务,
 //!   必须调用 `permission::confirm` 获取用户确认(除非 `--yes` / `--no-permission`)。
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -68,20 +67,16 @@ pub async fn execute_with_ctx(
     tracing::info!(?action, parallel, dry_run, "Agent 生命周期管理操作");
 
     // 共享 bus 来自组合根（与 chimera run 同源的 ephemeral 设计）：
-    // RootOrchestrator 绑定共享 bus，delegate 发布的 AgentTaskDelegated
-    // 等事件对 dispatch 级订阅者可见（M4-P1 前:私有 bus，事件零可见）。
-    // M12 / ADR-185 D1:orchestrator 接线组合根共享 GeaActivator ——
-    // delegate() 委托决策点门控激活（ExpertActivated 经共享 bus 广播），
-    // Top-K 专家盖章进任务供执行层回填能力画像（真实调用链，非装配态空转）。
-    let orchestrator = RootOrchestrator::new(ctx.bus.clone()).with_gea(Arc::clone(&ctx.gea));
+    // 根协调器已由组合根持有并接线共享 GeaActivator，命令间共享 Agent 所有权状态。
+    let orchestrator = ctx.orchestrator.as_ref();
 
     match action {
-        AgentAction::List => list_agents(&orchestrator, json).await,
+        AgentAction::List => list_agents(orchestrator, json).await,
         AgentAction::Spawn { quadrant, task } => {
-            spawn_agent(&orchestrator, ctx, quadrant, task, parallel, json).await
+            spawn_agent(orchestrator, ctx, quadrant, task, parallel, json).await
         }
-        AgentAction::Inspect { id } => inspect_agent(&orchestrator, id, json).await,
-        AgentAction::Cancel { id } => cancel_agent(&orchestrator, id, perm, json, dry_run).await,
+        AgentAction::Inspect { id } => inspect_agent(orchestrator, id, json).await,
+        AgentAction::Cancel { id } => cancel_agent(orchestrator, id, perm, json, dry_run).await,
     }
 }
 
@@ -106,20 +101,20 @@ struct AgentListPayload<'a> {
 /// 默认表格输出(`comfy-table`),`--json` 时输出 JSON 数组 envelope。
 /// 进程内 ephemeral orchestrator 的心跳注册表为空,输出友好提示。
 async fn list_agents(orchestrator: &RootOrchestrator, json: bool) -> Result<()> {
-    let count = orchestrator.heartbeat_count().await;
+    let snapshots = orchestrator.agent_snapshots();
+    let count = snapshots.len();
 
     // 一次采集，JSON 与人类可读共用同一份摘要（避免双循环）。
     let mut agents: Vec<AgentSummary> = Vec::with_capacity(count);
-    for i in 0..count {
-        if let Some(hb) = orchestrator.get_heartbeat(&format!("agent-{i}")).await {
-            agents.push(AgentSummary {
-                agent_id: hb.agent_id,
-                status: format!("{:?}", hb.status),
-                current_task: hb.current_task,
-                token_usage: hb.token_usage,
-                memory_usage_mb: hb.memory_usage_mb,
-            });
-        }
+    for (agent_id, state) in snapshots {
+        let heartbeat = orchestrator.get_heartbeat(&agent_id).await;
+        agents.push(AgentSummary {
+            agent_id,
+            status: format!("{state:?}"),
+            current_task: heartbeat.as_ref().and_then(|hb| hb.current_task.clone()),
+            token_usage: heartbeat.as_ref().map_or(0, |hb| hb.token_usage),
+            memory_usage_mb: heartbeat.as_ref().map_or(0, |hb| hb.memory_usage_mb),
+        });
     }
 
     let payload = AgentListPayload {
@@ -301,33 +296,38 @@ struct AgentInspectPayload<'a> {
 /// 输出编制 / 当前任务 / 上下文预算 / 历史决策(当前实现:心跳信息)。
 /// 不存在时返回 EngineError(退出码 3)。
 async fn inspect_agent(orchestrator: &RootOrchestrator, agent_id: &str, json: bool) -> Result<()> {
-    match orchestrator.get_heartbeat(agent_id).await {
-        Some(hb) => {
-            let received_at = hb.received_at.to_rfc3339();
-            let payload = AgentInspectPayload {
-                agent_id: &hb.agent_id,
-                status: format!("{:?}", hb.status),
-                current_task: &hb.current_task,
-                token_usage: hb.token_usage,
-                memory_usage_mb: hb.memory_usage_mb,
-                received_at: &received_at,
-            };
-            output::emit(json, &payload, || {
-                // 人类可读:逐行打印 Agent 字段
-                println!("Agent ID: {}", hb.agent_id);
-                println!("状态: {:?}", hb.status);
-                println!(
-                    "当前任务: {}",
-                    hb.current_task.clone().unwrap_or_else(|| "无".into())
-                );
-                println!("Token 使用: {}", hb.token_usage);
-                println!("内存使用: {} MB", hb.memory_usage_mb);
-                println!("心跳时间: {}", received_at);
-                Ok(())
-            })
-        }
-        None => Err(ChimeraCliError::EngineError(format!("Agent 不存在: {agent_id}")).into()),
-    }
+    let Some(state) = orchestrator.agent_state(agent_id) else {
+        return Err(ChimeraCliError::EngineError(format!("Agent 不存在: {agent_id}")).into());
+    };
+    let heartbeat = orchestrator.get_heartbeat(agent_id).await;
+    let received_at = heartbeat
+        .as_ref()
+        .map(|hb| hb.received_at.to_rfc3339())
+        .unwrap_or_default();
+    let current_task = heartbeat.as_ref().and_then(|hb| hb.current_task.clone());
+    let token_usage = heartbeat.as_ref().map_or(0, |hb| hb.token_usage);
+    let memory_usage_mb = heartbeat.as_ref().map_or(0, |hb| hb.memory_usage_mb);
+    let payload = AgentInspectPayload {
+        agent_id,
+        status: format!("{state:?}"),
+        current_task: &current_task,
+        token_usage,
+        memory_usage_mb,
+        received_at: &received_at,
+    };
+    output::emit(json, &payload, || {
+        // 人类可读:逐行打印 Agent 字段
+        println!("Agent ID: {agent_id}");
+        println!("状态: {state:?}");
+        println!(
+            "当前任务: {}",
+            current_task.clone().unwrap_or_else(|| "无".into())
+        );
+        println!("Token 使用: {token_usage}");
+        println!("内存使用: {memory_usage_mb} MB");
+        println!("心跳时间: {}", if received_at.is_empty() { "无" } else { &received_at });
+        Ok(())
+    })
 }
 
 /// `agent cancel` 的 JSON 载荷（typed，字段名编译期校验）。
@@ -341,11 +341,7 @@ struct AgentCancelPayload<'a> {
 /// `agent cancel <id>` — 取消 Agent(SubTask 1.10.5)
 ///
 /// 触发 permission prompt(除非 `--yes` / `--no-permission`)。
-/// 取消后输出确认信息。
-/// WHY 返回 EngineError:进程内 ephemeral orchestrator 无 cancel API,
-/// 当前实现检查 Agent 是否存在(通过心跳),不存在则返回 EngineError。
-///
-/// `dry_run=true`(Task 2.2):permission 确认后只输出预览,不检查 Agent 存在性。
+/// 将持有 Agent 状态置为 Terminated 并保留在快照中，供取消后查询。
 async fn cancel_agent(
     orchestrator: &RootOrchestrator,
     agent_id: &str,
@@ -369,21 +365,18 @@ async fn cancel_agent(
         return Ok(());
     }
 
-    // 检查 Agent 是否存在(通过心跳注册表)
-    match orchestrator.get_heartbeat(agent_id).await {
-        Some(_) => {
-            let payload = AgentCancelPayload {
-                agent_id,
-                cancelled: true,
-                requested_by: "chimera-cli",
-            };
-            output::emit(json, &payload, || {
-                output::print_success(&format!("Agent {agent_id} 已取消"));
-                Ok(())
-            })
-        }
-        None => Err(ChimeraCliError::EngineError(format!("Agent 不存在: {agent_id}")).into()),
-    }
+    orchestrator
+        .cancel_agent(agent_id)
+        .map_err(|e| ChimeraCliError::EngineError(format!("取消失败: {e}")))?;
+    let payload = AgentCancelPayload {
+        agent_id,
+        cancelled: true,
+        requested_by: "chimera-cli",
+    };
+    output::emit(json, &payload, || {
+        output::print_success(&format!("Agent {agent_id} 已取消"));
+        Ok(())
+    })
 }
 
 /// 解析象限参数(SubTask 1.10.3 辅助函数)
@@ -462,6 +455,75 @@ mod tests {
         execute_with_ctx(&ctx, &AgentAction::List, true, false, &perm, false)
             .await
             .expect("agent list 应成功");
+    }
+
+    #[tokio::test]
+    async fn agent_commands_read_and_cancel_shared_orchestrator_state() {
+        let ctx = composition::build(&ChimeraConfig::default()).expect("装配应成功");
+        let perm = PermissionCtx {
+            yes: true,
+            no_permission: false,
+        };
+        execute_with_ctx(
+            &ctx,
+            &AgentAction::Spawn {
+                quadrant: "Q1".into(),
+                task: "共享状态".into(),
+            },
+            true,
+            false,
+            &perm,
+            false,
+        )
+        .await
+        .expect("agent spawn 应成功");
+        let snapshots = ctx.orchestrator.agent_snapshots();
+        assert_eq!(snapshots.len(), 1, "组合根应持有创建的 Agent");
+        let agent_id = snapshots[0].0.clone();
+
+        execute_with_ctx(
+            &ctx,
+            &AgentAction::Inspect {
+                id: agent_id.clone(),
+            },
+            true,
+            false,
+            &perm,
+            false,
+        )
+        .await
+        .expect("inspect 应读取真实快照");
+        execute_with_ctx(&ctx, &AgentAction::List, true, false, &perm, false)
+            .await
+            .expect("list 应读取真实快照");
+
+        execute_with_ctx(
+            &ctx,
+            &AgentAction::Cancel {
+                id: agent_id.clone(),
+            },
+            true,
+            false,
+            &perm,
+            false,
+        )
+        .await
+        .expect("cancel 应成功");
+        assert_eq!(
+            ctx.orchestrator.agent_state(&agent_id),
+            Some(chimera_mas::LifecycleState::Terminated),
+            "取消后状态应可查询"
+        );
+        execute_with_ctx(
+            &ctx,
+            &AgentAction::Inspect { id: agent_id },
+            true,
+            false,
+            &perm,
+            false,
+        )
+        .await
+        .expect("取消后 inspect 仍应可查询");
     }
 
     /// M4-P1 兼容层回归：原签名 execute wrapper 行为不变。

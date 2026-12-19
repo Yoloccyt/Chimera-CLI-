@@ -1173,6 +1173,8 @@ pub struct AppContext {
     pub server_config: AppServerConfig,
     /// GEA 门控激活器（M12 / ADR-185 D1；E01-E08 编制已注册，共享给 mas）
     pub gea: Arc<gea_activator::GeaActivator>,
+    /// MAS 根协调器：同一进程内的 Agent 所有权与生命周期状态源，供 agent 命令读写。
+    pub orchestrator: Arc<chimera_mas::RootOrchestrator>,
     /// GQEP 聚集执行器（M12 / ADR-185 D3；doctor 探针并行 gather 复用）
     pub gqep: Arc<gqep_executor::GqepExecutor>,
     /// 多代理调度控制面（P1 候选③ / ADR-211 Accepted 2026-10-12；
@@ -1615,11 +1617,16 @@ pub fn build_with_sharding(
     // 据此真实投递 `WikiUpdated`，auditor 的经验沉淀率分子才有真值
     // （ADR-357 DEC-L5-17）。禁止在此新建第二个 bus。
     let workflow_bus = bus.clone(); let (strategy_cap, background_tasks) = build_strategy_cap_guard(config, &bus);
+    let gea = Arc::new(gea);
+    let orchestrator = Arc::new(
+        chimera_mas::RootOrchestrator::new(bus.clone()).with_gea(Arc::clone(&gea)),
+    );
     Ok(AppContext {
         bus,
         engine,
         server_config: AppServerConfig::default(),
-        gea: Arc::new(gea),
+        gea,
+        orchestrator,
         gqep: Arc::new(gqep),
         sched: Arc::new(sched),
         scc,
