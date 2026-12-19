@@ -137,7 +137,7 @@ impl QuestSlot {
         } else {
             QuestLifecycleState::Created
         };
-        let terminal_emission = all_terminal.then(|| TerminalEmissionState {
+        let terminal_emission = all_terminal.then_some(TerminalEmissionState {
             quest_cancelled_required: false,
             quest_cancelled_sent: true,
             execution_completed_sent: true,

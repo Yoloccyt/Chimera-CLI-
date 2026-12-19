@@ -209,6 +209,7 @@ fn emit_paradox_jsonl(
 /// 将推理悖论记录追加到指定路径（可注入，便于测试）
 ///
 /// OpenOptions create(true)+append(true)；写失败仅 warn! 不 panic。
+#[cfg(test)]
 fn append_paradox_jsonl_at(
     path: &std::path::Path,
     ratio: f64,

@@ -679,3 +679,9 @@
 | ADR | 主题 | 决策 | 落地 |
 |---|---|---|---|
 | ADR-400 | L9 状态内核、原子检查点、运行时归位与 Hook 策略 | **D1** QuestSlot 单写者/revision/终态预留；**D2** 进程内终态恰好一次、取消 tombstone；**D3** `.cpk` 原子信封与旧格式回退、WAL 退役；**D4** `QuestRuntime` 归位与三入口接线、移除合成事件；**D5** Hook fail-closed/环境清理/有界审计/程序策略；**D6** 错误恢复策略与监控订阅闭环；**D7** GEA 单锁与 Agent 持有 | `docs/architecture/ADR-400-l9-state-runtime-persistence-hook-policy.md` |
+
+## 新增登记（2026-12-19 · L9 Quest 二期）
+
+| ADR | 主题 | 决策 | 落地 |
+|---|---|---|---|
+| ADR-401 | L9 终态发布位图、检查点写入顺序与运行时/Hook/监控加固 | **D1** TerminalEmissionState 位图与终态事件失败补发/reconcile；**D2** legacy 先 `.sat` 后 `.bin`、schema 校验、信封 revision/位图元数据；**D3** QuestRuntimePorts 生产适配器、lag 对账、shutdown_and_wait、TUI 共享引擎；**D4** MonitorRuntime 与有界异步 JSONL；**D5** Hook bare basename 策略/直接 argv/审计补强；**D6** MAS 心跳清理、调度 replay_deterministic/plan、GEA TTL 清理；**D7** G-176 扩展 | `docs/architecture/ADR-401-l9-emission-persistence-runtime-hardening.md` |

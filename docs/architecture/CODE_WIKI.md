@@ -717,8 +717,8 @@ L1   Core ─────── nexus-core · event-bus · nexus-events · nexus
 | **架构层** | L9 Quest |
 | **核心职责** | 效率监控，指标收集、告警、仪表盘数据聚合 |
 | **关键文件** | [lib.rs](file:///d:/Chimera%20CLI/crates/efficiency-monitor/src/lib.rs) · [collectors.rs](file:///d:/Chimera%20CLI/crates/efficiency-monitor/src/collectors.rs) · [alerts.rs](file:///d:/Chimera%20CLI/crates/efficiency-monitor/src/alerts.rs) · [dashboard.rs](file:///d:/Chimera%20CLI/crates/efficiency-monitor/src/dashboard.rs) |
-| **关键类型** | `EfficiencyMonitor` · `BudgetMetrics` · `AffinityMetrics` |
-| **关键方法** | `EfficiencyMonitor::record_event()`(`crates/efficiency-monitor/src/monitor.rs:248`) · `EfficiencyMonitor::check_alerts()` · `render_metrics()`(`crates/efficiency-monitor/src/dashboard.rs:171`,自由函数) |
+| **关键类型** | `EfficiencyMonitor` · `MonitorRuntime` · `MonitorConfig` · `BudgetMetrics` · `AffinityMetrics` |
+| **关键方法** | `EfficiencyMonitor::observe()` · `record_event()` · `evaluate_alerts()` · `check_alerts()` · `MonitorRuntime::shutdown_and_wait()` · `render_metrics()` |
 | **主要依赖** | tokio · serde · serde_json · thiserror · tracing · chrono · dashmap · event-bus · nexus-contracts · decb-governor(M13 重路由生产消费:RuntimeAuditor 第 6 维 budget_discipline 消费 get_stats) |
 
 #### [chimera-mas](file:///d:/Chimera%20CLI/crates/chimera-mas)
@@ -755,7 +755,7 @@ L1   Core ─────── nexus-core · event-bus · nexus-events · nexus
 | 项 | 说明 |
 | ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | **架构层** | L9 Quest(v2.28 新增,workspace 第 41 个 crate;ADR-145 裁决从 chimera-mas strangler 拆出,控制面/执行面分离) |
-| **核心职责** | 多代理调度器**控制面**(纯调度,不碰工具执行):`PeerScheduler` trait 四原语 claim/renew\_lease/handoff/should\_run;`SimplePeerScheduler` 内存实现(租约表+配额+优先级);`ShadowScheduler` 影子包装(只决策不执行,良构序列可回放;旧日志缺完整输入计入 `ReplayReport::unreplayable` 并置 `replayable=false`,非良构决策计入 `mismatched` 显式暴露);与 nexus-subagent 分工:Claim 管长任务租约(TodoClaim/Lease/Quota/Handoff),Auction 管短任务派发 |
+| **核心职责** | 多代理调度器**控制面**(纯调度,不碰工具执行):`PeerScheduler` trait 四原语 claim/renew\_lease/handoff/should\_run;`SimplePeerScheduler` 内存实现(租约表+配额+优先级);`ShadowScheduler` 影子包装(只决策不执行,良构序列可回放;旧日志缺完整输入计入 `ReplayReport::unreplayable` 并置 `replayable=false`,非良构决策计入 `mismatched` 显式暴露);与 nexus-subagent 分工:Claim 管长任务租约(TodoClaim/Lease/Quota/Handoff),Auction 管短任务派发;`plan` 模块提供控制面纯工具调用 DAG 校验/拓扑波次/重试裁决 |
 | **关键文件** | [lib.rs](file:///d:/Chimera%20CLI/crates/mas-sched/src/lib.rs) · [scheduler.rs](file:///d:/Chimera%20CLI/crates/mas-sched/src/scheduler.rs) · [shadow.rs](file:///d:/Chimera%20CLI/crates/mas-sched/src/shadow.rs) · [types.rs](file:///d:/Chimera%20CLI/crates/mas-sched/src/types.rs) · [error.rs](file:///d:/Chimera%20CLI/crates/mas-sched/src/error.rs) |
 | **关键类型** | `PeerScheduler`(trait) · `SimplePeerScheduler` · `ShadowScheduler`/`ShadowLog` · `TodoClaim` · `Lease` · `Quota` · `Handoff` |
 | **关键方法** | `claim()` · `renew_lease()` · `handoff()` · `should_run()` · `ShadowLog::replay()` · `SimplePeerScheduler::stats_snapshot()` |
