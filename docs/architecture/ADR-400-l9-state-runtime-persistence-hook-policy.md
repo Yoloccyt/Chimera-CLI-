@@ -34,7 +34,8 @@ L9 六个 crate 的层号与依赖方向长期为绿，但生产闭环存在四�
 - `scripts/check_l9_contracts.py --selftest` 与真实检查通过；`scripts/gate_manifest.toml` 登记 G-176，`audit_gate_parity.py` 无 parity gap。
 - 六个 L9 crate 合并回归 0 失败（仅既有 ignored）；`quest-engine` checkpoint/runtime、`mas-sched` 确定性回放、`chimera-mas` 生命周期与关闭、`nexus-hook` 策略与审计测试均通过。
 - 崩溃矩阵证据：写临时文件前（非法 `quest_id` 在创建目录前拒绝）、写临时文件后/rename 前（`test_write_atomic_cleans_temp_on_rename_failure` + 残留临时文件/孤立 sidecar 忽略）、rename 后（save/load 往返与并发保存最新可读）、旧格式写失败（`test_legacy_write_failure_preserves_no_new_envelope`，失败不落新 `.cpk`）、进程被强杀（`tests/process_crash.rs` + `checkpoint_crash_helper`，强杀后最新有效检查点可加载且校验通过）。
-- 新增 `crates/chimera-mas/tests/agent_runtime_e2e.rs`：spawn→start→complete→drain、cancel 后 Terminated 可查询再清理、monitor 取消可等待、显式 `AgentRunner` 驱动委托；`chimera-cli` 测试验证组合根共享协调器上 spawn/inspect/list/cancel 读写真实快照。
+- 新增 `crates/chimera-mas/tests/agent_runtime_e2e.rs`：spawn→start→complete→drain、cancel 后 Terminated 可查询再清理、monitor 取消可等待、显式 `AgentRunner` 驱动委托、未注入 runner 返回 `MasError::RunnerNotConfigured`；`chimera-cli` 测试验证组合根共享协调器上 spawn/inspect/list/cancel 读写真实快照。
+- 稳定性复跑：`process_crash` 20/20 通过；`agent_runtime_e2e` 20/20 通过（2026-12-19 本机）。
 - W9 冲突收口：C-01~C-10 逐条更新于本 ADR、v3.4 蓝图顶部注记与 `CODE_WIKI.md`（L9 依赖清单、Hook 声明式 argv/静态校验/有界审计、事件生产者与 `VariantApproved` 无合成路径，`wal.rs` 已物理退役；`long_term_credit.rs` 悬空章节引用已清理）。
 - 本机 `cargo bench -p quest-engine --bench checkpoint_bench --profile bench-lite`（sample=10, 1s）：`checkpoint_save/10` ≈ 6.3ms、`checkpoint_save/100` ≈ 6.7ms；仍高于历史旧格式基线，阈值需在稳定机器上重采校准，不得作为已达标性能结论。
 - 同轮 `dag_bench`/`ttg_select`（bench-lite）：`dag/topo_order` linear/1000 ≈ 228µs、diamond/1000 ≈ 886µs、fanout/1000 ≈ 162µs；`select_mode` simple/medium/complex ≈ 171ns/413ns/1.42µs；`evaluate_complexity/20` ≈ 1.37µs。仅作本机采样记录，不替代 CI 稳定基线。
