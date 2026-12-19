@@ -270,6 +270,15 @@ struct TaskDeps {
     lease_ms: u64,
     max_concurrent_tools: usize,
     window: usize,
+    priority: Priority,
+}
+
+fn priority_from_quest_priority(priority: u8) -> Priority {
+    match priority {
+        0..=64 => Priority::Low,
+        65..=191 => Priority::Medium,
+        _ => Priority::High,
+    }
 }
 
 /// Quest 执行面入口
@@ -332,6 +341,7 @@ impl QuestExecutor {
             lease_ms: self.cfg.task_timeout_ms.saturating_mul(2).max(1),
             max_concurrent_tools: self.cfg.max_concurrent_tools,
             window,
+            priority: priority_from_quest_priority(quest.priority),
         });
 
         let mut state = QuestState::from_quest(&quest);
@@ -440,7 +450,7 @@ async fn execute_one(deps: Arc<TaskDeps>, task: Task, cancel: CancellationToken)
     let claim = TodoClaim {
         task_id: TaskId::from(task_id.clone()),
         peer_id: deps.peer_id.clone(),
-        priority: Priority::Medium,
+        priority: deps.priority,
         est_duration_ms: deps.task_timeout_ms,
         quota: Quota {
             max_concurrent: deps.window,
