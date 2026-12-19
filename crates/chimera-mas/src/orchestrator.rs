@@ -28,13 +28,14 @@
 //! - §4.1:`create_agent` 是 sync 方法,内部用 `publish_blocking` 发布事件
 //! - `#![forbid(unsafe_code)]` 保持(chimera-mas crate 级)
 
-use crate::agent::factory::AgentFactory;
+use crate::agent::factory::{Agent, AgentFactory};
 use crate::agent::meta::AgentType;
 use crate::delegation::{AgentTask, TaskComplexity};
 use crate::error::{MasError, Result};
 use crate::quadrant::QuadrantPlan;
 use crate::stability::{StabilityGuard, TerminalState};
 use chrono::{DateTime, Utc};
+use dashmap::DashMap;
 use event_bus::{EventBus, EventBusError};
 use nexus_events::{EventTopic, NexusEvent};
 use serde::{Deserialize, Serialize};
@@ -162,6 +163,8 @@ pub struct RootOrchestrator {
     max_depth: usize,
     /// Agent 工厂(创建子 Agent + 发布 AgentTaskDelegated 事件)
     factory: AgentFactory,
+    /// 由本协调器创建并持有的真实 Agent 实例（不再创建后丢弃）。
+    agents: Arc<DashMap<String, Agent>>,
     /// 事件总线(monitor 订阅 AgentHeartbeat)
     event_bus: EventBus,
     /// 心跳注册表(monitor 后台任务写入,Arc<Mutex> 跨任务共享)
@@ -205,6 +208,7 @@ impl RootOrchestrator {
         Self {
             max_depth: clamped_depth,
             factory,
+            agents: Arc::new(DashMap::new()),
             event_bus,
             heartbeats: Arc::new(Mutex::new(HashMap::new())),
             stability_guard: Arc::new(StabilityGuard::new()),
@@ -246,6 +250,11 @@ impl RootOrchestrator {
     /// 返回 Agent 工厂引用(供外部直接创建 Agent)
     pub fn factory(&self) -> &AgentFactory {
         &self.factory
+    }
+
+    /// 返回当前由协调器持有的 Agent 数量（诊断/测试用）。
+    pub fn agent_count(&self) -> usize {
+        self.agents.len()
     }
 
     /// 返回稳定性守护器引用(供外部校验零孤儿终态 / 故障隔离,Task 19 §19.10)
@@ -349,7 +358,8 @@ impl RootOrchestrator {
             // 且可从 handle.agent_id 反推所属任务(便于调试与日志关联)
             let agent_id = format!("{task_id}-sub-{index}");
             // create_agent 是 sync 方法,内部用 publish_blocking 发布事件(§4.4 反模式 8)
-            let _agent = self.factory.create_agent(agent_type.clone(), &agent_id)?;
+            let agent = self.factory.create_agent(agent_type.clone(), &agent_id)?;
+            self.agents.insert(agent_id.clone(), agent);
             handles.push(AgentHandle {
                 agent_id,
                 agent_type,
@@ -418,7 +428,8 @@ impl RootOrchestrator {
             // WHY agent_id 含象限标签: 保证同一子代理下各象限孙代理 ID 唯一(天然满足 INV-4),
             // 且可从 agent_id 反推所属象限(便于调试与审计)。
             let agent_id = format!("{sub_agent_id}::{}", quadrant.tag().trim_start_matches('#'));
-            let _agent = self.factory.create_agent(agent_type.clone(), &agent_id)?;
+            let agent = self.factory.create_agent(agent_type.clone(), &agent_id)?;
+            self.agents.insert(agent_id.clone(), agent);
             handles.push(AgentHandle {
                 agent_id,
                 agent_type,
