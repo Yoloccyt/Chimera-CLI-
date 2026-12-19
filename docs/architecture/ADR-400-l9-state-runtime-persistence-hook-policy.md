@@ -1,0 +1,43 @@
+# ADR-400 · L9 状态内核、原子检查点、运行时归位与 Hook 策略
+
+> Status: **Accepted（2026-12-19）**
+> 变更 ID：`l9-quest-layer-refactor` ｜ 分支：`worktree-l9-quest-round1` ｜ 基线：`5aa2c422`
+> 相关：ADR-049（L9 内嵌落点）、ADR-145（mas-sched）、ADR-146（nexus-hook）、ADR-398（L8/L9/L10 边界）
+
+## 1. 背景
+
+L9 六个 crate 的层号与依赖方向长期为绿，但生产闭环存在四类结构性缺口：
+
+1. `QuestEngine` 以 `DashMap<String, Quest>` + 独立暂停表表达生命周期，没有单写者、revision 与统一终态预留，并发终态可重复发事件，取消即从注册表移除导致不可审计；
+2. 检查点直接 `fs::write` 写 `.bin` 与 `.sat` 两个终文件，`CheckpointWal` 仅在自身测试中使用，注释却宣称已走 WAL；
+3. 生命周期桥寄居 `chimera-cli/src/quest_loop.rs`，直接构造 L8 裁决器并合成 `ParentSelected`/`VariantApproved`，`run` 与 `nexus-app-server` 没有共享同一运行时；
+4. Hook Pre 超时返回 `interrupted=false`，父环境全量继承，信任拒绝无审计；监控订阅路径不评估规则告警。
+
+## 2. 决策
+
+- **D1 状态内核（`quest-engine::state`）**：每个 Quest 一个 `Mutex<QuestSlot>`；状态转换在锁内完成，`revision` 单调递增，终态用 `terminal_emitted` 预留；释放锁后才发布事件。取消保留 `Cancelled` tombstone，不再删除记录；`QuestEngine` 保留现有公开方法作为兼容门面。
+- **D2 事件语义**：`EventBus::publish` 当前无持久失败面，不建设持久 outbox；只承诺进程内终态事件恰好一次，跨崩溃由状态快照/revision 对账。`cancel_quest` 发布 `QuestCancelled` 后补 `QuestCompleted{Cancelled}`，不新增事件变体。
+- **D3 检查点原子化**：以单文件 `.cpk` `CheckpointEnvelope`（checkpoint + satellite + SHA-256 checksum）为主格式；同目录临时文件 + fsync + rename；`quest_id` 拒绝空值、路径分隔符、绝对路径与 `.`/`..`。读取优先 `.cpk`，失败回退同 ID 旧 `.bin`，最终回退上一个有效检查点；过渡期双写 `.bin/.sat`。**退役未接线的 `CheckpointWal`**，不实现第二套日志。
+- **D4 运行时归位**：生命周期桥实现迁入 `quest-engine::runtime`，L10 `quest_loop.rs` 仅保留兼容 re-export；`QuestRuntime` 统一持有 Ambient 与生命周期桥句柄并支持 `shutdown`/`Drop` 取消；TUI、`run`、`nexus-app-server` 启动该运行时。生产路径不再合成 `ParentSelected`/`VariantApproved`，无真实输入不发布 growth 事件。`quest-engine` 不新增对 L8 的生产依赖。
+- **D5 Hook 策略**：Pre 类超时、spawn 失败、sandbox/信任拒绝均为 fail-closed（`interrupted=true`）；执行前清理父环境并仅注入最小系统变量与 Hook 变量；审计缓冲有界（4096）；信任拒绝也写审计；`HookPolicy` 从配置派生程序白名单并拒绝父目录穿越。`hooks` 默认仍关闭，不宣称 `ProcessFence` 是 OS 沙箱。
+- **D6 错误与监控**：`QuestError` 复用 L0 `Recoverable`/`RecoveryStrategy`，新增 `CheckpointReadFailed` 区分离线读失败与保存失败；监控订阅路径统一 `observe_event_sources`，悖论事件在订阅路径触发 Warning 告警与 JSONL，周期 tick 评估规则告警，Critical 仍只由 mpsc 旁路触发。
+- **D7 GEA/MAS**：GEA 专家画像与范数合并为单 `RwLock` 一致快照；`RootOrchestrator` 持有创建的 Agent 实例并提供状态查询/销毁/终态清理；`quest_exec` 按 Quest 优先级映射调度优先级。
+
+## 3. 验证证据
+
+- 新增 `crates/quest-engine/tests/state_kernel.rs`：取消 tombstone、终态事件恰好一次、并发 `complete_quest` 去重、`Recoverable` 映射。
+- 新增 `crates/quest-engine/tests/persistence_v2.rs`：非法 `quest_id` 拒绝、`.cpk` + 旧文件双写、损坏 envelope 回退 `.bin`。
+- 新增 `crates/efficiency-monitor/tests/ingest_closure.rs`：订阅路径悖论告警、周期规则告警。
+- `nexus-hook` 32 项测试（含 Pre 单条超时 fail-closed、信任拒绝审计、路径穿越拒绝）。
+- `cargo test -p quest-engine -p efficiency-monitor -p mas-sched -p gea-activator -p nexus-hook` 0 失败；`nexus-app-server` 测试通过；`cargo check -p chimera-cli --tests` 通过。
+- 修改过的 L9/app-server crate `clippy -D warnings` 通过；`scripts/check_dependency_rules.sh` 通过（48/48、向上 0、`chimera-mas` 11/16）。
+
+## 4. 取舍与后续
+
+- 未把持久 outbox、独立 `QuestCommand` 公共命令枚举、StopPolicyPort/ExperienceCardSource 端口落入本 ADR 的实施切片之外；这些属于后续 W3/W4 完整运行时的增量。
+- 未改动 L0 `Quest` 字段、未新增 `NexusEvent` 变体、未触碰 `UNLEARNABLE_SECURITY_RULES`。
+- 回滚：各实施提交独立；检查点过渡双写允许旧二进制回退；状态/调度/GEA/Hook 改动无磁盘格式依赖。
+
+## 5. 回滚触发
+
+出现正常流程终态事件缺失/重复、恢复失败率非 0、TUI/宿主任务无法取消、Hook 合法命令大面积误拒，或依赖门禁抬升时，按对应实施提交 revert，并保留 `.cpk`/旧检查点文件不删除。

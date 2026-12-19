@@ -673,3 +673,9 @@
 |---|---|---|---|
 | ADR-398 | L8 边界职责契约与 Round 2 延期项裁决（Q-R2-1/2/3 · T-15） | **D1** L8 职责/非职责固定（两 crate、生产依赖仅 L0/L1、L4/L5 只经 L0 trait/EventBus、dev-dep 冻结台账）；**D2~D5** Q-R2-1（L4 订阅 `SkepticVeto`/`CapabilityFrozen` 冻结能力）、Q-R2-2（`quest_loop.rs:416-448` 0.0 基线自比）、Q-R2-3（DECB 与 L9 准入/ADR-333 `BudgetArbiter` 分界）、T-15 研究面（`mappo`/`sharp`/`critical_path`/`variant_pool`/`variant_review`/`conflict_arbitration`/`concentration_probe`/`ImmuneSystem`）逐条裁决：本轮不改 + 解锁条件 + 所有者 + 证据；**D6** L8 输入/输出事件清单与 `ConsensusReached` 广播专属 Q-04 留项；**D7** `efficiency-monitor/src/auditor.rs:523` 注释残留归 L9 owner；**D8** v3.4.0 基准原文不改；**D9** 类型改名不改变体集（ADR-046 决策 9） | `docs/architecture/ADR-398-l8-boundary-responsibility-and-open-questions.md` |
 | ADR-399 | L8 Round 3 减法、Critical 双通道去重、熵桶一致化与公开类型消歧（R3-T1~T4 / T6 / T7） | **D1** 删 `DecbCostCallback`/`cost_callback.rs`（BREAKING，Q-R2-4；部分废止 ADR-394 D3 过渡表述），成本记账单路径（`spawn_cost_subscriber` + `from_session_micro`）、`serde_json` 移 dev-deps、G-175 C2 单路径+禁重引入（selftest 35/35）；**D2** `ImmuneSystem` 双通道共享 `EventIdDedup`（容量 4096，按 `EventMetadata.event_id`）去重，`StabilityMirror::update_from_event` 语义不变；**D3** `compute_quality` 非弃权按 `position > 0.5` 分侧入熵桶（NaN→w0）；**D4** `ImmuneProbeType`/`ParadoxSeverity`/`ParadoxDashboardReport` + deprecated 别名（根导出/变体集/`#[non_exhaustive]` 不变）；**D5** 文档/台账同步；**D6** 单轮 pre/post bench 校准（`[待校准]`，不升格，Q-R3-1） | `3da9e259` + `de1197de` + `3fc088a7` + `af587102` + 本批 T6/T7 文档提交；`docs/architecture/ADR-399-l8-round3-subtraction-dedup-and-api-disambiguation.md`；`docs/reports/l8-round3-closure-report.md` |
+
+## 新增登记（2026-12-19 · L9 Quest）
+
+| ADR | 主题 | 决策 | 落地 |
+|---|---|---|---|
+| ADR-400 | L9 状态内核、原子检查点、运行时归位与 Hook 策略 | **D1** QuestSlot 单写者/revision/终态预留；**D2** 进程内终态恰好一次、取消 tombstone；**D3** `.cpk` 原子信封与旧格式回退、WAL 退役；**D4** `QuestRuntime` 归位与三入口接线、移除合成事件；**D5** Hook fail-closed/环境清理/有界审计/程序策略；**D6** 错误恢复策略与监控订阅闭环；**D7** GEA 单锁与 Agent 持有 | `docs/architecture/ADR-400-l9-state-runtime-persistence-hook-policy.md` |
