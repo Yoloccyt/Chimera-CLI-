@@ -656,6 +656,16 @@ impl MasError {
     }
 }
 
+impl nexus_contracts::safety::errors::Recoverable for MasError {
+    fn recovery_strategy(&self) -> nexus_contracts::safety::errors::RecoveryStrategy {
+        if self.is_recoverable() {
+            nexus_contracts::safety::errors::RecoveryStrategy::RetryWithBackoff
+        } else {
+            nexus_contracts::safety::errors::RecoveryStrategy::FailFast
+        }
+    }
+}
+
 /// MAS 子系统 Result 类型
 ///
 /// 所有 MAS 公共 API 的返回类型,统一使用 `Result<T>` 简写。
