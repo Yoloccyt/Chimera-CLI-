@@ -164,11 +164,23 @@ impl HookExecutor {
         if !self.config.trust.allows_execution() {
             return specs
                 .iter()
-                .map(|spec| HookResult {
-                    command: spec.command.clone(),
-                    exit_code: None,
-                    interrupted: event.interruptible(),
-                    sandbox_denied: true,
+                .map(|spec| {
+                    let entry = make_entry(
+                        event,
+                        &spec.command,
+                        None,
+                        Duration::ZERO,
+                        event.interruptible(),
+                        true,
+                    );
+                    self.audit.push(entry.clone());
+                    self.sink.push_audit(&entry);
+                    HookResult {
+                        command: spec.command.clone(),
+                        exit_code: None,
+                        interrupted: event.interruptible(),
+                        sandbox_denied: true,
+                    }
                 })
                 .collect();
         }
@@ -473,7 +485,7 @@ mod tests {
             .await;
         assert_eq!(results.len(), 1);
         assert!(results[0].sandbox_denied, "Untrusted 必须 fail-closed 拒否");
-        assert!(ex.audit().is_empty(), "拒否不审计（未执行）");
+        assert_eq!(ex.audit().len(), 1, "信任拒否必须留下审计记录");
     }
 
     /// 正常执行 — 退出码 0,审计记录
@@ -712,7 +724,7 @@ mod tests {
             .await;
         assert_eq!(results.len(), 1);
         assert!(results[0].sandbox_denied, "Ask 必须 fail-closed 拒否");
-        assert!(ex.audit().is_empty(), "未执行不审计");
+        assert_eq!(ex.audit().len(), 1, "未信任拒否必须留下审计记录");
     }
 
     /// PostToolUse 有界并行 — 8 条 0.5s hook,cap=4 ⇒ 两波而非八波
