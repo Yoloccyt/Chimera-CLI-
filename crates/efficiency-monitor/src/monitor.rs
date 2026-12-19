@@ -17,8 +17,43 @@ use crate::oscillation_detector::{OscillationConfig, PolicyOscillationDetector};
 use crate::types::{AlertEvent, AlertRule, AlertSeverity};
 use event_bus::EventBus;
 use nexus_events::{EventMetadata, NexusEvent};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 use tracing::warn;
+
+/// 监控自身运行统计。
+#[derive(Debug, Default)]
+pub struct MonitorStats {
+    observed_events: AtomicU64,
+    rule_evaluations: AtomicU64,
+}
+
+/// 监控自身统计快照。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MonitorStatsSnapshot {
+    /// 已观察事件数。
+    pub observed_events: u64,
+    /// 规则引擎评估次数。
+    pub rule_evaluations: u64,
+}
+
+impl MonitorStats {
+    fn record_observed(&self) {
+        self.observed_events.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn record_rule_evaluation(&self) {
+        self.rule_evaluations.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn snapshot(&self) -> MonitorStatsSnapshot {
+        MonitorStatsSnapshot {
+            observed_events: self.observed_events.load(Ordering::Relaxed),
+            rule_evaluations: self.rule_evaluations.load(Ordering::Relaxed),
+        }
+    }
+}
 
 /// efficiency-monitor 的 source 标识（用于 EventMetadata）
 const MONITOR_SOURCE: &str = "efficiency-monitor";
@@ -171,6 +206,8 @@ pub struct EfficiencyMonitor {
     affinity_metrics: AffinityMetrics,
     /// 可选事件总线（订阅事件 + 发布告警）
     event_bus: Option<EventBus>,
+    /// 监控自身统计
+    stats: Arc<MonitorStats>,
 }
 
 impl EfficiencyMonitor {
@@ -204,6 +241,7 @@ impl EfficiencyMonitor {
             oscillation_detector,
             affinity_metrics: AffinityMetrics::new(),
             event_bus: None,
+            stats: Arc::new(MonitorStats::default()),
         }
     }
 
@@ -228,6 +266,7 @@ impl EfficiencyMonitor {
             oscillation_detector,
             affinity_metrics: AffinityMetrics::new(),
             event_bus: Some(bus),
+            stats: Arc::new(MonitorStats::default()),
         }
     }
 
@@ -253,6 +292,7 @@ impl EfficiencyMonitor {
     /// MCA 亲和事件(StreamSessionCompleted/AffinityCapabilityNegotiated/
     /// ProviderDegraded)同时喂入 affinity_metrics 采集器,更新每通道体验度量。
     pub fn record_event(&self, event: &NexusEvent) {
+        self.stats.record_observed();
         observe_event_sources(
             &self.collectors,
             &self.oscillation_detector,
@@ -316,6 +356,7 @@ impl EfficiencyMonitor {
     ///
     /// 返回的 `Vec<AlertEvent>` 不包含 Critical 立即告警（那些在 `record_event` 中处理）。
     pub fn check_alerts(&self) -> Vec<AlertEvent> {
+        self.stats.record_rule_evaluation();
         let samples = self.collectors.collect();
         let alerts = self.alert_engine.check(&samples);
 
@@ -350,7 +391,17 @@ impl EfficiencyMonitor {
         if !affinity_metrics.is_empty() {
             event_metrics.push_str(&affinity_metrics);
         }
+        let stats = self.stats.snapshot();
+        event_metrics.push_str(&format!(
+            "nexus_monitor_observed_total {}\nnexus_monitor_rule_evaluations_total {}\n",
+            stats.observed_events, stats.rule_evaluations
+        ));
         event_metrics
+    }
+
+    /// 获取监控自身统计快照。
+    pub fn stats_snapshot(&self) -> MonitorStatsSnapshot {
+        self.stats.snapshot()
     }
 
     /// 启动后台事件订阅循环
@@ -383,6 +434,7 @@ impl EfficiencyMonitor {
 
         let collectors = self.collectors.clone();
         let alert_engine = self.alert_engine.clone();
+        let stats = Arc::clone(&self.stats);
         let bus_for_alerts = bus.clone();
         let critical_enabled = self.config.critical_instant_alert;
         // P1-W2.2：周期性采样 Critical 旁路通道丢弃事件数的间隔
@@ -442,6 +494,7 @@ impl EfficiencyMonitor {
                     result = rx.recv() => {
                         match result {
                             Ok(event) => {
+                                stats.record_observed();
                                 handle_broadcast_event(
                                     &collectors,
                                     &bus_for_alerts,
@@ -464,6 +517,7 @@ impl EfficiencyMonitor {
                     // 确保 /metrics 端点与 TUI 告警显示反映最新的丢弃累计值。
                     _ = sample_interval.tick() => {
                         // 周期评估规则告警（与手动 check_alerts 共享同一规则引擎/cooldown）。
+                        stats.record_rule_evaluation();
                         let alerts = alert_engine.check(&collectors.collect());
                         for alert in &alerts {
                             if let Some((metric_name, severity)) =
@@ -850,6 +904,18 @@ mod tests {
     use super::*;
     use crate::types::Comparison;
     use nexus_events::EventMetadata;
+
+    #[test]
+    fn monitor_stats_track_observe_and_rule_eval() {
+        let monitor = EfficiencyMonitor::new(MonitorConfig::default());
+        monitor.record_event(&make_cache_hit());
+        assert_eq!(monitor.stats_snapshot().observed_events, 1);
+        let _ = monitor.check_alerts();
+        assert_eq!(monitor.stats_snapshot().rule_evaluations, 1);
+        assert!(monitor
+            .render_metrics()
+            .contains("nexus_monitor_observed_total 1"));
+    }
 
     fn make_skeptic_veto() -> NexusEvent {
         NexusEvent::SkepticVeto {
