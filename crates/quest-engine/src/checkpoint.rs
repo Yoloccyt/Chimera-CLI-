@@ -1285,6 +1285,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_orphan_temp_and_sidecar_ignored_by_loader() {
+        let tmp = tempdir().unwrap();
+        let quest_dir = tmp.path().join("q-orphan");
+        std::fs::create_dir_all(&quest_dir).unwrap();
+        std::fs::write(quest_dir.join(".cp-x.bin.tmp-123"), b"partial").unwrap();
+        std::fs::write(quest_dir.join("cp-x.sat"), b"orphan-sat").unwrap();
+        let cm = CheckpointManager::new(tmp.path().to_path_buf());
+
+        assert!(
+            cm.list_checkpoints("q-orphan").unwrap().is_empty(),
+            "孤立临时文件与 sidecar 不得被枚举为检查点"
+        );
+        assert!(
+            cm.load_latest("q-orphan").await.unwrap().is_none(),
+            "无主残留不得被当作可恢复检查点"
+        );
+    }
+
+    #[tokio::test]
     async fn test_envelope_preferred_over_corrupt_legacy() {
         let tmp = tempdir().unwrap();
         let cm = CheckpointManager::new(tmp.path().to_path_buf());
