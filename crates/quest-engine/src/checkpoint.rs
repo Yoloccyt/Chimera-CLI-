@@ -1223,6 +1223,23 @@ mod tests {
     // 卫星态接线工作包:save→restore 往返 / 旧 checkpoint 兼容 / 降级语义
     // ============================================================
 
+    #[test]
+    fn test_write_atomic_cleans_temp_on_rename_failure() {
+        let tmp = tempdir().unwrap();
+        let target = tmp.path().join("occupied");
+        std::fs::create_dir(&target).unwrap();
+
+        let result = CheckpointManager::write_atomic(&target, b"payload");
+        assert!(result.is_err(), "目标是目录时 rename 必须失败");
+
+        let leftovers: Vec<_> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "失败后不得遗留临时文件");
+    }
+
     #[tokio::test]
     async fn test_envelope_restores_satellite_without_legacy_sidecar() {
         let tmp = tempdir().unwrap();
