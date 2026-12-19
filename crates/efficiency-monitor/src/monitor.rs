@@ -253,15 +253,12 @@ impl EfficiencyMonitor {
     /// MCA 亲和事件(StreamSessionCompleted/AffinityCapabilityNegotiated/
     /// ProviderDegraded)同时喂入 affinity_metrics 采集器,更新每通道体验度量。
     pub fn record_event(&self, event: &NexusEvent) {
-        // 记录事件指标
-        self.collectors.record_event(event);
-
-        // P2-14: 将事件喂入策略抖振检测器
-        // WHY 在 record_event 中调用:这是所有事件的统一入口点,确保不遗漏
-        self.oscillation_detector.record_event(event);
-
-        // MCA 亲和事件:喂入 affinity_metrics 采集器
-        self.affinity_metrics.handle_mca_event(event);
+        observe_event_sources(
+            &self.collectors,
+            &self.oscillation_detector,
+            &self.affinity_metrics,
+            event,
+        );
 
         // Critical 事件立即告警（绕过规则引擎，直接触发）
         if self.config.critical_instant_alert && is_critical_alert_event(event) {
@@ -385,6 +382,7 @@ impl EfficiencyMonitor {
         })?;
 
         let collectors = self.collectors.clone();
+        let alert_engine = self.alert_engine.clone();
         let bus_for_alerts = bus.clone();
         let critical_enabled = self.config.critical_instant_alert;
         // P1-W2.2：周期性采样 Critical 旁路通道丢弃事件数的间隔
@@ -447,7 +445,6 @@ impl EfficiencyMonitor {
                                 handle_broadcast_event(
                                     &collectors,
                                     &bus_for_alerts,
-                                    critical_enabled,
                                     &oscillation_detector,
                                     &affinity_metrics,
                                     &event,
@@ -466,6 +463,22 @@ impl EfficiencyMonitor {
                     // WHY 独立分支：采样不依赖事件到达，即使无事件也需周期刷新指标，
                     // 确保 /metrics 端点与 TUI 告警显示反映最新的丢弃累计值。
                     _ = sample_interval.tick() => {
+                        // 周期评估规则告警（与手动 check_alerts 共享同一规则引擎/cooldown）。
+                        let alerts = alert_engine.check(&collectors.collect());
+                        for alert in &alerts {
+                            if let Some((metric_name, severity)) =
+                                alert_engine.get_rule_info(&alert.rule_id)
+                            {
+                                collectors.record_alert(severity.as_str());
+                                publish_rule_alert_blocking(
+                                    &bus_for_alerts,
+                                    &alert.rule_id,
+                                    &metric_name,
+                                    alert.triggered_value,
+                                    alert.threshold,
+                                );
+                            }
+                        }
                         let current = bus_for_alerts.critical_dropped_count();
                         collectors.record_critical_dropped(current);
                         // 仅当累计丢弃数增加时发布告警事件，避免每 tick 重复发布
@@ -676,22 +689,84 @@ impl Default for EfficiencyMonitor {
 /// mpsc 旁路负责 Critical 告警触发（仅 4 类事件）。两条通道职责互斥，
 /// 即使 broadcast Lagged 导致事件指标缺失，Critical 告警仍由 mpsc 旁路
 /// 确保触发（§6.2 红线：Critical 安全事件必须确保送达）。
-fn handle_broadcast_event(
+fn observe_event_sources(
     collectors: &EventMetricCollector,
-    _bus: &EventBus,
-    _critical_enabled: bool,
     oscillation_detector: &PolicyOscillationDetector,
     affinity_metrics: &AffinityMetrics,
     event: &NexusEvent,
 ) {
-    // 仅记录事件指标，告警逻辑委托给 handle_critical_event（mpsc 旁路）
     collectors.record_event(event);
-    // P2-14: 将事件喂入抖振检测器
-    // WHY 在 broadcast 路径记录:与 event 指标记录同路径,确保不遗漏
     oscillation_detector.record_event(event);
-    // MCA 亲和事件:喂入 affinity_metrics 采集器
-    // WHY 在 broadcast 路径记录:与 event 指标记录同路径,确保不遗漏
     affinity_metrics.handle_mca_event(event);
+}
+
+fn handle_broadcast_event(
+    collectors: &EventMetricCollector,
+    bus: &EventBus,
+    oscillation_detector: &PolicyOscillationDetector,
+    affinity_metrics: &AffinityMetrics,
+    event: &NexusEvent,
+) {
+    // broadcast 路径只观察；Critical 告警仍由 mpsc 单一触发，避免双计。
+    observe_event_sources(collectors, oscillation_detector, affinity_metrics, event);
+    handle_paradox_event(collectors, bus, event);
+}
+
+fn handle_paradox_event(collectors: &EventMetricCollector, bus: &EventBus, event: &NexusEvent) {
+    if let NexusEvent::CoordinationRatioReported {
+        is_paradox_risk,
+        ratio,
+        cost_index,
+        gain_index,
+        threshold,
+        metadata,
+        ..
+    } = event
+    {
+        if *is_paradox_risk {
+            collectors.record_alert(AlertSeverity::Warning.as_str());
+            publish_paradox_alert_blocking(bus, *ratio, *threshold);
+            append_paradox_jsonl(
+                *ratio,
+                *cost_index,
+                *gain_index,
+                *threshold,
+                metadata.correlation_id.as_deref(),
+            );
+        }
+    }
+}
+
+fn publish_paradox_alert_blocking(bus: &EventBus, ratio: f64, threshold: f64) {
+    let alert_event = NexusEvent::EfficiencyAlertTriggered {
+        metadata: EventMetadata::new(MONITOR_SOURCE),
+        rule_id: "paradox-risk-coordination-ratio".into(),
+        metric_name: "coordination_to_gain_ratio".into(),
+        triggered_value: ratio,
+        threshold,
+    };
+    if let Err(e) = bus.publish_blocking(alert_event) {
+        warn!(error = %e, ratio, threshold, "发布推理悖论风险告警事件失败");
+    }
+}
+
+fn publish_rule_alert_blocking(
+    bus: &EventBus,
+    rule_id: &str,
+    metric_name: &str,
+    triggered_value: f64,
+    threshold: f64,
+) {
+    let alert_event = NexusEvent::EfficiencyAlertTriggered {
+        metadata: EventMetadata::new(MONITOR_SOURCE),
+        rule_id: rule_id.to_string(),
+        metric_name: metric_name.to_string(),
+        triggered_value,
+        threshold,
+    };
+    if let Err(e) = bus.publish_blocking(alert_event) {
+        warn!(error = %e, rule_id = rule_id, "发布规则告警事件失败");
+    }
 }
 
 /// 在后台任务中处理 mpsc 旁路 Critical 事件（Critical 告警触发）
