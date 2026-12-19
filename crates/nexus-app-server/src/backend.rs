@@ -16,7 +16,8 @@ use async_trait::async_trait;
 use event_bus::EventBus;
 use nexus_contracts::app::{Item, ItemId, ItemStatus, Thread, TurnId, UserInput};
 use nexus_contracts::UserIntent;
-use quest_engine::QuestEngine;
+use quest_engine::{QuestEngine, QuestRuntime, QuestRuntimeConfig};
+use std::sync::Arc;
 
 use crate::server::{BackendError, CoreBackend};
 
@@ -26,6 +27,20 @@ pub struct QuestBackend {
     engine: QuestEngine,
     /// 事件总线（引擎广播 QuestCreated 等）
     _bus: EventBus,
+    /// L9 无头运行时；无 tokio 上下文时延迟为空。
+    _runtime: Option<QuestRuntime>,
+}
+
+fn try_start_runtime(bus: &EventBus, engine: &QuestEngine) -> Option<QuestRuntime> {
+    tokio::runtime::Handle::try_current()
+        .is_ok()
+        .then(|| {
+            QuestRuntime::start(
+                bus.clone(),
+                Arc::new(engine.clone()),
+                QuestRuntimeConfig::default(),
+            )
+        })
 }
 
 impl std::fmt::Debug for QuestBackend {
@@ -39,16 +54,24 @@ impl QuestBackend {
     /// 新建后端（内部创建引擎,默认配置）
     #[must_use]
     pub fn new(bus: EventBus) -> Self {
+        let engine = QuestEngine::new(bus.clone());
+        let runtime = try_start_runtime(&bus, &engine);
         Self {
-            engine: QuestEngine::new(bus.clone()),
+            engine,
             _bus: bus,
+            _runtime: runtime,
         }
     }
 
     /// 新建后端（注入既有引擎——宿主组合根装配路径）
     #[must_use]
     pub fn with_engine(engine: QuestEngine, bus: EventBus) -> Self {
-        Self { engine, _bus: bus }
+        let runtime = try_start_runtime(&bus, &engine);
+        Self {
+            engine,
+            _bus: bus,
+            _runtime: runtime,
+        }
     }
 }
 

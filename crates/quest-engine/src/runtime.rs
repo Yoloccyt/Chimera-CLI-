@@ -127,6 +127,12 @@ impl QuestRuntime {
     }
 }
 
+impl Drop for QuestRuntime {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
 /// 装配 Quest 生命周期组件桥(§16.1 L9 节点接线)
 ///
 /// 订阅 QuestCreated/QuestProgressUpdated/QuestCompleted 三事件,
