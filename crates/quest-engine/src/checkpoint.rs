@@ -1285,6 +1285,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_corrupt_latest_falls_back_to_previous_valid() {
+        let tmp = tempdir().unwrap();
+        let cm = CheckpointManager::new(tmp.path().to_path_buf());
+        let first = cm
+            .save(Arc::new(make_quest("q-fallback-prev", 1)))
+            .await
+            .unwrap();
+        let second = cm
+            .save(Arc::new(make_quest("q-fallback-prev", 1)))
+            .await
+            .unwrap();
+        assert_ne!(first.checkpoint_id, second.checkpoint_id);
+        let dir = tmp.path().join("q-fallback-prev");
+        for ext in ["cpk", "bin"] {
+            std::fs::write(
+                dir.join(format!("{}.{ext}", second.checkpoint_id)),
+                b"corrupt-latest",
+            )
+            .unwrap();
+        }
+
+        let loaded = cm
+            .load_latest("q-fallback-prev")
+            .await
+            .unwrap()
+            .expect("应回退上一有效检查点");
+        assert_eq!(loaded.checkpoint_id, first.checkpoint_id);
+    }
+
+    #[tokio::test]
     async fn test_orphan_temp_and_sidecar_ignored_by_loader() {
         let tmp = tempdir().unwrap();
         let quest_dir = tmp.path().join("q-orphan");
