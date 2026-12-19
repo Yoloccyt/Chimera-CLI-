@@ -190,7 +190,7 @@ pub async fn execute_with_ctx(
 
     // WI-01 协议模式独立成函数，保持组合根主体可读且受 fn-length 棘轮约束。
     if protocol {
-        return execute_protocol_tui(bus, tui_config).await;
+        return execute_protocol_tui(ctx, bus, tui_config).await;
     }
 
     // M4 review fix:启动 quest-engine 控制事件订阅者,
@@ -354,6 +354,7 @@ pub async fn execute_with_ctx(
 
 /// WI-01 协议模式：协议数据源、控制/编排器与运行期清理自成生命周期。
 async fn execute_protocol_tui(
+    ctx: &AppContext,
     bus: event_bus::EventBus,
     tui_config: chimera_tui::TuiConfig,
 ) -> Result<()> {
@@ -376,7 +377,9 @@ async fn execute_protocol_tui(
         crate::tool_plane::hooked_provider::TuiHookAuditStatsProvider,
     ));
 
-    let engine = crate::composition::build_engine(&bus);
+    // 复用组合根共享引擎视图（浅 Clone 共享 Quest 注册表与 EventBus），不再新建空状态源。
+    let engine = Arc::new(ctx.engine.clone());
+    let _runtime = spawn_l9_sidecars(&bus, &engine, None);
     let mut handles = RuntimeHandles {
         control: Some(quest_engine::spawn_control_subscriber(
             Arc::clone(&engine),
