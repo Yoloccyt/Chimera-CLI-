@@ -81,6 +81,8 @@ pub struct CheckpointManager {
     checkpoint_dir: PathBuf,
     /// 每个 Quest 保留的最大检查点数(超出删除最旧)
     max_keep: usize,
+    /// 过渡期是否同时写旧 `.bin/.sat`（false = 仅写单文件 `.cpk`）。
+    write_legacy: bool,
 }
 
 impl CheckpointManager {
@@ -89,6 +91,7 @@ impl CheckpointManager {
         Self {
             checkpoint_dir,
             max_keep: 5,
+            write_legacy: true,
         }
     }
 
@@ -97,7 +100,15 @@ impl CheckpointManager {
         Self {
             checkpoint_dir,
             max_keep,
+            write_legacy: true,
         }
+    }
+
+    /// 控制过渡期是否双写旧 `.bin/.sat`（关闭后仅写 `.cpk`，读取仍兼容旧文件）。
+    #[must_use]
+    pub fn with_legacy_compat(mut self, enabled: bool) -> Self {
+        self.write_legacy = enabled;
+        self
     }
 
     /// 保存检查点 — 序列化 Quest 为 MessagePack,写入磁盘(异步)
@@ -142,6 +153,7 @@ impl CheckpointManager {
         // 阻塞操作:Quest 编码 + SHA + 创建目录 + 写文件 + prune_old,全部收编进闭包
         let dir = self.checkpoint_dir.clone();
         let max_keep = self.max_keep;
+        let write_legacy = self.write_legacy;
         // WHY clone 为 owned:spawn_blocking 闭包 'static,借用无法跨越;
         // 卫星态 bytes 为 KB 量级组件快照,克隆开销可忽略
         let satellite_owned = satellite.cloned();
@@ -153,6 +165,7 @@ impl CheckpointManager {
                 &dir,
                 max_keep,
                 satellite_owned.as_ref(),
+                write_legacy,
             )
         })
         .await
@@ -170,6 +183,7 @@ impl CheckpointManager {
         checkpoint_dir: &Path,
         max_keep: usize,
         satellite: Option<&SatelliteState>,
+        write_legacy: bool,
     ) -> Result<Checkpoint, QuestError> {
         // 具名 map 编码(ADR-213 R7):数组形态把字段顺序钉成 wire 契约,同类型字段换序会
         // 静默改值;map 按 key 取值不受声明顺序影响。旧的位置式 blob 仍可被 from_slice
@@ -185,7 +199,7 @@ impl CheckpointManager {
             serialized_state,
         );
 
-        Self::save_blocking(checkpoint, checkpoint_dir, max_keep, satellite)
+        Self::save_blocking(checkpoint, checkpoint_dir, max_keep, satellite, write_legacy)
     }
 
     /// 检查点保存的阻塞部分 — 磁盘写入 + 卫星态旁路写入 + 旧检查点清理
@@ -289,6 +303,7 @@ impl CheckpointManager {
         checkpoint_dir: &Path,
         max_keep: usize,
         satellite: Option<&SatelliteState>,
+        write_legacy: bool,
     ) -> Result<Checkpoint, QuestError> {
         let quest_id = checkpoint.quest_id.clone();
         let checkpoint_id_str = checkpoint.checkpoint_id.clone();
@@ -324,7 +339,9 @@ impl CheckpointManager {
             )));
         }
 
-        Self::write_atomic(&file_path, &bytes)?;
+        if write_legacy {
+            Self::write_atomic(&file_path, &bytes)?;
+        }
 
         // 卫星态旁路文件(sidecar):`<checkpoint_id>.sat`,与主 .bin 同刻捕获同 id 配对。
         // WHY 扩展名 .sat 而非 .sat.bin:list_checkpoints / load_latest_blocking /
@@ -344,8 +361,10 @@ impl CheckpointManager {
                     "checkpoint {checkpoint_id_str} 卫星态含敏感硬载荷(私钥/凭证/令牌),拒绝落盘"
                 )));
             }
-            let sat_path = file_path.with_extension("sat");
-            Self::write_atomic(&sat_path, &sat_bytes)?;
+            if write_legacy {
+                let sat_path = file_path.with_extension("sat");
+                Self::write_atomic(&sat_path, &sat_bytes)?;
+            }
         }
 
         // 单文件 envelope 为主提交产物；旧 .bin/.sat 已在上面过渡双写。
@@ -1245,6 +1264,24 @@ mod tests {
             .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp-"))
             .collect();
         assert!(leftovers.is_empty(), "失败后不得遗留临时文件");
+    }
+
+    #[tokio::test]
+    async fn test_legacy_compat_disabled_writes_only_envelope() {
+        let tmp = tempdir().unwrap();
+        let cm = CheckpointManager::new(tmp.path().to_path_buf()).with_legacy_compat(false);
+        let checkpoint = cm
+            .save(Arc::new(make_quest("q-cpk-only", 1)))
+            .await
+            .unwrap();
+        let dir = tmp.path().join("q-cpk-only");
+        assert!(dir
+            .join(format!("{}.cpk", checkpoint.checkpoint_id))
+            .exists());
+        assert!(!dir
+            .join(format!("{}.bin", checkpoint.checkpoint_id))
+            .exists());
+        assert!(cm.load_latest("q-cpk-only").await.unwrap().is_some());
     }
 
     #[tokio::test]

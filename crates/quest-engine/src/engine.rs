@@ -104,6 +104,12 @@ pub struct QuestEngine {
     satellites: Arc<DashMap<String, SatelliteState>>,
 }
 
+fn checkpoint_legacy_compat_enabled() -> bool {
+    std::env::var("CHIMERA_L9_CHECKPOINT_LEGACY")
+        .map(|v| v != "0")
+        .unwrap_or(true)
+}
+
 impl QuestEngine {
     fn slot(&self, quest_id: &str) -> Option<Arc<Mutex<QuestSlot>>> {
         self.quests.get(quest_id).map(|entry| Arc::clone(entry.value()))
@@ -150,7 +156,10 @@ impl QuestEngine {
             quests: Arc::new(DashMap::new()),
             event_bus,
             config,
-            checkpoint_manager: Some(CheckpointManager::new(checkpoint_dir)),
+            checkpoint_manager: Some(
+                CheckpointManager::new(checkpoint_dir)
+                    .with_legacy_compat(checkpoint_legacy_compat_enabled()),
+            ),
             ttg_governor: None,
             metrics: CoordinationMetricsCollector::new(),
             pending_samples: Arc::new(DashMap::new()),
@@ -169,7 +178,10 @@ impl QuestEngine {
             quests: Arc::new(DashMap::new()),
             event_bus,
             config,
-            checkpoint_manager: Some(CheckpointManager::with_max_keep(checkpoint_dir, max_keep)),
+            checkpoint_manager: Some(
+                CheckpointManager::with_max_keep(checkpoint_dir, max_keep)
+                    .with_legacy_compat(checkpoint_legacy_compat_enabled()),
+            ),
             ttg_governor: None,
             metrics: CoordinationMetricsCollector::new(),
             pending_samples: Arc::new(DashMap::new()),
@@ -196,7 +208,10 @@ impl QuestEngine {
             quests: Arc::new(DashMap::new()),
             event_bus,
             config,
-            checkpoint_manager: Some(CheckpointManager::new(checkpoint_dir)),
+            checkpoint_manager: Some(
+                CheckpointManager::new(checkpoint_dir)
+                    .with_legacy_compat(checkpoint_legacy_compat_enabled()),
+            ),
             ttg_governor: Some(ttg_governor),
             metrics: CoordinationMetricsCollector::new(),
             pending_samples: Arc::new(DashMap::new()),
