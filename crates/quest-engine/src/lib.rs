@@ -68,6 +68,7 @@ pub mod scorecard;
 /// P1-1: NexusStateChanged EventBus 适配器(L1 Core 深度优化,依赖倒置接线)
 pub mod security;
 pub mod state;
+pub mod runtime;
 pub mod state_listener;
 pub mod trajectory_exporter;
 pub mod ttg;
@@ -99,6 +100,7 @@ pub use coordination_metrics::{
 pub use engine::QuestEngine;
 pub use error::QuestError;
 pub use state::{QuestLifecycleState, QuestSlot, TerminalReason};
+pub use runtime::{spawn_quest_lifecycle_bridge, QuestLoopHandles};
 // Phase 9 §14.2: 长任务地图公开 API 重导出
 pub use long_task_map::{
     ExternalStorage, InMemoryExternalStorage, LongTaskMap, NodeStatus, StepResult, TaskEdge,
