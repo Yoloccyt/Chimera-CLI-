@@ -170,6 +170,8 @@ pub struct RootOrchestrator {
     event_bus: EventBus,
     /// 心跳注册表(monitor 后台任务写入,Arc<Mutex> 跨任务共享)
     heartbeats: Arc<Mutex<HashMap<String, HeartbeatInfo>>>,
+    /// monitor 后台任务取消信号。
+    monitor_shutdown: Arc<tokio::sync::watch::Sender<bool>>,
     /// 稳定性守护器(零孤儿终态保证 + 故障隔离,Task 19 §19.10)
     ///
     /// WHY Arc 包装:monitor() 后台任务需要共享 StabilityGuard,
@@ -206,12 +208,14 @@ impl RootOrchestrator {
         // delegation_depth=0 >= 0 恒成立,delegate 永远返回 MaxDepthExceeded)
         let clamped_depth = max_depth.max(1);
         let factory = AgentFactory::new(event_bus.clone());
+        let (monitor_shutdown, _) = tokio::sync::watch::channel(false);
         Self {
             max_depth: clamped_depth,
             factory,
             agents: Arc::new(DashMap::new()),
             event_bus,
             heartbeats: Arc::new(Mutex::new(HashMap::new())),
+            monitor_shutdown: Arc::new(monitor_shutdown),
             stability_guard: Arc::new(StabilityGuard::new()),
             // M12:默认未接线——RootOrchestrator::new 行为与接线前完全一致
             gea: None,
@@ -251,6 +255,11 @@ impl RootOrchestrator {
     /// 返回 Agent 工厂引用(供外部直接创建 Agent)
     pub fn factory(&self) -> &AgentFactory {
         &self.factory
+    }
+
+    /// 请求停止 monitor 后台订阅任务；幂等。
+    pub fn shutdown_monitor(&self) {
+        let _ = self.monitor_shutdown.send(true);
     }
 
     /// 返回当前由协调器持有的 Agent 数量（诊断/测试用）。
@@ -529,10 +538,18 @@ impl RootOrchestrator {
         // Arc::clone 共享同一实例,后台任务注册终态后主线程可立即通过
         // `stability_guard()` 访问器查询(零拷贝,无锁一致)
         let stability_guard = self.stability_guard.clone();
+        let mut shutdown_rx = self.monitor_shutdown.subscribe();
 
         let handle = tokio::spawn(async move {
             loop {
                 let event = tokio::select! {
+                    changed = shutdown_rx.changed() => {
+                        match changed {
+                            Ok(()) if *shutdown_rx.borrow() => break,
+                            Err(_) => break,
+                            _ => continue,
+                        }
+                    }
                     broadcast = rx.recv() => match broadcast {
                         Ok(e) => Some(e),
                         // P1-3:SlowConsumerDropped 是 broadcast 背压信号,不应终止——
@@ -830,6 +847,15 @@ mod tests {
             .await
             .expect("未接线委托语义不变");
         assert_eq!(handles.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_shutdown_monitor_stops_loop() {
+        let orchestrator = RootOrchestrator::new(EventBus::new());
+        let handle = orchestrator.monitor().await.unwrap();
+        orchestrator.shutdown_monitor();
+        let stopped = tokio::time::timeout(std::time::Duration::from_secs(1), handle).await;
+        assert!(stopped.is_ok(), "shutdown_monitor 应终止后台订阅循环");
     }
 
     #[tokio::test]
