@@ -449,6 +449,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn unregister_releases_agent_id_for_reuse() {
+        let factory = AgentFactory::new(EventBus::new());
+        let _first = factory
+            .create_agent(AgentType::RootOrchestrator, "reusable-agent")
+            .unwrap();
+        assert!(factory.unregister("reusable-agent"));
+        assert!(
+            factory
+                .create_agent(AgentType::RootOrchestrator, "reusable-agent")
+                .is_ok(),
+            "unregister 后同 ID 应可重新创建"
+        );
+    }
+
+    #[test]
     fn test_build_meta_root_orchestrator() {
         let meta = build_meta(AgentType::RootOrchestrator, "root-1");
         assert_eq!(meta.agent_id, "root-1");
