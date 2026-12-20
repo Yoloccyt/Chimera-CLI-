@@ -81,8 +81,8 @@ pub mod governance {
         ErrorLayer, EventFailure, NexusError, Recoverable, RecoveryStrategy, ToolFailure,
     };
     pub use crate::formal_props::{
-        EmptyFormalProvider, FormalProperty, FormalResultProvider, InvariantSpec, PropertyCategory,
-        VerificationMethod, VerificationResult, VerifiedWithStrength,
+        FormalProperty, InvariantSpec, PropertyCategory, VerificationMethod, VerificationResult,
+        VerifiedWithStrength,
     };
     pub use crate::quota::{NamespaceQuota, QuotaError, QuotaLimits};
     pub use crate::sensitive::{
@@ -105,12 +105,12 @@ pub mod learning {
     pub use crate::memory_strategy::{MemoryStrategyProvider, MemoryTaskPhase};
     pub use crate::parliament_policy::{ActivationStrategy, ParliamentPolicy};
     pub use crate::policy::{SelectorPolicy, SelectorWeights};
-    pub use crate::prefetch::{PrefetchPolicy, PrefetchStrategy};
     pub use crate::recall_quota::{RecallQuota, RecallQuotaPolicy};
     pub use crate::reward::{RewardLayer, RewardSignal, RewardSpec, SecuritySeverity};
     pub use crate::rl_hooks::{
         PolicyFormat, RLActionVector, RLHook, RLStateVector, RLTrajectory, SerializedPolicy,
     };
+    pub use crate::rl_types::PrefetchStrategy;
     pub use crate::rl_types::{MemPiAction, RLAction, RLExperience, RLState};
     pub use crate::skill_lifecycle::{SkillLifecycleContract, SkillLifecycleState};
     pub use crate::strategy::{MemoryStrategy, MemoryStrategyPolicy};

@@ -16,10 +16,10 @@
 use std::time::Duration;
 
 use chtc_bridge::{ChtcBridge, ChtcConfig};
-use cmt_tiering::lsct::{LsctConfig, LsctCoordinator, TaskLoadProfile, TaskType};
 use csn_substitutor::{CapabilityDescriptor, CsnConfig, CsnSubstitutor};
 use efficiency_monitor::{AlertRule, AlertSeverity, Comparison, EfficiencyMonitor, MonitorConfig};
 use event_bus::{EventBus, EventReceiver, NexusEvent};
+use gsoe_evolution::formal_gate::FormalEvidenceCollector;
 use gsoe_evolution::{GsoeConfig, GsoeEvolutionEngine};
 use mcp_mesh::{McpMesh, MeshConfig, MeshServer};
 use nmc_encoder::{NmcConfig, NmcEncoder, PerceptionInput};
@@ -28,6 +28,32 @@ use ssra_fusion::{
     precompile, FusionRequest, FusionStrategy, SlimeFusionEngine, SsraConfig, TemplateSpec,
 };
 
+/// 共享夹具:全 Satisfied 形式化证据采集器(week8 验收驱动 evolve_once_guarded)
+///
+/// D-05 后 GSOE 唯一公共进化入口为 `evolve_once_guarded`(propose → collect
+/// → 门禁+熔断器 → 同步提交);本采集器提供 Strict 门禁的完整通过形态。
+pub struct AllSatisfiedEvidenceCollector;
+
+impl FormalEvidenceCollector for AllSatisfiedEvidenceCollector {
+    fn collect(
+        &self,
+        binding: &nexus_contracts::spec::formal_props::EvidenceBinding,
+        _candidate: &gsoe_evolution::types::EvolutionPolicy,
+    ) -> Result<nexus_contracts::spec::formal_props::FormalEvidence, gsoe_evolution::GsoeError>
+    {
+        use nexus_contracts::spec::formal_props::{FormalPropertyId, VerificationResult};
+        Ok(nexus_contracts::spec::formal_props::FormalEvidence::from_results(
+            binding.clone(),
+            FormalPropertyId::ALL.into_iter().map(|property| {
+                (
+                    property,
+                    VerificationResult::Satisfied { samples_tested: 8 },
+                )
+            }),
+        ))
+    }
+}
+
 // ============================================================
 // Week7Pipeline — 持有共享 EventBus + 9 个 crate 实例
 // ============================================================
@@ -35,7 +61,7 @@ use ssra_fusion::{
 /// Week 7 E2E 测试管线 — 持有共享 EventBus 与 9 个被测 crate 的实例
 ///
 /// WHY 直接持有所有权:9 个 crate 在测试中不需要跨线程共享,
-/// 直接持有比 Arc<Mutex<>> 更简单且无锁开销。GSOE 的 `evolve_once`
+/// 直接持有比 Arc<Mutex<>> 更简单且无锁开销。GSOE 的 `evolve_once_guarded`
 /// 与 `handle_*` 方法需要 `&mut self`,直接持有所有权可满足此约束。
 pub struct Week7Pipeline {
     /// 共享事件总线(所有 crate 持有 clone,共享同一广播通道)
@@ -46,10 +72,8 @@ pub struct Week7Pipeline {
     pub fusion: SlimeFusionEngine,
     /// L10 Interface:CHTC 跨平台工具桥
     pub bridge: ChtcBridge,
-    /// L5 Knowledge:GSOE 在线进化引擎(需要 &mut self 调用 evolve_once)
+    /// L5 Knowledge:GSOE 在线进化引擎(需要 &mut self 调用 evolve_once_guarded)
     pub evolution: GsoeEvolutionEngine,
-    /// L3 Storage:LSCT 任务感知能力分层协调器
-    pub coordinator: LsctCoordinator,
     // --- Week 7 新增 4 个 crate ---
     /// L10 Interface:MCP 量子网格
     pub mesh: McpMesh,
@@ -80,7 +104,6 @@ pub fn setup_week7_pipeline() -> anyhow::Result<Week7Pipeline> {
     let fusion = SlimeFusionEngine::with_event_bus(SsraConfig::default(), bus.clone());
     let bridge = ChtcBridge::with_event_bus(ChtcConfig::default(), bus.clone());
     let evolution = GsoeEvolutionEngine::with_event_bus(GsoeConfig::default(), bus.clone());
-    let coordinator = LsctCoordinator::with_event_bus(LsctConfig::default(), bus.clone());
 
     // Week 7 四个新 crate
     // WHY 显式 30s 事务超时:默认 200ms 在 16 线程全并行 E2E 下会
@@ -110,7 +133,6 @@ pub fn setup_week7_pipeline() -> anyhow::Result<Week7Pipeline> {
         fusion,
         bridge,
         evolution,
-        coordinator,
         mesh,
         substitutor,
         sesa,
@@ -263,12 +285,6 @@ pub fn make_fusion_request(
 #[allow(dead_code)]
 pub fn make_vscode_raw(command: &str, args: serde_json::Value) -> serde_json::Value {
     serde_json::json!({ "command": command, "args": args })
-}
-
-/// 构造 LSCT 任务负载画像
-#[allow(dead_code)]
-pub fn make_profile(task_type: TaskType, intensity: f32) -> TaskLoadProfile {
-    TaskLoadProfile::new(task_type, intensity, 1)
 }
 
 /// 构造 SESA 激活请求(query_vector=64 维,top_k=2,deadline=5ms)

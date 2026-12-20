@@ -77,6 +77,7 @@ fn sample_security_snapshot() -> DataSnapshot {
                 timestamp: Utc::now(),
             }],
             frozen_capabilities: vec!["shell_exec".into(), "file_delete".into()],
+            sandbox_violation_count: 0,
         },
         ..Default::default()
     }

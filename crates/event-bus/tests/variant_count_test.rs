@@ -15,7 +15,7 @@
 //! 3. **分级分布锁** `test_severity_distribution_lock` — severity() 的
 //!    Critical/Info/Normal 分布必须等于 `CRITICAL_LOCK`/`INFO_LOCK`/
 //!    `NORMAL_LOCK` 常量(数值以常量定义为权威);并与 bus.rs
-//!    `LANE_FORBIDDEN_SHARD` 的 22 个 Critical 名单双向互锁。
+//!    `LANE_FORBIDDEN_SHARD` 的 21 个 Critical 名单双向互锁。
 //!
 //! # 维护规约(新增变体时必须同步修改)
 //! - enum 新增变体 → 编译器强制修改 severity()/type_name()/topic(),
@@ -49,14 +49,21 @@ use nexus_contracts::reward::RewardSignal;
 /// ADR-290 R9:HCW v3 蓝图 +ContextCapabilityUpdated / WindowPlanApplied
 /// (均 Normal/System 观测面)= 156,分布 22/11/123;
 /// B5/ADR-312:-TokenLedgerRecorded(Normal/Storage,随 token_ledger 子系统退役,
-/// 序数 143 空洞合法——ADR-197"序数只增不改"惯例,互异即可)= 155,分布 22/11/122
-const VARIANT_COUNT_LOCK: usize = 155;
+/// 序数 143 空洞合法——ADR-197"序数只增不改"惯例,互异即可)= 155,分布 22/11/122;
+/// ADR-329 W-B:-CachePrefetched(Normal/Storage,随 scc-cache 预取面退役,
+/// 序数 49 空洞,143 先例);
+/// ADR-329 W-C:-CapabilityTiered/-CapabilityTierStatsReported/-LsctTierSwitched
+/// (Normal,随 CMT 四层机器/LSCT 层退役,序数 35/36/69 空洞)= 151,分布 22/11/118;
+/// ADR-333 前批 U3(2026-11-22,用户书面授权):-ErrorSignatureMatched(Critical/Security,
+/// 唯一生产发布路径 seccore error_signature_collector::extract_and_publish 随 W3-B
+/// 频率聚类状态机退役而归零,六锁删除;序数 142 空洞,143/49 先例)= 150,分布 21/11/118
+const VARIANT_COUNT_LOCK: usize = 150;
 /// severity 分布锁定值(Critical,与 bus.rs CRITICAL_TOTAL = 21 一致)
-const CRITICAL_LOCK: usize = 22;
+const CRITICAL_LOCK: usize = 21;
 /// severity 分布锁定值(Info)
 const INFO_LOCK: usize = 11;
 /// severity 分布锁定值(Normal)
-const NORMAL_LOCK: usize = 122;
+const NORMAL_LOCK: usize = 118;
 
 /// 变体清单第 1 段（`NexusEvent::UserIntentEncoded` … `NexusEvent::ContextWindowSwitched`，声明序连续切片）
 ///
@@ -260,20 +267,8 @@ fn variant_samples_chunk_2() -> Vec<NexusEvent> {
             compressed_size: 1,
             ratio: 0.5,
         },
-        NexusEvent::CapabilityTiered {
-            metadata: EventMetadata::new("test"),
-            capability_id: "s".into(),
-            from_tier: "s".into(),
-            to_tier: "s".into(),
-            reason: "s".into(),
-        },
-        NexusEvent::CapabilityTierStatsReported {
-            metadata: EventMetadata::new("test"),
-            hot: 1,
-            warm: 1,
-            cold: 1,
-            ice: 1,
-        },
+        // ADR-329 W-C: CapabilityTiered 样本随变体退役删除。
+        // ADR-329 W-C: CapabilityTierStatsReported 样本随变体退役删除。
         NexusEvent::BlocksRebalanced {
             metadata: EventMetadata::new("test"),
             old_block_count: 1,
@@ -342,10 +337,7 @@ fn variant_samples_chunk_2() -> Vec<NexusEvent> {
             failed_step: 1,
             rollback_to: 1,
         },
-        NexusEvent::CachePrefetched {
-            metadata: EventMetadata::new("test"),
-            prefetched_ids: vec![],
-        },
+        // ADR-329 W-B: CachePrefetched 随 scc-cache 预取面退役（序数 49 空洞）。
         NexusEvent::CacheStatsReported {
             metadata: EventMetadata::new("test"),
             hit_rate: 0.5,
@@ -483,13 +475,7 @@ fn variant_samples_chunk_3() -> Vec<NexusEvent> {
             new_mutation_rate: 0.5,
             new_selection_pressure: 0.5,
         },
-        NexusEvent::LsctTierSwitched {
-            metadata: EventMetadata::new("test"),
-            capability_id: "s".into(),
-            from_tier: "s".into(),
-            to_tier: "s".into(),
-            reason: "s".into(),
-        },
+        // ADR-329 W-C: LsctTierSwitched 样本随变体退役删除。
         NexusEvent::McpMeshTransactionCompleted {
             metadata: EventMetadata::new("test"),
             transaction_id: "s".into(),
@@ -1057,11 +1043,8 @@ fn variant_samples_chunk_6() -> Vec<NexusEvent> {
             progress: 0.5,
             novelty: 0.5,
         },
-        NexusEvent::ErrorSignatureMatched {
-            metadata: EventMetadata::new("test"),
-            error_hash: "s".into(),
-            matched_card_ids: vec![],
-        },
+        // ADR-333 前批 U3(2026-11-22,用户书面授权): ErrorSignatureMatched 样本
+        // 已随变体退役删除(原序数 142;唯一生产发布路径随 seccore W3-B 归零)。
         // B5/ADR-312: TokenLedgerRecorded 样本已随 token_ledger 子系统退役。
         NexusEvent::AssessmentUpdated {
             metadata: EventMetadata::new("test"),
@@ -1124,7 +1107,7 @@ fn variant_samples_chunk_6() -> Vec<NexusEvent> {
     ]
 }
 
-/// 构造全部 155 个 NexusEvent 变体的最小实例清单(enum 声明序)
+/// 构造全部 150 个 NexusEvent 变体的最小实例清单(enum 声明序)
 ///
 /// WHY 每变体一个构造器: 把"变体清单"变成编译期契约 —— 变体改名/删除立即
 /// 编译错误;新增变体未登记时,下方计数锁与序数表交叉断言失败。
@@ -1184,8 +1167,8 @@ fn variant_ordinals(event: &NexusEvent) -> u32 {
         NexusEvent::SlowConsumerDropped { .. } => 32,
         NexusEvent::ContextWindowSwitched { .. } => 33,
         NexusEvent::ContextCompressed { .. } => 34,
-        NexusEvent::CapabilityTiered { .. } => 35,
-        NexusEvent::CapabilityTierStatsReported { .. } => 36,
+        // ADR-329 W-C: 序数 35（CapabilityTiered）空洞保留（退役,143 先例）。
+        // ADR-329 W-C: 序数 36（CapabilityTierStatsReported）空洞保留（退役,143 先例）。
         NexusEvent::BlocksRebalanced { .. } => 37,
         NexusEvent::ExpertActivated { .. } => 38,
         NexusEvent::ActivationThresholdAdjusted { .. } => 39,
@@ -1198,7 +1181,7 @@ fn variant_ordinals(event: &NexusEvent) -> u32 {
         NexusEvent::PredictionMade { .. } => 46,
         NexusEvent::PredictionStatsReported { .. } => 47,
         NexusEvent::PredictionRolledBack { .. } => 48,
-        NexusEvent::CachePrefetched { .. } => 49,
+        // ADR-329 W-B: 序数 49（CachePrefetched）空洞保留（退役,143 先例）。
         NexusEvent::CacheStatsReported { .. } => 50,
         NexusEvent::ExpertRouted { .. } => 51,
         NexusEvent::EntropyBalanced { .. } => 52,
@@ -1218,7 +1201,7 @@ fn variant_ordinals(event: &NexusEvent) -> u32 {
         NexusEvent::ChtcToolCallReceived { .. } => 66,
         NexusEvent::SsraFusionCompleted { .. } => 67,
         NexusEvent::GsoePolicyUpdated { .. } => 68,
-        NexusEvent::LsctTierSwitched { .. } => 69,
+        // ADR-329 W-C: 序数 69（LsctTierSwitched）空洞保留（退役,143 先例）。
         NexusEvent::McpMeshTransactionCompleted { .. } => 70,
         NexusEvent::CsnSubstitutionTriggered { .. } => 71,
         NexusEvent::SesaActivationCompleted { .. } => 72,
@@ -1291,7 +1274,8 @@ fn variant_ordinals(event: &NexusEvent) -> u32 {
         NexusEvent::StopRulingIssued { .. } => 139,
         NexusEvent::VariantApproved { .. } => 140,
         NexusEvent::ParentSelected { .. } => 141,
-        NexusEvent::ErrorSignatureMatched { .. } => 142,
+        // ADR-333 前批 U3(2026-11-22,用户书面授权): ErrorSignatureMatched(原序数 142)
+        // 已退役——序数空洞保留,144+ 不回填(ADR-197"序数只增不改"惯例)。
         // B5/ADR-312: TokenLedgerRecorded(原序数 143)已退役——序数空洞保留,
         // 144+ 不回填(ADR-197"序数只增不改"惯例)。
         NexusEvent::AssessmentUpdated { .. } => 144,
@@ -1365,7 +1349,7 @@ fn test_severity_distribution_lock() {
 
 #[test]
 fn test_critical_set_matches_lane_forbidden_shard() {
-    // 与 bus.rs LANE_FORBIDDEN_SHARD(22 个 Critical 变体名)双向互锁:
+    // 与 bus.rs LANE_FORBIDDEN_SHARD(21 个 Critical 变体名)双向互锁:
     // severity() 的 Critical 集合 == 分片禁区名单,任何一侧漂移即失败
     let critical_names: HashSet<&str> = all_variant_samples()
         .iter()

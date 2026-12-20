@@ -21,7 +21,7 @@ use chimera_cli::commands::mcp;
 use chimera_cli::config::{ChimeraConfig, McpServerConfig};
 use chimera_cli::permission::PermissionCtx;
 use chimera_cli::spec::{classify, plan, CommandClass, CommandPlan, ShardingPolicy};
-use gqep_executor::tool_runtime::ToolRuntime;
+use gqep_executor::tool_runtime::SandBoxedDispatchChain;
 use seccore::execpolicy::{ExecPolicyRule, PolicyAction, RulePattern};
 
 fn config_with_server(id: &str, url: &str) -> ChimeraConfig {
@@ -41,8 +41,8 @@ fn auto_perm() -> PermissionCtx {
     }
 }
 
-fn runtime_with(rules: Vec<ExecPolicyRule>, default: PolicyAction) -> ToolRuntime {
-    ToolRuntime::with_optional_delegate(None, rules, default).expect("准入环组装应成功")
+fn runtime_with(rules: Vec<ExecPolicyRule>, default: PolicyAction) -> SandBoxedDispatchChain {
+    SandBoxedDispatchChain::with_optional_delegate(None, rules, default).expect("准入环组装应成功")
 }
 
 fn call_action(server: &str, tool: &str, args: Vec<String>) -> McpAction {
@@ -75,7 +75,7 @@ async fn mcp_call_policy_deny_blocks_before_transaction() {
         .await
         .expect_err("策略 Deny 必须在事务之前短路");
 
-    let msg = format!("{err:?}");
+    let msg = err.to_string();
     assert!(msg.contains("PermissionDenied"), "应归为权限拒绝: {msg}");
     assert!(
         msg.contains("policy:denied: policy rejected tool 'mcp.dead.text.echo'"),
@@ -131,10 +131,10 @@ async fn mcp_call_without_runtime_is_internal_error() {
 
     let err = mcp::execute(&action, &config, true, &auto_perm(), false, None)
         .await
-        .expect_err("缺 ToolRuntime 必须报内部装配错误，而不是跳过前置");
+        .expect_err("缺 SandBoxedDispatchChain 必须报内部装配错误，而不是跳过前置");
 
     let msg = format!("{err:?}");
-    assert!(msg.contains("ToolRuntime"), "{msg}");
+    assert!(msg.contains("SandBoxedDispatchChain"), "{msg}");
 }
 
 /// 分类锁：只有 `mcp call` 升为 `FullContext{Off}`，其余三个动作零装配。

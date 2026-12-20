@@ -1330,9 +1330,42 @@ pub struct GqepTimeoutStats {
     pub orphan: u64,
 }
 
+/// 议会悖论风险告警严重度。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ParliamentAlertSeverity {
+    /// 风险解除。
+    Clear,
+    /// 风险警告。
+    Warning,
+    /// 风险严重。
+    Critical,
+}
+
+impl ParliamentAlertSeverity {
+    /// 用户可见严重度标签（避免 Debug 串泄漏）。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Clear => "Clear",
+            Self::Warning => "Warning",
+            Self::Critical => "Critical",
+        }
+    }
+}
+
+/// 免疫/悖论风险的事件派生快照。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ImmuneProbeSnapshot {
+    /// 当前协调成本/推理增益比。
+    pub risk_ratio: f64,
+    /// 触发阈值。
+    pub threshold: f64,
+    /// 告警严重度。
+    pub severity: ParliamentAlertSeverity,
+}
+
 /// 议会面板数据(PS-2 批次1:以事件快照取代 L10→L8 越层直调)
 ///
-/// WHY 两个字段各自独立:协调比与策略封顶由**不同事件**发布,到达次序不定;
+/// WHY 各字段独立:协调比、策略封顶与免疫告警由不同事件发布,到达次序不定;
 /// 分字段保存可如实表达"只收到其中一个"的中间态,面板对缺项显示 N/A。
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ParliamentState {
@@ -1342,6 +1375,9 @@ pub struct ParliamentState {
     /// 策略封顶(None = 尚未收到 `ParliamentStrategyCapChanged`)
     #[serde(default)]
     pub strategy_cap: Option<StrategyCapState>,
+    /// 悖论风险告警(None = 尚未收到 `EfficiencyAlertTriggered`)
+    #[serde(default)]
+    pub immune: Option<ImmuneProbeSnapshot>,
 }
 
 /// v2.3 §(b.5) 持久面落盘扫描策略：只拦截硬载荷（私钥 PEM / 云凭证 / 服务令牌

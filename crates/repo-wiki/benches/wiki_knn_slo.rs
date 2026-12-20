@@ -1,11 +1,11 @@
-//! Wiki KNN SLO Benchmark — HnswStore 100K entry p95 < 50ms 验证
+//! Wiki KNN median SLO Benchmark — HnswStore 100K entry median < 50ms
 //!
 //! 对应 Task T7-4: wiki_knn SLO benchmark。
-//! 验证 spec.md 索引 SLO 红线: **100K entry KNN 查询 p95 延迟 < 50ms**。
+//! 外部门读取 Criterion median；p95/p99 仅作诊断输出，不冒充外部门判据。
 //!
 //! # 基准项
-//! - `wiki_knn_100k_p95`: 100K entry 规模下 `top_k(query, 5, "")` 的 p95 延迟
-//!   使用 `iter_custom` 收集单次调用延迟样本，排序后计算 p95 并通过 `eprintln!` 输出。
+//! - `wiki_knn_100k_median`: 100K entry 规模下 `top_k(query, 5, "")` 的 median 延迟
+//!   使用 `iter_custom` 收集单次调用延迟样本；Criterion 外门读取 median，p95/p99 仅诊断输出。
 //!
 //! # 运行
 //! ```bash
@@ -40,8 +40,8 @@ const TOP_K: usize = 5;
 /// SLO 目标条目数
 const ENTRY_COUNT: usize = 100_000;
 
-/// SLO 目标 p95 延迟上限
-const SLO_P95_LIMIT: Duration = Duration::from_millis(50);
+/// SLO 目标 median 延迟上限（与既有 50ms 数值相同，仅修正统计口径命名）
+const SLO_MEDIAN_LIMIT: Duration = Duration::from_millis(50);
 
 /// 生成确定性伪随机向量
 ///
@@ -90,25 +90,25 @@ impl WikiKnn100KFixture {
     }
 }
 
-/// HnswStore 100K entry KNN p95 SLO 基准
+/// HnswStore 100K entry KNN median SLO 基准
 ///
-/// 验证 spec.md 索引 SLO 红线：**100K entry p95 < 50ms**。
+/// 外部门验证：**100K entry Criterion median < 50ms**。
 ///
 /// # 设计
 /// `iter_custom` 手动控制每次迭代的计时，收集每单次 `top_k` 调用的延迟样本。
-/// criterion 调用 `iters` 次，收集后排序取 p95，通过 `eprintln!` 输出供人工/CI 核验。
+/// criterion 调用 `iters` 次，收集后计算 median/p95/p99 并通过 `eprintln!` 输出诊断。
 ///
 /// # 输出示例
 /// ```text
-/// [wiki_knn_100k_slo] samples=200, mean=2.5ms, p50=2.2ms, p95=5.1ms, p99=8.3ms, slo_pass=true
+/// [wiki_knn_100k_slo] samples=200, mean=2.5ms, p50=2.2ms, p95=5.1ms, p99=8.3ms, median_pass=true, p95_pass=true
 /// ```
-fn wiki_knn_100k_p95(c: &mut Criterion) {
+fn wiki_knn_100k_median(c: &mut Criterion) {
     let fixture = WikiKnn100KFixture::new();
 
     let mut group = c.benchmark_group("wiki_knn_100k_slo");
     group.sample_size(100);
 
-    group.bench_function("p95_latency", |b| {
+    group.bench_function("median_latency", |b| {
         b.iter_custom(|iters| {
             let mut latencies: Vec<Duration> = Vec::with_capacity(iters as usize);
             let start_total = Instant::now();
@@ -131,11 +131,12 @@ fn wiki_knn_100k_p95(c: &mut Criterion) {
             let p95 = latencies[((n as f64 * 0.95) as usize).min(n.saturating_sub(1))];
             let p99 = latencies[((n as f64 * 0.99) as usize).min(n.saturating_sub(1))];
             let mean = latencies.iter().sum::<Duration>() / n.max(1) as u32;
-            let slo_pass = p95 < SLO_P95_LIMIT;
+            let median_pass = p50 < SLO_MEDIAN_LIMIT;
+            let p95_pass = p95 < SLO_MEDIAN_LIMIT;
 
             eprintln!(
                 "[wiki_knn_100k_slo] samples={n}, mean={mean:?}, p50={p50:?}, \
-                 p95={p95:?}, p99={p99:?}, slo_pass={slo_pass}"
+                 p95={p95:?}, p99={p99:?}, median_pass={median_pass}, p95_pass={p95_pass}"
             );
 
             total
@@ -144,5 +145,5 @@ fn wiki_knn_100k_p95(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, wiki_knn_100k_p95);
+criterion_group!(benches, wiki_knn_100k_median);
 criterion_main!(benches);

@@ -302,6 +302,29 @@ impl ToolExecutor for CompositeToolExecutor {
         all.extend(self.mcp.declared_side_effects());
         all
     }
+    fn declared_access(&self, tool_name: &str) -> nexus_contracts::spec::tool_access::AccessSet {
+        if tool_name.starts_with(nexus_contracts::tool_name::MCP_DOT_PREFIX)
+            || tool_name.starts_with(nexus_contracts::tool_name::MCP_COLON_PREFIX)
+        {
+            self.mcp.declared_access(tool_name)
+        } else {
+            self.builtin.declared_access(tool_name)
+        }
+    }
+
+    fn declared_access_for(
+        &self,
+        tool_name: &str,
+        args_json: &str,
+    ) -> nexus_contracts::spec::tool_access::AccessSet {
+        if tool_name.starts_with(nexus_contracts::tool_name::MCP_DOT_PREFIX)
+            || tool_name.starts_with(nexus_contracts::tool_name::MCP_COLON_PREFIX)
+        {
+            self.mcp.declared_access_for(tool_name, args_json)
+        } else {
+            self.builtin.declared_access_for(tool_name, args_json)
+        }
+    }
 }
 
 #[cfg(test)]

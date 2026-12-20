@@ -5,7 +5,7 @@ import os
 import shlex
 import subprocess
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from .model import PROFILE_NAMES, Profile, Task
 
@@ -23,6 +23,8 @@ class Policy:
     env_retry: int
     roles: dict
     mutable_prefixes: tuple[str, ...]
+    # 资源类全局并发配额（cpu/io/net/cargo；缺省由执行器/调度器保守兜底）
+    resource_limits: dict = field(default_factory=dict)
 
 def load(path) -> Policy:
     with open(path, "rb") as fh:
@@ -50,6 +52,13 @@ def load(path) -> Policy:
         roles[str(name)] = tuple(str(x) for x in row.get("profiles", ()))
     if not roles:
         raise PolicyError("at least one [roles.*] entry is required")
+    res_row = doc.get("resources", {})
+    resource_limits = {}
+    for key, default in (("cpu", 1), ("io", 4), ("net", 2), ("cargo", 1)):
+        try:
+            resource_limits[key] = max(1, int(res_row.get(key, default)))
+        except (TypeError, ValueError):
+            raise PolicyError("resources.%s must be an int" % key)
     return Policy(
         profiles=profiles, whitelist=whitelist,
         default_timeout_s=int(exec_row.get("default_timeout_s", 300)),
@@ -57,6 +66,7 @@ def load(path) -> Policy:
         env_retry=int(exec_row.get("env_retry", 1)),
         roles=roles,
         mutable_prefixes=tuple(str(x) for x in exec_row.get("mutating_prefixes", ("tmp/",))),
+        resource_limits=resource_limits,
     )
 
 def select(tasks, profile: Profile, allow_mutating: bool):
@@ -179,6 +189,31 @@ def derive_jobs(profile_jobs: int, cores: int, mem_gb: float,
     if disk_free_gb < 30:
         ceiling = min(ceiling, 2)
     return max(1, min(int(profile_jobs), ceiling))
+
+
+def derive_jobs_for_tasks(profile_jobs: int, tasks, cores: int, mem_gb: float,
+                          disk_free_gb: float) -> int:
+    """按任务资源构成推导并发度：纯 light/io 面允许用满逻辑核（≤profile），
+    含 heavy/cargo 的混合面沿用保守 derive_jobs（cargo 另受全局 Semaphore 单飞）。
+
+    规则：
+      1. 无任务 → 旧公式；
+      2. 全部 light 且 io 类占比 ≥ 80% → ceiling = max(2, cores)（仍受 mem<16/disk<30 → 2 压制）；
+      3. 其它（含 heavy/cargo）→ 旧 derive_jobs。
+    """
+    tasks = list(tasks)
+    if not tasks:
+        return derive_jobs(profile_jobs, cores, mem_gb, disk_free_gb)
+    all_light = all(t.kind != "heavy" for t in tasks)
+    io_share = sum(1 for t in tasks if t.resource == "io") / float(len(tasks))
+    if all_light and io_share >= 0.8:
+        ceiling = max(2, int(cores))
+        if mem_gb < 16:
+            ceiling = min(ceiling, 2)
+        if disk_free_gb < 30:
+            ceiling = min(ceiling, 2)
+        return max(1, min(int(profile_jobs), ceiling))
+    return derive_jobs(profile_jobs, cores, mem_gb, disk_free_gb)
 
 
 def role_check(policy: Policy, role: str, profile_name: str):

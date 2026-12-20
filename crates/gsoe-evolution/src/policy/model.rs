@@ -2,10 +2,21 @@
 //!
 //! 对应方案: `CHIMERA_V3_专项优化方案_v2.21基线.md` §6 C-2
 //!
+//! # 模块面状态：GATED（注入缝已就绪，生产不可达；ADR-359 D-2）
+//!
+//! WHY 标 GATED 而非 LIVE：本模块提供的注入缝（`PolicyModelInvoker` trait 与
+//! grpo/fitness/mutation 三条 `*_with_invoker` 路径）**在 crate 内没有任何可达
+//! 入口**——引擎 `engine.rs` 的采样 / 适应度 / 变异三处走的都是「全部 None」
+//! 路径（`sample_with_signals` / `evaluate_population` / `mutate`），L10 编排器
+//! 也从未构造 invoker 注入。当前**唯一**消费者是 `tests/model_invoker_test.rs`。
+//! ⇒ 「注入缝已就绪」是事实，「真实模型调用已接线」不是；本模块**不参与**生产
+//! 适应度口径，生产适应度仍是 `policy/fitness.rs` 的规则 (reward+1)/2。
+//!
+//! # 职责
+//!
 //! # 职责
 //!
 //! 将 grpo/fitness/mutation 的占位（Lcg 模拟 logits / 规则评分）替换为
-//! 可注入的真实模型调用：`PolicyModelInvoker` trait 由编排器（L10）接线
 //! 真实模型实现，L5 gsoe-evolution 不依赖 L10（依赖铁律合规，注入式）。
 //!
 //! # 回退语义（R2 冻结面外）

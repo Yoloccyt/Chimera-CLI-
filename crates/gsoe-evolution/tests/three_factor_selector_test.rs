@@ -63,24 +63,67 @@ fn select_empty_candidates_returns_none() {
 // UCB 未访问节点优先
 // ----------------------------------------------------------
 
+/// 固定 RNG — 让「候选同分时的命中项」可复现(ADR-359 D-16:首轮由 RNG 决定)。
+struct FixedRng {
+    unit: f32,
+}
+
+impl gsoe_evolution::three_factor_selector::RandomSource for FixedRng {
+    fn next_unit(&mut self) -> f32 {
+        self.unit
+    }
+
+    fn random_index(&mut self, _len: usize) -> usize {
+        // 恒取第一项：固定 RNG 的全部意义就是「命中项可复现」。
+        // WHY 直接返回 0：写 `0.min(len.saturating_sub(1))` 会被 clippy 判为
+        // `unnecessary_min_or_max`（0 永不大于 len-1）——恒等式写死即可。
+        0
+    }
+}
+
 #[test]
-fn unvisited_nodes_selected_first_deterministically() {
-    // 未访问节点 UCB bonus = MAX，按候选顺序确定性选择
+fn unvisited_nodes_are_explored_before_visited_ones() {
+    // 未访问节点 UCB bonus = MAX ⇒ 概率质量全部落在未访问组,组内等权 ⇒ 由 RNG
+    // 决定命中哪一个(ADR-359 D-16:不再恒取候选序首个)。
     let mut selector = ThreeFactorSelector::new(1.414, 0.0, 1.0);
     let c1 = card("n1", 0.1, 0.0, 0.1);
     let c2 = card("n2", 0.9, 0.5, 0.9);
-    // 第一次: 两节点均未访问 → 返回第一个 MAX 候选（n1）
+    // 第一次: 两节点均未访问 ⇒ 命中其中之一(具体哪一项由 RNG 决定)
     let first = selector
         .select(&[c1.clone(), c2.clone()])
         .expect("选择成功");
-    assert_eq!(first.node_id.as_ref(), "n1");
-    // 第二次: n2 仍未访问 → MAX 优先（即使 n1 分数低也不重复选）
+    assert!(
+        first.node_id.as_ref() == "n1" || first.node_id.as_ref() == "n2",
+        "首轮必须命中未访问节点组内成员,实际 {}",
+        first.node_id
+    );
+    // 第二次: 已访问的那个退火 ⇒ 必选另一个仍未访问的节点(未访问优先)
     let second = selector
         .select(&[c1.clone(), c2.clone()])
         .expect("选择成功");
-    assert_eq!(second.node_id.as_ref(), "n2");
+    assert_ne!(
+        first.node_id, second.node_id,
+        "未访问节点必须先于已访问节点被探索"
+    );
     assert_eq!(selector.visit_count("n1"), 1);
     assert_eq!(selector.visit_count("n2"), 1);
+}
+
+#[test]
+fn first_round_hit_is_rng_driven_not_candidate_order() {
+    // 固定 RNG 的不同分位 ⇒ 命中不同候选 ⇒ 首轮确由 RNG 决定(非候选顺序)。
+    let c1 = card("n1", 0.1, 0.0, 0.1);
+    let c2 = card("n2", 0.9, 0.5, 0.9);
+    let mut low = ThreeFactorSelector::new(1.414, 0.0, 1.0);
+    let first = low
+        .select_with_rng(&[c1.clone(), c2.clone()], &mut FixedRng { unit: 0.0 })
+        .expect("选择成功");
+    let mut high = ThreeFactorSelector::new(1.414, 0.0, 1.0);
+    let second = high
+        .select_with_rng(&[c1.clone(), c2.clone()], &mut FixedRng { unit: 0.99 })
+        .expect("选择成功");
+    assert_eq!(first.node_id.as_ref(), "n1", "RNG 低位分位 ⇒ 命中前项");
+    assert_eq!(second.node_id.as_ref(), "n2", "RNG 高位分位 ⇒ 命中后项");
 }
 
 // ----------------------------------------------------------

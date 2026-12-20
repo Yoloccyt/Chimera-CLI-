@@ -147,7 +147,7 @@ tplan_mixed_parallel = 78000000
 spol_opt_hit = 350
 spol_opt_miss = 300
 # —— run --execute 批量派发（run_execute_batch bench，ADR-247/W2）——
-# 经生产装配入口 with_optional_delegate 构造 ToolRuntime，64 请求同轮对照。
+# 经生产装配入口 with_optional_delegate 构造 SandBoxedDispatchChain，64 请求同轮对照。
 # 2026-11-07 本机 median（Windows timer granularity 抬高绝对值，同轮比值有效，
 # ADR-252 D5 同源口径）：1ms 档串行 521.85ms / 并行 61.78ms ⇒ 有界并行 8.45×；
 # 零延迟对照 49.39µs / 52.64µs（并行 +6.6% 属预期编排开销，ADR-239 D6）。
@@ -213,7 +213,7 @@ nmc_parallel_encoding = 10000000
 nmc_encoding = 200000
 # gsoe 三因子选择 64 候选 10.7µs → x4.7 余量（ADR-170 收录条款配套热路）
 three_factor = 50000
-# gsoe 形式化闸门评估 256 命题 0.2µs → x10 余量（ns 级先例 x10）
+# gsoe 形式化闸门评估 7 属性 0.2µs → x10 余量（ns 级先例 x10）
 formal_gate = 2000
 # ADR-192（2026-09-26）：mlc L2 分层检索 10k 档 Top-10 召回。立项时现值 4.117ms
 # （已越 mlc_l2_knn 的 4ms redline），分层后目标 ≤ 2ms（≥2× 改善且退出警示带）。
@@ -256,6 +256,27 @@ tool_plan_parallel = 80000000
 tool_plan_edges = 400000000
 llm_loop = 200000
 llm_tool_decls = 25000
+
+# ADR-355（2026-12-03，L5 波次收口）：共享 DAG 内核（nexus-compute::workflow）
+# 的领域适配调度面基准（repo-wiki workflow_scheduler bench：chain64 / wide64 /
+# mixed48 三种 DAG 形状）。
+# 实测（2026-12-03，Windows GNU release 档静默采样，rustc 1.97.1
+# x86_64-pc-windows-gnu / 16 核 / 15.2 GiB RAM / D 盘余 23.69 GiB；
+# 原始 estimates.json 归档于 tmp/l5-baseline-2026-12-03/）：
+#   chain64  median 7,202,994 ns  CI [6,963,413, 7,766,413]
+#   wide64   median 6,931,763 ns  CI [6,723,119, 6,966,625]
+#   mixed48  median 6,537,831 ns  CI [6,100,425, 6,898,863]
+# 取值口径 = 最重组（chain64 7.20ms）× 2.5 = 18ms，落在 ms 级 ×2-2.6 惯例内
+# （同 faae_scoring / faae_hot_scoring 批）。
+# 三档**按组拆开**：CI 断言取「命中集合里的最大 median」，若把三形状塞进同一键，
+# 阈值下限会被最慢形状钉死，"wide 形状退化成 chain"这类回退永远测不出来。
+# 不进 calibration_pending：该列表是只减不增棘轮（cap=1，已由 gather 占用），
+# 加项等于放宽门禁；本键给的是量级绊线，CI 首跑后收紧（降阈值）不触碰任何棘轮。
+# 待校准项：Windows GNU 与 Linux quiet runner 的绝对耗时不同源，两平台分别
+# 统计 median/p95，不跨平台混算（见 docs/reports/l5-followup-progress.md W-V2）。
+workflow_scheduler_chain = 18000000
+workflow_scheduler_wide = 18000000
+workflow_scheduler_mixed = 18000000
 llm_diag_request_rebuild = 40000
 llm_diag_invoke_batch = 80000
 llm_diag_micro = 80000
@@ -327,6 +348,17 @@ tbatch_parallel_slow = ["parallel_ms1_bound8/64"]
 # 重叠数维持 1 ≤ max_keyword_overlaps=1（既有唯一重叠对仍是
 # diff_engine_bench × writer_ansi，非本批引入）。
 tplan_declared_serial = ["toolplan_layers/readonly8_ms2/1"]
+
+# ADR-355（2026-12-03，L5 波次收口）：共享 DAG 内核领域适配调度面。
+# 关键词取 criterion **叶子全路径**（`组名/bench 名`），同 ADR-252 先例 ——
+# 用全路径可把三形状彻底隔离，且与既有 `chain_allowall_route_hit` /
+# `chain_seccore_route_hit` 等含 `chain` 的键互不为子串（既有键无
+# `workflow_scheduler/` 前缀，本键无 `chain_` 前缀 ⇒ 双向不遮蔽）。
+# I2 棘轮：重叠对数维持 1 ≤ max_keyword_overlaps=1（既有唯一重叠对仍是
+# diff_engine_bench × writer_ansi，非本批引入）。
+workflow_scheduler_chain = ["workflow_scheduler/chain64"]
+workflow_scheduler_wide = ["workflow_scheduler/wide64"]
+workflow_scheduler_mixed = ["workflow_scheduler/mixed48"]
 tplan_declared_parallel = ["toolplan_layers/readonly8_ms2/8"]
 tplan_undeclared_serial = ["toolplan_layers/undeclared8_ms2/1"]
 tplan_undeclared_parallel = ["toolplan_layers/undeclared8_ms2/8"]
@@ -389,7 +421,7 @@ osa_sequential_baseline = ["sequential_compute_5_masks"]
 nmc_parallel_encoding = ["nmc_parallel_encoding/parallel_1200"]
 nmc_encoding = ["text_encoding/long_10kb"]
 three_factor = ["three_factor_select_64_candidates"]
-formal_gate = ["formal_gate/evaluate/256"]
+formal_gate = ["formal_gate/evaluate/7"]
 # ADR-192：关键词按 benchmark_group + BenchmarkId 的真两级磁盘形态书写
 # （同 l2_knn_slo 先例；与既有键无子串冲突，I2 已核：含 "top10_recall" 而非 "l2_recall"）
 hnsw_tiered = ["l2_knn_tiered/top10_recall/10000_tiered"]
@@ -577,15 +609,6 @@ crate = "scc-cache"
 bench = "cache_hit"
 
 [[run_bench]]
-alias = "tiering"
-crate = "cmt-tiering"
-# WI-G14④ 裁决(2026-10-07): bench 名 lsct_tiering_benchmark = 现役 cmt_tiering::lsct
-# 模块基准(ADR-193 批次二: crate lsct-tiering 退役、lsct 模块保留于 cmt-tiering)
-# ——名指模块非退役 crate,维持原名;与 retired_crates.txt 的 lsct-tiering 行互不冲突
-# (G-55 四类谓词不匹配 --bench 目标名)。
-bench = "lsct_tiering_benchmark"
-
-[[run_bench]]
 alias = "gather"
 crate = "gqep-executor"
 bench = "gather"
@@ -618,6 +641,17 @@ bench = "tool_runtime_chain"
 alias = "toolplan_layers"
 crate = "gqep-executor"
 bench = "toolplan_layers"
+
+# ADR-355（2026-12-03，L5 波次收口）：共享 DAG 内核的领域适配调度面基准。
+# 该 bench 由 L5 Task 9（7831cfc1 共享内核抽取）引入却未登记任何台账 ⇒
+# inventory 判 unknown（红），其读数不进 CI 阈值断言。
+# 升格 registered 而非 dev-only：它量的是 L5 运行时 DAG 的**调度开销**
+# （DAG submit→终态），是本波次新增能力面的唯一性能尺子；标 dev-only
+# 等于把有 SLO 意义的尺子标成「无 SLO」＝降低门强度（ADR-252 同例）。
+[[run_bench]]
+alias = "workflow_scheduler"
+crate = "repo-wiki"
+bench = "workflow_scheduler"
 
 # seccore 判决体 opt 臂（ADR-260）：hit/miss 各一键守生产 ExecPolicy 热路径；
 # ref 臂 = 改造前对照不设阈值（对照证据归 ADR-260 §4）
@@ -674,12 +708,8 @@ alias = "bus_bench"
 crate = "event-bus"
 bench = "bus_bench"
 
-# P-6 升格（深审 2026-09-25）：cmt 热层 LRU——实测驱动首次入 CI 强制门
-# （数据：perf-slo-2026-09-25.md §1.2，median 45µs vs 阈值 200µs）
-[[run_bench]]
-alias = "hot_lru"
-crate = "cmt-tiering"
-bench = "hot_lru"
+# ADR-328 W2-1：cmt 热层 LRU 性能门（alias=hot_lru，实测 median 45µs vs 阈值 200µs）
+# 随被测面（HotTier）整体下线一并移除——对着不存在的面设阈值 = 永远不会被触发的门。
 
 # P-6 终批 6 项升格（深审 2026-09-26，实测见 docs/reports/perf-slo-2026-09-25.md）
 [[run_bench]]

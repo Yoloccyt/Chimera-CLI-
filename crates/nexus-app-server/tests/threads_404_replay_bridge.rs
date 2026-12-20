@@ -41,7 +41,11 @@ fn sample_item(n: usize) -> Item {
         ItemId::new(format!("turn-{}-{}", n / 2 + 1, n % 2 + 1)),
         ThreadId::new("goal-1::run-1"),
         TurnId::new(format!("turn-{}", n / 2 + 1)),
-        if n.is_multiple_of(2) { "message" } else { "tool_call" },
+        if n.is_multiple_of(2) {
+            "message"
+        } else {
+            "tool_call"
+        },
         status,
         &format!(r#"{{"content":"404重建-{n}","seq":{n}}}"#),
     );
@@ -67,7 +71,10 @@ async fn item_append_stream_survives_reopen_and_rebuilds_zero_loss() {
     {
         let store = CbmrWriter::new(cfg.clone()).expect("打开写入器");
         store
-            .append(&sid, thread_started_event("goal-1::run-1", 1_700_000_000_000))
+            .append(
+                &sid,
+                thread_started_event("goal-1::run-1", 1_700_000_000_000),
+            )
             .await
             .expect("thread.started 追加");
         for item in &originals {
@@ -111,7 +118,11 @@ async fn item_append_stream_survives_reopen_and_rebuilds_zero_loss() {
         );
     }
     for (cursor, original) in rebuilt.cursors.iter().zip(&originals) {
-        assert_eq!(cursor.item_id, original.item_id.as_str(), "游标 item_id 对账");
+        assert_eq!(
+            cursor.item_id,
+            original.item_id.as_str(),
+            "游标 item_id 对账"
+        );
     }
 }
 
@@ -127,13 +138,12 @@ async fn threads_404_rebuilds_from_store_after_thread_loss() {
     // 第一生命周期:生产写面构造流
     //（ThreadStart → thread.started;TurnSubmit → turn.submit + item.append×2）
     let store = CbmrWriter::new(cfg.clone()).expect("打开写入器");
-    let server = AppServer::with_session_store(
-        AppServerConfig::default(),
-        Box::new(InMemoryBackend),
-        store,
-    );
+    let server =
+        AppServer::with_session_store(AppServerConfig::default(), Box::new(InMemoryBackend), store);
     server
-        .handle_op(&AppOp::ThreadStart(ThreadStartParams::new("goal-1", "run-1")))
+        .handle_op(&AppOp::ThreadStart(ThreadStartParams::new(
+            "goal-1", "run-1",
+        )))
         .await
         .expect("启动成功");
     let tid = ThreadId::new("goal-1::run-1");
@@ -203,7 +213,10 @@ async fn legacy_turn_submit_only_stream_tolerated() {
         .replay_thread_from_store(&ThreadId::new("legacy-thread"))
         .await
         .expect("旧数据流回放不 panic");
-    assert!(rebuilt.is_empty(), "仅 turn.submit → 空重建(无 Item 内容可重构)");
+    assert!(
+        rebuilt.is_empty(),
+        "仅 turn.submit → 空重建(无 Item 内容可重构)"
+    );
     // 空重建 → 线程未知 → replay_since 维持 None 原语义
     let replay = server
         .replay_since(&ThreadId::new("legacy-thread"), &ItemId::new("turn-1-1"))

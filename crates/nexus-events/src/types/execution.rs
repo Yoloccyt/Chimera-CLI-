@@ -286,40 +286,9 @@ macro_rules! variants_execution {
                 ratio: f32,
             },
 
-            /// CMT 能力分层迁移 — L3 Storage 内部状态变更
-            ///
-            /// WHY:CMT 在 Hot/Warm/Cold/Ice 四级间自动迁移能力,发布此事件
-            /// 通知订阅者(如 efficiency-monitor)更新能力位置索引
-            CapabilityTiered {
-                /// 事件元数据
-                metadata: EventMetadata,
-                /// 能力 ID
-                capability_id: String,
-                /// 源分层(如 "Hot"/"Warm"/"Cold"/"Ice")
-                from_tier: String,
-                /// 目标分层
-                to_tier: String,
-                /// 迁移原因(如 "decay priority below threshold")
-                reason: String,
-            },
-
-            /// CMT 四层存储统计上报 — L3 Storage 分布快照(L3 深度优化 P1-1)
-            ///
-            /// WHY:CMT 在 insert/migrate 变更后发布四层条目计数快照,
-            /// 供 TUI MemoryPanel 等订阅方从事件流派生存储分布显示
-            /// (替代原 tier_distribution() 全局函数占位,事件驱动化)。
-            CapabilityTierStatsReported {
-                /// 事件元数据
-                metadata: EventMetadata,
-                /// Hot 层条目数
-                hot: u64,
-                /// Warm 层条目数
-                warm: u64,
-                /// Cold 层条目数
-                cold: u64,
-                /// Ice 层条目数
-                ice: u64,
-            },
+            // ADR-329 W-C（2026-11-21）: CapabilityTiered / CapabilityTierStatsReported
+            // 变体随其语义载体（CMT 四层机器,ADR-328 W2-1 整删）退役——零生产构造点
+            // 在册（event_ownership_baseline）,序数 35/36 空洞保留（ADR-197 惯例）。
 
             /// KVBSR 块重平衡完成 — L6 Router 内部状态变更
             ///
@@ -486,13 +455,9 @@ macro_rules! variants_execution {
                 rollback_to: usize,
             },
 
-            /// SCC 推测性预取完成 — L3 Storage 状态变更
-            CachePrefetched {
-                /// 事件元数据
-                metadata: EventMetadata,
-                /// 预取的上下文 ID 列表
-                prefetched_ids: Vec<String>,
-            },
+            // ADR-329 W-B（2026-11-21）: CachePrefetched 变体随 scc-cache 预取
+            // 学习面整面退场（唯一构造点 prefetch.rs::prefetch 随面消失）——
+            // 序数 49 空洞保留（ADR-197「序数只增不改」惯例,143 空洞先例）。
 
             /// SCC 缓存统计 — L3 Storage 内部指标
             CacheStatsReported {

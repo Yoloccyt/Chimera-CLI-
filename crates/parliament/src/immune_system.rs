@@ -7,20 +7,21 @@
 //! # 核心职责
 //! - **三探针注册**：MemoryParadox / ReasoningTrap / EvolutionHack（固定 3 项,不可进化面）
 //! - **级联风险评估**：综合三探针 paradox_rate + circuit_open_ratio + budget_exceeded_count
-//! - **膜厚控制**：cascade_risk > 0.7 → 膜自动增厚（§6.3 反向调节）
-//! - **事件订阅镜像**：通过 event-bus 订阅 StabilityGuard 事件维护镜像状态（方案 A）
+//! - **膜厚控制**：`MembraneController` 单原子 CAS 调节（>0.7 增厚 / <0.3 变薄），Critical 档仅过滤非关键 Normal 广播
+//! - **事件订阅镜像**：通过 event-bus 订阅 StabilityGuard 事件维护镜像状态（方案 A，单调 `Instant` 滑动窗口 + `fetch_max` 防乱序回拨）
 //!
 //! # 设计原则（ADR-046 决策 5/9）
-//! - **facade 而非重实现**：底层 CircuitBreaker/DegradationChain 复用 chimera-mas stability.rs
+//! - **简化自持镜像（非复用）**：自身以简化版 StabilityMirror（事件驱动计数；一次失败即 Open 不自动恢复）近似熔断状态，未复用 chimera-mas stability.rs 实现
 //! - **依赖铁律**：通过 event-bus 订阅 chimera-mas 事件,不直接 `use chimera_mas::StabilityGuard`
 //! - **不可进化面**：接口签名/枚举变体集/数据结构禁止 Harness spec 演化（决策 9）
 //!
 //! # KPI-03（§9.5 SLO）
 //! 适应性免疫层 < 100ms,三探针异步并行 + 复用既有熔断状态镜像（AtomicU8 load ~1ns）
 
-use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, RwLock};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use uuid::Uuid;
 
 use event_bus::EventBus;
 use nexus_events::NexusEvent;
@@ -30,7 +31,7 @@ use crate::immune_system::membrane::MembraneController;
 use crate::immune_system::memory_paradox::MemoryParadoxProbe;
 use crate::immune_system::reasoning_trap::ReasoningTrapProbe;
 use crate::immune_system::types::{
-    ImmuneSystemError, ParadoxProbe, ParadoxReport, ParadoxRiskReport, ProbeType,
+    ImmuneProbeType, ImmuneSystemError, ParadoxProbe, ParadoxReport, ParadoxRiskReport,
 };
 
 // ============================================================
@@ -76,6 +77,69 @@ pub const BREAKER_STATE_HALF_OPEN: u8 = 2;
 /// 滑动窗口容量（可进化面,决策 9）
 const SLIDING_WINDOW_CAPACITY: usize = 256;
 
+/// 双通道事件去重容量（对齐 event-bus 的 `CRITICAL_CHANNEL_CAPACITY = 4096`）
+///
+/// WHY 4096：Critical mpsc 旁路最多积压 4096 条；去重环若小于积压深度，
+/// 旧 event_id 被提前淘汰后再次到达会二次计数。
+const EVENT_DEDUP_CAPACITY: usize = 4096;
+
+/// 事件 ID 最近集合 — 抑制同一 Critical 事件经 mpsc + broadcast 双通道到达时的重复记账
+///
+/// 仅在 `ImmuneSystem::new` 的两条订阅任务间共享；`StabilityMirror::update_from_event`
+/// 的独立语义保持不变（直接调用方/合成时间戳单测不受影响）。
+struct EventIdDedup {
+    capacity: usize,
+    seen: HashSet<Uuid>,
+    ring: VecDeque<Uuid>,
+}
+
+impl EventIdDedup {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            seen: HashSet::with_capacity(capacity),
+            ring: VecDeque::with_capacity(capacity),
+        }
+    }
+
+    /// 标记事件 ID：首次见返回 true；重复返回 false；满环时淘汰最旧 ID
+    fn mark_if_new(&mut self, id: Uuid) -> bool {
+        if !self.seen.insert(id) {
+            return false;
+        }
+        if self.ring.len() >= self.capacity {
+            if let Some(oldest) = self.ring.pop_front() {
+                self.seen.remove(&oldest);
+            }
+        }
+        self.ring.push_back(id);
+        true
+    }
+}
+
+/// 按 `EventMetadata.event_id` 去重后写入镜像（双通道同事件只记一次）
+fn record_event_once(
+    mirror: &Arc<StabilityMirror>,
+    dedup: &Arc<Mutex<EventIdDedup>>,
+    event: &NexusEvent,
+    now_ms: u64,
+) {
+    let event_id = event.metadata().event_id;
+    let is_new = {
+        let mut guard = dedup.lock().unwrap_or_else(|e| e.into_inner());
+        guard.mark_if_new(event_id)
+    };
+    if is_new {
+        mirror.update_from_event(event, now_ms);
+    }
+}
+
+/// KPI-03：三探针并行评估的整体 deadline（毫秒）
+///
+/// 超时槽位以 `ParadoxReport::insufficient_data(probe_type)` 补齐，保证
+/// `assess_paradox_risk` 有硬上界且不 panic（自定义探针阻塞不影响调用方）。
+pub const IMMUNE_PROBE_DEADLINE_MS: u64 = 100;
+
 /// StabilityGuard 事件镜像状态（ADR-046 决策 5 方案 A）
 ///
 /// WHY 镜像而非直接调用：依赖铁律 L8 不能依赖 L9 chimera-mas 的 stability.rs,
@@ -107,12 +171,15 @@ pub struct StabilityMirror {
     /// 异常观测窗口供 ReasoningTrap 探针佐证,不触发任何降档/膜厚控制动作,
     /// 避免封顶线(StrategyCapGuard)与膜厚线(ImmuneSystem)双控制器振荡。
     strategy_cap_change_window: RwLock<VecDeque<u64>>,
-    /// 最后更新时间戳（Unix 毫秒,用于检测镜像陈旧）
+    /// 最后到达时间戳（毫秒；`fetch_max` 单调不回拨，用于检测镜像陈旧与独立测试时钟）
     last_update_ts: AtomicU64,
+    /// 单调时钟原点：`Some` 时 `now_ms()` 取 `origin.elapsed()`（生产 `ImmuneSystem`），
+    /// `None` 时 `now_ms()` 取 `last_update_ts()`（独立单测注入合成时间戳，无需真实等待）。
+    started_at: Option<std::time::Instant>,
 }
 
 impl StabilityMirror {
-    /// 创建空镜像,所有计数器初始为 0
+    /// 创建空镜像,所有计数器初始为 0（独立模式：窗口时钟跟随最后到达事件时间戳）
     pub fn new() -> Self {
         Self {
             breakers: RwLock::new(HashMap::new()),
@@ -126,6 +193,28 @@ impl StabilityMirror {
                 SLIDING_WINDOW_CAPACITY,
             )),
             last_update_ts: AtomicU64::new(0),
+            started_at: None,
+        }
+    }
+
+    /// 创建带单调时钟原点的空镜像（生产 `ImmuneSystem` 路径）。
+    ///
+    /// 滑动窗口与 `now_ms()` 统一以 `origin.elapsed()` 计量：即使长时间无新事件，
+    /// 60s/10s 窗口也会随真实单调时间推进而过期，不会被冻结在最后事件时刻。
+    pub fn with_monotonic_origin(origin: std::time::Instant) -> Self {
+        Self {
+            started_at: Some(origin),
+            ..Self::new()
+        }
+    }
+
+    /// 返回当前窗口评估时间（毫秒）。
+    ///
+    /// 生产模式返回单调原点 elapsed；独立模式返回最后到达事件时间戳（无事件时为 0）。
+    pub fn now_ms(&self) -> u64 {
+        match self.started_at {
+            Some(origin) => origin.elapsed().as_millis() as u64,
+            None => self.last_update_ts(),
         }
     }
 
@@ -133,7 +222,8 @@ impl StabilityMirror {
     ///
     /// # 参数
     /// - `event`: 来自 event-bus 的 NexusEvent
-    /// - `timestamp_ms`: 当前 Unix 时间戳（毫秒）
+    /// - `timestamp_ms`: 事件到达时间戳（毫秒；生产传单调 elapsed，测试可传合成值）。
+    ///   `last_update_ts` 经 `fetch_max` 更新，乱序旧事件不会回拨镜像时钟。
     pub fn update_from_event(&self, event: &NexusEvent, timestamp_ms: u64) {
         match event {
             NexusEvent::AgentTaskFailed { from, .. } => {
@@ -142,11 +232,13 @@ impl StabilityMirror {
                 let state = breakers.entry(from.clone()).or_insert(BREAKER_STATE_CLOSED);
                 // 简化：累计失败即切到 Open（实际应由 StabilityGuard 维护精确阈值）
                 *state = BREAKER_STATE_OPEN;
-                self.last_update_ts.store(timestamp_ms, Ordering::Release);
+                self.last_update_ts
+                    .fetch_max(timestamp_ms, Ordering::AcqRel);
             }
             NexusEvent::AgentTaskCompleted { .. } => {
                 self.terminal_count.fetch_add(1, Ordering::AcqRel);
-                self.last_update_ts.store(timestamp_ms, Ordering::Release);
+                self.last_update_ts
+                    .fetch_max(timestamp_ms, Ordering::AcqRel);
             }
             NexusEvent::CsnSubstitutionTriggered {
                 degradation_level, ..
@@ -157,29 +249,35 @@ impl StabilityMirror {
                     self.degradation_level
                         .store(*degradation_level, Ordering::Release);
                 }
-                self.last_update_ts.store(timestamp_ms, Ordering::Release);
+                self.last_update_ts
+                    .fetch_max(timestamp_ms, Ordering::AcqRel);
             }
             NexusEvent::SkepticVeto { .. } => {
                 self.push_to_window(&self.skeptic_veto_window, timestamp_ms);
-                self.last_update_ts.store(timestamp_ms, Ordering::Release);
+                self.last_update_ts
+                    .fetch_max(timestamp_ms, Ordering::AcqRel);
             }
             NexusEvent::VetoOverridden { .. } => {
                 self.push_to_window(&self.veto_overridden_window, timestamp_ms);
-                self.last_update_ts.store(timestamp_ms, Ordering::Release);
+                self.last_update_ts
+                    .fetch_max(timestamp_ms, Ordering::AcqRel);
             }
             NexusEvent::CapabilityFrozen { .. } => {
                 self.capability_frozen_count.fetch_add(1, Ordering::AcqRel);
-                self.last_update_ts.store(timestamp_ms, Ordering::Release);
+                self.last_update_ts
+                    .fetch_max(timestamp_ms, Ordering::AcqRel);
             }
             NexusEvent::BudgetExceeded { .. } => {
                 self.push_to_window(&self.budget_exceeded_window, timestamp_ms);
-                self.last_update_ts.store(timestamp_ms, Ordering::Release);
+                self.last_update_ts
+                    .fetch_max(timestamp_ms, Ordering::AcqRel);
             }
             // M3-T3.3 观测联动:策略封顶变更作为推理悖论风险佐证信号
             // (observation-not-control:仅计入窗口,不触发任何控制动作)
             NexusEvent::ParliamentStrategyCapChanged { .. } => {
                 self.push_to_window(&self.strategy_cap_change_window, timestamp_ms);
-                self.last_update_ts.store(timestamp_ms, Ordering::Release);
+                self.last_update_ts
+                    .fetch_max(timestamp_ms, Ordering::AcqRel);
             }
             _ => {}
         }
@@ -319,6 +417,7 @@ impl Clone for StabilityMirror {
             budget_exceeded_window: RwLock::new(budget_exceeded),
             strategy_cap_change_window: RwLock::new(strategy_cap_changes),
             last_update_ts: AtomicU64::new(self.last_update_ts.load(Ordering::Acquire)),
+            started_at: self.started_at,
         }
     }
 }
@@ -332,27 +431,36 @@ impl Clone for StabilityMirror {
 /// # 设计原则（ADR-046 决策 1/5/9）
 /// - **facade 而非重实现**：底层 CircuitBreaker/DegradationChain 复用 chimera-mas stability.rs
 /// - **依赖铁律**：通过 event-bus 订阅 chimera-mas 事件维护镜像状态（方案 A）
-/// - **不可进化面**：接口签名/探针数量(3)/ProbeType enum 禁止演化（决策 9）
+/// - **不可进化面**：接口签名/探针数量(3)/ImmuneProbeType enum 禁止演化（决策 9）
 ///
 /// # 线程安全
 /// - `probes`: `[Box<dyn ParadoxProbe>; 3]` 固定长度,Send + Sync
 /// - `stability_mirror`: `Arc<StabilityMirror>` 共享,内部 RwLock/Atomic
 /// - `cascade_risk`: `AtomicU32`（f32 位模式,无锁读取）
-/// - `membrane_thickness`: `AtomicU8`（0-7,无锁读取）
+/// - `membrane`: `MembraneController`（膜厚唯一真值源，内部 `AtomicU8` CAS 调节 0-7）
 pub struct ImmuneSystem {
     /// 三探针注册表（固定 3 项,INV-10 不可变量）
     probes: [Box<dyn ParadoxProbe>; 3],
     /// StabilityGuard 事件镜像状态（决策 5 方案 A）
     stability_mirror: Arc<StabilityMirror>,
-    /// 膜厚控制器（决策 7）
+    /// 膜厚控制器（决策 7；唯一真值源，运行期仅经 `adjust_membrane` 调节以同步 Normal 任务档位）
     membrane: MembraneController,
     /// 级联风险评分 [0.0, 1.0],用 u32 存储 f32 位模式（决策 1）
     cascade_risk: AtomicU32,
-    /// 膜厚度（0-7,INV-11 不可变量）
-    membrane_thickness: AtomicU8,
-    /// EventBus 引用（持有以防后台任务通道关闭后重新订阅,目前 new() 内 subscribe 后未直接读取）
-    #[allow(dead_code)]
-    event_bus: Arc<EventBus>,
+    /// 向 `'static` Normal 消费任务发布派生膜档位（任务热路径仅原子读，不持锁）
+    membrane_tier_tx: tokio::sync::watch::Sender<membrane::MembraneTier>,
+    /// 冷路径调节锁：串行化 CAS 与档位发布，防止并发调节后 watch 通知乱序滞留旧档位
+    membrane_adjust_lock: std::sync::Mutex<()>,
+    /// 订阅任务句柄（Drop 时 abort，避免实例销毁后任务泄漏）
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for ImmuneSystem {
+    fn drop(&mut self) {
+        for handle in &self.tasks {
+            handle.abort();
+        }
+    }
 }
 
 impl std::fmt::Debug for ImmuneSystem {
@@ -361,7 +469,7 @@ impl std::fmt::Debug for ImmuneSystem {
         f.debug_struct("ImmuneSystem")
             .field("probes_len", &self.probes.len())
             .field("cascade_risk", &self.cascade_risk())
-            .field("membrane_thickness", &self.membrane_thickness())
+            .field("membrane_thickness", &self.membrane.thickness())
             .field("stability_mirror", &self.stability_mirror)
             .finish_non_exhaustive()
     }
@@ -378,44 +486,65 @@ impl ImmuneSystem {
     /// # 参数
     /// - `event_bus`: 共享 EventBus（Arc,后台任务持有副本）
     pub async fn new(event_bus: Arc<EventBus>) -> Result<Self, ImmuneSystemError> {
-        let mirror = Arc::new(StabilityMirror::new());
+        let started_at = std::time::Instant::now();
+        let mirror = Arc::new(StabilityMirror::with_monotonic_origin(started_at));
+        let (membrane_tier_tx, membrane_tier_rx) =
+            tokio::sync::watch::channel(membrane::MembraneTier::Low);
 
         // 同步订阅 Critical + Normal 通道（§4.4 反模式 3：subscribe 先于 spawn）
         let mut critical_rx = event_bus.subscribe_critical_events();
         let mut normal_rx = event_bus.subscribe();
 
-        // 启动后台任务消费 Critical 事件（§6.2 红线：4 类 Critical 事件走 mpsc 旁路）
+        // 双通道同一事件共享 event_id：两任务共享去重环，同一事件只记一次
+        // （Critical 事件同时经 mpsc 与 broadcast 投递；见 ADR-399）。
+        let dedup = Arc::new(Mutex::new(EventIdDedup::new(EVENT_DEDUP_CAPACITY)));
+
+        // 启动后台任务消费 Critical 事件（§6.2 红线：Critical 事件走 mpsc 旁路）
+        // 全厚度不过滤；窗口时间戳取单调 elapsed，事件自带时间戳不参与窗口计算。
         let mirror_critical = Arc::clone(&mirror);
-        tokio::spawn(async move {
-            // WHY while let：clippy while_let_loop 建议,等价于 loop+match 但更简洁
+        let dedup_critical = Arc::clone(&dedup);
+        let critical_task = tokio::spawn(async move {
             while let Some(event) = critical_rx.recv().await {
-                let now_ms = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_millis() as u64)
-                    .unwrap_or(0);
-                mirror_critical.update_from_event(&event, now_ms);
+                let now_ms = started_at.elapsed().as_millis() as u64;
+                record_event_once(&mirror_critical, &dedup_critical, &event, now_ms);
             }
             // 通道关闭,任务自然退出
         });
 
         // 启动后台任务消费 Normal 事件（broadcast）
+        // SlowConsumerDropped = broadcast Lagged，继续消费（不因一次丢帧永久退出）
         let mirror_normal = Arc::clone(&mirror);
-        tokio::spawn(async move {
-            // WHY while let：clippy while_let_loop 建议,等价于 loop+match 但更简洁
-            while let Ok(event) = normal_rx.recv().await {
-                let now_ms = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_millis() as u64)
-                    .unwrap_or(0);
-                mirror_normal.update_from_event(&event, now_ms);
+        let dedup_normal = Arc::clone(&dedup);
+        let normal_task = tokio::spawn(async move {
+            loop {
+                match normal_rx.recv().await {
+                    Ok(event) => {
+                        // Critical（6~7）膜档仅过滤非关键 Normal 广播；Critical mpsc 事件与
+                        // CapabilityFrozen 安全记账全厚度放行，避免探针正反馈失明（ADR-064 仅观测）。
+                        if !membrane_tier_rx.borrow().allows_normal_event(&event) {
+                            continue;
+                        }
+                        let now_ms = started_at.elapsed().as_millis() as u64;
+                        record_event_once(&mirror_normal, &dedup_normal, &event, now_ms);
+                    }
+                    Err(event_bus::EventBusError::SlowConsumerDropped { lag, .. }) => {
+                        tracing::warn!(lag, "免疫镜像订阅者滞后丢帧，继续消费");
+                    }
+                    Err(e) => {
+                        tracing::error!(error = %e, "免疫镜像订阅通道关闭，任务退出");
+                        break;
+                    }
+                }
             }
-            // 通道关闭或 Lagged,任务自然退出
         });
 
         // 注册三探针（固定 3 项,INV-10）
         let memory_probe = MemoryParadoxProbe::new(Arc::clone(&mirror));
         let reasoning_probe = ReasoningTrapProbe::new(Arc::clone(&mirror));
         let evolution_probe = EvolutionHackProbe::new(Arc::clone(&mirror));
+
+        // 显式 drop Arc<EventBus> 入参（订阅已建立，任务持有 Receiver 即可）
+        drop(event_bus);
 
         Ok(Self {
             probes: [
@@ -426,8 +555,9 @@ impl ImmuneSystem {
             stability_mirror: mirror,
             membrane: MembraneController::new(),
             cascade_risk: AtomicU32::new(0.0f32.to_bits()),
-            membrane_thickness: AtomicU8::new(0),
-            event_bus,
+            membrane_tier_tx,
+            membrane_adjust_lock: std::sync::Mutex::new(()),
+            tasks: vec![critical_task, normal_task],
         })
     }
 
@@ -441,39 +571,51 @@ impl ImmuneSystem {
     pub async fn assess_paradox_risk(&self) -> ParadoxRiskReport {
         use futures::stream::{FuturesUnordered, StreamExt};
 
-        // 并行执行三探针（FuturesUnordered,§4.1 通用约定）
+        // 并行执行三探针（FuturesUnordered）+ 整体 100ms deadline；
+        // 槽位下标 = 探针注册序（MemoryParadox→ReasoningTrap→EvolutionHack）。
         let mut futures = FuturesUnordered::new();
-        for probe in &self.probes {
-            futures.push(probe.detect());
+        for (idx, probe) in self.probes.iter().enumerate() {
+            let probe_type = probe.probe_type();
+            futures.push(async move { (idx, probe_type, probe.detect().await) });
         }
 
-        let mut reports: Vec<ParadoxReport> = Vec::with_capacity(3);
-        while let Some(report) = futures.next().await {
-            reports.push(report);
-        }
+        let mut slots: [Option<ParadoxReport>; 3] = [None, None, None];
+        let probe_types: [ImmuneProbeType; 3] = [
+            self.probes[0].probe_type(),
+            self.probes[1].probe_type(),
+            self.probes[2].probe_type(),
+        ];
 
-        // 按 ProbeType 排序确保报告顺序固定（便于测试断言）
-        reports.sort_by_key(|r| match r.probe_type {
-            ProbeType::MemoryParadox => 0,
-            ProbeType::ReasoningTrap => 1,
-            ProbeType::EvolutionHack => 2,
-        });
-
-        // 安全转换：长度必为 3（INV-10）
-        let reports_arr: [ParadoxReport; 3] = match reports.try_into() {
-            Ok(arr) => arr,
-            Err(_) => [
-                ParadoxReport::insufficient_data(ProbeType::MemoryParadox),
-                ParadoxReport::insufficient_data(ProbeType::ReasoningTrap),
-                ParadoxReport::insufficient_data(ProbeType::EvolutionHack),
-            ],
+        let collect = async {
+            while let Some((idx, _probe_type, report)) = futures.next().await {
+                if let Some(slot) = slots.get_mut(idx) {
+                    *slot = Some(report);
+                }
+            }
         };
+        let timed_out = tokio::time::timeout(
+            std::time::Duration::from_millis(IMMUNE_PROBE_DEADLINE_MS),
+            collect,
+        )
+        .await
+        .is_err();
+        if timed_out {
+            tracing::warn!(
+                deadline_ms = IMMUNE_PROBE_DEADLINE_MS,
+                "免疫探针评估超时，超时槽位以 insufficient_data 补齐"
+            );
+        }
 
-        // 计算级联风险
-        // WHY 使用 mirror.last_update_ts() 而非 SystemTime::now()：
-        //   budget_exceeded_recent_count 的时间坐标系需与事件注入时间戳一致。
-        //   详见 memory_paradox.rs detect() 中的同名注释。
-        let mirror_now_ms = self.stability_mirror.last_update_ts();
+        // 槽位按注册序输出；超时未完成槽位用 insufficient_data 补齐（保持 [ParadoxReport;3]）
+        let [s0, s1, s2] = slots;
+        let reports_arr: [ParadoxReport; 3] = [
+            s0.unwrap_or_else(|| ParadoxReport::insufficient_data(probe_types[0])),
+            s1.unwrap_or_else(|| ParadoxReport::insufficient_data(probe_types[1])),
+            s2.unwrap_or_else(|| ParadoxReport::insufficient_data(probe_types[2])),
+        ];
+
+        // 计算级联风险：10s 窗口以单调当前时间评估，无新事件时旧超支仍会按期滑出窗口。
+        let mirror_now_ms = self.stability_mirror.now_ms();
         let budget_recent = self
             .stability_mirror
             .budget_exceeded_recent_count(10_000, mirror_now_ms);
@@ -483,12 +625,11 @@ impl ImmuneSystem {
         self.cascade_risk
             .store(cascade.to_bits(), Ordering::Release);
 
-        // 膜厚自动调节（决策 7：cascade_risk > 0.7 → 增厚）
-        self.adjust_membrane(cascade);
+        // 膜厚自动调节（决策 7：cascade_risk > 0.7 → 增厚），直接取本次 CAS 的结果厚度
+        let thickness = self.adjust_membrane(cascade);
 
-        let thickness = self.membrane_thickness();
         // 报告时间戳使用 wall-clock（SystemTime::now()）记录评估发生的真实时刻,
-        // 与 budget_exceeded_recent_count 使用的 mirror 时间坐标系解耦
+        // 与 budget_exceeded_recent_count 使用的 mirror 单调时间坐标系解耦
         let report_ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
@@ -515,7 +656,7 @@ impl ImmuneSystem {
         if risk.cascade_risk > 0.7 {
             tracing::warn!(
                 cascade_risk = risk.cascade_risk,
-                membrane_thickness = self.membrane_thickness(),
+                membrane_thickness = self.membrane.thickness(),
                 "ImmuneSystem cascade triggered: membrane thickened"
             );
         }
@@ -536,9 +677,9 @@ impl ImmuneSystem {
         breakers.insert(breaker_id.to_string(), BREAKER_STATE_OPEN);
     }
 
-    /// 返回当前膜厚度（决策 1：membrane_thickness 接口）
+    /// 返回当前膜厚度（决策 1：membrane_thickness 接口，委托 `MembraneController` 唯一真值源）
     pub fn membrane_thickness(&self) -> u8 {
-        self.membrane_thickness.load(Ordering::Acquire)
+        self.membrane.thickness()
     }
 
     /// 返回当前级联风险评分 [0.0, 1.0]
@@ -560,25 +701,29 @@ impl ImmuneSystem {
     ///
     /// - cascade_risk > 0.7 → 增厚（min(7, +1)）
     /// - cascade_risk < 0.3 → 变薄（max(0, -1)）
-    fn adjust_membrane(&self, cascade: f32) {
-        let current = self.membrane_thickness.load(Ordering::Acquire);
-        let new = if cascade > 0.7 {
-            current.saturating_add(1).min(7)
-        } else if cascade < 0.3 {
-            current.saturating_sub(1)
-        } else {
-            current
-        };
-        if new != current {
-            self.membrane_thickness.store(new, Ordering::Release);
-            self.membrane.set_thickness(new);
+    fn adjust_membrane(&self, cascade: f32) -> u8 {
+        // 冷路径（每次探针评估/级联触发至多一次）串行化 CAS 与 watch 发布；
+        // 同步函数内不跨 await 持锁，Normal 消费热路径仅原子读 watch 值。
+        let _guard = self
+            .membrane_adjust_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let old = self.membrane.thickness();
+        let new = self.membrane.adjust_for_risk(cascade);
+        let old_tier = membrane::MembraneTier::from_thickness(old);
+        let new_tier = membrane::MembraneTier::from_thickness(new);
+        if new_tier != old_tier {
+            self.membrane_tier_tx.send_replace(new_tier);
+        }
+        if new != old {
             tracing::info!(
-                old = current,
+                old = old,
                 new = new,
                 cascade_risk = cascade,
                 "Membrane thickness adjusted"
             );
         }
+        new
     }
 }
 
@@ -612,54 +757,6 @@ pub fn compute_cascade_risk(
     let cascade = 0.5 * max_paradox + 0.3 * circuit_open_ratio + 0.2 * budget_term;
     cascade.clamp(0.0, 1.0)
 }
-
-// ============================================================
-// ImmuneSystemStatus — 免疫系统状态静态快照（Task 3.8:L10 → L8 向下依赖）
-// ============================================================
-
-/// 免疫系统状态静态快照（Task 3.8:L10 → L8 向下依赖）
-///
-/// 为 TUI ParliamentPanel 提供无需异步上下文的静态快照，
-/// 展示三探针（MemoryParadox/ReasoningTrap/EvolutionHack）状态、
-/// 级联风险评分与膜厚控制状态。
-///
-/// 真实免疫状态由 `ImmuneSystem::assess_paradox_risk` 运行时动态更新，
-/// 本函数为 TUI 面板提供占位快照，避免面板渲染阻塞。
-///
-/// TODO: v3.x 接入 RuntimeAuditor 实时采集后替换为真实 ImmuneSystem 状态。
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ImmuneSystemStatus {
-    /// 记忆悖论探针状态（paradox_rate 0.0-1.0）
-    pub memory_paradox_rate: f32,
-    /// 推理陷阱探针状态（paradox_rate 0.0-1.0）
-    pub reasoning_trap_rate: f32,
-    /// 进化黑客探针状态（paradox_rate 0.0-1.0）
-    pub evolution_hack_rate: f32,
-    /// 级联风险评分 [0.0, 1.0]
-    pub cascade_risk: f32,
-    /// 膜厚控制状态（0-7）
-    pub membrane_thickness: u8,
-    /// 断路器开放比例 [0.0, 1.0]
-    pub circuit_open_ratio: f32,
-}
-
-/// 返回免疫系统状态的静态快照（占位实现）
-pub fn immune_system_status() -> ImmuneSystemStatus {
-    // 占位:返回默认健康状态（真实状态由 ImmuneSystem::assess_paradox_risk 运行时产生）
-    ImmuneSystemStatus {
-        memory_paradox_rate: 0.0,
-        reasoning_trap_rate: 0.0,
-        evolution_hack_rate: 0.0,
-        cascade_risk: 0.0,
-        membrane_thickness: 0,
-        circuit_open_ratio: 0.0,
-    }
-}
-
-// ============================================================
-// 单元测试(ImmuneSystemStatus)
-// ============================================================
-// ============================================================
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
@@ -787,9 +884,9 @@ mod tests {
     fn test_compute_cascade_risk_zero_when_all_zero() {
         let mirror = StabilityMirror::new();
         let reports = [
-            ParadoxReport::insufficient_data(ProbeType::MemoryParadox),
-            ParadoxReport::insufficient_data(ProbeType::ReasoningTrap),
-            ParadoxReport::insufficient_data(ProbeType::EvolutionHack),
+            ParadoxReport::insufficient_data(ImmuneProbeType::MemoryParadox),
+            ParadoxReport::insufficient_data(ImmuneProbeType::ReasoningTrap),
+            ParadoxReport::insufficient_data(ImmuneProbeType::EvolutionHack),
         ];
         let risk = compute_cascade_risk(&reports, &mirror, 0);
         assert!(risk.abs() < 1e-6, "全零输入级联风险应为 0,实际 = {risk}");
@@ -806,23 +903,23 @@ mod tests {
         }
         let reports = [
             ParadoxReport {
-                probe_type: ProbeType::MemoryParadox,
+                probe_type: ImmuneProbeType::MemoryParadox,
                 paradox_rate: 1.0,
-                severity: types::Severity::Critical,
+                severity: types::ParadoxSeverity::Critical,
                 details: "max".into(),
                 insufficient_data: false,
             },
             ParadoxReport {
-                probe_type: ProbeType::ReasoningTrap,
+                probe_type: ImmuneProbeType::ReasoningTrap,
                 paradox_rate: 1.0,
-                severity: types::Severity::Critical,
+                severity: types::ParadoxSeverity::Critical,
                 details: "max".into(),
                 insufficient_data: false,
             },
             ParadoxReport {
-                probe_type: ProbeType::EvolutionHack,
+                probe_type: ImmuneProbeType::EvolutionHack,
                 paradox_rate: 1.0,
-                severity: types::Severity::Critical,
+                severity: types::ParadoxSeverity::Critical,
                 details: "max".into(),
                 insufficient_data: false,
             },
@@ -841,14 +938,14 @@ mod tests {
         // 仅 Memory paradox=0.6,其他 0
         let reports = [
             ParadoxReport {
-                probe_type: ProbeType::MemoryParadox,
+                probe_type: ImmuneProbeType::MemoryParadox,
                 paradox_rate: 0.6,
-                severity: types::Severity::Warning,
+                severity: types::ParadoxSeverity::Warning,
                 details: "mid".into(),
                 insufficient_data: false,
             },
-            ParadoxReport::insufficient_data(ProbeType::ReasoningTrap),
-            ParadoxReport::insufficient_data(ProbeType::EvolutionHack),
+            ParadoxReport::insufficient_data(ImmuneProbeType::ReasoningTrap),
+            ParadoxReport::insufficient_data(ImmuneProbeType::EvolutionHack),
         ];
         // 0.5*0.6 + 0.3*0 + 0.2*(3/10=0.3) = 0.3 + 0 + 0.06 = 0.36
         let risk = compute_cascade_risk(&reports, &mirror, 3);
@@ -864,5 +961,317 @@ mod tests {
         let mirror = StabilityMirror::new();
         assert_eq!(mirror.degradation_level(), 0);
         // INV-11：膜厚 ∈ [0, 7]（具体验证需 ImmuneSystem 实例）
+    }
+
+    fn assert_send_sync<T: Send + Sync>() {}
+
+    #[test]
+    fn immune_system_is_send_sync() {
+        assert_send_sync::<ImmuneSystem>();
+    }
+
+    #[tokio::test]
+    async fn immune_system_drop_aborts_tasks() {
+        let bus = Arc::new(EventBus::new());
+        let immune = ImmuneSystem::new(Arc::clone(&bus)).await.unwrap();
+        assert_eq!(immune.tasks.len(), 2, "Critical+Normal 双订阅任务");
+        let abort_handles: Vec<_> = immune.tasks.iter().map(|h| h.abort_handle()).collect();
+        drop(immune);
+        tokio::task::yield_now().await;
+        assert!(
+            abort_handles.iter().all(|h| h.is_finished()),
+            "Drop 后订阅任务必须中止（不泄漏）"
+        );
+    }
+
+    fn budget_exceeded_event() -> NexusEvent {
+        NexusEvent::BudgetExceeded {
+            metadata: nexus_events::EventMetadata::new("decb-governor"),
+            budget_type: "token".into(),
+            current: 100,
+            limit: 100,
+        }
+    }
+
+    fn cascade_report(cascade_risk: f32) -> ParadoxRiskReport {
+        ParadoxRiskReport {
+            reports: [
+                ParadoxReport::insufficient_data(ImmuneProbeType::MemoryParadox),
+                ParadoxReport::insufficient_data(ImmuneProbeType::ReasoningTrap),
+                ParadoxReport::insufficient_data(ImmuneProbeType::EvolutionHack),
+            ],
+            cascade_risk,
+            membrane_thickness: 0,
+            timestamp: 0,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn adjust_membrane_keeps_single_source_of_truth() {
+        let bus = Arc::new(EventBus::new());
+        let immune = ImmuneSystem::new(bus).await.unwrap();
+
+        immune.membrane.thicken();
+        assert_eq!(
+            immune.membrane_thickness(),
+            immune.membrane.thickness(),
+            "membrane_thickness() 必须委托 MembraneController 单一真值源"
+        );
+        assert_eq!(immune.membrane_thickness(), 1);
+
+        let immune = Arc::new(immune);
+        let mut handles = Vec::new();
+        for i in 0..16 {
+            let immune = Arc::clone(&immune);
+            handles.push(tokio::spawn(async move {
+                let risk = if i % 2 == 0 { 0.9 } else { 0.1 };
+                for _ in 0..25 {
+                    immune.trigger_cascade(cascade_report(risk)).await.unwrap();
+                }
+            }));
+        }
+        for handle in handles {
+            handle.await.unwrap();
+        }
+
+        assert_eq!(immune.membrane_thickness(), immune.membrane.thickness());
+        assert!(immune.membrane_thickness() <= membrane::MAX_MEMBRANE_THICKNESS);
+    }
+
+    #[tokio::test]
+    async fn out_of_order_event_does_not_rewind_budget_window() {
+        let mirror = Arc::new(StabilityMirror::new());
+        // 先注入 now = 100_000 的 BudgetExceeded，再注入乱序旧事件（10_000，相对 100_000 已过期）。
+        mirror.update_from_event(&budget_exceeded_event(), 100_000);
+        mirror.update_from_event(&budget_exceeded_event(), 10_000);
+
+        assert_eq!(
+            mirror.last_update_ts(),
+            100_000,
+            "乱序旧事件不得回拨镜像最后到达时间"
+        );
+        assert_eq!(
+            mirror.budget_exceeded_recent_count(60_000, mirror.last_update_ts()),
+            1,
+            "乱序旧事件不得回拨窗口时钟而复活已过期事件"
+        );
+
+        let probe = MemoryParadoxProbe::new(Arc::clone(&mirror));
+        let report = probe.detect().await;
+        assert!(
+            (report.paradox_rate - 0.05).abs() < 1e-6,
+            "60s 窗口只应计入最近 1 次超支（0.05），实际 = {}",
+            report.paradox_rate
+        );
+    }
+
+    #[tokio::test]
+    async fn critical_membrane_filters_nonessential_normal_events() {
+        use membrane::MembraneTier;
+
+        let bus = Arc::new(EventBus::new());
+        let immune = ImmuneSystem::new(Arc::clone(&bus)).await.unwrap();
+        for _ in 0..6 {
+            immune.trigger_cascade(cascade_report(0.9)).await.unwrap();
+        }
+        assert_eq!(immune.membrane_thickness(), 6);
+        assert_eq!(immune.membrane.tier(), MembraneTier::Critical);
+
+        // 非关键 Normal 广播：Critical 膜档下应被过滤，不得抬升降级层级。
+        bus.publish(NexusEvent::CsnSubstitutionTriggered {
+            metadata: nexus_events::EventMetadata::new("csn-substitutor"),
+            original_capability_id: "cap-1".into(),
+            substitute_id: "cap-sub-1".into(),
+            similarity_score: 0.9,
+            degradation_level: 4,
+        })
+        .await
+        .unwrap();
+        // 安全记账 Normal 事件：任何膜档均不得过滤。
+        bus.publish(NexusEvent::CapabilityFrozen {
+            metadata: nexus_events::EventMetadata::new("parliament"),
+            capability_id: "cap-1".into(),
+            reason: "red-team".into(),
+        })
+        .await
+        .unwrap();
+        // Critical mpsc 事件：任何膜档均须 100% 入镜像。
+        bus.publish(NexusEvent::SkepticVeto {
+            metadata: nexus_events::EventMetadata::new("parliament"),
+            quest_id: "q-1".into(),
+            veto_reason: "risk".into(),
+            frozen_capabilities: vec![],
+        })
+        .await
+        .unwrap();
+        bus.publish(NexusEvent::VetoOverridden {
+            metadata: nexus_events::EventMetadata::new("parliament"),
+            quest_id: "q-1".into(),
+            proposal_id: "p-1".into(),
+            veto_reason: "risk".into(),
+            override_reason: "approved".into(),
+            override_by: "admin".into(),
+        })
+        .await
+        .unwrap();
+        bus.publish(budget_exceeded_event()).await.unwrap();
+        bus.publish(NexusEvent::RedTeamAudit {
+            metadata: nexus_events::EventMetadata::new("parliament"),
+            vulnerability_type: "prompt_injection".into(),
+            failed_probes: 1,
+            total_probes: 4,
+            detection_rate: 0.25,
+            remediation_suggestion: "sanitize".into(),
+        })
+        .await
+        .unwrap();
+
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            loop {
+                let mirror = immune.stability_mirror();
+                // 注意：单调原点创建后首毫秒内到达的事件 last_update_ts() 合法为 0，
+                // 不能以 last_update_ts() > 0 作为到达判据，应直接检查窗口计数。
+                if mirror.skeptic_veto_count() >= 1
+                    && mirror.veto_overridden_count() >= 1
+                    && mirror.capability_frozen_count() >= 1
+                    && mirror.budget_exceeded_recent_count(10_000, mirror.now_ms()) >= 1
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            let m = immune.stability_mirror();
+            panic!(
+                "1s 内未全部入镜像: veto={}, override={}, frozen={}, last_ts={}",
+                m.skeptic_veto_count(),
+                m.veto_overridden_count(),
+                m.capability_frozen_count(),
+                m.last_update_ts()
+            );
+        });
+
+        let mirror = immune.stability_mirror();
+        assert_eq!(
+            mirror.degradation_level(),
+            0,
+            "Critical 膜档（6~7）必须过滤非关键 Normal 广播 CsnSubstitutionTriggered"
+        );
+        assert!(
+            mirror.capability_frozen_count() >= 1,
+            "CapabilityFrozen 不得被过滤"
+        );
+        assert!(mirror.skeptic_veto_count() >= 1, "SkepticVeto 不得被过滤");
+        assert!(
+            mirror.veto_overridden_count() >= 1,
+            "VetoOverridden 不得被过滤"
+        );
+        assert!(
+            mirror.budget_exceeded_recent_count(10_000, mirror.now_ms()) >= 1,
+            "BudgetExceeded 不得被过滤"
+        );
+    }
+
+    #[test]
+    fn event_id_dedup_marks_once_and_evicts_oldest() {
+        let mut dedup = EventIdDedup::new(2);
+        let a = Uuid::now_v7();
+        let b = Uuid::now_v7();
+        let c = Uuid::now_v7();
+        assert!(dedup.mark_if_new(a));
+        assert!(!dedup.mark_if_new(a), "同一 event_id 第二次应判重复");
+        assert!(dedup.mark_if_new(b));
+        assert!(dedup.mark_if_new(c), "容量满后插入新 id");
+        assert!(dedup.mark_if_new(a), "被淘汰的旧 id 不再判重复");
+        assert!(!dedup.mark_if_new(c));
+    }
+
+    fn skeptic_veto_event(quest_id: &str) -> NexusEvent {
+        NexusEvent::SkepticVeto {
+            metadata: nexus_events::EventMetadata::new("parliament"),
+            quest_id: quest_id.into(),
+            veto_reason: "risk".into(),
+            frozen_capabilities: vec![],
+        }
+    }
+
+    #[tokio::test]
+    async fn double_channel_critical_event_counted_once() {
+        let bus = Arc::new(EventBus::new());
+        let immune = ImmuneSystem::new(Arc::clone(&bus)).await.unwrap();
+
+        bus.publish(skeptic_veto_event("q-dedup-1")).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            loop {
+                if immune.stability_mirror().skeptic_veto_count() >= 1 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("SkepticVeto 应进入镜像");
+
+        // 给另一通道充足排空时间：同一 event_id 经 mpsc + broadcast 只计一次
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(
+            immune.stability_mirror().skeptic_veto_count(),
+            1,
+            "同一 Critical 事件双通道到达只能计数一次"
+        );
+
+        bus.publish(skeptic_veto_event("q-dedup-2")).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            loop {
+                if immune.stability_mirror().skeptic_veto_count() >= 2 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("第二个不同事件应计数");
+
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(
+            immune.stability_mirror().skeptic_veto_count(),
+            2,
+            "不同 event_id 应各计一次"
+        );
+    }
+
+    #[tokio::test]
+    async fn critical_membrane_events_bypass_filter_after_dedup() {
+        use membrane::MembraneTier;
+
+        let bus = Arc::new(EventBus::new());
+        let immune = ImmuneSystem::new(Arc::clone(&bus)).await.unwrap();
+        for _ in 0..6 {
+            immune.trigger_cascade(cascade_report(0.9)).await.unwrap();
+        }
+        assert_eq!(immune.membrane.tier(), MembraneTier::Critical);
+
+        bus.publish(skeptic_veto_event("q-dedup-critical"))
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            loop {
+                if immune.stability_mirror().skeptic_veto_count() >= 1 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("Critical 膜档下 SkepticVeto 仍须入镜像");
+
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(
+            immune.stability_mirror().skeptic_veto_count(),
+            1,
+            "Critical 膜档下同一事件同样只计一次"
+        );
     }
 }

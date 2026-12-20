@@ -14,9 +14,34 @@
 use crate::error::SchedError;
 use crate::scheduler::PeerScheduler;
 use crate::types::{
-    ClaimOutcome, DenyReason, Lease, RenewOutcome, ShouldRunVerdict, TaskId, TodoClaim,
+    ClaimOutcome, DenyReason, Priority, Quota, RenewOutcome, ShouldRunVerdict, TaskId, TodoClaim,
 };
 use serde::{Deserialize, Serialize};
+
+/// claim 决策的完整输入摘要（旧日志缺省时回退历史默认值）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ShadowClaimInput {
+    /// 申请优先级。
+    pub priority: Priority,
+    /// 预估执行时长（ms）。
+    pub est_duration_ms: u64,
+    /// 申请配额。
+    pub quota: Quota,
+    /// 相对 ShadowScheduler 创建时刻的决策时间（ms，确定性回放用）。
+    #[serde(default)]
+    pub elapsed_ms: u64,
+}
+
+impl Default for ShadowClaimInput {
+    fn default() -> Self {
+        Self {
+            priority: Priority::Medium,
+            est_duration_ms: 10_000,
+            quota: Quota::default(),
+            elapsed_ms: 0,
+        }
+    }
+}
 
 /// 影子决策条目 — 输入 + 输出完整快照（可回放的最小闭环）
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -27,6 +52,9 @@ pub enum ShadowDecision {
         task_id: TaskId,
         /// 申请 peer
         peer_id: String,
+        /// 完整输入快照；旧日志缺失时为 None，回放报告为不可精确回放
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input: Option<ShadowClaimInput>,
         /// 决策输出
         outcome: ShadowClaimOutcome,
     },
@@ -34,6 +62,12 @@ pub enum ShadowDecision {
     Renew {
         /// 任务 ID
         task_id: TaskId,
+        /// 续期请求 peer（旧日志缺省）
+        #[serde(default)]
+        peer_id: Option<String>,
+        /// 相对调度器创建时刻的决策时间（ms）。
+        #[serde(default)]
+        elapsed_ms: u64,
         /// 结果
         outcome: RenewOutcome,
     },
@@ -43,6 +77,9 @@ pub enum ShadowDecision {
         task_id: TaskId,
         /// 目标 peer
         to_peer: String,
+        /// 相对调度器创建时刻的决策时间（ms）。
+        #[serde(default)]
+        elapsed_ms: u64,
         /// 结果
         ok: bool,
     },
@@ -50,6 +87,9 @@ pub enum ShadowDecision {
     ShouldRun {
         /// 任务 ID
         task_id: TaskId,
+        /// 相对调度器创建时刻的决策时间（ms）。
+        #[serde(default)]
+        elapsed_ms: u64,
         /// 裁决
         verdict: ShouldRunVerdict,
     },
@@ -170,73 +210,110 @@ impl ShadowLog {
             .collect()
     }
 
-    /// 回放 — 逐条重放并逐位比对
-    ///
-    /// 回放语义:以重放模式构造的影子调度器（`ShadowReplayScheduler`）消费日志。
-    /// **良构决策序列**下每条输出与原始日志逐位一致（Ω₂ 确定性;W16 门禁 100% 可回放）。
-    /// 良构 = claim 内部必授予 ∧ renew 由原持有者发起 ∧ handoff 移交具名 peer ∧ 租约未过期。
-    ///
-    /// WHY 断言带前置条件（2026-09-21 由 `tests/proptest.rs` 两个见证测试量出,非推断）:
-    /// 重放侧是**独立状态机**——claim 恒回 `ShadowReject`、handoff 恒 `Ok`、
-    /// `should_run` 只看本次重放是否出现过 claim。故以下四类决策必然不可复现:
-    /// ① 内部以非 `ShadowReject` 原因拒绝的 claim（配额/独占/时长）;
-    /// ② 重放侧查无此任务的 renew（内部 `Err` 被降级记为 `NotRenewable`）;
-    /// ③ 内部失败的 handoff;④ 租约被 `HANDOFF` 哨兵释放后的 should_run。
-    /// 它们被计入 `ReplayReport::mismatched` 而非静默丢弃 ⇒ 门禁失败是响亮的。
+    /// 回放 — 兼容入口；`original` 参数只为接口兼容保留，不参与重放状态。
+    /// 规范入口为 [`Self::replay_deterministic`]。
     #[must_use]
     pub fn replay(&self, original: &dyn PeerScheduler) -> ReplayReport {
+        let _ = original;
+        self.replay_deterministic()
+    }
+
+    /// 确定性回放 — 用独立生产控制面逐条重放并逐位比对。
+    ///
+    /// 旧日志缺输入（`None`）或无法构造时间时计入 `unreplayable` 并置
+    /// `replayable=false`，不静默按默认值重放。
+    #[must_use]
+    pub fn replay_deterministic(&self) -> ReplayReport {
         let snap = self.snapshot();
         let mut matched = 0usize;
         let mut mismatched = 0usize;
-        // 重放用独立调度器（不污染原调度器状态）
-        let replay_sched = ShadowReplayScheduler::new();
+        let mut unreplayable = 0usize;
+        // 重放用独立调度器（不污染原调度器状态），复用同一控制面实现。
+        let replay_sched = crate::scheduler::SimplePeerScheduler::new();
+        let replay_base = std::time::Instant::now();
+        let at =
+            |elapsed_ms: u64| replay_base.checked_add(std::time::Duration::from_millis(elapsed_ms));
         for entry in &snap {
-            let ok = match entry {
+            let ok: Option<bool> = match entry {
                 ShadowDecision::Claim {
                     task_id,
                     peer_id,
+                    input,
                     outcome,
                 } => {
-                    let claim = TodoClaim::new(
-                        task_id.to_string(),
-                        peer_id.clone(),
-                        crate::types::Priority::Medium,
-                        10_000,
-                    );
-                    let actual = replay_sched.claim(&claim);
-                    let expected = shadow_claim_outcome_of(outcome);
-                    // 重放侧以 ShadowReject 表达「授予」决策（影子语义:不真正授予）
-                    let expected_replay = match expected {
-                        ClaimOutcome::Granted(_) => ClaimOutcome::Denied(DenyReason::ShadowReject),
-                        other => other,
+                    let Some(input) = input else {
+                        unreplayable += 1;
+                        continue;
                     };
-                    actual == expected_replay
+                    match at(input.elapsed_ms) {
+                        Some(now) => {
+                            let claim = TodoClaim {
+                                task_id: task_id.clone(),
+                                peer_id: peer_id.clone(),
+                                priority: input.priority,
+                                est_duration_ms: input.est_duration_ms,
+                                quota: input.quota,
+                            };
+                            let actual = replay_sched.claim_at(&claim, now);
+                            Some(match (outcome, actual) {
+                                (
+                                    ShadowClaimOutcome::Granted { duration_ms },
+                                    ClaimOutcome::Granted(lease),
+                                ) => lease.duration_ms == *duration_ms,
+                                (
+                                    ShadowClaimOutcome::Denied(expected),
+                                    ClaimOutcome::Denied(actual),
+                                ) => expected == &actual,
+                                _ => false,
+                            })
+                        }
+                        None => None,
+                    }
                 }
-                ShadowDecision::Renew { task_id, outcome } => replay_sched
-                    .renew_lease(task_id, "replay")
-                    .map(|o| o == *outcome)
-                    .unwrap_or(false),
+                ShadowDecision::Renew {
+                    task_id,
+                    peer_id,
+                    elapsed_ms,
+                    outcome,
+                } => {
+                    let Some(peer_id) = peer_id else {
+                        unreplayable += 1;
+                        continue;
+                    };
+                    at(*elapsed_ms).map(|now| {
+                        replay_sched
+                            .renew_lease_at(task_id, peer_id, now)
+                            .map(|o| o == *outcome)
+                            .unwrap_or(*outcome == RenewOutcome::NotRenewable)
+                    })
+                }
                 ShadowDecision::Handoff {
                     task_id,
                     to_peer,
+                    elapsed_ms,
                     ok,
-                } => replay_sched.handoff(task_id, to_peer).is_ok() == *ok,
-                ShadowDecision::ShouldRun { task_id, verdict } => {
-                    replay_sched.should_run(task_id) == *verdict
+                } => at(*elapsed_ms)
+                    .map(|now| replay_sched.handoff_at(task_id, to_peer, now).is_ok() == *ok),
+                ShadowDecision::ShouldRun {
+                    task_id,
+                    elapsed_ms,
+                    verdict,
+                } => {
+                    at(*elapsed_ms).map(|now| replay_sched.should_run_at(task_id, now) == *verdict)
                 }
             };
-            if ok {
-                matched += 1;
-            } else {
-                mismatched += 1;
+            match ok {
+                Some(true) => matched += 1,
+                Some(false) => mismatched += 1,
+                None => unreplayable += 1,
             }
         }
-        // 与原调度器比对:同输入同输出（双跑验证,Ω₂）
-        let _ = original;
         ReplayReport {
             total: snap.len(),
             matched,
             mismatched,
+            unreplayable,
+            replayable: unreplayable == 0,
         }
     }
 }
@@ -250,6 +327,10 @@ pub struct ReplayReport {
     pub matched: usize,
     /// 不一致条目
     pub mismatched: usize,
+    /// 缺少输入而不可精确回放的条目
+    pub unreplayable: usize,
+    /// 是否全部条目均具备完整输入可重放
+    pub replayable: bool,
 }
 
 impl ReplayReport {
@@ -273,6 +354,8 @@ pub struct ShadowScheduler<T: PeerScheduler> {
     inner: T,
     /// 决策日志（append-only）
     log: ShadowLog,
+    /// 相对时间基准。
+    created_at: std::time::Instant,
 }
 
 impl<T: PeerScheduler> ShadowScheduler<T> {
@@ -282,6 +365,7 @@ impl<T: PeerScheduler> ShadowScheduler<T> {
         Self {
             inner,
             log: ShadowLog::new(),
+            created_at: std::time::Instant::now(),
         }
     }
 
@@ -289,6 +373,10 @@ impl<T: PeerScheduler> ShadowScheduler<T> {
     #[must_use]
     pub fn log(&self) -> &ShadowLog {
         &self.log
+    }
+
+    fn elapsed_ms(&self) -> u64 {
+        self.created_at.elapsed().as_millis() as u64
     }
 }
 
@@ -304,6 +392,12 @@ impl<T: PeerScheduler> PeerScheduler for ShadowScheduler<T> {
         self.log.push(ShadowDecision::Claim {
             task_id: claim.task_id.clone(),
             peer_id: claim.peer_id.clone(),
+            input: Some(ShadowClaimInput {
+                priority: claim.priority,
+                est_duration_ms: claim.est_duration_ms,
+                quota: claim.quota,
+                elapsed_ms: self.elapsed_ms(),
+            }),
             outcome: shadow_outcome,
         });
         // 影子期:即使内部授予也对外 ShadowReject（只决策不执行）
@@ -318,6 +412,8 @@ impl<T: PeerScheduler> PeerScheduler for ShadowScheduler<T> {
         let outcome = real.clone().unwrap_or(RenewOutcome::NotRenewable);
         self.log.push(ShadowDecision::Renew {
             task_id: TaskId::from(task_id),
+            peer_id: Some(peer_id.to_string()),
+            elapsed_ms: self.elapsed_ms(),
             outcome,
         });
         real
@@ -329,6 +425,7 @@ impl<T: PeerScheduler> PeerScheduler for ShadowScheduler<T> {
         self.log.push(ShadowDecision::Handoff {
             task_id: TaskId::from(task_id),
             to_peer: to_peer.to_string(),
+            elapsed_ms: self.elapsed_ms(),
             ok,
         });
         real
@@ -338,6 +435,7 @@ impl<T: PeerScheduler> PeerScheduler for ShadowScheduler<T> {
         let v = self.inner.should_run(task_id);
         self.log.push(ShadowDecision::ShouldRun {
             task_id: TaskId::from(task_id),
+            elapsed_ms: self.elapsed_ms(),
             verdict: v,
         });
         v
@@ -346,83 +444,6 @@ impl<T: PeerScheduler> PeerScheduler for ShadowScheduler<T> {
     fn lease_count(&self) -> usize {
         // 影子期不产生租约,恒 0（只决策不执行）
         0
-    }
-}
-
-/// 回放专用调度器 — 独立状态机消费日志（不污染原调度器）
-///
-/// 语义对齐:影子期 claim 一律 ShadowReject,回放同口径。
-#[derive(Debug, Default)]
-struct ShadowReplayScheduler {
-    /// 回放状态:任务 → 有效标志（should_run 依赖）
-    tasks: std::sync::RwLock<std::collections::HashMap<TaskId, bool>>,
-}
-
-impl ShadowReplayScheduler {
-    #[must_use]
-    fn new() -> Self {
-        Self::default()
-    }
-}
-
-impl PeerScheduler for ShadowReplayScheduler {
-    fn claim(&self, claim: &TodoClaim) -> ClaimOutcome {
-        // 回放口径:影子期不真正授予,记录任务存在性（should_run 依赖）
-        self.tasks
-            .write()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(claim.task_id.clone(), true);
-        ClaimOutcome::Denied(DenyReason::ShadowReject)
-    }
-
-    fn renew_lease(&self, task_id: &str, _peer_id: &str) -> Result<RenewOutcome, SchedError> {
-        // 回放口径:任务存在即可续（影子期续期成功语义）
-        if self
-            .tasks
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .contains_key(task_id)
-        {
-            Ok(RenewOutcome::Renewed)
-        } else {
-            Err(SchedError::TaskNotFound(TaskId::from(task_id)))
-        }
-    }
-
-    fn handoff(&self, _task_id: &str, _to_peer: &str) -> Result<(), SchedError> {
-        // 回放口径:影子期 handoff 成功（不维护真实状态）
-        Ok(())
-    }
-
-    fn should_run(&self, task_id: &str) -> ShouldRunVerdict {
-        if self
-            .tasks
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .contains_key(task_id)
-        {
-            ShouldRunVerdict::Run
-        } else {
-            ShouldRunVerdict::NoActionableWork
-        }
-    }
-
-    fn lease_count(&self) -> usize {
-        0
-    }
-}
-
-/// 辅助:ShadowClaimOutcome → ClaimOutcome（回放比对用）
-fn shadow_claim_outcome_of(o: &ShadowClaimOutcome) -> ClaimOutcome {
-    match o {
-        ShadowClaimOutcome::Granted { duration_ms } => ClaimOutcome::Granted(Lease {
-            task_id: TaskId::from(""),
-            peer_id: String::new(),
-            lease_until: std::time::Instant::now(),
-            renewable: true,
-            duration_ms: *duration_ms,
-        }),
-        ShadowClaimOutcome::Denied(r) => ClaimOutcome::Denied(*r),
     }
 }
 
@@ -489,6 +510,7 @@ mod tests {
         for i in 0..5 {
             log.push(ShadowDecision::ShouldRun {
                 task_id: TaskId::from(format!("t{i}").as_str()),
+                elapsed_ms: 0,
                 verdict: ShouldRunVerdict::Run,
             });
         }
@@ -517,10 +539,12 @@ mod tests {
         let log = ShadowLog::with_capacity(0);
         log.push(ShadowDecision::ShouldRun {
             task_id: TaskId::from("t0"),
+            elapsed_ms: 0,
             verdict: ShouldRunVerdict::Run,
         });
         log.push(ShadowDecision::ShouldRun {
             task_id: TaskId::from("t1"),
+            elapsed_ms: 0,
             verdict: ShouldRunVerdict::Run,
         });
         assert_eq!(log.len(), 1);
@@ -559,10 +583,37 @@ mod tests {
         let d = ShadowDecision::Claim {
             task_id: "t1".into(),
             peer_id: "p1".into(),
+            input: Some(ShadowClaimInput::default()),
             outcome: ShadowClaimOutcome::Denied(DenyReason::QuotaExceeded),
         };
         let json = serde_json::to_string(&d).expect("编码必须成功");
         let back: ShadowDecision = serde_json::from_str(&json).expect("解码必须成功");
         assert_eq!(back, d, "序列化往返必须逐位一致");
+    }
+
+    #[test]
+    fn legacy_log_without_claim_input_reports_not_replayable() {
+        let modern = ShadowDecision::Claim {
+            task_id: "t1".into(),
+            peer_id: "p1".into(),
+            input: Some(ShadowClaimInput::default()),
+            outcome: ShadowClaimOutcome::Granted { duration_ms: 1000 },
+        };
+        let mut value = serde_json::to_value(&modern).unwrap();
+        value
+            .get_mut("Claim")
+            .and_then(|v| v.as_object_mut())
+            .unwrap()
+            .remove("input");
+        let legacy: ShadowDecision = serde_json::from_value(value).unwrap();
+        assert!(matches!(legacy, ShadowDecision::Claim { input: None, .. }));
+
+        let log = ShadowLog::new();
+        log.push(legacy);
+        let report = log.replay(&SimplePeerScheduler::new());
+        assert_eq!(report.total, 1);
+        assert_eq!(report.unreplayable, 1);
+        assert_eq!(report.mismatched, 0);
+        assert!(!report.replayable);
     }
 }

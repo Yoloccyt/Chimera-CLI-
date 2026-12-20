@@ -1,0 +1,22 @@
+# rust-ci-setup — ci.yml 7 个 job 共用的 Rust 工具链 setup（A-27 抽公共 action）
+#
+# 版本语义与抽取前逐字一致：dtolnay/rust-toolchain@1.97.1（各 workflow 已钉定）。
+# components 为空时走无 components 的裸安装分支（doctest/loom 两个 job 的历史形态）。
+name: rust-ci-setup
+description: Setup pinned Rust toolchain 1.97.1 (optional components) for ci.yml jobs
+inputs:
+  components:
+    description: rustup components（空格分隔，如 "rustfmt clippy"；空=裸安装）
+    required: false
+    default: ""
+runs:
+  using: composite
+  steps:
+    - name: Setup Rust 1.97.1 (with components)
+      if: inputs.components != ''
+      uses: dtolnay/rust-toolchain@1.97.1
+      with:
+        components: ${{ inputs.components }}
+    - name: Setup Rust 1.97.1 (bare)
+      if: inputs.components == ''
+      uses: dtolnay/rust-toolchain@1.97.1

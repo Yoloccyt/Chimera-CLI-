@@ -45,6 +45,8 @@ chimera-tui|v3_output_bench|dev-only|v3 输出渲染补充基准,主链已注册
 # G-01/G-02 报红。两者 Cargo.toml 注释/文件自述均有明确用途且无 SLO 阈值,故登记 dev-only。
 chimera-tui|curator_bench|dev-only|FC-2(ADR-081) /compact 上下文策展端到端耗时基线(五段分类 + 0-1 背包 + 抽取式摘要,500/5000 条会话规模),无 SLO 阈值
 chimera-tui|v3_frame_clone_cost_bench|dev-only|零拷贝重构回归守卫:量化每帧整帧克隆代价(全量帧 3→1 / 静默帧 1→0),防止回归重引入 clone,无 SLO 阈值;来源 PS-1 渲染零拷贝批次,ADR 号待补
+# repo-wiki|e2e_parallel 与 repo-wiki|knn_parallel 两行已删除(2026-11-27,A13)：
+#   两个 bench 文件均已不存在，登记不得比实体活得更久；KNN 主链由 wiki_knn_slo 守护。
 # 2026-09-12 补登记(架构方向 H-b 前提量化):报告原提案主张"DataSnapshot 每 250ms
 # 无条件全量重建(≥8 Vec)构成性能债",但该主张从未量化。本 bench 用公开类型复现各
 # 分量并实测,结论为**否决**:单次 tick 重建合计 540ns(4Hz = 2.2µs/s,占 250ms 预算
@@ -61,8 +63,6 @@ chimera-tui|snapshot_rebuild_cost_bench|dev-only|H-b 前提量化与反证据基
 chimera-tui|tui_update_cost_bench|dev-only|消费侧 update() 成本基线:revision 短路 5ns vs 全量对齐 33.9µs(真实规模快照,headless TestBackend 无终端依赖),支撑感知延迟路径裁定,无 SLO 阈值
 chtc-bridge|bridge_benchmark|dev-only|CHTC 桥接开发验证基准
 cmt-tiering|pragma_capable_bench|dev-only|PixelRAG 能力探测开发基准
-cmt-tiering|rl_migration_bench|dev-only|RL 迁移路径实验(RL 闸门:仅规划外观)基准
-cmt-tiering|rl_replay_sample|dev-only|RL 采样实验基准,规格未冻结
 csn-substitutor|substitutor_benchmark|dev-only|替换器语义测量基准(主链已有 degradation_chain)
 decay-engine|decay_parallel|dev-only|衰减并行路径补充基准,无独立 SLO
 decb-governor|budget_compute|dev-only|预算计算开发基准
@@ -76,11 +76,11 @@ event-bus|tui_action_dispatch_bench|dev-only|TUI 动作分发基准,功能层无
 #   + faae_scoring/faae_hot_scoring 两阈值键(静默 median ×2.5);
 #   并发组 faae_concurrent_route 阈值待 CI 首跑数据校准(不假锁)。
 #   删除一行 = 该 bench 升格为受门禁守护 —— 本文件自订约定。
-faae-router|operator_select|dev-only|算子选择开发基准
 faae-router|route|dev-only|路由热路径补充开发基准
 gqep-executor|dispatch_borrowed_chain|dev-only|ADR-249 否决裁决的同轮对照基准(owned vs borrowed,保留供复现与重评估)
 gsoe-evolution|channel_b_benchmark|dev-only|Channel-B 进化通道实验基准
 gsoe-evolution|evolution_benchmark|dev-only|进化引擎整体开发基准
+gsoe-evolution|operator_select|dev-only|四算子选择开发基准(A9 从 faae-router 归位 gsoe-evolution)
 hcw-window|parallel_compress|dev-only|并行压缩补充基准
 hcw-window|shadow_recall_1m|dev-only|1M 影子召回压力开发基准
 hcw-window|streaming_fill|dev-only|流式填充开发基准
@@ -105,12 +105,9 @@ parliament|variant_route|dev-only|变体路由实验基准
 pvl-layer|gtpo_rlvr_bench|dev-only|RL 变体训练前端基准(RL 闸门:仅规划外观)
 qeep-protocol|protocol_bench|dev-only|QEEP 协议基准,功能层无契约
 quest-engine|ttg_select|dev-only|任务标签组选择开发基准
-repo-wiki|e2e_parallel|dev-only|检索 E2E 并行开发基准
 repo-wiki|fts_bench|dev-only|全文检索 FTS 开发基准
-repo-wiki|knn_parallel|dev-only|KNN 并行基准(主链已由 wiki_knn_slo 守护)
 repo-wiki|store_bench|dev-only|存储层开发基准
 scc-cache|semantic_cache_bench|dev-only|语义缓存整体基准
-scc-cache|wal_recovery|dev-only|缓存 WAL 恢复开发基准(mcp-mesh 已有同名下界)
 seccore|asa_audit|dev-only|ASA 审计链路开发基准
 seccore|gvisor_bench|dev-only|gVisor 沙箱探针基准
 sesa-router|router_benchmark|dev-only|SESA 路由整体基准
@@ -120,5 +117,8 @@ ssra-fusion|fusion_benchmark|dev-only|融合层整体基准
 scc-cache|lru_select_victim|dev-only|R11 W2e(ADR-295)LRU 规模标定产物——一次性裁决数据(256/4096 µs 级实测 13.22/337.55µs),非契约面;重开条件=容量≥4096 部署形态需门控时升格 run_bench
 gqep-executor|plan_dag_skew|dev-only|R12 W0(ADR-296) 偏斜 DAG 基线——既有 toolplan_layers 只测单层,结构上测不出层间 barrier 把长尾放大到整个后代的代价;重开条件=W4 就绪派发落地且偏斜实测显著后按 CI 首跑校准升格 registered
 gqep-executor|sched_plane|dev-only|R12 W0(ADR-296) 跨面过订阅基线——四面各 8 路 vs 共享 8 路预算的在飞峰值与 makespan;bench 内最小复刻,不引用 W6 才落地的 ResourceGovernor;重开条件=W6 治理器接线后按实测升格 registered
+gqep-executor|budget_overhead|dev-only|ADR-333 §5 步骤 6 仲裁面热路径开销基准——try_acquire/release 裸循环 + 注入仲裁面的 scheduler acquire/release 结构判据(在飞 ≤ total);<5µs/许可阈值待 CI bench_check 定标后升格 registered
 mlc-engine|l2_lock_contention|dev-only|R12 W2-2(ADR-297 邻接) 锁竞争取证基准——以 try_write 成功率证明评分期间写锁空出,并记录写者 p95 随读者数的劣化;非契约面;重开条件=读锁竞争进入生产 p95 观测面时升格 run_bench
 hcw-window|assembly_dedup|dev-only|本 Spec D0-1 生产压缩率基准——固定 200 条/60% 冗余语料,启动即断言 original/used≥2.5;非契约面;重开条件=A5 压缩率门进入 CI 后升格 registered
+repo-wiki|hnsw_rebuild_scale|dev-only|L5 重建规模基准(6 档 1K~100K × Inline/Rayon 归因)——H6「Rayon 分支零数据并行」命题的量化取证(store/hnsw.rs:265 单闭包 ⇒ batch.rs:44 n=1);无 SLO 契约;50K/100K 档需 CHIMERA_HNSW_REBUILD_BENCH_FULL=1(峰值 0.71/1.15 GiB);ADR-358 待立;重开条件=重建耗时进入生产 SLO 观测面时升格 run_bench
+nexus-compute|hnsw_parallel_insert|dev-only|H6 量化对照(逐条 upsert vs insert_batch vs hnsw_rs::parallel_insert @10K/100K)——一次性裁决数据,裁决口径 speedup_A_over_B<1.5 即否决;B 臂为裸图不含映射/墓碑/锁开销故加速比是上界;另涉 bridge/mod.rs:27-33 的 hnsw_rs 全局池例外未裁决;ADR-358 待立;重开条件=H6 立项并解决池例外后升格 run_bench

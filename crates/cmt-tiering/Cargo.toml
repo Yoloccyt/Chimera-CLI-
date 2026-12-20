@@ -5,40 +5,48 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-# L1 Core:EventBus 跨层通信,发布 CapabilityTiered 事件(Week 3 Task 6 新增)
+# L1 Core:EventBus 跨层通信
+# WHY ADR-328 W2-1/W2-2:四层机器与 LSCT 退场后本 crate 不再发布任何 NexusEvent
+# (变体本身按硬红线不删,但生产构造点已归零),event-bus 依赖现仅由 error.rs 的
+# `From<EventBusError>` 错误转换占用 —— 保留是因该转换仍是本 crate 的公开错误面。
 event-bus = { workspace = true }
-# ADR-322:L0-B 事件目录(NexusEvent + payloads + EventTopic);直连此处,不再经 event-bus 的 compat-2x re-export
-nexus-events = { workspace = true }
 # L1 Core:nexus-core(SubTask 21.2 — 共享 sqlite_pragma 模块,消除 PRAGMA 重复实现)
 nexus-core = { workspace = true }
 # L0 Contracts:八维度奖励权重接入(Milestone D-2e,RLVR 层权重 × RewardLayer)
 # WHY L3→L0(§2.2 依赖铁律):分层奖励接入需消费 RewardSpec 权重表
 nexus-contracts = { workspace = true }
-# Warm/Cold 层 SQLite 持久化(WAL 模式与附加数据库,避免新依赖)
+# SQLite 持久化(经验卡片表 + 五复合索引,WAL 模式与附加数据库,避免新依赖)
+# WHY ADR-328 W2-1:原注释指向的「Warm/Cold 层」已退场,现存唯一消费者是
+# experience_card_storage.rs(经验卡片 SQLite 落库)。
 rusqlite = { workspace = true }
-# Hot 层线程安全分片锁(支持并发读写)
+# 线程安全分片锁(经验卡片热缓存,支持并发读写)
 dashmap = { workspace = true }
 # 序列化:条目持久化与事件 payload
 serde = { workspace = true }
 serde_json = { workspace = true }
 # MessagePack:经验卡片 metadata 与训练证据载荷序列化(ADR-004,experience_card_storage)
 rmp-serde = { workspace = true }
-# rand:分层经验回放池均匀采样(polish-v2.7 P4-2,rl_replay_pool)
-# WHY workspace 已声明:omega-learner 回放池同款采样需求,统一版本
-rand = { workspace = true }
 # 库层错误类型标准(§4.1:库层用自定义 thiserror enum)
 thiserror = { workspace = true }
 # 时间戳:CapabilityEntry 访问时间与衰减计算
 chrono = { workspace = true }
-# 异步运行时与 spawn_blocking(Cold/Ice 层文件 I/O 包装)
-tokio = { workspace = true }
 # 结构化日志(操作追踪与调试)
 tracing = { workspace = true }
-# (ADR-193 架构减法)原 `lsct-tiering` 同层生产边随整并退役:
-# LSCT 策略层现为 src/lsct/ 子模块,依赖集(tokio/serde/thiserror/tracing/
-# dashmap/event-bus)全部为本清单既有项,零新增。
+# ADR-328 S5-6（2026-11-21）：生产面 `tokio` 依赖随阻塞桥收敛 L1 而摘除——
+# 11 处 `tokio::task::spawn_blocking` 全部改为 `nexus_core::io_dispatch::run_blocking`
+# 薄适配（降级逻辑单一真值源在 L1）⇒ 生产代码零 tokio 引用;
+# `#[tokio::test]` 仍需 runtime ⇒ tokio 迁入下方 [dev-dependencies]（仅测试面）。
+# 副作用红利：G-30/G-31 的「声明未用」判据自证通过。
 
 [dev-dependencies]
+# 测试运行时（#[tokio::test];生产面已无 tokio 引用,见上 S5-6 注）
+tokio = { workspace = true }
+# ADR-328 W2-1/W2-2 退场后随面删除的两条依赖:
+#   - `nexus-events`:四层/LSCT 的事件构造点全部退场 ⇒ 生产零引用(G-31 判为幽灵依赖)
+#   - `rand`:唯一消费者是已退场的 `rl_replay_pool`(分层经验回放池采样)⇒ 生产零引用
+#     (G-31 只覆盖内部 workspace 依赖,故这条外部依赖由本次删除连带发现并一并摘除)
+# LSCT 策略层(tokio/serde/thiserror/tracing/dashmap/event-bus)依赖集全部为本清单既有项。
+
 # 测试用临时文件/目录(跨平台安全),用于 Warm/Cold/Ice 层持久化测试
 tempfile = { workspace = true }
 # 基准测试框架(SubTask 11.1:Week 3 复审扩展)
@@ -47,27 +55,12 @@ criterion = { workspace = true }
 proptest = { workspace = true }
 
 [[bench]]
-name = "hot_lru"
-harness = false
-
-[[bench]]
 name = "pragma_capable_bench"
 harness = false
 
-# closure Stage C-12:分层回放池采样基准(ADR-049,分层 vs 均匀采样开销对照)
-[[bench]]
-name = "rl_replay_sample"
-harness = false
-
-# Milestone D-2e:DQN 记忆迁移决策基准(性能可证伪)
-[[bench]]
-name = "rl_migration_bench"
-harness = false
-
-# LSCT 分层策略基准(ADR-193 自 lsct-tiering 迁入,原名 tiering_benchmark)
-[[bench]]
-name = "lsct_tiering_benchmark"
-harness = false
+# ADR-328 W2-1/W2-2：以下 4 个 bench 随被测面退场一并移除（hot_lru / rl_replay_sample /
+# rl_migration_bench / lsct_tiering_benchmark）——它们的被测对象（四层热层、RL 迁移、
+# 分层回放池、LSCT 策略）已整体下线，留着即「对着不存在的面量性能」。
 
 # E-5 lint ratchet opt-in (docs/reports/arch-quality-deep-review-2026-09-25.md)
 [lints]

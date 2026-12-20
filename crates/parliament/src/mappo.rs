@@ -8,6 +8,11 @@
 //!
 //! R2 冻结（ADR-042）：本模块不触神经网络训练面；Critic 观察仅更新统计量，
 //! 不做梯度更新。生产替换方向 = 真实 Actor/Critic 网络 + PPO 损失更新。
+//!
+//! 输入契约（fallible）：actor 权重非空且有限、`MAPPO` 恰含 3 组权重、观测维度
+//! 与权重一致且有限；违反返回 [`ParliamentError::InvalidInput`]。Critic 忽略非有限奖励。
+
+use crate::error::ParliamentError;
 
 /// 议会三角色 agent 身份（MAPPO actor 索引与 SHARP 归因共用）
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -62,23 +67,64 @@ pub struct ActorNetwork {
 }
 
 impl ActorNetwork {
-    /// 构造规则式策略；权重维度须与观测特征维度一致
-    pub fn new(weights: Vec<f32>) -> Self {
-        Self { weights }
+    /// 构造规则式策略；权重须非空且全部有限，维度须与观测特征维度一致
+    ///
+    /// # Errors
+    /// 权重为空或含 NaN/±inf 时返回 [`ParliamentError::InvalidInput`]。
+    pub fn new(weights: Vec<f32>) -> Result<Self, ParliamentError> {
+        if weights.is_empty() {
+            return Err(ParliamentError::InvalidInput {
+                field: "weights",
+                detail: "actor weights must not be empty".to_string(),
+            });
+        }
+        if weights.iter().any(|w| !w.is_finite()) {
+            return Err(ParliamentError::InvalidInput {
+                field: "weights",
+                detail: "actor weights must all be finite".to_string(),
+            });
+        }
+        Ok(Self { weights })
     }
 
     /// 观测 → 动作（线性打分 + sigmoid 置信度）
-    pub fn predict(&self, obs: &[f32]) -> Action {
+    ///
+    /// # Errors
+    /// 观测维度与权重不一致、观测含 NaN/±inf 或线性打分溢出为非有限值时，
+    /// 返回 [`ParliamentError::InvalidInput`]。
+    pub fn predict(&self, obs: &[f32]) -> Result<Action, ParliamentError> {
+        if obs.len() != self.weights.len() {
+            return Err(ParliamentError::InvalidInput {
+                field: "obs",
+                detail: format!(
+                    "observation dim {} does not match weight dim {}",
+                    obs.len(),
+                    self.weights.len()
+                ),
+            });
+        }
+        if obs.iter().any(|o| !o.is_finite()) {
+            return Err(ParliamentError::InvalidInput {
+                field: "obs",
+                detail: "observation must all be finite".to_string(),
+            });
+        }
         let score = self
             .weights
             .iter()
             .zip(obs.iter())
             .map(|(w, o)| w * o)
             .sum::<f32>();
-        Action {
+        if !score.is_finite() {
+            return Err(ParliamentError::InvalidInput {
+                field: "obs",
+                detail: "linear score overflowed to non-finite value".to_string(),
+            });
+        }
+        Ok(Action {
             approve: score >= 0.0,
             confidence: sigmoid(score),
-        }
+        })
     }
 }
 
@@ -141,6 +187,10 @@ struct WelfordStat {
 
 impl WelfordStat {
     fn update(&mut self, x: f32) {
+        // 非有限样本直接忽略：NaN/inf 一旦进入递推会永久污染 mean 与 m2
+        if !x.is_finite() {
+            return;
+        }
         self.count += 1;
         let x = f64::from(x);
         let delta = x - self.mean;
@@ -216,22 +266,42 @@ pub struct MAPPO {
 }
 
 impl MAPPO {
-    /// 构造：3 组 actor 权重（每组与对应观测同维）+ 空 critic
-    pub fn new(actor_weights: Vec<Vec<f32>>) -> Self {
-        let actors = actor_weights.into_iter().map(ActorNetwork::new).collect();
-        Self {
+    /// 构造：恰好 3 组非空有限 actor 权重（Skeptic/Security/Execution 顺序）+ 空 critic
+    ///
+    /// # Errors
+    /// 权重组数不等于 [`AgentRole::ALL`] 长度（3），或任一组为空/含非有限值时，
+    /// 返回 [`ParliamentError::InvalidInput`]。
+    pub fn new(actor_weights: Vec<Vec<f32>>) -> Result<Self, ParliamentError> {
+        if actor_weights.len() != AgentRole::ALL.len() {
+            return Err(ParliamentError::InvalidInput {
+                field: "actor_weights",
+                detail: format!(
+                    "expected exactly {} actor weight vectors, got {}",
+                    AgentRole::ALL.len(),
+                    actor_weights.len()
+                ),
+            });
+        }
+        let actors = actor_weights
+            .into_iter()
+            .map(ActorNetwork::new)
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self {
             actors,
             critic: CentralizedCritic::default(),
-        }
+        })
     }
 
     /// 联合决策：三 actor 各自 `predict`（设计 §12.1 `joint_decision`）
-    pub fn joint_decision(&self, state: &ParliamentState) -> JointAction {
-        JointAction {
-            skeptic: self.actors[0].predict(&state.skeptic_obs),
-            security: self.actors[1].predict(&state.security_obs),
-            execution: self.actors[2].predict(&state.execution_obs),
-        }
+    ///
+    /// # Errors
+    /// 任一角色观测维度不符或含非有限值时返回 [`ParliamentError::InvalidInput`]。
+    pub fn joint_decision(&self, state: &ParliamentState) -> Result<JointAction, ParliamentError> {
+        Ok(JointAction {
+            skeptic: self.actors[0].predict(&state.skeptic_obs)?,
+            security: self.actors[1].predict(&state.security_obs)?,
+            execution: self.actors[2].predict(&state.execution_obs)?,
+        })
     }
 
     /// Agent-wise 优势归一化（Dr.MAS 修复）：

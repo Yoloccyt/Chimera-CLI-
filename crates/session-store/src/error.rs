@@ -6,7 +6,8 @@
 //! # 设计决策（WHY）
 //!
 //! - 使用 `thiserror` 而非 `anyhow`:库层错误需明确变体,便于调用方按错误类型决策
-//!   （与 scc-cache `SccError` 同构,scc-cache/src/error.rs 先例）
+//!   （与 scc-cache 同构——但 scc-cache 的 `SccError` 已随其 WAL 面于
+//!   ADR-328 W2-3 整体退场，故本类型是该形状在本仓的**唯一**实例）
 //! - 变体覆盖存储面三类失败:
 //!   - `Io`:段文件系统 IO 失败（写/读/fsync/截断）
 //!   - `WalCorrupt`:段文件尾部损坏（长度前缀指示长度超过实际剩余字节）

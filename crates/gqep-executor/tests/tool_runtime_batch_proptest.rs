@@ -15,7 +15,9 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use gqep_executor::tool_runtime::{BatchLimits, DispatchOutcome, DispatchRequest, ToolRuntime};
+use gqep_executor::tool_runtime::{
+    BatchLimits, DispatchOutcome, DispatchRequest, SandBoxedDispatchChain,
+};
 use gqep_executor::ToolExecutor;
 use proptest::prelude::*;
 use seccore::execpolicy::{ExecPolicy, ExecPolicyRule, PolicyAction, RulePattern};
@@ -38,13 +40,14 @@ fn echo_only_policy() -> Arc<ExecPolicy> {
     }))
 }
 
-fn runtime() -> ToolRuntime {
-    ToolRuntime::new(Arc::new(EchoExecutor), echo_only_policy()).expect("仅进程内回显的装配应成功")
+fn runtime() -> SandBoxedDispatchChain {
+    SandBoxedDispatchChain::new(Arc::new(EchoExecutor), echo_only_policy())
+        .expect("仅进程内回显的装配应成功")
 }
 
 /// 逐条串行派发（对照金标准）
 fn serial_dispatches(
-    runtime: &ToolRuntime,
+    runtime: &SandBoxedDispatchChain,
     requests: &[DispatchRequest],
 ) -> Vec<Result<DispatchOutcome, gqep_executor::tool_runtime::DispatchError>> {
     let rt = tokio::runtime::Runtime::new().expect("创建 tokio runtime 失败");

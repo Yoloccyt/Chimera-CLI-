@@ -30,7 +30,7 @@ use chimera_tui::data::QuestSync;
 use event_bus::{EventBus, EventMetadata, NexusEvent};
 use nexus_contracts::domain::{MultimodalInput, UserIntent};
 use nexus_contracts::scaled_timeout;
-use quest_engine::{spawn_control_subscriber, QuestEngine};
+use quest_engine::{spawn_control_subscriber, QuestEngine, QuestLifecycleState};
 
 /// 构造测试用 UserIntent — 单句子对应单个 Task,最小化测试输入
 fn make_intent(intent_id: &str, text: &str) -> UserIntent {
@@ -118,10 +118,11 @@ async fn test_e2e_quest_cancel_loop() {
         "应在 2 秒内收到 QuestCancelled 反馈事件,quest-engine 应处理取消请求并发布反馈"
     );
 
-    // 7. 验证 quest-engine 已从注册表移除 Quest(控制请求已生效)
-    assert!(
-        engine.get_quest(&quest.quest_id).is_none(),
-        "quest-engine 应已从注册表移除被取消的 Quest"
+    // 7. 验证 quest-engine 保留已取消 Quest 的 Cancelled tombstone(控制请求已生效)
+    assert_eq!(
+        engine.quest_state(&quest.quest_id),
+        Some(QuestLifecycleState::Cancelled),
+        "quest-engine 应保留被取消 Quest 的 Cancelled tombstone"
     );
 
     // 8. 验证 TUI 侧 QuestSync 正确消费 QuestCancelled 反馈事件

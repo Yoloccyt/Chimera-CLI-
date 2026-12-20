@@ -36,8 +36,8 @@
 use std::sync::{Arc, OnceLock};
 
 use chrono::{DateTime, Utc};
-use nexus_contracts::SelectorWeights;
 use nexus_compute::{bridge, DispatchPlan, TaskKind};
+use nexus_contracts::SelectorWeights;
 use nexus_core::CLV;
 
 use crate::compressor::compute_importance_score;

@@ -1,6 +1,21 @@
 {
- "_comment": "L0-A 基线：重构前 lib.rs 值级面与 prelude 面（区域解析，含单符号形）。由一次性脚本生成，tests/prelude_surface_test.rs 的 surface_matches_baseline 锁等价。",
+ "_comment": "L0-A 基线：重构前 lib.rs 值级面与 prelude 面（区域解析，含单符号形）。由一次性脚本生成，tests/prelude_surface_test.rs 的 surface_matches_baseline 锁等价。第四波 D1 同步（2026 盘面现取）：prefetch 族随 scc 预取面退役（ADR-329 W-B），PrefetchStrategy 归属 rl_types 族——top/prelude 两侧同步更新，族集合仍为盘面真子集（harness_spec 等其余族逐项未动）。",
  "top": {
+  "knowledge": [
+   "EmbeddingError",
+   "EmbeddingSpec",
+   "EncoderId",
+   "IdempotencyKey",
+   "KnowledgeError",
+   "KnowledgeHit",
+   "KnowledgeQuery",
+   "KnowledgeSearchPort",
+   "QueryEmbedding",
+   "SearchLimit",
+   "TextEmbeddingPort",
+   "WikiEntry",
+   "WikiEntryId"
+  ],
   "capability_token": [
    "CapabilityToken",
    "CapabilityTokenStatus",
@@ -51,10 +66,6 @@
    "DecayPolicy",
    "DecayProfile"
   ],
-  "prefetch": [
-   "PrefetchPolicy",
-   "PrefetchStrategy"
-  ],
   "strategy": [
    "MemoryStrategy",
    "MemoryStrategyPolicy"
@@ -94,9 +105,7 @@
    "VectorStoreStats"
   ],
   "formal_props": [
-   "EmptyFormalProvider",
    "FormalProperty",
-   "FormalResultProvider",
    "InvariantSpec",
    "PropertyCategory",
    "VerificationMethod",
@@ -174,6 +183,7 @@
   ],
   "rl_types": [
    "MemPiAction",
+   "PrefetchStrategy",
    "RLAction",
    "RLExperience",
    "RLState"
@@ -374,10 +384,6 @@
    "DecayPolicy",
    "DecayProfile"
   ],
-  "prefetch": [
-   "PrefetchPolicy",
-   "PrefetchStrategy"
-  ],
   "quota": [
    "NamespaceQuota",
    "QuotaError",
@@ -403,9 +409,7 @@
    "VectorStoreStats"
   ],
   "formal_props": [
-   "EmptyFormalProvider",
    "FormalProperty",
-   "FormalResultProvider",
    "InvariantSpec",
    "PropertyCategory",
    "VerificationMethod",
@@ -463,6 +467,7 @@
   ],
   "rl_types": [
    "MemPiAction",
+   "PrefetchStrategy",
    "RLAction",
    "RLExperience",
    "RLState"

@@ -4,7 +4,7 @@
 //! BACKEND:  memory
 //! PRODUCERS: 9 AgentConsultRequested,AgentContextOverflow,AgentTaskCompleted,AgentTaskDelegated,AgentTaskFailed…
 //! CONSUMERS: 1 chimera-cli
-//! MATURITY: NOT-IMPL-CN|PLACEHOLDER-CN|SIMPLIFIED-CN
+//! MATURITY: TRUE
 //! CRATE-CONTRACT END
 //! CHIMERA Multi-Agent Synergy (MAS) 子系统
 //!
@@ -89,7 +89,7 @@ pub use context::{
     SPARSE_FACTOR,
 };
 pub use delegation::{
-    AgentTask, DelegationExecutor, QualityLevel, TaskComplexity, TaskResult, TaskRunner,
+    AgentRunner, AgentTask, DelegationExecutor, QualityLevel, TaskComplexity, TaskResult, TaskRunner,
 };
 pub use error::{MasError, Result};
 pub use experts::{ExpertProfile, ExpertRegistry, PermissionTier, ToolPermission};
@@ -162,7 +162,7 @@ pub mod prelude {
             SPARSE_FACTOR,
         },
         delegation::{
-            AgentTask, DelegationExecutor, QualityLevel, TaskComplexity, TaskResult, TaskRunner,
+            AgentRunner, AgentTask, DelegationExecutor, QualityLevel, TaskComplexity, TaskResult, TaskRunner,
         },
         error::{MasError, Result},
         experts::{ExpertProfile, ExpertRegistry, PermissionTier, ToolPermission},

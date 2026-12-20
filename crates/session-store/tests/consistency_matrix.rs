@@ -176,7 +176,8 @@ async fn scenario_04_corrupt_index_rebuilds_from_segments() {
     // WHY 不用 `probe_content_consistency`：内容探针按**索引中已登记的会话**
     // 枚举，索引被删除后它没有任何会话可检，`rebuilt` 恒 0；恢复入口是
     // `rebuild_index(data_dir, session_id)`。
-    let tree = TreeIndex::open(&index).expect("重建树索引");
+    // 读池 0 = 读写共用单连接（本文件验一致性矩阵,不测读池并发面）
+    let tree = TreeIndex::open(&index, 0).expect("重建树索引");
     let stats = tree
         .rebuild_index(dir.path(), &sid)
         .expect("从段文件重建索引");

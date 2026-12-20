@@ -2,6 +2,7 @@
 //!
 //! 遵循 §4.1:库层用自定义 thiserror enum,应用层才用 anyhow
 
+use nexus_contracts::spec::l5_error::{ClassifiedError, RetryClass};
 use thiserror::Error;
 
 /// GSOE 进化引擎错误
@@ -39,6 +40,9 @@ pub enum GsoeError {
     ///
     /// 触发场景:`CargoCiGate::execute()` 内部子进程调用失败。
     /// 处理策略:返回错误,调用方应降级为"沿用上一版本 spec"并告警。
+    ///
+    /// 可达性:LIVE — 生产者见 `aegis/critic.rs`(候选物化失败与 CiGate 调用失败
+    /// 两处 `map_err`)。ADR-359 D-9 核实:本变体**不是**死契约面。
     #[error("CI 执行门调用失败: {reason}")]
     CiGateExecutionFailed {
         /// 失败原因描述
@@ -54,6 +58,12 @@ pub enum GsoeError {
     /// gsoe-evolution (L5) 不能依赖 chimera-mas (L9),违反 §2.2 依赖铁律。
     /// 本变体在 L5 层独立承载 INV-9 语义,与 L9 的同名变体语义镜像但不共享实现。
     /// 详见 ADR-045 决策 1(架构层归属)+ 本 crate ci_gate.rs 设计偏差记录。
+    ///
+    /// 可达性:**零生产者**(ADR-359 D-9 核实)。生产路径上 L5 的 INV-9 环检测由
+    /// `ci_gate::check_inv9_delegation_acyclic` 返回 `Result<(), Vec<String>>`,
+    /// 环以 `CiFailureKind::Inv9Violated` 进入**否决**路径(非错误路径),故本变体
+    /// 在 crate 内无构造点。按 ADR-347 的公开面三态纪律**保留**该变体(删除属破坏性
+    /// API 变更,须独立决策),此处显式标注其不可达事实,避免读者按文档 match 编译失败。
     #[error("INV-9 委托图有环: cycle_path = {cycle_path:?}")]
     DelegationCycleDetected {
         /// 检测到的环路径(Agent ID 序列,首尾相同构成环,如 ["A", "B", "C", "A"])
@@ -126,11 +136,74 @@ pub enum GsoeError {
         cause: String,
     },
 
-    /// 形式化验证器未配置 — 缺少必要的 FormalVerifier 实例
-    ///
-    /// 触发场景：调用 evolve_with_formal_verification 但未注入验证器依赖。
-    #[error("形式化验证器未配置")]
-    FormalVerifierNotConfigured,
+    /// 提议已过期、被替换或与证据绑定不一致。
+    #[error("过期或伪造的进化提议: {reason}")]
+    StaleProposal {
+        /// 绑定校验失败原因。
+        reason: String,
+    },
+
+    /// 证据采集器无法生成结构化证据。
+    #[error("形式化证据采集失败: {source}")]
+    FormalEvidenceRejected {
+        /// L0 证据错误。
+        #[from]
+        source: nexus_contracts::spec::formal_props::FormalEvidenceError,
+    },
+}
+
+/// L5 错误分类契约（W-V7 P3 / spec §5.2.1）。
+///
+/// # WHY 只有 `CiGateExecutionFailed` 可重试
+/// 本枚举除 `CiGateExecutionFailed` 外的**每一个**变体都是**裁决结果**而非
+/// 执行面故障：`ShadowModeCircuitBroken` 是熔断器永久跳闸、`StaleProposal` 是
+/// 绑定校验失败、`FormalVerification*` / `FormalEvidenceRejected` 是形式化门
+/// 否决、`InvalidPolicy` / `MutationFailed` / `ConfigError` 是参数越界。它们
+/// 对同一候选重放必然得到同一结论，重试只会把必然失败的判定重复执行 N 次。
+///
+/// `CiGateExecutionFailed` 例外：其语义是「cargo 子进程不可达或超时」——
+/// 执行面抖动（CI 机器负载/临时不可用），退避后可能成功，且调用方本就可
+/// 降级为「沿用上一版本 spec 并告警」。
+///
+/// # WHY `error_code()` 是逐变体字面量
+/// 审计/指标按错误码分桶；`format!` 动态生成会让码随文案演进漂移，历史面板
+/// 静默断链。故每个变体一个 `&'static str` 字面量，编译期固定。
+impl ClassifiedError for GsoeError {
+    fn retry_class(&self) -> RetryClass {
+        match self {
+            Self::CiGateExecutionFailed { .. } => RetryClass::Transient,
+            Self::InvalidPolicy { .. }
+            | Self::MutationFailed { .. }
+            | Self::ConfigError { .. }
+            | Self::MaxGenerationReached { .. }
+            | Self::DelegationCycleDetected { .. }
+            | Self::VetoEvidenceInsufficient { .. }
+            | Self::ImmutableSurfaceViolated { .. }
+            | Self::FormalVerificationFailed { .. }
+            | Self::FormalVerificationRejected { .. }
+            | Self::ShadowModeCircuitBroken { .. }
+            | Self::StaleProposal { .. }
+            | Self::FormalEvidenceRejected { .. } => RetryClass::Permanent,
+        }
+    }
+
+    fn error_code(&self) -> &'static str {
+        match self {
+            Self::InvalidPolicy { .. } => "gsoe.invalid_policy",
+            Self::MutationFailed { .. } => "gsoe.mutation_failed",
+            Self::ConfigError { .. } => "gsoe.config_error",
+            Self::MaxGenerationReached { .. } => "gsoe.max_generation_reached",
+            Self::CiGateExecutionFailed { .. } => "gsoe.ci_gate_execution_failed",
+            Self::DelegationCycleDetected { .. } => "gsoe.delegation_cycle_detected",
+            Self::VetoEvidenceInsufficient { .. } => "gsoe.veto_evidence_insufficient",
+            Self::ImmutableSurfaceViolated { .. } => "gsoe.immutable_surface_violated",
+            Self::FormalVerificationFailed { .. } => "gsoe.formal_verification_failed",
+            Self::FormalVerificationRejected { .. } => "gsoe.formal_verification_rejected",
+            Self::ShadowModeCircuitBroken { .. } => "gsoe.shadow_mode_circuit_broken",
+            Self::StaleProposal { .. } => "gsoe.stale_proposal",
+            Self::FormalEvidenceRejected { .. } => "gsoe.formal_evidence_rejected",
+        }
+    }
 }
 
 #[cfg(test)]

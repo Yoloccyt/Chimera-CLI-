@@ -21,11 +21,7 @@
 #   python scripts/check_outer_inner_ratchet.py --emit
 # Disposition of each (post-R2-unfreeze candidates, NOT deleted this round):
 chimera-mas|gea-activator   # L9->L9 down; agent expert-activation (delegation.rs)
-chimera-mas|gsoe-evolution  # L9->L5 down; experience-evolution consumer
 chimera-mas|hcw-window      # L9->L2 down; INV-7 context-budget window
-chimera-mas|nmc-encoder     # L9->L2 down; multimodal encode for context
 chimera-mas|parliament      # L9->L8 down; deliberation/SHARP credit
-chimera-mas|repo-wiki       # L9->L5 down; skill-reuse retrieval (Omega-6)
-faae-router|gsoe-evolution  # L6->L5 down; function-as-expert evolution hook
 mca-gateway|hcw-window      # L10->L2 down; token-window on affinity cache
 mtpe-executor|nmc-encoder   # L7->L2 down; multi-step-prediction encode input

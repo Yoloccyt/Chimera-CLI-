@@ -8,9 +8,11 @@
 //! # 设计决策(WHY)
 //!
 //! - **纯类型 + 纯函数校验**: 遵循 ADR-033;`validate_plan` 是无副作用的
-//!   契约校验(与 `HarnessSpec::validate` 同款模式),蓝图的提取逻辑在
-//!   L5 repo-wiki(procedural_blueprint 模块)
-//! - **消费层**: L5 repo-wiki(轨迹提取与沉淀)/ L9 quest-engine
+//!   契约校验(与 `HarnessSpec::validate` 同款模式)。蓝图的提取逻辑
+//!   原计划落于 L5 repo-wiki(procedural_blueprint 模块),W1-R2 已退役
+//!   该模块(零生产消费,ADR-L5-3)——类型契约保留在本文件备查,
+//!   提取能力将来若复活应重新登记接线点
+//! - **消费层**: L5 repo-wiki(轨迹提取与沉淀,W1-R2 起无实现)/ L9 quest-engine
 //!   (计划生成后按蓝图预检,Phase 5+ 接入)
 
 use serde::{Deserialize, Serialize};

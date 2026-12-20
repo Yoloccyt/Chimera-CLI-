@@ -122,16 +122,17 @@ async fn test_integrity_check_corrupted_file() {
     let quest = engine.create_quest(intent).await.unwrap();
     let checkpoint = engine.save_checkpoint(&quest.quest_id).await.unwrap();
 
-    // 直接篡改磁盘文件(翻转末尾字节)
+    // 直接篡改磁盘文件(翻转末尾字节)；同时破坏旧 .bin 与新 .cpk，
+    // 避免新格式信封回退掩盖完整性校验失败。
     let cm = engine.checkpoint_manager().unwrap();
-    let file_path = cm
-        .checkpoint_dir()
-        .join(&quest.quest_id)
-        .join(format!("{}.bin", checkpoint.checkpoint_id));
-    let mut bytes = std::fs::read(&file_path).unwrap();
-    let last = bytes.len() - 1;
-    bytes[last] ^= 0xff;
-    std::fs::write(&file_path, bytes).unwrap();
+    let quest_dir = cm.checkpoint_dir().join(&quest.quest_id);
+    for ext in ["bin", "cpk"] {
+        let file_path = quest_dir.join(format!("{}.{ext}", checkpoint.checkpoint_id));
+        let mut bytes = std::fs::read(&file_path).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xff;
+        std::fs::write(&file_path, bytes).unwrap();
+    }
 
     // load 应失败(反序列化错误或哈希不匹配)
     let result = cm.load(&quest.quest_id, &checkpoint.checkpoint_id).await;

@@ -20,10 +20,25 @@
 #
 # MEASURED
 #   command: py -3 scripts/check_l1_surface.py --emit
-#   date:    2026-11-18
-#   scanned: 164 public item(s) across 5 crate(s)
+#   date:    2026-11-20
+#   scanned: 175 public item(s) across 5 crate(s)
+#
+# ADR-328 D6 授权的**表面增长**（唯一一处）：nexus-core 新增 `eviction` 模块
+# （5 项：EvictionReason / EvictionDecision / EvictionCandidate / select_lru_oldest /
+# select_lowest_heat）——换来的是 scc-cache(L3) 内**三套**各自演化的淘汰判定
+# （精确缓存 LRU / 语义缓存伪「LRU 近似」实为 LFU / 访问模式索引 LRU）收敛为
+# 单一真值源。本次增长以「减少下游重复实现」为对价，绝对规模仍小（14 项）。
+#
+# ADR-328 D3/W5-1 授权的**表面增长**（第二处）：nexus-core 新增 `io_dispatch` 模块
+# （6 项：IoBudget / IoPermit / OrderedCollector / BatchOutcome / IoDispatchError /
+# run_blocking；另加 3 个 NexusError 变体 ⇒ error_variants 6→8，连同 IoDispatchError
+# 自身的 2 个变体，合计 6→11）。换来的是 L3 三处**各自手写**的「阻塞 IO 离开 async
+# worker」入口（session-store 自带 run_blocking、cmt-tiering 直接 spawn_blocking）
+# 收敛为 L1 单一真值源，并首次给出「有界额度 + 背压」「按提交序号归位」
+# 「批量守恒判据」三个并发正确性原语。绝对规模：nexus-core 14→20 项
+# （全 L0-B 面 169→175 项）。**生产接线在 W5-5**，届时本组零装配登记行删除。
 event-bus pub_items=71 pub_fns=11 features=0 error_variants=9
-nexus-core pub_items=9 pub_fns=3 features=0 error_variants=6
+nexus-core pub_items=20 pub_fns=6 features=0 error_variants=11
 nexus-compute pub_items=55 pub_fns=16 features=0 error_variants=9
 nexus-telemetry pub_items=15 pub_fns=9 features=0 error_variants=0
 nexus-events pub_items=14 pub_fns=0 features=0 error_variants=0

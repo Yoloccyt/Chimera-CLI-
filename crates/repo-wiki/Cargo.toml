@@ -16,11 +16,6 @@ nexus-events = { workspace = true }
 # VectorStore trait + VectorHit + VectorStoreExt + VectorBackend + VectorStoreStats 来源
 nexus-contracts = { workspace = true }
 
-# L2 Memory:NMC 文本语义编码(TextPerceptor,P1-1 嵌入接入)
-# WHY:L5→L2 向下依赖合规(§2.2 L(N)→L(N-1) 允许,auto-dpo→mlc-engine 先例);
-# nmc-encoder 依赖闭包(nexus-core/event-bus/tokio/ndarray)均在 repo-wiki 已有依赖内,无循环。
-nmc-encoder = { workspace = true }
-
 # SQLite 持久化(WAL 模式 + Mutex 包装 Connection)
 rusqlite = { workspace = true }
 
@@ -42,16 +37,15 @@ chrono = { workspace = true }
 
 # 异步运行时(发布 WikiUpdated 事件)
 tokio = { workspace = true }
+# x-23 Task 9:workflow 端口 — 运行级 CancellationToken(内核取消双裁决)
+tokio-util = { workspace = true }
 
 # 结构化日志
 tracing = { workspace = true }
 
 # 向量运算(预留,Week 6 NMC 集成时使用)
 
-# HNSW 近似最近邻搜索(P2-W8.1:VectorStore trait 的 HnswStore 生产实现)
-# WHY 添加:VectorIndex(内存 KNN)仅支持 ≤1000 entry,P3 HCW-Sparse v2.0 精排需 10K-100K entry;
-# hnsw_rs 0.3.4 纯 Rust 实现,支持 DistCosine/DistL2 距离,API:insert/search/parallel_insert/parallel_search
-hnsw_rs = { workspace = true }
+# HNSW 实现已随 A2 迁至 nexus-compute；本 crate 不再直接依赖 hnsw_rs。
 
 # Prometheus 监控指标(M1 触发条件监控:wiki_entries_total gauge)
 # WHY 仅引入 gauge 类型:event-bus 已用同一依赖暴露 counter/histogram,
@@ -66,17 +60,29 @@ prometheus-client = { workspace = true }
 # sqlite-vec = { workspace = true }
 
 [dev-dependencies]
+# L2 Memory:NMC 文本语义编码(TextPerceptor)——**仅测试面**(W-V7 P4 依赖倒置)
+# WHY 从 [dependencies] 降级:倒置前 `WikiGenerator` 直接持 L2 具体编码器,但全仓
+# `with_text_encoder` 零生产调用方 ⇒ 生产零消费者。倒置后字段改为 L0
+# `TextEmbeddingPort`,具体编码器的适配由调用方在 L10/L9 侧提供,本 crate 生产
+# src 零引用 nmc-encoder;仅 `generator.rs` 的 `#[cfg(test)]` 适配器用它验证
+# 端口语义路径的既有断言(维度 / 确定性 / 可区分 / 维度不符回退占位)。
+# 效果:生产装配面少一条 L5→L2 边(`scripts/dep_edge_freeze.txt` 同批摘除)。
+nmc-encoder = { workspace = true }
+
+# 仅测试启用 authorizer，用于证明 JSON1 被拒绝时不会降级为无状态过滤。
+rusqlite = { workspace = true, features = ["hooks"] }
+
 # 基准测试框架
 criterion = { workspace = true }
 # 测试用临时文件/目录
 tempfile = { workspace = true }
 # 属性测试框架 — KNN 检索不变量验证
 proptest = { workspace = true }
+# loom:发布协议(epoch/built/index)三变量交错模型检验(ADR-226 D1 口径)
+# WHY 只进 dev 面:loom 仅在 RUSTFLAGS="--cfg loom" 的模型检验跑里拉起,
+# 不进生产二进制;被建模的是生产同一段 publish_protocol 代码(见 store/hnsw.rs)。
+loom = { workspace = true }
 
-
-[[bench]]
-name = "e2e_parallel"
-harness = false
 
 [[bench]]
 name = "store_bench"
@@ -99,9 +105,17 @@ harness = false
 name = "hybrid_search_bench"
 harness = false
 
-# P1-T14(WI-34): 批量 KNN 并行注入基准（串行 vs 并行,两种并行模式）
+# x-23 Task 9:workflow 调度器基准 — 首轮阈值 [待校准],不进 CI 阻塞门
+# (chain/wide/mixed 三种 DAG 形状,采样打印 submit→终态 端到端延迟)
 [[bench]]
-name = "knn_parallel"
+name = "workflow_scheduler"
+harness = false
+
+# L5 HNSW 重建规模基准 —— 6 档（1K~100K）× Inline/Rayon 归因；
+# dev-only（bench_inventory_freeze.txt 已登记）：一次性裁决数据，无 SLO 契约。
+# 50K/100K 档需 CHIMERA_HNSW_REBUILD_BENCH_FULL=1（内存峰值 0.71/1.15 GiB）。
+[[bench]]
+name = "hnsw_rebuild_scale"
 harness = false
 
 # E-5 lint ratchet opt-in (docs/reports/arch-quality-deep-review-2026-09-25.md)

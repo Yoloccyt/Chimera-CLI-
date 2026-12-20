@@ -309,7 +309,10 @@ async fn test_csa_pvl_latency() {
     );
 }
 
-/// MTPE 多步预测延迟 — < 20ms(N=5)
+/// MTPE 多步预测延迟 — < 30ms(N=5)
+///
+/// MTPE 的模拟推理 fixture 已按 Windows 15.6ms 定时器粒度校准为 20ms；
+/// 阈值保留 10ms 调度余量，避免测到的是时钟粒度而不是批量预测开销。
 #[tokio::test]
 #[ignore = "perf: run with --ignored"]
 async fn test_csa_mtpe_latency() {
@@ -333,8 +336,8 @@ async fn test_csa_mtpe_latency() {
 
     let min_lat = min_of_n(&durations);
     assert!(
-        min_lat < ms_budget(20),
-        "MTPE N=5 延迟应 < 20ms,实际最小 {:?}",
+        min_lat < ms_budget(30),
+        "MTPE N=5 延迟应 < 30ms(20ms fixture + 10ms 调度余量),实际最小 {:?}",
         min_lat
     );
 }

@@ -15,20 +15,20 @@
 //! 这种设计利用 Rust 的 Drop 语义,无论 future 因何种原因被 drop
 //! (超时、取消、调用者不 await),都能被检测到。
 
-use std::time::Duration;
-
 use crate::types::OrphanReport;
 
 /// 孤儿调用检测器
 ///
 /// 收集所有由 `OrphanGuard` 报告的孤儿调用,提供查询与清理接口。
 /// 在 `QeepProtocol` 中通过 `Mutex<OrphanDetector>` 包装,实现内部可变性。
+///
+/// WHY 无后台扫描线程(W3-A / P-8 契约面收缩,2026-11):孤儿检测完全由
+/// `OrphanGuard::drop` 同步驱动(Drop 语义兜底),detector 只是报告队列。
+/// 原 `detection_interval` 死字段(带 `#[allow(dead_code)]`)是"未来周期扫描"
+/// 的占位承诺,从未实施,已删除。
 pub struct OrphanDetector {
     /// 已检测到的孤儿调用报告列表
     orphans: Vec<OrphanReport>,
-    /// 检测间隔(预留:未来用于后台周期性扫描长时间 pending 的调用)
-    #[allow(dead_code)]
-    detection_interval: Duration,
 }
 
 impl Default for OrphanDetector {
@@ -38,11 +38,10 @@ impl Default for OrphanDetector {
 }
 
 impl OrphanDetector {
-    /// 创建新的孤儿检测器,默认检测间隔 60 秒。
+    /// 创建新的孤儿检测器(空队列)。
     pub fn new() -> Self {
         Self {
             orphans: Vec::new(),
-            detection_interval: Duration::from_secs(60),
         }
     }
 

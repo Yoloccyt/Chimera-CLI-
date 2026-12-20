@@ -166,15 +166,16 @@ async fn test_benign_high_risk_proposal_vetoed_by_voting() {
         "高风险良性提案应被投票否决,实际: {consensus:?}"
     );
 
-    // 投票否决的 frozen_capabilities 为空(与规则否决不同)
+    // 投票否决与规则否决一致携带冻结能力(与 SkepticVeto/CapabilityFrozen 事件载荷统一)
     if let Consensus::Vetoed {
         frozen_capabilities,
         ..
     } = &consensus
     {
-        assert!(
-            frozen_capabilities.is_empty(),
-            "投票否决不应冻结能力(仅规则否决冻结)"
+        assert_eq!(
+            frozen_capabilities,
+            &vec!["sudo".to_string(), "chmod".to_string(), "chown".to_string()],
+            "投票否决应返回与事件一致的提权能力冻结集"
         );
     }
 }

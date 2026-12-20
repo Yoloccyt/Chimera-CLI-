@@ -179,7 +179,7 @@ jobs:
   # Linux CI 承担。产物只做交叉比对不上传 Release(checksums.txt 断言 5 平台
   # 5 条目,上传会破坏该门禁)。
   #
-  # 交叉验证原理:nexus-core 的 `crossbuild_marker_output` 测试在两种
+  # 交叉验证原理:nexus-compute 的 `crossbuild_marker_output` 测试在两种
   # RUSTFLAGS 下分别输出 Deterministic/Audit 两模式的 reduce 位模式
   # (REDUCE_CROSSBUILD_ 前缀行)。跨构建逐位一致的契约属于 Audit 模式
   # (ADR-102:Deterministic 仅承诺 1e-6 容差——其块内 iter().sum() 被 LLVM
@@ -190,7 +190,10 @@ jobs:
   dual-build:
     name: Dual-build cross-verify (x86-64-v3 vs native)
     runs-on: ubuntu-latest
-    timeout-minutes: 30  # 两轮全量 release 编译(不同 RUSTFLAGS 指纹不共享)+ 交叉测试典型 12-25min
+    timeout-minutes: 60  # 冷缓存两轮 release 编译 + 交叉测试留足余量（含 target clean 防磁盘占满）
+    env:
+      # 降低并发编译峰值内存；两个 RUSTFLAGS 构建串行，不抢 CPU/内存
+      CARGO_BUILD_JOBS: 2
     if: startsWith(github.ref, 'refs/tags/v')
     steps:
       - name: Checkout
@@ -223,12 +226,19 @@ jobs:
         shell: bash
         run: cp target/release/chimera chimera-linux-x86_64-v3
 
+      - name: Clean target before native build
+        shell: bash
+        # WHY: 两次 RUSTFLAGS 构建共用 target；恢复的 target 缓存可能占满 runner 磁盘
+        # 导致 native 构建 No space left on device（exit 101）。v3 binary 已复制到根目录，
+        # 清空 target 后 native 冷构建可释放空间并避免跨主机 CPU 指纹脏缓存。
+        run: cargo clean
+
       - name: Capture reduce output (x86-64-v3)
         shell: bash
         env:
           RUSTFLAGS: '-C target-cpu=x86-64-v3'
         run: |
-          cargo test --release -p nexus-core crossbuild_marker_output -- --nocapture \
+          cargo test --release -p nexus-compute crossbuild_marker_output -- --nocapture \
             | grep 'REDUCE_CROSSBUILD_audit' > /tmp/reduce-v3.txt
           cat /tmp/reduce-v3.txt
 
@@ -248,7 +258,7 @@ jobs:
         env:
           RUSTFLAGS: '-C target-cpu=native'
         run: |
-          cargo test --release -p nexus-core crossbuild_marker_output -- --nocapture \
+          cargo test --release -p nexus-compute crossbuild_marker_output -- --nocapture \
             | grep 'REDUCE_CROSSBUILD_audit' > /tmp/reduce-native.txt
           cat /tmp/reduce-native.txt
 
@@ -268,7 +278,7 @@ jobs:
   test:
     name: Test (ubuntu-latest)
     runs-on: ubuntu-latest
-    timeout-minutes: 30  # WHY: workspace 全量测试典型 5-12min,30min 兜底防卡死
+    timeout-minutes: 60  # WHY: workspace 全量测试冷缓存下编译+运行可超 30min，60min 兜底防冷启误杀（2026-12-20 实测 30m 超时）
     # WHY: 仅 tag 推送时触发测试,避免 workflow_dispatch 调试时重复跑全量测试
     if: startsWith(github.ref, 'refs/tags/v')
     # WHY: sccache 加速发布前全量测试编译(与 ci.yml check job 共享缓存)
@@ -280,6 +290,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@1.97.1
+        with:
+          components: clippy
       - uses: actions/cache@v4 # zizmor: ignore[cache-poisoning]
         with:
           path: |
@@ -305,7 +317,28 @@ jobs:
         with:
           tool: cargo-nextest
       - name: Run workspace tests
-        run: cargo nextest run --workspace --no-fail-fast
+        shell: bash
+        run: |
+          set +e
+          cargo nextest run --workspace --no-fail-fast --color never 2>&1 | tee /tmp/nextest.log
+          rc=${PIPESTATUS[0]}
+          if [ "$rc" -ne 0 ]; then
+            # 失败时把摘要与失败块写入单条 annotation（%0A 换行）与 job summary，
+            # 避免仅剩 exit code 或受单 step 注解数量上限影响无法定位失败用例
+            summary=$(grep -aE 'Summary \[|^error: ' /tmp/nextest.log | tail -5 \
+              | sed 's/%/%25/g' | awk 'BEGIN { ORS = "%0A" } { print }')
+            details=$(grep -aE -A18 '^ *FAIL \[' /tmp/nextest.log | tail -320 \
+              | sed 's/%/%25/g' | awk 'BEGIN { ORS = "%0A" } { print }')
+            printf '::error title=nextest summary::%s\n' "$summary"
+            printf '::error title=nextest failures::%s\n' "$details"
+            {
+              echo '### nextest failure summary'
+              echo '```text'
+              grep -aE 'FAIL \[|Summary \[|^error: ' /tmp/nextest.log | tail -120
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$rc"
       # WHY --no-fail-fast：一次跑出全部失败 target，避免「修一个才看见下一个」。
       # WHY 排除根 package：e2e 由 e2e job 承担（ci.yml doctest job 同口径注释），
       # doctest 面无该 target。
@@ -317,7 +350,8 @@ jobs:
   # ============================================================
   docker:
     name: Docker Image
-    needs: build
+    # A-28：镜像推送前必须通过测试门（避免测试失败仍推 GHCR）
+    needs: [build, test]
     runs-on: ubuntu-latest
     timeout-minutes: 30  # WHY: docker build+push+验证典型 4-8min,30min 兜底防 registry 网络抖动卡死
     if: startsWith(github.ref, 'refs/tags/v')
@@ -480,7 +514,8 @@ jobs:
     name: Publish GitHub Release
     permissions:
       contents: write  # 仅此 job 需创建 GitHub Release(softprops/action-gh-release)
-    needs: [build, test, docker]
+    # A-28：双构建交叉验证（dual-build）必须通过后才创建 Release
+    needs: [build, test, docker, dual-build]
     runs-on: ubuntu-latest
     timeout-minutes: 30  # WHY: 产物下载+Release 创建典型 1-3min,30min 兜底防 GitHub API 抖动
     if: startsWith(github.ref, 'refs/tags/v')

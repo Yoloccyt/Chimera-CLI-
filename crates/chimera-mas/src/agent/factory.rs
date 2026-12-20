@@ -163,6 +163,11 @@ impl AgentFactory {
 
         Ok(agent)
     }
+
+    /// 释放已销毁/终态清理的 Agent ID，允许后续复用并防止注册表只增不减。
+    pub fn unregister(&self, agent_id: &str) -> bool {
+        self.registry.remove(agent_id).is_some()
+    }
 }
 
 impl std::fmt::Debug for AgentFactory {
@@ -442,6 +447,21 @@ fn build_meta(agent_type: AgentType, agent_id: &str) -> AgentMeta {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unregister_releases_agent_id_for_reuse() {
+        let factory = AgentFactory::new(EventBus::new());
+        let _first = factory
+            .create_agent(AgentType::RootOrchestrator, "reusable-agent")
+            .unwrap();
+        assert!(factory.unregister("reusable-agent"));
+        assert!(
+            factory
+                .create_agent(AgentType::RootOrchestrator, "reusable-agent")
+                .is_ok(),
+            "unregister 后同 ID 应可重新创建"
+        );
+    }
 
     #[test]
     fn test_build_meta_root_orchestrator() {

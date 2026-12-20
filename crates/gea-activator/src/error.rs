@@ -1,8 +1,9 @@
 //! GEA 错误类型 — 库层错误用 thiserror enum(§4.1)
 //!
-//! 对应架构层:L6 Router
+//! 对应架构层:L9 Quest
 //! 对应创新点:GEA(Gated Expert Activation)
 
+use nexus_contracts::safety::errors::{Recoverable, RecoveryStrategy};
 use thiserror::Error;
 
 /// GEA 激活器错误类型
@@ -41,6 +42,12 @@ pub enum GeaError {
         /// 配置错误详情
         detail: String,
     },
+}
+
+impl Recoverable for GeaError {
+    fn recovery_strategy(&self) -> RecoveryStrategy {
+        RecoveryStrategy::FailFast
+    }
 }
 
 #[cfg(test)]

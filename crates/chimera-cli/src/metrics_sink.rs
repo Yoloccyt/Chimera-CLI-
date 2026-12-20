@@ -19,7 +19,7 @@
 //!    （**必须先于 `bus.set_logger(logger)`**——注册写的是 logger 内部
 //!    Registry，收编后经 `bus.logger()` 看到的是同一份）；
 //! 3. `bus.set_logger(logger)`；
-//! 4. `ToolRuntime::with_batch_sink(Arc::new(sink))`。
+//! 4. `SandBoxedDispatchChain::with_batch_sink(Arc::new(sink))`。
 
 use std::sync::atomic::{AtomicU64, Ordering};
 

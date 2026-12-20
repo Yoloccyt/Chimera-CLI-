@@ -1,6 +1,6 @@
 //! GEA 门控值计算 — Sigmoid 门控
 //!
-//! 对应架构层:L6 Router
+//! 对应架构层:L9 Quest（GEA 门控模块，随 gea-activator 归属 L9）
 //! 对应创新点:GEA(Gated Expert Activation)
 //!
 //! # 设计决策(WHY)选择 Sigmoid 门控

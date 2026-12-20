@@ -51,7 +51,7 @@ use mtpe_executor::{MtpeConfig, MtpeExecutor, PredictionContext};
 use gqep_executor::{GqepConfig, GqepError, GqepExecutor, GqepFuture};
 
 // SCC(L3 推测上下文缓存)
-use scc_cache::{AccessPatternLearner, ContextEntry, ContextId, SccCache, SccConfig};
+use scc_cache::{ContextEntry, ContextId, SccCache, SccConfig};
 
 // ============================================================
 // 辅助构造函数
@@ -364,11 +364,8 @@ fn run_scc_flow(bus: &EventBus) -> f32 {
         ));
     }
 
-    // 训练访问模式:ctx-0 → ctx-1 → ctx-2(马尔可夫链)
-    let learner = AccessPatternLearner::new(bus.clone(), 0.6);
-    for _ in 0..10 {
-        learner.record_access(&ContextId::new("ctx-0"), &ContextId::new("ctx-1"));
-    }
+    // ADR-329 W-B: 预取学习面（AccessPatternLearner）已随面退场——本流程的
+    // 命中率语义不依赖学习者（get_or_prefetch 纯缓存路径）,训练段删除。
 
     // 80 次命中(访问已存在的条目)
     for _ in 0..8 {

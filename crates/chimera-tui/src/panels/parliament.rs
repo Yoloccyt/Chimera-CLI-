@@ -360,21 +360,35 @@ impl Panel for ParliamentPanel {
         // 实为**硬编码全零占位**,且真实 `ImmuneSystem` 在生产装配面从未实例化
         // → 原头部长期展示"永远为 0"的假数据。现改为:
         //   行1 治理态势:读事件派生的快照 `state.parliament`(真实运行时数据,缺则 N/A);
-        //   行2 免疫探针:如实标注"未接线",不再以零值伪装成有效读数。
+        //   行2 免疫探针:有 EfficiencyAlertTriggered 时显示真实 ratio/severity,
+        //   无事件时如实标注"未上报",不再以零值伪装成有效读数。
         let p = &state.parliament;
-        let header_lines = vec![
-            Self::governance_line(p),
+        let immune_line = if let Some(snapshot) = &p.immune {
+            Line::from(vec![
+                Span::styled(
+                    crate::t!("panel.parliament.immune"),
+                    Style::default().add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(format!(
+                    " ratio={:.2}, threshold={:.2}, severity={}",
+                    snapshot.risk_ratio,
+                    snapshot.threshold,
+                    snapshot.severity.as_str()
+                )),
+            ])
+        } else {
             Line::from(vec![
                 Span::styled(
                     crate::t!("panel.parliament.immune"),
                     Style::default().add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
-                    format!(" {}", crate::t!("panel.parliament.immune_unwired")),
+                    format!(" {}", crate::t!("panel.parliament.immune_unreported")),
                     Style::default().fg(Color::DarkGray),
                 ),
-            ]),
-        ];
+            ])
+        };
+        let header_lines = vec![Self::governance_line(p), immune_line];
         let header_height = header_lines.len() as u16;
 
         // 垂直切分:免疫状态摘要 + 事件列表
@@ -823,6 +837,7 @@ mod ps2_batch1_tests {
                 ratio: 0.42,
                 threshold: 0.60,
             }),
+            immune: None,
         });
 
         let rendered = render(&state);
@@ -866,6 +881,7 @@ mod ps2_batch1_tests {
                 ratio: 0.5,
                 threshold: 0.6,
             }),
+            immune: None,
         });
         let rendered = render(&state);
         assert!(

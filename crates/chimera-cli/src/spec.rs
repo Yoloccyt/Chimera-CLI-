@@ -76,15 +76,22 @@ pub fn plan(cmd: Option<&Commands>) -> CommandPlan {
             }
         }
         // one-shot：秒级退出 / 低事件量 → Off（不付 64 worker 启动税）
+        // x-23 Task 10:Wiki 升 FullContext —— ingest/skills/search 经组合根
+        // WorkflowPlane 提交 L5 DAG(惰性打开,非消费者零 DB 税)
         Some(Run { .. })
         | Some(Exec { .. })
         | Some(Quest { .. })
         | Some(Parliament { .. })
         | Some(Agent { .. })
-        | Some(Doctor { .. }) => CommandPlan::FullContext {
+        | Some(Doctor { .. })
+        | Some(Wiki { .. }) => CommandPlan::FullContext {
             sharding: ShardingPolicy::Off,
         },
-        // ADR-273：`mcp call` 需要 AppContext —— 复用组合根唯一 ToolRuntime 的
+        #[cfg(feature = "r2_unfreeze")]
+        Some(Evolve { .. }) => CommandPlan::FullContext {
+            sharding: ShardingPolicy::Off,
+        },
+        // ADR-273：`mcp call` 需要 AppContext —— 复用组合根唯一 SandBoxedDispatchChain 的
         // policy+sandbox 两环做准入前置（此前命令面直调 mesh，无策略/沙箱）。
         // one-shot（秒级退出）⇒ Off。必须排在下面的 `Mcp { .. }` 之前。
         Some(Commands::Mcp {
@@ -98,7 +105,7 @@ pub fn plan(cmd: Option<&Commands>) -> CommandPlan {
             | Completions { .. }
             | Config { .. }
             | Cost
-            | Wiki { .. }
+            | Metrics
             | Grep { .. }
             | Audit { .. }
             | Llm { .. }
@@ -165,13 +172,20 @@ mod tests {
                 CommandClass::NoContext,
             ),
             (Some(Commands::Cost), CommandClass::NoContext),
+            (Some(Commands::Metrics), CommandClass::NoContext),
             (
                 Some(Commands::Wiki {
-                    query: "x".into(),
+                    query: Some("x".into()),
+                    ingest: None,
+                    anchors: None,
+                    skills: None,
+                    skill_outcome: None,
+                    full_load: 1,
                     json: false,
                     limit: 10,
                 }),
-                CommandClass::NoContext,
+                // x-23 Task 10:Wiki 升 FullContext(经组合根 WorkflowPlane 提交 L5 DAG)
+                CommandClass::FullContext,
             ),
             (
                 Some(Commands::Grep {
@@ -179,6 +193,13 @@ mod tests {
                     json: false,
                 }),
                 CommandClass::NoContext,
+            ),
+            #[cfg(feature = "r2_unfreeze")]
+            (
+                Some(Commands::Evolve {
+                    request: std::path::PathBuf::from("request.json"),
+                }),
+                CommandClass::FullContext,
             ),
             (
                 Some(Commands::Audit {

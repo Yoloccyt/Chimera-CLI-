@@ -22,6 +22,7 @@
 //! - 所有 IO 错误包装为 QuestError,不泄漏底层 io::Error
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -31,6 +32,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::error::QuestError;
+use crate::state::TerminalEmissionState;
 
 /// 检查点卫星态 — 与 Quest 本体检查点关联持久化的组件状态快照（卫星态接线工作包）
 ///
@@ -53,6 +55,25 @@ pub struct SatelliteState {
     pub map: Vec<u8>,
 }
 
+/// 单文件检查点信封（主检查点 + 卫星态同刻提交）。
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct CheckpointEnvelope {
+    /// envelope 结构版本（当前为 2）。
+    pub schema_version: u16,
+    /// 主检查点。
+    pub checkpoint: Checkpoint,
+    /// 可选卫星态（与主检查点原子同文件提交）。
+    pub satellite: Option<SatelliteState>,
+    /// checkpoint + satellite 的 SHA-256 校验值。
+    pub checksum: String,
+    /// L9 状态内核 revision 快照（可选兼容字段，不修改 L0 Checkpoint）。
+    #[serde(default)]
+    pub revision: u64,
+    /// L9 终态事件发布位图（用于重启后对账，非持久 outbox）。
+    #[serde(default)]
+    pub terminal_emission: Option<TerminalEmissionState>,
+}
+
 /// 检查点管理器 — 负责 Quest 状态的持久化与恢复
 ///
 /// 文件结构:`~/.aether/checkpoints/<quest_id>/<checkpoint_id>.bin`
@@ -67,6 +88,8 @@ pub struct CheckpointManager {
     checkpoint_dir: PathBuf,
     /// 每个 Quest 保留的最大检查点数(超出删除最旧)
     max_keep: usize,
+    /// 过渡期是否同时写旧 `.bin/.sat`（false = 仅写单文件 `.cpk`）。
+    write_legacy: bool,
 }
 
 impl CheckpointManager {
@@ -75,6 +98,7 @@ impl CheckpointManager {
         Self {
             checkpoint_dir,
             max_keep: 5,
+            write_legacy: true,
         }
     }
 
@@ -83,7 +107,15 @@ impl CheckpointManager {
         Self {
             checkpoint_dir,
             max_keep,
+            write_legacy: true,
         }
+    }
+
+    /// 控制过渡期是否双写旧 `.bin/.sat`（关闭后仅写 `.cpk`，读取仍兼容旧文件）。
+    #[must_use]
+    pub fn with_legacy_compat(mut self, enabled: bool) -> Self {
+        self.write_legacy = enabled;
+        self
     }
 
     /// 保存检查点 — 序列化 Quest 为 MessagePack,写入磁盘(异步)
@@ -122,14 +154,25 @@ impl CheckpointManager {
         quest: Arc<Quest>,
         satellite: Option<&SatelliteState>,
     ) -> Result<Checkpoint, QuestError> {
+        self.save_with_satellite_meta(quest, satellite, 0, None)
+            .await
+    }
+
+    /// 保存检查点并携带 L9 状态元数据（revision / 终态发布位图）。
+    pub async fn save_with_satellite_meta(
+        &self,
+        quest: Arc<Quest>,
+        satellite: Option<&SatelliteState>,
+        revision: u64,
+        terminal_emission: Option<TerminalEmissionState>,
+    ) -> Result<Checkpoint, QuestError> {
         // UUIDv7 生成是 CPU-only 微开销操作,在 async 上下文中完成
         let checkpoint_id = format!("cp-{}", Uuid::now_v7());
 
         // 阻塞操作:Quest 编码 + SHA + 创建目录 + 写文件 + prune_old,全部收编进闭包
         let dir = self.checkpoint_dir.clone();
         let max_keep = self.max_keep;
-        // WHY clone 为 owned:spawn_blocking 闭包 'static,借用无法跨越;
-        // 卫星态 bytes 为 KB 量级组件快照,克隆开销可忽略
+        let write_legacy = self.write_legacy;
         let satellite_owned = satellite.cloned();
 
         tokio::task::spawn_blocking(move || {
@@ -139,6 +182,9 @@ impl CheckpointManager {
                 &dir,
                 max_keep,
                 satellite_owned.as_ref(),
+                write_legacy,
+                revision,
+                terminal_emission,
             )
         })
         .await
@@ -150,12 +196,16 @@ impl CheckpointManager {
     /// WHY 独立静态函数:与 save_blocking 同理由 — spawn_blocking 要求闭包
     /// Send + 'static,显式传参避免捕获 `&self`;编码与落盘合入同一闭包,
     /// 序列化 CPU 与磁盘 I/O 同批离开 async worker。
+    #[allow(clippy::too_many_arguments)]
     fn encode_and_save(
         quest: &Quest,
         checkpoint_id: String,
         checkpoint_dir: &Path,
         max_keep: usize,
         satellite: Option<&SatelliteState>,
+        write_legacy: bool,
+        revision: u64,
+        terminal_emission: Option<TerminalEmissionState>,
     ) -> Result<Checkpoint, QuestError> {
         // 具名 map 编码(ADR-213 R7):数组形态把字段顺序钉成 wire 契约,同类型字段换序会
         // 静默改值;map 按 key 取值不受声明顺序影响。旧的位置式 blob 仍可被 from_slice
@@ -171,26 +221,177 @@ impl CheckpointManager {
             serialized_state,
         );
 
-        Self::save_blocking(checkpoint, checkpoint_dir, max_keep, satellite)
+        Self::save_blocking_with_meta(
+            checkpoint,
+            checkpoint_dir,
+            max_keep,
+            satellite,
+            write_legacy,
+            revision,
+            terminal_emission,
+        )
     }
 
     /// 检查点保存的阻塞部分 — 磁盘写入 + 卫星态旁路写入 + 旧检查点清理
     ///
     /// WHY 独立静态函数:spawn_blocking 要求闭包 Send + 'static,
+    fn validate_quest_id(quest_id: &str) -> Result<(), String> {
+        if quest_id.is_empty()
+            || quest_id == "."
+            || quest_id == ".."
+            || quest_id.contains('/')
+            || quest_id.contains('\\')
+            || Path::new(quest_id).is_absolute()
+        {
+            return Err(format!("invalid quest_id: {quest_id}"));
+        }
+        Ok(())
+    }
+
+    fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), QuestError> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| {
+                QuestError::CheckpointSaveFailed(format!("mkdir {}: {e}", parent.display()))
+            })?;
+        }
+        let file_name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("checkpoint");
+        let tmp_path = path.with_file_name(format!(".{file_name}.tmp-{}", Uuid::now_v7()));
+        let mut file = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp_path)
+            .map_err(|e| {
+                QuestError::CheckpointSaveFailed(format!("open tmp {}: {e}", tmp_path.display()))
+            })?;
+        let write_result = file.write_all(bytes).and_then(|()| file.sync_all());
+        drop(file);
+        if let Err(e) = write_result {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(QuestError::CheckpointSaveFailed(format!(
+                "write tmp {}: {e}",
+                tmp_path.display()
+            )));
+        }
+        if let Err(e) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(QuestError::CheckpointSaveFailed(format!(
+                "rename {} -> {}: {e}",
+                tmp_path.display(),
+                path.display()
+            )));
+        }
+        #[cfg(unix)]
+        if let Some(parent) = path.parent() {
+            if let Ok(dir) = fs::File::open(parent) {
+                let _ = dir.sync_all();
+            }
+        }
+        Ok(())
+    }
+
+    fn envelope_checksum(
+        checkpoint: &Checkpoint,
+        satellite: Option<&SatelliteState>,
+    ) -> Result<String, QuestError> {
+        let payload = rmp_serde::to_vec_named(&(checkpoint, satellite))
+            .map_err(|e| QuestError::SerializationError(format!("msgpack encode envelope: {e}")))?;
+        Ok(compute_sha256_hex(&payload))
+    }
+
+    fn encode_envelope_with_meta(
+        checkpoint: &Checkpoint,
+        satellite: Option<&SatelliteState>,
+        revision: u64,
+        terminal_emission: Option<TerminalEmissionState>,
+    ) -> Result<Vec<u8>, QuestError> {
+        let envelope = CheckpointEnvelope {
+            schema_version: 2,
+            checkpoint: checkpoint.clone(),
+            satellite: satellite.cloned(),
+            checksum: Self::envelope_checksum(checkpoint, satellite)?,
+            revision,
+            terminal_emission,
+        };
+        rmp_serde::to_vec_named(&envelope)
+            .map_err(|e| QuestError::SerializationError(format!("msgpack encode envelope: {e}")))
+    }
+
+    fn decode_envelope(bytes: &[u8]) -> Result<(Checkpoint, Option<SatelliteState>), QuestError> {
+        let (checkpoint, satellite, _, _) = Self::decode_envelope_with_meta(bytes)?;
+        Ok((checkpoint, satellite))
+    }
+
+    fn decode_envelope_with_meta(
+        bytes: &[u8],
+    ) -> Result<
+        (
+            Checkpoint,
+            Option<SatelliteState>,
+            u64,
+            Option<TerminalEmissionState>,
+        ),
+        QuestError,
+    > {
+        let envelope: CheckpointEnvelope = rmp_serde::from_slice(bytes)
+            .map_err(|e| QuestError::SerializationError(format!("msgpack decode envelope: {e}")))?;
+        if envelope.schema_version != 2 {
+            return Err(QuestError::CheckpointUnsupportedVersion(
+                envelope.schema_version,
+            ));
+        }
+        let expected = Self::envelope_checksum(&envelope.checkpoint, envelope.satellite.as_ref())?;
+        if expected != envelope.checksum {
+            return Err(QuestError::CheckpointCorrupted);
+        }
+        Ok((
+            envelope.checkpoint,
+            envelope.satellite,
+            envelope.revision,
+            envelope.terminal_emission,
+        ))
+    }
+
     /// 将所需参数显式传入,避免捕获 `&self` 引发借用冲突。
+    #[cfg(test)]
     fn save_blocking(
         checkpoint: Checkpoint,
         checkpoint_dir: &Path,
         max_keep: usize,
         satellite: Option<&SatelliteState>,
+        write_legacy: bool,
+    ) -> Result<Checkpoint, QuestError> {
+        Self::save_blocking_with_meta(
+            checkpoint,
+            checkpoint_dir,
+            max_keep,
+            satellite,
+            write_legacy,
+            0,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn save_blocking_with_meta(
+        checkpoint: Checkpoint,
+        checkpoint_dir: &Path,
+        max_keep: usize,
+        satellite: Option<&SatelliteState>,
+        write_legacy: bool,
+        revision: u64,
+        terminal_emission: Option<TerminalEmissionState>,
     ) -> Result<Checkpoint, QuestError> {
         let quest_id = checkpoint.quest_id.clone();
         let checkpoint_id_str = checkpoint.checkpoint_id.clone();
+        Self::validate_quest_id(&quest_id).map_err(QuestError::CheckpointSaveFailed)?;
 
-        // 构造文件路径
-        let file_path = checkpoint_dir
-            .join(&quest_id)
-            .join(format!("{checkpoint_id_str}.bin"));
+        // 构造文件路径：.cpk 为主格式，.bin/.sat 为过渡期回滚双写
+        let quest_dir = checkpoint_dir.join(&quest_id);
+        let file_path = quest_dir.join(format!("{checkpoint_id_str}.bin"));
+        let cpk_path = quest_dir.join(format!("{checkpoint_id_str}.cpk"));
 
         if let Some(parent) = file_path.parent() {
             fs::create_dir_all(parent).map_err(|e| {
@@ -217,21 +418,11 @@ impl CheckpointManager {
             )));
         }
 
-        fs::write(&file_path, bytes).map_err(|e| {
-            QuestError::CheckpointSaveFailed(format!("write {}: {e}", file_path.display()))
-        })?;
-
-        // 卫星态旁路文件(sidecar):`<checkpoint_id>.sat`,与主 .bin 同刻捕获同 id 配对。
-        // WHY 扩展名 .sat 而非 .sat.bin:list_checkpoints / load_latest_blocking /
-        // prune_old_blocking 均按 extension=="bin" 过滤枚举,`.sat` 保证旁路文件
-        // 不被误当作检查点主文件加载与排序(细节见 SatelliteState 文档)。
-        if let Some(sat) = satellite {
+        // 卫星态先编码与敏感扫描，确保旧格式写入前已完成全部校验。
+        let sat_bytes = if let Some(sat) = satellite {
             let sat_bytes = rmp_serde::to_vec_named(sat).map_err(|e| {
                 QuestError::CheckpointSaveFailed(format!("msgpack encode satellite: {e}"))
             })?;
-            // R3-1 同边界扩展:sidecar 是检查点写边界的新产物,与主 .bin 同受
-            // 敏感硬载荷拦截(scan_policy 复用)—— 否则地图详情等自由文本字段
-            // 会成为绕过主检查点扫描的旁路
             if nexus_contracts::sensitive::scan(&String::from_utf8_lossy(&sat_bytes), &scan_policy)
                 .is_blocked()
             {
@@ -239,17 +430,34 @@ impl CheckpointManager {
                     "checkpoint {checkpoint_id_str} 卫星态含敏感硬载荷(私钥/凭证/令牌),拒绝落盘"
                 )));
             }
-            let sat_path = file_path.with_extension("sat");
-            fs::write(&sat_path, sat_bytes).map_err(|e| {
-                // WHY 显式报错而非降级为 warn:主检查点已落盘仍可恢复(降级
-                // quest-only),但卫星态持久化失败若静默吞掉,恢复链路会在
-                // 无人察觉处无声断链——违背本工作包"跨会话记忆一致性"目标
-                QuestError::CheckpointSaveFailed(format!(
-                    "write satellite {}: {e}",
-                    sat_path.display()
-                ))
+            Some(sat_bytes)
+        } else {
+            None
+        };
+
+        if write_legacy {
+            // 过渡期旧格式双写：必须先写 `.sat` 再写 `.bin`。
+            // 这样崩溃在两次写之间时，旧读者只看到旧主文件/旧卫星态或孤立新 .sat，
+            // 不会出现“新 .bin + 旧/缺失 .sat”的可见错配。
+            // 旧格式仅作回滚兼容副产物，权威提交仍由下方 `.cpk` 原子写保证。
+            if let Some(sat_bytes) = sat_bytes.as_ref() {
+                let sat_path = file_path.with_extension("sat");
+                fs::write(&sat_path, sat_bytes).map_err(|e| {
+                    QuestError::CheckpointSaveFailed(format!(
+                        "write satellite {}: {e}",
+                        sat_path.display()
+                    ))
+                })?;
+            }
+            fs::write(&file_path, &bytes).map_err(|e| {
+                QuestError::CheckpointSaveFailed(format!("write {}: {e}", file_path.display()))
             })?;
         }
+
+        // 单文件 envelope 为主提交产物；旧 .bin/.sat 已在上面过渡双写。
+        let envelope_bytes =
+            Self::encode_envelope_with_meta(&checkpoint, satellite, revision, terminal_emission)?;
+        Self::write_atomic(&cpk_path, &envelope_bytes)?;
 
         // 清理超出 max_keep 的旧检查点(失败不阻断保存,仅记录)
         if let Err(e) = Self::prune_old_blocking(&quest_id, checkpoint_dir, max_keep) {
@@ -278,11 +486,29 @@ impl CheckpointManager {
         quest_id: &str,
         checkpoint_id: &str,
     ) -> Result<Checkpoint, QuestError> {
-        let file_path = self.checkpoint_path(quest_id, checkpoint_id);
+        let bin_path = self.checkpoint_path(quest_id, checkpoint_id);
+        let cpk_path = bin_path.with_extension("cpk");
+        let checkpoint_id_owned = checkpoint_id.to_string();
 
-        tokio::task::spawn_blocking(move || Self::load_blocking(&file_path))
-            .await
-            .map_err(|e| QuestError::CheckpointSaveFailed(format!("spawn_blocking join: {e}")))?
+        tokio::task::spawn_blocking(move || {
+            let mut last_err = None;
+            for path in [&bin_path, &cpk_path] {
+                if !path.exists() {
+                    continue;
+                }
+                match Self::load_blocking(path) {
+                    Ok(checkpoint) => return Ok(checkpoint),
+                    Err(err) => last_err = Some(err),
+                }
+            }
+            Err(last_err.unwrap_or_else(|| {
+                QuestError::CheckpointNotFound(format!(
+                    "checkpoint {checkpoint_id_owned} not found"
+                ))
+            }))
+        })
+        .await
+        .map_err(|e| QuestError::CheckpointReadFailed(format!("spawn_blocking join: {e}")))?
     }
 
     /// 检查点加载的阻塞部分 — 磁盘读取 + 反序列化 + 完整性校验
@@ -290,8 +516,14 @@ impl CheckpointManager {
         let bytes = fs::read(file_path).map_err(|e| {
             QuestError::CheckpointNotFound(format!("read {}: {e}", file_path.display()))
         })?;
-        let checkpoint: Checkpoint = rmp_serde::from_slice(&bytes)
-            .map_err(|e| QuestError::SerializationError(format!("msgpack decode cp: {e}")))?;
+        let checkpoint: Checkpoint = if file_path.extension().and_then(|s| s.to_str())
+            == Some("cpk")
+        {
+            Self::decode_envelope(&bytes)?.0
+        } else {
+            rmp_serde::from_slice(&bytes)
+                .map_err(|e| QuestError::SerializationError(format!("msgpack decode cp: {e}")))?
+        };
         // 完整性校验(防磁盘位翻转或人为篡改)
         let actual_hash = compute_sha256_hex(&checkpoint.serialized_state);
         if actual_hash != checkpoint.memory_snapshot_hash {
@@ -332,15 +564,74 @@ impl CheckpointManager {
                         })?;
                     // 双副本均在阻塞池内克隆(见方法 WHY),async 线程只做所有权移动
                     let registry_copy = quest.clone();
-                    // 卫星态旁路读取:缺失/损坏 → None(降级语义,read_satellite_blocking 内部已记日志)
-                    let satellite = Self::read_satellite_blocking(&dir, &cp.checkpoint_id);
+                    // 卫星态优先从单文件 envelope 读取，失败再回退旧 .sat。
+                    let satellite = Self::read_satellite_for_checkpoint(&dir, &cp.checkpoint_id);
                     Ok(Some((cp, registry_copy, quest, satellite)))
                 }
                 None => Ok(None),
             }
         })
         .await
-        .map_err(|e| QuestError::CheckpointSaveFailed(format!("spawn_blocking join: {e}")))?
+        .map_err(|e| QuestError::CheckpointReadFailed(format!("spawn_blocking join: {e}")))?
+    }
+
+    /// 加载最新检查点并额外返回 envelope 元数据（revision / 终态发布位图）。
+    #[allow(clippy::type_complexity)]
+    pub(crate) async fn load_latest_full_with_meta(
+        &self,
+        quest_id: &str,
+    ) -> Result<
+        Option<(
+            Checkpoint,
+            Quest,
+            Quest,
+            Option<SatelliteState>,
+            u64,
+            Option<TerminalEmissionState>,
+        )>,
+        QuestError,
+    > {
+        let base = self.load_latest_full(quest_id).await?;
+        let dir = self.checkpoint_dir.join(quest_id);
+        Ok(base.map(|(cp, registry_quest, quest, satellite)| {
+            let (revision, terminal_emission) =
+                Self::read_meta_for_checkpoint(&dir, &cp.checkpoint_id);
+            (
+                cp,
+                registry_quest,
+                quest,
+                satellite,
+                revision,
+                terminal_emission,
+            )
+        }))
+    }
+
+    fn read_meta_for_checkpoint(
+        quest_dir: &Path,
+        checkpoint_id: &str,
+    ) -> (u64, Option<TerminalEmissionState>) {
+        let cpk_path = quest_dir.join(format!("{checkpoint_id}.cpk"));
+        if let Ok(bytes) = fs::read(&cpk_path) {
+            if let Ok((_, _, revision, terminal_emission)) = Self::decode_envelope_with_meta(&bytes)
+            {
+                return (revision, terminal_emission);
+            }
+        }
+        (0, None)
+    }
+
+    fn read_satellite_for_checkpoint(
+        quest_dir: &Path,
+        checkpoint_id: &str,
+    ) -> Option<SatelliteState> {
+        let cpk_path = quest_dir.join(format!("{checkpoint_id}.cpk"));
+        if let Ok(bytes) = fs::read(&cpk_path) {
+            if let Ok((_, Some(satellite))) = Self::decode_envelope(&bytes) {
+                return Some(satellite);
+            }
+        }
+        Self::read_satellite_blocking(quest_dir, checkpoint_id)
     }
 
     /// 读取检查点的卫星态旁路文件 — 缺失/损坏返回 None(降级语义,不报错)
@@ -390,7 +681,7 @@ impl CheckpointManager {
 
         tokio::task::spawn_blocking(move || Self::load_latest_blocking(&dir, &quest_id))
             .await
-            .map_err(|e| QuestError::CheckpointSaveFailed(format!("spawn_blocking join: {e}")))?
+            .map_err(|e| QuestError::CheckpointReadFailed(format!("spawn_blocking join: {e}")))?
     }
 
     /// 加载最新检查点的阻塞部分 — 列出 + 逐个加载 + 排序
@@ -398,21 +689,23 @@ impl CheckpointManager {
         quest_dir: &Path,
         quest_id: &str,
     ) -> Result<Option<Checkpoint>, QuestError> {
-        // 列出所有 .bin 文件(等价于 list_checkpoints 的文件遍历部分)
+        Self::validate_quest_id(quest_id).map_err(QuestError::CheckpointReadFailed)?;
+        // 列出 .cpk 与旧 .bin；同 ID 优先新 envelope。
         if !quest_dir.exists() {
             return Ok(None);
         }
         let entries = fs::read_dir(quest_dir).map_err(|e| {
-            QuestError::CheckpointSaveFailed(format!("readdir {}: {e}", quest_dir.display()))
+            QuestError::CheckpointReadFailed(format!("readdir {}: {e}", quest_dir.display()))
         })?;
-        let mut ids = Vec::new();
+        let mut ids = std::collections::BTreeSet::new();
         for entry in entries {
             let entry = entry
-                .map_err(|e| QuestError::CheckpointSaveFailed(format!("readdir entry: {e}")))?;
+                .map_err(|e| QuestError::CheckpointReadFailed(format!("readdir entry: {e}")))?;
             let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) == Some("bin") {
+            let ext = path.extension().and_then(|s| s.to_str());
+            if matches!(ext, Some("bin") | Some("cpk")) {
                 if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                    ids.push(stem.to_string());
+                    ids.insert(stem.to_string());
                 }
             }
         }
@@ -423,17 +716,31 @@ impl CheckpointManager {
         // 逐个加载并校验(失败的跳过,不阻断)
         let mut checkpoints: Vec<Checkpoint> = Vec::with_capacity(ids.len());
         for id in &ids {
-            let file_path = quest_dir.join(format!("{id}.bin"));
-            match Self::load_blocking(&file_path) {
-                Ok(cp) => checkpoints.push(cp),
-                Err(e) => {
-                    tracing::warn!(
-                        quest_id = quest_id,
-                        checkpoint_id = %id,
-                        error = %e,
-                        "加载检查点失败,跳过(可能已损坏)"
-                    );
+            let cpk_path = quest_dir.join(format!("{id}.cpk"));
+            let bin_path = quest_dir.join(format!("{id}.bin"));
+            let mut loaded = None;
+            for candidate in [&cpk_path, &bin_path] {
+                if !candidate.exists() {
+                    continue;
                 }
+                match Self::load_blocking(candidate) {
+                    Ok(cp) => {
+                        loaded = Some(cp);
+                        break;
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            quest_id = quest_id,
+                            checkpoint_id = %id,
+                            file = %candidate.display(),
+                            error = %e,
+                            "加载检查点候选失败,尝试回退"
+                        );
+                    }
+                }
+            }
+            if let Some(cp) = loaded {
+                checkpoints.push(cp);
             }
         }
         // O(n) 替代 O(n log n): 仅需最大值,无需全排序
@@ -478,21 +785,26 @@ impl CheckpointManager {
             return Ok(());
         }
 
-        // 列出所有 .bin 文件
+        Self::validate_quest_id(quest_id).map_err(QuestError::CheckpointSaveFailed)?;
+        // 列出所有 .bin / .cpk 文件
         let entries = fs::read_dir(&quest_dir).map_err(|e| {
             QuestError::CheckpointSaveFailed(format!("readdir {}: {e}", quest_dir.display()))
         })?;
-        let mut ids = Vec::new();
+        let mut ids = std::collections::BTreeSet::new();
         for entry in entries {
             let entry = entry
                 .map_err(|e| QuestError::CheckpointSaveFailed(format!("readdir entry: {e}")))?;
             let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) == Some("bin") {
+            if matches!(
+                path.extension().and_then(|s| s.to_str()),
+                Some("bin") | Some("cpk")
+            ) {
                 if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                    ids.push(stem.to_string());
+                    ids.insert(stem.to_string());
                 }
             }
         }
+        let mut ids: Vec<String> = ids.into_iter().collect();
 
         if ids.len() <= keep {
             return Ok(());
@@ -523,6 +835,17 @@ impl CheckpointManager {
             // 卫星态旁路文件随主检查点一并删除(防孤儿 .sat 磁盘泄漏)。
             // WHY 容忍 NotFound:主文件删除失败而 sidecar 存在、或历史无卫星态
             // 检查点本无 sidecar,均为正常状态,与主文件删除容错语义一致。
+            let cpk_path = quest_dir.join(format!("{id}.cpk"));
+            if let Err(e) = fs::remove_file(&cpk_path) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(
+                        quest_id = quest_id,
+                        checkpoint_id = id,
+                        error = %e,
+                        "删除旧 envelope 失败(继续清理其余)"
+                    );
+                }
+            }
             let sat_path = quest_dir.join(format!("{id}.sat"));
             if let Err(e) = fs::remove_file(&sat_path) {
                 if e.kind() != std::io::ErrorKind::NotFound {
@@ -551,25 +874,29 @@ impl CheckpointManager {
     /// 优化**明确不做**(数据关门):收益低于磁盘固定开销,且涉 ADR-004 格式
     /// 变更需另立 ADR。此结论以基准数据为据,非主观判断。
     pub fn list_checkpoints(&self, quest_id: &str) -> Result<Vec<String>, QuestError> {
+        Self::validate_quest_id(quest_id).map_err(QuestError::CheckpointReadFailed)?;
         let dir = self.quest_dir(quest_id);
         if !dir.exists() {
             return Ok(Vec::new());
         }
         let entries = fs::read_dir(&dir).map_err(|e| {
-            QuestError::CheckpointSaveFailed(format!("readdir {}: {e}", dir.display()))
+            QuestError::CheckpointReadFailed(format!("readdir {}: {e}", dir.display()))
         })?;
-        let mut ids = Vec::new();
+        let mut ids = std::collections::BTreeSet::new();
         for entry in entries {
             let entry = entry
-                .map_err(|e| QuestError::CheckpointSaveFailed(format!("readdir entry: {e}")))?;
+                .map_err(|e| QuestError::CheckpointReadFailed(format!("readdir entry: {e}")))?;
             let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) == Some("bin") {
+            if matches!(
+                path.extension().and_then(|s| s.to_str()),
+                Some("bin") | Some("cpk")
+            ) {
                 if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                    ids.push(stem.to_string());
+                    ids.insert(stem.to_string());
                 }
             }
         }
-        Ok(ids)
+        Ok(ids.into_iter().collect())
     }
 
     /// 构造 Quest 检查点目录:`<checkpoint_dir>/<quest_id>/`
@@ -782,9 +1109,15 @@ mod tests {
         bytes[last] ^= 0xff;
         std::fs::write(&path, bytes).unwrap();
 
-        let result = cm.load("q-1", &checkpoint.checkpoint_id).await;
-        // 篡改可能破坏反序列化或哈希校验,任一错误均可接受
-        assert!(result.is_err(), "篡改文件后 load 应失败");
+        let result = {
+            let mut cpk = std::fs::read(path.with_extension("cpk")).unwrap();
+            let last = cpk.len() - 1;
+            cpk[last] ^= 0xff;
+            std::fs::write(path.with_extension("cpk"), cpk).unwrap();
+            cm.load("q-1", &checkpoint.checkpoint_id).await
+        };
+        // 新旧文件均篡改后，反序列化或哈希校验应失败
+        assert!(result.is_err(), "新旧文件均篡改后 load 应失败");
     }
 
     #[tokio::test]
@@ -1068,6 +1401,376 @@ mod tests {
     // 卫星态接线工作包:save→restore 往返 / 旧 checkpoint 兼容 / 降级语义
     // ============================================================
 
+    #[test]
+    fn test_write_atomic_cleans_temp_on_rename_failure() {
+        let tmp = tempdir().unwrap();
+        let target = tmp.path().join("occupied");
+        std::fs::create_dir(&target).unwrap();
+
+        let result = CheckpointManager::write_atomic(&target, b"payload");
+        assert!(result.is_err(), "目标是目录时 rename 必须失败");
+
+        let leftovers: Vec<_> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "失败后不得遗留临时文件");
+    }
+
+    #[test]
+    fn test_legacy_write_failure_preserves_no_new_envelope() {
+        let tmp = tempdir().unwrap();
+        let quest_dir = tmp.path().join("q-legacy-fail");
+        std::fs::create_dir_all(quest_dir.join("cp-legacy-fail.bin")).unwrap();
+        let checkpoint =
+            Checkpoint::new("q-legacy-fail", "cp-legacy-fail", "hash", b"state".to_vec());
+
+        let result = CheckpointManager::save_blocking(checkpoint, tmp.path(), 10, None, true);
+        assert!(result.is_err(), "旧格式写失败必须显式报错");
+        assert!(
+            !quest_dir.join("cp-legacy-fail.cpk").exists(),
+            "旧格式失败时不得单独写出新信封"
+        );
+    }
+
+    #[test]
+    fn test_legacy_satellite_write_precedes_bin_and_blocks_on_failure() {
+        let tmp = tempdir().unwrap();
+        let quest_dir = tmp.path().join("q-sat-order");
+        std::fs::create_dir_all(quest_dir.join("cp-sat-order.sat")).unwrap();
+        let checkpoint = Checkpoint::new("q-sat-order", "cp-sat-order", "hash", b"state".to_vec());
+        let satellite = SatelliteState {
+            tree: vec![1, 2, 3],
+            map: vec![4, 5, 6],
+        };
+
+        let result =
+            CheckpointManager::save_blocking(checkpoint, tmp.path(), 10, Some(&satellite), true);
+        assert!(result.is_err(), "卫星态写失败必须阻断本次保存");
+        assert!(
+            !quest_dir.join("cp-sat-order.bin").exists(),
+            "卫星态先写失败时不得留下新 .bin"
+        );
+        assert!(
+            !quest_dir.join("cp-sat-order.cpk").exists(),
+            "卫星态先写失败时不得留下新 .cpk"
+        );
+    }
+
+    #[test]
+    fn test_unsupported_envelope_schema_version_is_rejected() {
+        let tmp = tempdir().unwrap();
+        let checkpoint = Checkpoint::new("q-schema", "cp-schema", "hash", b"state".to_vec());
+        let checksum = CheckpointManager::envelope_checksum(&checkpoint, None).unwrap();
+        let envelope = CheckpointEnvelope {
+            schema_version: 99,
+            checkpoint,
+            satellite: None,
+            checksum,
+            revision: 0,
+            terminal_emission: None,
+        };
+        let path = tmp.path().join("cp-schema.cpk");
+        std::fs::write(&path, rmp_serde::to_vec_named(&envelope).unwrap()).unwrap();
+
+        let err = CheckpointManager::load_blocking(&path).unwrap_err();
+        assert!(matches!(err, QuestError::CheckpointUnsupportedVersion(99)));
+    }
+
+    #[tokio::test]
+    async fn test_envelope_metadata_roundtrip() {
+        let checkpoint = Checkpoint::new("q-meta", "cp-meta", "hash", b"state".to_vec());
+        let emission = TerminalEmissionState {
+            quest_cancelled_required: false,
+            quest_cancelled_sent: true,
+            execution_completed_sent: false,
+            quest_completed_sent: false,
+        };
+        let bytes =
+            CheckpointManager::encode_envelope_with_meta(&checkpoint, None, 7, Some(emission))
+                .unwrap();
+        let (decoded, satellite, revision, decoded_emission) =
+            CheckpointManager::decode_envelope_with_meta(&bytes).unwrap();
+        assert_eq!(decoded.checkpoint_id, checkpoint.checkpoint_id);
+        assert!(satellite.is_none());
+        assert_eq!(revision, 7);
+        assert_eq!(decoded_emission, Some(emission));
+    }
+
+    #[tokio::test]
+    async fn test_legacy_compat_disabled_writes_only_envelope() {
+        let tmp = tempdir().unwrap();
+        let cm = CheckpointManager::new(tmp.path().to_path_buf()).with_legacy_compat(false);
+        let checkpoint = cm
+            .save(Arc::new(make_quest("q-cpk-only", 1)))
+            .await
+            .unwrap();
+        let dir = tmp.path().join("q-cpk-only");
+        assert!(dir
+            .join(format!("{}.cpk", checkpoint.checkpoint_id))
+            .exists());
+        assert!(!dir
+            .join(format!("{}.bin", checkpoint.checkpoint_id))
+            .exists());
+        assert!(cm.load_latest("q-cpk-only").await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn test_load_by_id_falls_back_to_envelope_when_bin_corrupt() {
+        let tmp = tempdir().unwrap();
+        let cm = CheckpointManager::new(tmp.path().to_path_buf());
+        let checkpoint = cm
+            .save(Arc::new(make_quest("q-load-corrupt-bin", 1)))
+            .await
+            .unwrap();
+        let bin = tmp
+            .path()
+            .join("q-load-corrupt-bin")
+            .join(format!("{}.bin", checkpoint.checkpoint_id));
+        std::fs::write(&bin, b"corrupt-legacy-bin").unwrap();
+
+        let loaded = cm
+            .load("q-load-corrupt-bin", &checkpoint.checkpoint_id)
+            .await
+            .unwrap();
+        assert_eq!(loaded.checkpoint_id, checkpoint.checkpoint_id);
+    }
+
+    #[tokio::test]
+    async fn test_prune_removes_envelope_files_too() {
+        let tmp = tempdir().unwrap();
+        let cm = CheckpointManager::with_max_keep(tmp.path().to_path_buf(), 1);
+        let first = cm
+            .save(Arc::new(make_quest("q-prune-cpk", 1)))
+            .await
+            .unwrap();
+        let second = cm
+            .save(Arc::new(make_quest("q-prune-cpk", 1)))
+            .await
+            .unwrap();
+        let dir = tmp.path().join("q-prune-cpk");
+        assert!(
+            !dir.join(format!("{}.cpk", first.checkpoint_id)).exists(),
+            "旧 .cpk 应随 prune 删除"
+        );
+        assert!(dir.join(format!("{}.cpk", second.checkpoint_id)).exists());
+    }
+
+    #[tokio::test]
+    async fn test_concurrent_saves_leave_loadable_latest() {
+        let tmp = tempdir().unwrap();
+        let cm = Arc::new(CheckpointManager::with_max_keep(
+            tmp.path().to_path_buf(),
+            8,
+        ));
+        let mut tasks = Vec::new();
+        for _ in 0..4 {
+            let cm = Arc::clone(&cm);
+            tasks.push(tokio::spawn(async move {
+                cm.save(Arc::new(make_quest("q-race", 1))).await.unwrap();
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap();
+        }
+        let ids = cm.list_checkpoints("q-race").unwrap();
+        assert_eq!(ids.len(), 4, "四个并发保存应产生四个独立检查点");
+        let loaded = cm.load_latest("q-race").await.unwrap();
+        assert!(loaded.is_some(), "并发保存后必须能加载最新检查点");
+    }
+
+    #[tokio::test]
+    async fn test_legacy_disabled_still_roundtrips_satellite_from_envelope() {
+        let tmp = tempdir().unwrap();
+        let cm = CheckpointManager::new(tmp.path().to_path_buf()).with_legacy_compat(false);
+        let satellite = SatelliteState {
+            tree: vec![3, 2, 1],
+            map: vec![6, 5, 4],
+        };
+        let cp = cm
+            .save_with_satellite(Arc::new(make_quest("q-cpk-sat-only", 1)), Some(&satellite))
+            .await
+            .unwrap();
+        let dir = tmp.path().join("q-cpk-sat-only");
+        assert!(dir.join(format!("{}.cpk", cp.checkpoint_id)).exists());
+        assert!(!dir.join(format!("{}.sat", cp.checkpoint_id)).exists());
+        assert!(!dir.join(format!("{}.bin", cp.checkpoint_id)).exists());
+
+        let (_, _, _, restored) = cm
+            .load_latest_full("q-cpk-sat-only")
+            .await
+            .unwrap()
+            .unwrap();
+        let restored = restored.expect("单文件 envelope 应含卫星态");
+        assert_eq!(restored.tree, satellite.tree);
+        assert_eq!(restored.map, satellite.map);
+    }
+
+    #[tokio::test]
+    async fn test_envelope_checksum_mismatch_is_rejected() {
+        let tmp = tempdir().unwrap();
+        let cm = CheckpointManager::new(tmp.path().to_path_buf());
+        let checkpoint = cm
+            .save(Arc::new(make_quest("q-bad-checksum", 1)))
+            .await
+            .unwrap();
+        let cpk_path = tmp
+            .path()
+            .join("q-bad-checksum")
+            .join(format!("{}.cpk", checkpoint.checkpoint_id));
+        let tampered = CheckpointEnvelope {
+            schema_version: 2,
+            checkpoint: checkpoint.clone(),
+            satellite: None,
+            checksum: "00".repeat(32),
+            revision: 0,
+            terminal_emission: None,
+        };
+        std::fs::write(&cpk_path, rmp_serde::to_vec_named(&tampered).unwrap()).unwrap();
+
+        let err = CheckpointManager::load_blocking(&cpk_path).unwrap_err();
+        assert!(matches!(err, QuestError::CheckpointCorrupted));
+        let loaded = cm
+            .load_latest("q-bad-checksum")
+            .await
+            .unwrap()
+            .expect("损坏 envelope 应回退旧 .bin");
+        assert_eq!(loaded.checkpoint_id, checkpoint.checkpoint_id);
+    }
+
+    #[tokio::test]
+    async fn test_corrupt_latest_falls_back_to_previous_valid() {
+        let tmp = tempdir().unwrap();
+        let cm = CheckpointManager::new(tmp.path().to_path_buf());
+        let first = cm
+            .save(Arc::new(make_quest("q-fallback-prev", 1)))
+            .await
+            .unwrap();
+        let second = cm
+            .save(Arc::new(make_quest("q-fallback-prev", 1)))
+            .await
+            .unwrap();
+        assert_ne!(first.checkpoint_id, second.checkpoint_id);
+        let dir = tmp.path().join("q-fallback-prev");
+        for ext in ["cpk", "bin"] {
+            std::fs::write(
+                dir.join(format!("{}.{ext}", second.checkpoint_id)),
+                b"corrupt-latest",
+            )
+            .unwrap();
+        }
+
+        let loaded = cm
+            .load_latest("q-fallback-prev")
+            .await
+            .unwrap()
+            .expect("应回退上一有效检查点");
+        assert_eq!(loaded.checkpoint_id, first.checkpoint_id);
+    }
+
+    #[tokio::test]
+    async fn test_orphan_temp_and_sidecar_ignored_by_loader() {
+        let tmp = tempdir().unwrap();
+        let quest_dir = tmp.path().join("q-orphan");
+        std::fs::create_dir_all(&quest_dir).unwrap();
+        std::fs::write(quest_dir.join(".cp-x.bin.tmp-123"), b"partial").unwrap();
+        std::fs::write(quest_dir.join("cp-x.sat"), b"orphan-sat").unwrap();
+        let cm = CheckpointManager::new(tmp.path().to_path_buf());
+
+        assert!(
+            cm.list_checkpoints("q-orphan").unwrap().is_empty(),
+            "孤立临时文件与 sidecar 不得被枚举为检查点"
+        );
+        assert!(
+            cm.load_latest("q-orphan").await.unwrap().is_none(),
+            "无主残留不得被当作可恢复检查点"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_envelope_preferred_over_corrupt_legacy() {
+        let tmp = tempdir().unwrap();
+        let cm = CheckpointManager::new(tmp.path().to_path_buf());
+        let quest = make_quest("q-crash-mixed", 1);
+        let satellite = SatelliteState {
+            tree: vec![7, 8, 9],
+            map: vec![10, 11],
+        };
+        let checkpoint = cm
+            .save_with_satellite(Arc::new(quest), Some(&satellite))
+            .await
+            .unwrap();
+        let dir = tmp.path().join("q-crash-mixed");
+        std::fs::write(
+            dir.join(format!("{}.bin", checkpoint.checkpoint_id)),
+            b"corrupt-legacy-bin",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join(format!("{}.sat", checkpoint.checkpoint_id)),
+            b"corrupt-legacy-sat",
+        )
+        .unwrap();
+
+        let (loaded, _, _, restored_sat) =
+            cm.load_latest_full("q-crash-mixed").await.unwrap().unwrap();
+        assert_eq!(loaded.checkpoint_id, checkpoint.checkpoint_id);
+        let restored_sat = restored_sat.expect("应优先从完整 .cpk 恢复卫星态");
+        assert_eq!(restored_sat.tree, satellite.tree);
+        assert_eq!(restored_sat.map, satellite.map);
+    }
+
+    #[tokio::test]
+    async fn test_load_by_id_reads_envelope_after_legacy_removed() {
+        let tmp = tempdir().unwrap();
+        let cm = CheckpointManager::new(tmp.path().to_path_buf());
+        let checkpoint = cm
+            .save(Arc::new(make_quest("q-load-cpk", 1)))
+            .await
+            .unwrap();
+        let bin = tmp
+            .path()
+            .join("q-load-cpk")
+            .join(format!("{}.bin", checkpoint.checkpoint_id));
+        std::fs::remove_file(&bin).unwrap();
+
+        let loaded = cm
+            .load("q-load-cpk", &checkpoint.checkpoint_id)
+            .await
+            .unwrap();
+        assert_eq!(loaded.checkpoint_id, checkpoint.checkpoint_id);
+    }
+
+    #[tokio::test]
+    async fn test_envelope_restores_satellite_without_legacy_sidecar() {
+        let tmp = tempdir().unwrap();
+        let cm = CheckpointManager::new(tmp.path().to_path_buf());
+        let quest = make_quest("q-cpk-sat", 1);
+        let satellite = SatelliteState {
+            tree: vec![1, 2, 3],
+            map: vec![4, 5, 6],
+        };
+        let checkpoint = cm
+            .save_with_satellite(Arc::new(quest), Some(&satellite))
+            .await
+            .unwrap();
+        let sat_path = tmp
+            .path()
+            .join("q-cpk-sat")
+            .join(format!("{}.sat", checkpoint.checkpoint_id));
+        std::fs::remove_file(&sat_path).unwrap();
+
+        let (_, _, _, restored) = cm
+            .load_latest_full("q-cpk-sat")
+            .await
+            .unwrap()
+            .expect("应加载最新检查点");
+        let restored = restored.expect("单文件 envelope 应恢复卫星态");
+        assert_eq!(restored.tree, satellite.tree);
+        assert_eq!(restored.map, satellite.map);
+    }
+
     /// 卫星态 save→restore 往返(需求 5):Quest + 卫星态逐字段还原。
     /// sidecar 与主检查点同 id 配对落盘;from_bytes_with 注入重建后
     /// 树(节点/深度/best/路径)与地图(节点/边/摘要/状态)逐字段一致。
@@ -1191,7 +1894,12 @@ mod tests {
             .await
             .unwrap();
 
-        // 手工写坏 sidecar(非法 msgpack)
+        // 模拟仅有旧格式的检查点：移除 envelope，再写坏 .sat 旁路文件
+        let cpk_path = tmp
+            .path()
+            .join("q-corrupt-sat")
+            .join(format!("{}.cpk", checkpoint.checkpoint_id));
+        std::fs::remove_file(&cpk_path).unwrap();
         let sat_path = tmp
             .path()
             .join("q-corrupt-sat")

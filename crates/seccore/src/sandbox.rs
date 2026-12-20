@@ -18,14 +18,16 @@
 //! 3. 沙箱执行(execute_in_sandbox):进程隔离(Windows 降级)/gVisor(Linux)
 //! 4. 审计记录(audit_chain.append):SHA-256 Merkle 链,不可篡改
 
+use std::collections::{HashMap, HashSet};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use event_bus::EventBus;
 use nexus_events::{EventMetadata, NexusEvent};
 use sha2::{Digest, Sha256};
 use tokio::process::Command as TokioCommand;
+use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
 use crate::asa::{AsaAuditor, OperationAuditInput};
@@ -37,6 +39,192 @@ use crate::gvisor::GvisorRuntime;
 use crate::interception_stats::InterceptorStats;
 use crate::policy::{validate_command, validate_env, CommandPolicy, EnvPolicy};
 use crate::types::{Command, CommandSpec, EscalationTier, ExecutionResult};
+
+/// 单条输出流的有界读取上限 —— **1 MiB**。
+///
+/// WHY 1 MiB:与 L5 `ci_gate/supervise.rs` 的 `MAX_CHILD_OUTPUT_BYTES` **同值**
+/// (该常量正是 ADR-373 DEC-L5-105 缺口 1 里「切执行沙箱后会消失的那道保护」)。
+/// 沙箱执行路径此前用 `read_to_end` **无界**收集,失控命令可把宿主内存吃满
+/// (F-002 同族 DoS 面)。
+const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
+
+/// 受管执行任务的产出 —— `std::process::Output` + 有界读取的截断标记。
+///
+/// WHY 不复用裸 `Output`:`std::process::Output` 没有承载「被截断」的位置,
+/// 而**静默截断**会让调用方把「输出不全」误判成「输出完整」。
+struct CollectedOutput {
+    /// 子进程退出状态与**已按上限截断**的 stdout/stderr 字节
+    output: std::process::Output,
+    /// stdout 或 stderr 任一超限即置 `true`
+    truncated: bool,
+}
+
+type ProcessOutputTask = JoinHandle<std::io::Result<CollectedOutput>>;
+
+/// 有界读取单个输出管道**直到 EOF**。
+///
+/// 返回 `(已保留字节, 是否被截断)`;已保留字节长度恒 `<= MAX_OUTPUT_BYTES`。
+///
+/// # WHY 超限后**继续 drain 而不是停止读取**
+///
+/// 管道写满会让子进程阻塞在 `write` 上,直到沙箱超时才被杀 —— 那会把
+/// 「输出过大」伪装成「超时」,既掩盖真实原因,又白耗整个超时窗口。
+/// drain 掉超限部分同时保住内存上界与子进程正常退出。
+///
+/// # WHY 不用 `AsyncReadExt::take`
+///
+/// `take(n)` 读满 n 字节即**停止读取**,正是上面那个死锁面。
+async fn read_bounded<R>(reader: &mut R, buf: &mut Vec<u8>) -> std::io::Result<bool>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncReadExt;
+    let mut truncated = false;
+    let mut chunk = [0u8; 8192];
+    loop {
+        let n = reader.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        let room = MAX_OUTPUT_BYTES.saturating_sub(buf.len());
+        if n <= room {
+            buf.extend_from_slice(&chunk[..n]);
+        } else {
+            // 只保留还能放下的部分,其余继续 drain(见上 WHY)
+            buf.extend_from_slice(&chunk[..room]);
+            truncated = true;
+        }
+    }
+    Ok(truncated)
+}
+
+#[derive(Default)]
+struct ActiveProcessRegistry {
+    active: Mutex<HashSet<u32>>,
+    pending: Mutex<HashMap<u32, ProcessOutputTask>>,
+}
+
+/// 当前沙箱降级执行路径启动的本地进程树。
+///
+/// 执行任务独立持有 child 与输出管道；provider future 被 abort 时任务回到此处
+/// 登记，使 cleanup barrier 能先按 `taskkill /T /F` 杀树，再 abort/drain 任务。
+#[derive(Clone, Default)]
+pub struct ActiveProcesses(Arc<ActiveProcessRegistry>);
+
+impl ActiveProcesses {
+    /// 返回当前仍待回收的 PID 快照。
+    #[must_use]
+    pub fn ids(&self) -> Vec<u32> {
+        let mut ids: Vec<u32> = self
+            .0
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .copied()
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    fn start(&self, pid: u32, task: ProcessOutputTask) -> ActiveProcessLease {
+        self.0
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(pid);
+        ActiveProcessLease {
+            pid,
+            registry: self.clone(),
+            task: Some(task),
+        }
+    }
+
+    fn finish(&self, pid: u32) {
+        self.0
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&pid);
+    }
+
+    fn restore(&self, pid: u32, task: ProcessOutputTask) {
+        self.0
+            .pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(pid, task);
+    }
+
+    async fn drain(&self, pid: u32) -> Result<(), SecCoreError> {
+        let task = self
+            .0
+            .pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&pid);
+        let Some(task) = task else {
+            return Err(SecCoreError::SandboxError(format!(
+                "进程 {pid} 未处于可回收状态"
+            )));
+        };
+        task.abort();
+        let result = task.await;
+        self.finish(pid);
+        match result {
+            Ok(_) => Ok(()),
+            Err(error) if error.is_cancelled() => Ok(()),
+            Err(error) => Err(SecCoreError::SandboxError(format!(
+                "进程 {pid} 的受管执行任务异常退出: {error}"
+            ))),
+        }
+    }
+}
+
+/// 外层执行 future 的取消安全租赁；Drop 把仍在运行的执行任务交还登记表。
+struct ActiveProcessLease {
+    pid: u32,
+    registry: ActiveProcesses,
+    task: Option<ProcessOutputTask>,
+}
+
+impl ActiveProcessLease {
+    async fn wait(&mut self) -> Result<std::io::Result<CollectedOutput>, SecCoreError> {
+        let task = self
+            .task
+            .as_mut()
+            .ok_or_else(|| SecCoreError::SandboxError("进程执行任务已结束".to_string()))?;
+        let result = task.await;
+        self.task = None;
+        self.registry.finish(self.pid);
+        result.map_err(|error| SecCoreError::SandboxError(format!("进程执行任务异常退出: {error}")))
+    }
+
+    async fn abort_and_drain(&mut self) -> Result<(), SecCoreError> {
+        let Some(task) = self.task.take() else {
+            return Ok(());
+        };
+        task.abort();
+        let result = task.await;
+        self.registry.finish(self.pid);
+        match result {
+            Ok(_) => Ok(()),
+            Err(error) if error.is_cancelled() => Ok(()),
+            Err(error) => Err(SecCoreError::SandboxError(format!(
+                "进程 {} 的受管执行任务异常退出: {error}",
+                self.pid
+            ))),
+        }
+    }
+}
+
+impl Drop for ActiveProcessLease {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            self.registry.restore(self.pid, task);
+        }
+    }
+}
 
 /// 零信任沙箱 — 封装策略、环境策略与审计链,提供统一的执行入口。
 ///
@@ -101,6 +289,8 @@ pub struct Sandbox {
     event_bus: Option<EventBus>,
     /// §16.5(Phase 10 Wave 6):拦截率统计(请求/拦截原子计数,周期报告)
     stats: Arc<InterceptorStats>,
+    /// 本地降级执行路径的在飞 PID；cleanup barrier 与执行面共享同一登记。
+    active_processes: ActiveProcesses,
 }
 
 // ============================================================
@@ -118,7 +308,124 @@ enum EscalationOutcome {
     Rejected(SecCoreError),
 }
 
+/// 策略判决通过后的产物 — `authorize_command` 的返回值。
+///
+/// WHY 结构体而非元组:两个入口都要用到 `spec` / `is_high_risk` / `decision_builder`
+/// 三者,元组会让「哪个是哪个」在调用点变成位置猜测;结构体字段名即文档。
+struct AuthorizedCommand {
+    /// 步骤 1-2 产出的安全命令规格(env 已过白名单)
+    spec: CommandSpec,
+    /// 是否 Parliament / EscalateToHuman 档(决定执行后是否补决策链)
+    is_high_risk: bool,
+    /// pre-execution 决策链构建器(高危路径已含 Proposal / AsaAudit / Debate / Confession)
+    decision_builder: DecisionChainBuilder,
+}
+
+/// spawn 风格入口的 stdio 模式(W-V8 前置:spawn API)。
+///
+/// WHY 需要可配置:`ci_gate/supervise.rs` 的「进程树 kill」类调用需要**继承**
+/// 父进程 stdio(输出直接进调用方终端/日志),而判决/收集类调用需要管道捕获。
+/// 固定成一种会让另一类调用要么拿不到输出、要么把沙箱输出与宿主输出混在一起。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SandboxStdio {
+    /// 管道捕获:调用方经 `SandboxedChild::take_stdout` / `take_stderr` 自取
+    Piped,
+    /// 继承父进程 stdio:子进程输出直接写入宿主的 stdout/stderr
+    Inherit,
+}
+
+/// 可监管的沙箱子进程句柄(W-V8 前置:spawn API)。
+///
+/// # WHY 是一个薄封装而不是裸 `tokio::process::Child`
+///
+/// 调用方拿裸 `Child` 后,进程树回收要自己重新拼一遍
+/// (`taskkill /PID … /T /F` / `kill -KILL -<pid>`),那正是本波次要收敛的
+/// 「回收语义散落在调用点」问题。封装后 `kill_process_tree()` 是唯一回收口,
+/// 且与 `cleanup_active_processes()` / 超时路径**同源**。
+///
+/// # WHY 不登记进 `active_processes`
+///
+/// 该登记表存的是「受管执行任务」(`JoinHandle`,即跑到底 + 内部超时的形态)。
+/// spawn 入口的生命周期**由调用方拥有**,登记进去会让 `cleanup_active_processes()`
+/// 拿到一个它无法 drain 的条目(`drain` 会因不在 `pending` 而报 `Err`)。
+/// 调用方须自行在本句柄上 `kill_process_tree()`。
+#[derive(Debug)]
+pub struct SandboxedChild {
+    child: tokio::process::Child,
+}
+
+impl SandboxedChild {
+    /// 子进程 PID(`spawn` 后立即可用;`None` 仅在进程已退出且句柄被回收时出现)。
+    #[must_use]
+    pub fn id(&self) -> Option<u32> {
+        self.child.id()
+    }
+
+    /// 取走 stdout 管道(`SandboxStdio::Piped` 时有值;`Inherit` 时恒为 `None`)。
+    pub fn take_stdout(&mut self) -> Option<tokio::process::ChildStdout> {
+        self.child.stdout.take()
+    }
+
+    /// 取走 stderr 管道(语义同 `take_stdout`)。
+    pub fn take_stderr(&mut self) -> Option<tokio::process::ChildStderr> {
+        self.child.stderr.take()
+    }
+
+    /// 等待子进程退出,返回退出状态。
+    pub async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        self.child.wait().await
+    }
+
+    /// 终止**直接**子进程(不含孙进程;整棵树请用 `kill_process_tree`)。
+    pub async fn kill(&mut self) -> std::io::Result<()> {
+        self.child.kill().await
+    }
+
+    /// 终止**整棵进程树**(与超时路径 / `cleanup_active_processes` 同源实现)。
+    ///
+    /// 失败即 `Err`:零信任下不得谎报「已回收」。
+    pub async fn kill_process_tree(&mut self) -> Result<(), SecCoreError> {
+        let pid = self
+            .child
+            .id()
+            .ok_or_else(|| SecCoreError::SandboxError("子进程已退出,无 PID 可回收".to_string()))?;
+        kill_process_tree(pid).await
+    }
+}
+
 impl Sandbox {
+    /// 取回在飞本地进程登记句柄；执行期间读取无需等待沙箱租赁。
+    #[must_use]
+    pub fn active_processes(&self) -> ActiveProcesses {
+        self.active_processes.clone()
+    }
+
+    /// 回收 abort 后仍登记的本地进程树。
+    ///
+    /// 跨平台同口径:先按 PID 终止**整棵进程树**,再 drain 掉受管执行任务。
+    /// Windows 走 `taskkill /PID <pid> /T /F`,非 Windows 走 `kill -KILL -<pid>`
+    /// (负 PID = 进程组,依赖路径 B 的 `process_group(0)`)。
+    ///
+    /// 任一 PID 无法确认终止即返回错误,调用方必须把 cleanup 状态降为 `Unknown`。
+    ///
+    /// # WHY 非 Windows 不再直接 `Err`(W-V8 前置 ④)
+    ///
+    /// 旧实现 `#[cfg(not(windows))]` 直接返回 `SandboxError`,等于在非 Windows
+    /// 上**放弃**进程树回收:取消路径(外层 future 被 abort)会泄漏整棵进程树。
+    /// 现改为与 Windows 同语义的真实回收 —— 能确认终止才返回 `Ok`。
+    pub async fn cleanup_active_processes(&self) -> Result<usize, SecCoreError> {
+        let pids = self.active_processes.ids();
+        if pids.is_empty() {
+            return Ok(0);
+        }
+        let count = pids.len();
+        for pid in pids {
+            kill_process_tree(pid).await?;
+            self.active_processes.drain(pid).await?;
+        }
+        Ok(count)
+    }
+
     /// 创建沙箱,携带指定的命令策略与环境变量策略。
     ///
     /// 默认超时 30 秒(防止恶意命令永久阻塞),可用 `with_timeout` 调整。
@@ -136,6 +443,7 @@ impl Sandbox {
             gvisor_runtime: None,
             event_bus: None,
             stats: Arc::new(InterceptorStats::new()),
+            active_processes: ActiveProcesses::default(),
         }
     }
 
@@ -342,12 +650,65 @@ impl Sandbox {
         &mut self,
         command: Command,
     ) -> Result<ExecutionResult, SecCoreError> {
+        // 步骤 1-3(静态分析 / env 过滤 / 升级通道)—— 与 `audit_and_spawn`
+        // **共用同一实现**(见 `authorize_command` 的 WHY:两份安全逻辑 = 一条旁路)。
+        let authorized = self.authorize_command(&command)?;
+        let spec = authorized.spec;
+        let is_high_risk = authorized.is_high_risk;
+        let mut decision_builder = authorized.decision_builder;
+
+        info!(
+            program = %spec.program,
+            risk_level = ?spec.risk_level,
+            risk_score = spec.risk_score,
+            "命令通过策略校验,进入沙箱执行"
+        );
+
+        // 步骤4(N5 修复 + P1-W3.3):pre-execution audit — 执行前记录 Intent(带决策链)
+        // WHY: append_intent 失败时 `?` 短路,阻止命令执行,确保无意图无执行
+        //      P1-W3.3:高危操作用 append_intent_with_chain 携带 pre-execution 决策链
+        let record_id = if is_high_risk {
+            let pre_chain = decision_builder.build();
+            self.audit_chain
+                .append_intent_with_chain(&spec, pre_chain)?
+        } else {
+            self.audit_chain.append_intent(&spec)?
+        };
+        // P1-W4.1: record_id 即决策链标识,填充到顶层 span 的 decision_chain_id 字段
+        // 供 efficiency-monitor 与 TUI 关联同一操作的完整审计链与 tracing 事件
+        tracing::Span::current().record("decision_chain_id", record_id);
+
+        // 步骤5:沙箱执行 — 进程隔离(Windows 降级 / Linux gVisor)
+        // W-V8 前置 ⑤:把 `Command.cwd` 透传到执行层(`None` = 既有语义不变)。
+        let exec_result = self.execute_in_sandbox(&spec, command.cwd.as_deref()).await;
+
+        // 步骤5b-6(P1-W3.3 + N5 修复):post-execution audit — 补充决策链 + 更新审计状态
+        // WHY: P1-W3.3:高危操作补充 Execution + Result 步骤到决策链
+        //      N5:无论成功失败都要更新审计链,防止 Intent 记录永久悬挂
+        self.post_execution_audit(record_id, &exec_result, is_high_risk);
+        exec_result
+    }
+
+    /// 步骤 1-3 的**唯一**实现:静态分析 → env 过滤 → 升级通道。
+    ///
+    /// # WHY 提取成共用方法
+    ///
+    /// `audit_and_execute`(跑到底 + 内部超时)与 `audit_and_spawn`(spawn 后由调用方
+    /// 自行监管超时)是两个入口,但它们的**策略判决必须同口径**。若各写一份,
+    /// 「借用入口 / 拥有入口」就各存一份安全逻辑 —— 那正是 ADR-241 D3 明确的旁路
+    /// 形态(快路成了旁路)。本方法因此是两个入口的**唯一**判决实现。
+    ///
+    /// # WHY 不含步骤 4(`append_intent`)
+    ///
+    /// spawn 入口在返回 `Child` 句柄时尚无执行结果,写 Intent 会留下**永久悬挂**
+    /// 的 Intent 记录(N5 修复要防的正是这个)。拒绝路径仍照常上链留痕。
+    fn authorize_command(&mut self, command: &Command) -> Result<AuthorizedCommand, SecCoreError> {
         // §16.5(Phase 10 Wave 6):入口记录总请求数(真实采集拦截率分子)
         self.stats.record_request();
 
         // 步骤1:静态分析 — 拦截注入/越权/逃逸/泄露/篡改/滥用
         // P2-4:错误路径注入 SandboxViolation 发布(违规不再只写 Merkle 审计链)
-        let mut spec = match validate_command(&command, &self.policy) {
+        let mut spec = match validate_command(command, &self.policy) {
             Ok(spec) => spec,
             Err(SecCoreError::CommandBlocked {
                 attack_type,
@@ -362,11 +723,10 @@ impl Sandbox {
                 //      故障」而可能重试/绕过。留痕失败的可见性走 warn(与同文件
                 //      `:194-196`「未注入 EventBus 时静默跳过、发布失败仅 warn」同一取舍),
                 //      并由 C-65 的启动侧 `verify()` 在下一轮暴露块数与拦截计数的偏差。
-                if let Err(audit_err) = self.audit_chain.append_rejection(
-                    &command,
-                    &format!("{attack_type:?}"),
-                    &detail,
-                ) {
+                if let Err(audit_err) =
+                    self.audit_chain
+                        .append_rejection(command, &format!("{attack_type:?}"), &detail)
+                {
                     warn!(
                         error = %audit_err,
                         "拦截记录写入 Merkle 审计链失败(命令仍按拦截处理)"
@@ -393,7 +753,7 @@ impl Sandbox {
                 // 分类用 `"env_blocked"` 与 publish_violation 里的字面同一口径,
                 // 避免观测面与审计面对同一次拦截给出两个不同的原因标签。
                 if let Err(audit_err) = self.audit_chain.append_rejection(
-                    &command,
+                    command,
                     "env_blocked",
                     &format!("env var '{name}' matched pattern '{pattern}'"),
                 ) {
@@ -441,35 +801,101 @@ impl Sandbox {
             return Err(e);
         }
 
+        Ok(AuthorizedCommand {
+            spec,
+            is_high_risk,
+            decision_builder,
+        })
+    }
+
+    /// spawn 风格入口 —— 策略判决 + env 白名单注入 + 返回可监管的子进程句柄。
+    ///
+    /// # WHY 需要 spawn 风格入口(与 `audit_and_execute` 的职责分工)
+    ///
+    /// `audit_and_execute` 的语义是「**跑到底** + 沙箱内部超时」:调用方拿不到
+    /// `Child`,无法自行监管。而 L5 `ci_gate` 的既有语义是「**spawn → 调用方自行
+    /// 超时监管 → 超时杀进程树**」(`ci_gate/cargo.rs` / `ci_gate/supervise.rs`)。
+    /// 把两种语义塞进同一个入口,要么让 `ci_gate` 丢掉它的自管超时与流式输出上限,
+    /// 要么让 `audit_and_execute` 退化成裸 spawn。
+    ///
+    /// 本方法因此只做 `audit_and_execute` 的**步骤 1-3(判决)+ env 白名单注入**,
+    /// 然后把子进程句柄交还调用方:
+    /// - **判决同口径**:与 `audit_and_execute` 共用 `authorize_command`(唯一实现),
+    ///   静态分析 / env 过滤 / risk 分档 / ASA 前置审计 / Parliament 辩论全量复用;
+    /// - **零 fallback 裸进程**:策略拒绝 / 策略退化 ⇒ 显式 `Err`;判决与 `spawn`
+    ///   在同一函数内顺序执行,**不存在**任何「判决失败则跳过校验直接 spawn」的分支;
+    /// - **不写 pre-execution Intent**:返回句柄时还没有执行结果,写 Intent 会留下
+    ///   永久悬挂记录(N5 修复要防的正是这个);拒绝路径仍照常上链留痕。
+    ///
+    /// # 隔离边界(必须据实理解,不得当作 `audit_and_execute` 的等价物)
+    ///
+    /// 本方法走**进程隔离**(与 `execute_in_sandbox` 路径 B 同一形态:策略判决 +
+    /// `env_clear()` + 仅注入白名单 env + 独立进程组 + `kill_on_drop`),**不提供**
+    /// gVisor 内核级隔离,也**不声称**提供。调用方须据此评估其风险模型。
+    ///
+    /// # 参数
+    /// - `command`:原始命令(不可信;含 `cwd`)
+    /// - `stdio`:`Piped` = 调用方自取管道;`Inherit` = 继承父进程 stdio
+    ///
+    /// # 返回
+    /// - `Ok(SandboxedChild)`:可 `id()` / `kill()` / `wait()` / `kill_process_tree()`
+    /// - `Err(SecCoreError)`:策略拒绝 / 策略退化 / 升级通道否决 / 进程启动失败
+    pub fn audit_and_spawn(
+        &mut self,
+        command: Command,
+        stdio: SandboxStdio,
+    ) -> Result<SandboxedChild, SecCoreError> {
+        // 退化守卫:拦截模式被清空 = 零信任防线消失 ⇒ 显式失败。
+        // WHY 在 `authorize_command` 之外再加一道:后者只判「这条命令是否被拦」,
+        // 判不出「策略本身已被掏空」—— 那会让白名单检查退化成唯一防线。
+        if self.policy.blocked_patterns.is_empty() {
+            self.stats.record_blocked();
+            return Err(SecCoreError::PolicyViolation(
+                "命令策略已退化:blocked_patterns 为空,拒绝 spawn".to_string(),
+            ));
+        }
+
+        let authorized = self.authorize_command(&command)?;
+        let spec = authorized.spec;
+
+        let mut cmd = TokioCommand::new(&spec.program);
+        cmd.args(&spec.allowed_args);
+        if let Some(dir) = command.cwd.as_deref() {
+            cmd.current_dir(dir);
+        }
+
+        // 仅传递白名单过滤后的环境变量(零信任:不继承父进程环境)
+        cmd.env_clear();
+        for (k, v) in &spec.env_whitelist {
+            cmd.env(k, v);
+        }
+
+        // 与路径 B 同口径:unix 下独立进程组,使 `kill_process_tree` 能回收整棵树
+        #[cfg(unix)]
+        cmd.process_group(0);
+
+        match stdio {
+            SandboxStdio::Piped => {
+                cmd.stdout(Stdio::piped());
+                cmd.stderr(Stdio::piped());
+            }
+            SandboxStdio::Inherit => {
+                cmd.stdout(Stdio::inherit());
+                cmd.stderr(Stdio::inherit());
+            }
+        }
+        cmd.kill_on_drop(true);
+
+        let child = cmd
+            .spawn()
+            .map_err(|e| SecCoreError::SandboxError(format!("进程启动失败: {e}")))?;
+
         info!(
             program = %spec.program,
-            risk_level = ?spec.risk_level,
             risk_score = spec.risk_score,
-            "命令通过策略校验,进入沙箱执行"
+            "命令通过策略校验,已 spawn 可监管子进程"
         );
-
-        // 步骤4(N5 修复 + P1-W3.3):pre-execution audit — 执行前记录 Intent(带决策链)
-        // WHY: append_intent 失败时 `?` 短路,阻止命令执行,确保无意图无执行
-        //      P1-W3.3:高危操作用 append_intent_with_chain 携带 pre-execution 决策链
-        let record_id = if is_high_risk {
-            let pre_chain = decision_builder.build();
-            self.audit_chain
-                .append_intent_with_chain(&spec, pre_chain)?
-        } else {
-            self.audit_chain.append_intent(&spec)?
-        };
-        // P1-W4.1: record_id 即决策链标识,填充到顶层 span 的 decision_chain_id 字段
-        // 供 efficiency-monitor 与 TUI 关联同一操作的完整审计链与 tracing 事件
-        tracing::Span::current().record("decision_chain_id", record_id);
-
-        // 步骤5:沙箱执行 — 进程隔离(Windows 降级 / Linux gVisor)
-        let exec_result = self.execute_in_sandbox(&spec).await;
-
-        // 步骤5b-6(P1-W3.3 + N5 修复):post-execution audit — 补充决策链 + 更新审计状态
-        // WHY: P1-W3.3:高危操作补充 Execution + Result 步骤到决策链
-        //      N5:无论成功失败都要更新审计链,防止 Intent 记录永久悬挂
-        self.post_execution_audit(record_id, &exec_result, is_high_risk);
-        exec_result
+        Ok(SandboxedChild { child })
     }
 
     /// 升级通道处理 — 按 EscalationTier 分档处理高危操作(P2-1 提取)。
@@ -733,6 +1159,7 @@ impl Sandbox {
     async fn execute_in_sandbox(
         &self,
         spec: &CommandSpec,
+        cwd: Option<&str>,
     ) -> Result<ExecutionResult, SecCoreError> {
         let start = Instant::now();
 
@@ -746,7 +1173,10 @@ impl Sandbox {
             .filter(|rt| self.use_gvisor && rt.is_available());
 
         // ── 执行路径选择 ──
-        let output = if let Some(runtime) = gvisor_runtime {
+        // 三元组 = (输出, 子进程 PID, 是否被截断)。
+        // WHY PID 在路径 A 为 None:`GvisorRuntime::spawn` 内部托管 runsc 进程并只返回
+        // `std::process::Output`,不暴露 `Child` 句柄 ⇒ 调用方不得假定可按 PID 回收。
+        let (output, pid, truncated) = if let Some(runtime) = gvisor_runtime {
             // 路径 A: gVisor 内核级隔离 (Linux 生产环境)
             info!(
                 runsc_path = %runtime.runsc_path(),
@@ -757,7 +1187,7 @@ impl Sandbox {
             // WHY: 超时保护 — gVisor spawn 与 TokioCommand 使用相同的超时机制,
             // 防止恶意命令(如 sleep infinity)永久阻塞,导致 DoS (F-002)
             match tokio::time::timeout(self.timeout, runtime.spawn(spec)).await {
-                Ok(Ok(output)) => output,
+                Ok(Ok(output)) => (output, None, false),
                 Ok(Err(e)) => {
                     return Err(SecCoreError::SandboxError(format!(
                         "gVisor runsc 执行失败: {}",
@@ -804,11 +1234,25 @@ impl Sandbox {
             let mut cmd = TokioCommand::new(&spec.program);
             cmd.args(&spec.allowed_args);
 
+            // W-V8 前置 ⑤:子进程工作目录。此前路径 B **从不**设 `current_dir`,
+            // `cargo --locked --workspace` 这类对工作树敏感的调用会在父进程 cwd 上
+            // 执行,可能对**错误的工作树**判绿(ADR-373 DEC-L5-105 缺口 5)。
+            // `None` = 沿用父进程 cwd(既有语义不变)。
+            if let Some(dir) = cwd {
+                cmd.current_dir(dir);
+            }
+
             // 仅传递白名单过滤后的环境变量(零信任:不继承父进程环境)
             cmd.env_clear();
             for (k, v) in &spec.env_whitelist {
                 cmd.env(k, v);
             }
+
+            // W-V8 前置 ②:unix 下把子进程放进**独立进程组**,使超时/取消路径的
+            // `kill -KILL -<pid>`(负 PID = 进程组)能回收整棵进程树。与 L5
+            // `ci_gate/cargo.rs` 的 `process_group(0)` 同口径;Windows 不设。
+            #[cfg(unix)]
+            cmd.process_group(0);
 
             cmd.stdout(Stdio::piped());
             cmd.stderr(Stdio::piped());
@@ -824,38 +1268,51 @@ impl Sandbox {
             let mut child = cmd
                 .spawn()
                 .map_err(|e| SecCoreError::SandboxError(format!("进程启动失败: {e}")))?;
+            let process_id = child
+                .id()
+                .ok_or_else(|| SecCoreError::SandboxError("子进程启动后缺少 PID".to_string()))?;
 
-            // 取走 stdout/stderr 管道:输出收集与 wait 并行,且不消费 child 本体,
-            // 保证超时后仍可访问 child 做进程树清理(对比 wait_with_output 按值消费)。
+            // 受管任务独立持有 child 与管道，外层 provider 被 abort 时仍保留树根。
             let mut stdout_pipe = child.stdout.take();
             let mut stderr_pipe = child.stderr.take();
-
-            let collect = async {
+            let collect_task = tokio::spawn(async move {
                 let mut stdout_buf = Vec::new();
                 let mut stderr_buf = Vec::new();
+                // W-V8 前置 ①:`read_to_end` 无界 ⇒ 改为有界读取 + 显式截断标记。
+                // 超限部分继续 drain(见 `read_bounded` 的 WHY),不读会卡死子进程。
+                let mut truncated = false;
                 if let Some(s) = stdout_pipe.as_mut() {
-                    tokio::io::AsyncReadExt::read_to_end(s, &mut stdout_buf).await?;
+                    truncated |= read_bounded(s, &mut stdout_buf).await?;
                 }
                 if let Some(e) = stderr_pipe.as_mut() {
-                    tokio::io::AsyncReadExt::read_to_end(e, &mut stderr_buf).await?;
+                    truncated |= read_bounded(e, &mut stderr_buf).await?;
                 }
                 let status = child.wait().await?;
-                Ok::<std::process::Output, std::io::Error>(std::process::Output {
-                    status,
-                    stdout: stdout_buf,
-                    stderr: stderr_buf,
+                Ok::<CollectedOutput, std::io::Error>(CollectedOutput {
+                    output: std::process::Output {
+                        status,
+                        stdout: stdout_buf,
+                        stderr: stderr_buf,
+                    },
+                    truncated,
                 })
-            };
+            });
+            let mut process = self.active_processes.start(process_id, collect_task);
 
-            // match 作为 else 块最终表达式(与路径 A 的 match 结构一致)
-            match tokio::time::timeout(self.timeout, collect).await {
-                Ok(Ok(output)) => output,
-                Ok(Err(e)) => {
+            match tokio::time::timeout(self.timeout, process.wait()).await {
+                Ok(Ok(Ok(collected))) => (collected.output, Some(process_id), collected.truncated),
+                Ok(Ok(Err(e))) => {
                     return Err(SecCoreError::SandboxError(format!("进程执行失败: {e}")));
                 }
+                Ok(Err(e)) => return Err(e),
                 Err(_) => {
-                    // 超时:先终止整个进程树再返回超时错误(修复进程泄漏)
-                    kill_process_tree(&mut child).await?;
+                    // W-V8 前置 ③:非 Windows 此前是 `kill_result = Ok(())` —— **完全不杀
+                    // 进程树**,却照常返回 `SandboxTimeout`,等于谎报「已强制终止」。
+                    // 现两侧同口径:先确认进程树已终止,再 drain 受管任务。
+                    let kill_result = kill_process_tree(process_id).await;
+                    let drain_result = process.abort_and_drain().await;
+                    kill_result?;
+                    drain_result?;
                     return Err(SecCoreError::SandboxTimeout {
                         timeout: self.timeout,
                         program: spec.program.clone(),
@@ -868,6 +1325,8 @@ impl Sandbox {
         let duration = start.elapsed();
 
         // 解码输出(UTF-8 失败时用替换字符,避免 panic)
+        // WHY 仍保留 `String` 视图:既有消费方零改动;原始字节经 `stdout_bytes` /
+        // `stderr_bytes` 并行提供,供 `git ls-files -z` 这类 NUL 分隔调用取用。
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
 
@@ -875,6 +1334,8 @@ impl Sandbox {
         let exit_code = output.status.code().unwrap_or(-1);
 
         // 计算审计哈希(执行结果摘要,用于审计链)
+        // WHY 不把新增字段纳入哈希:该哈希被 `AuditChain::hash_result` 以同一口径
+        // 重算,纳入新字段会改变既有 Merkle 根 ⇒ 既有审计链验证语义漂移。
         let audit_hash = compute_audit_hash(exit_code, &stdout, &stderr, duration);
 
         Ok(ExecutionResult {
@@ -883,6 +1344,10 @@ impl Sandbox {
             stderr,
             duration,
             audit_hash,
+            pid,
+            stdout_bytes: output.stdout,
+            stderr_bytes: output.stderr,
+            output_truncated: truncated,
         })
     }
 }
@@ -908,29 +1373,59 @@ fn compute_audit_hash(exit_code: i32, stdout: &str, stderr: &str, duration: Dura
 /// 清理(实测 1s 超时测试被拖至 ~29s),且违背沙箱"超时即终止"的安全承诺。
 /// Windows 用 `taskkill /T`(终止进程树);Unix 直接 kill(目标命令为单进程)。
 #[cfg(windows)]
-async fn kill_process_tree(child: &mut tokio::process::Child) -> Result<(), SecCoreError> {
-    let pid = child.id().ok_or_else(|| {
-        SecCoreError::SandboxError("子进程已退出,无法获取 PID 做进程树清理".to_string())
-    })?;
-    // taskkill /PID <pid> /T /F:终止 pid 及其全部后代进程
+async fn taskkill_process_tree(pid: u32) -> Result<(), SecCoreError> {
     let status = TokioCommand::new("taskkill")
         .args(["/PID", &pid.to_string(), "/T", "/F"])
         .status()
         .await
         .map_err(|e| SecCoreError::SandboxError(format!("taskkill 失败: {e}")))?;
     if !status.success() {
-        // taskkill 失败(进程可能已自行退出),降级为直接 kill
-        let _ = child.kill().await;
+        return Err(SecCoreError::SandboxError(format!(
+            "taskkill /PID {pid} /T /F 未成功"
+        )));
     }
-    // 等待子进程退出,确保清理完成(进程已死,立即返回)
-    let _ = child.wait().await;
     Ok(())
 }
 
+#[cfg(windows)]
+async fn kill_process_tree(pid: u32) -> Result<(), SecCoreError> {
+    taskkill_process_tree(pid).await
+}
+
+/// 非 Windows 进程树回收 —— `kill -KILL -<pid>`(**负 PID = 进程组**)。
+///
+/// # WHY 能杀整棵树(W-V8 前置 ③)
+///
+/// 路径 B 在 unix 下给子进程设了 `process_group(0)`(前置 ②),子进程自成一个
+/// 进程组且组号 = 自身 PID,因此 `kill -KILL -<pid>` 作用于**整个进程组**,
+/// 孙进程一并回收 —— 与 Windows 侧 `taskkill /T` 等价语义。
+///
+/// # WHY 失败即 `Err` 而非静默放过
+///
+/// 与 Windows 侧逐字同口径:「无法确认进程树已终止」必须上抛,调用方据此把
+/// cleanup 状态降为 `Unknown`。零信任下宁可报错,不可谎报已清理。
+///
+/// # 平台边界
+///
+/// 该实现覆盖所有 POSIX `kill` 可用的非 Windows 平台;若某平台没有 `kill`,
+/// 或进程已先于调用退出导致返回非零,均返回 `Err`(fail-closed),不伪造成功。
 #[cfg(not(windows))]
-async fn kill_process_tree(child: &mut tokio::process::Child) -> Result<(), SecCoreError> {
-    let _ = child.kill().await;
-    let _ = child.wait().await;
+async fn kill_process_tree(pid: u32) -> Result<(), SecCoreError> {
+    // `--` 结束选项解析，避免部分 kill 实现把负 PGID 当成选项；stderr 随错误
+    // 上抛，便于区分 ESRCH / 权限 / 参数解析失败（CI 失败时不能只剩布尔状态）。
+    let output = TokioCommand::new("kill")
+        .args(["-s", "KILL", "--", &format!("-{pid}")])
+        .output()
+        .await
+        .map_err(|e| SecCoreError::SandboxError(format!("kill 失败: {e}")))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(SecCoreError::SandboxError(format!(
+            "kill -s KILL -- -{pid} 未成功: {} ({})",
+            output.status,
+            stderr.trim()
+        )));
+    }
     Ok(())
 }
 
@@ -1025,7 +1520,59 @@ mod private_api_tests {
             stderr: String::new(),
             duration: Duration::from_millis(10),
             audit_hash: "0".repeat(64),
+            pid: None,
+            stdout_bytes: b"output".to_vec(),
+            stderr_bytes: Vec::new(),
+            output_truncated: false,
         }
+    }
+
+    /// W-V8 前置 ①:有界读取在超限时应**截断并显式标记**,且把流 drain 到 EOF。
+    ///
+    /// WHY 用内存切片而非真实子进程:`&[u8]` 即 `tokio::io::AsyncRead`,输入长度
+    /// 完全可控 ⇒ 断言是确定性的,不经受进程调度/平台 shell 差异影响。
+    #[tokio::test]
+    async fn read_bounded_truncates_and_flags_oversized_stream() {
+        let payload = vec![b'x'; MAX_OUTPUT_BYTES + 4096];
+        let mut reader: &[u8] = &payload;
+        let mut buf = Vec::new();
+
+        let truncated = read_bounded(&mut reader, &mut buf)
+            .await
+            .expect("内存切片读取不应失败");
+
+        assert!(truncated, "超限输入必须置截断标记(不得静默丢弃)");
+        assert_eq!(buf.len(), MAX_OUTPUT_BYTES, "已保留字节必须恰好停在上限");
+    }
+
+    /// W-V8 前置 ① 的反向锁:未超限时**不得**误报截断,内容必须完整。
+    #[tokio::test]
+    async fn read_bounded_keeps_short_stream_intact() {
+        let payload = vec![b'y'; MAX_OUTPUT_BYTES - 1];
+        let mut reader: &[u8] = &payload;
+        let mut buf = Vec::new();
+
+        let truncated = read_bounded(&mut reader, &mut buf)
+            .await
+            .expect("内存切片读取不应失败");
+
+        assert!(!truncated, "未超限不得置截断标记");
+        assert_eq!(buf.len(), payload.len(), "未超限内容必须完整保留");
+    }
+
+    /// W-V8 前置 ①:恰好等于上限不算截断(边界必须确定,否则调用方无法判断)。
+    #[tokio::test]
+    async fn read_bounded_exact_limit_is_not_truncated() {
+        let payload = vec![b'z'; MAX_OUTPUT_BYTES];
+        let mut reader: &[u8] = &payload;
+        let mut buf = Vec::new();
+
+        let truncated = read_bounded(&mut reader, &mut buf)
+            .await
+            .expect("内存切片读取不应失败");
+
+        assert!(!truncated, "恰好等于上限不算截断");
+        assert_eq!(buf.len(), MAX_OUTPUT_BYTES);
     }
 
     /// 总是批准的 EscalationHandler mock — 用于测试 Parliament 档位通过路径。

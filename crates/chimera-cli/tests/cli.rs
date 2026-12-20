@@ -1225,15 +1225,22 @@ fn test_doctor_reports_all_probes_and_summary() {
         "stderr 应包含模型资产面检查项(W5-1 R-2),实际 stderr: {}",
         stderr
     );
-    // 汇总统计(共 11 项,WI-02 + M13 + WI-G12 + W5-1 R-2)
+    // ADR-329 W-F O-3:第 12 维 session-store 跨域探针(文件级真值源)
+    assert!(
+        stderr.contains("session-store"),
+        "stderr 应包含 session-store 检查项(ADR-329 W-F O-3),实际 stderr: {}",
+        stderr
+    );
+    // 汇总统计(共 12 项,WI-02 + M13 + WI-G12 + W5-1 R-2 + ADR-329 O-3;
+    // 本计数断言由 ADR-331 W-F 补齐——O-3 加第 12 探针时漏更,全量回归抓获)
     assert!(
         stderr.contains("汇总"),
         "stderr 应包含汇总统计,实际 stderr: {}",
         stderr
     );
     assert!(
-        stderr.contains("共 11 项"),
-        "stderr 应包含 '共 11 项' 汇总,实际 stderr: {}",
+        stderr.contains("共 12 项"),
+        "stderr 应包含 '共 12 项' 汇总,实际 stderr: {}",
         stderr
     );
 }
@@ -1272,8 +1279,8 @@ fn test_doctor_json_outputs_report_envelope() {
         stdout
     );
     assert!(
-        stdout.contains("\"total\": 11"),
-        "stdout 应包含 total: 11(11 项检查,WI-02: +认证密钥 / +沙箱;M13: +SCC 缓存;WI-G12: +L3 存储三后端;W5-1 R-2: +模型资产面),实际: {}",
+        stdout.contains("\"total\": 12"),
+        "stdout 应包含 total: 12(12 项检查,WI-02: +认证密钥 / +沙箱;M13: +SCC 缓存;WI-G12: +L3 存储三后端;W5-1 R-2: +模型资产面;ADR-329 O-3: +session-store),实际: {}",
         stdout
     );
 }

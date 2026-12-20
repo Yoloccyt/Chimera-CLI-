@@ -36,7 +36,6 @@ set -euo pipefail
 # ------------------ 配置常量 ------------------
 REPO_OWNER="Yoloccyt"
 REPO_NAME="Chimera-CLI-"
-GITHUB_API="https://api.github.com/repos/${REPO_OWNER}/${REPO_NAME}"
 GITHUB_RELEASES="https://github.com/${REPO_OWNER}/${REPO_NAME}/releases"
 DEFAULT_INSTALL_DIR="${HOME}/.local/bin"
 BIN_NAME="chimera"
@@ -98,7 +97,7 @@ Chimera CLI 安装脚本
   -h, --help           显示帮助
 
 示例:
-  sh install.sh --version v2.28.2-omega
+  sh install.sh --version v2.9.30-omega
   sh install.sh --install-dir /usr/local/bin
   sudo sh install.sh --install-dir /usr/local/bin
 EOF
@@ -116,7 +115,7 @@ command -v uname >/dev/null 2>&1 || die "需要 uname (核心工具缺失)"
 
 # ------------------ 带鉴权的 HTTP 请求封装 ------------------
 # WHY: 私有仓库 Release 资源需 Bearer token 鉴权;公有仓库无需。
-#      封装统一入口,避免 6 处 curl/wget 调用重复鉴权逻辑,
+#      封装统一入口,避免多处 curl/wget 调用重复鉴权逻辑,
 #      规避 POSIX sh 中 ${var:+-H "$header"} word splitting
 #      会拆开带空格 header value 的陷阱(POSIX sh 无数组,
 #      只能用 set -- 构造位置参数 + "$@" 展开传递)。
@@ -138,10 +137,10 @@ http_get() {
         fi
         if [ -n "$_hg_out" ]; then
             # 下载到文件:显示进度(-fSL,不加 -s),与原脚本行为一致
-            curl -fSL --retry 3 --retry-delay 2 "$@" -o "$_hg_out" "$_hg_url"
+            curl -fSL --connect-timeout 15 --retry 3 --retry-delay 2 "$@" -o "$_hg_out" "$_hg_url"
         else
-            # 输出到 stdout:silent(-fsSL),API 调用无需进度
-            curl -fsSL --retry 3 --retry-delay 2 "$@" "$_hg_url"
+            # 输出到 stdout:silent(-fsSL),供调用方重定向
+            curl -fsSL --connect-timeout 15 --retry 3 --retry-delay 2 "$@" "$_hg_url"
         fi
     elif command -v wget >/dev/null 2>&1; then
         # wget 鉴权:用 --header="Authorization: Bearer <token>" 传递
@@ -151,9 +150,9 @@ http_get() {
             set --
         fi
         if [ -n "$_hg_out" ]; then
-            wget -q --tries=3 --waitretry=2 "$@" -O "$_hg_out" "$_hg_url"
+            wget -q --timeout=15 --tries=3 --waitretry=2 "$@" -O "$_hg_out" "$_hg_url"
         else
-            wget -qO- --tries=3 --waitretry=2 "$@" "$_hg_url"
+            wget -qO- --timeout=15 --tries=3 --waitretry=2 "$@" "$_hg_url"
         fi
     else
         return 127
@@ -180,27 +179,21 @@ ARTIFACT_NAME="${BIN_NAME}-${PLATFORM}-${ARCH_NORM}"
 info "检测到平台: ${PLATFORM} / ${ARCH_NORM}"
 info "目标产物: ${ARTIFACT_NAME}"
 
-# ------------------ 版本解析 ------------------
-# 若未指定版本,通过 GitHub API 获取 latest
+# ------------------ 版本与下载基址解析 ------------------
+# 未指定版本直接用 GitHub Releases 的 latest/download 重定向，省去一次
+# GitHub API 往返与 JSON 解析（更快、更低内存，也绕开 API 限流）。
 if [ -z "${VERSION}" ]; then
-    info "未指定版本,正在获取最新版本号..."
-    # WHY die 在命令替换外层:POSIX sh 中 $(...) 创建子 shell,
-    # 子 shell 内的 exit 仅退出子 shell 不影响父脚本。
-    # 若写 `API_RESPONSE=$(http_get ... || die "...")`,die 在子 shell
-    # 执行,exit 1 被吞掉,父脚本继续运行导致后续 ${VERSION} 为空触发
-    # 兜底 die,虽功能正确但可读性误导。此处将 || die 移到命令替换外层,
-    # 确保 die 在父 shell 执行,set -e 下命令替换退出码会传递到外层。
-    API_RESPONSE=$(http_get "${GITHUB_API}/releases/latest" 2>/dev/null) || die "无法访问 GitHub API (网络/权限错误)"
-    # 从 API 响应提取 tag_name (兼容 grep / sed)
-    VERSION=$(printf "%s" "${API_RESPONSE}" | grep -o '"tag_name"[[:space:]]*:[[:space:]]*"[^"]*"' | head -n1 | sed -E 's/.*"([^"]+)"$/\1/')
-    [ -n "${VERSION}" ] || die "无法解析最新版本号 (仓库可能未发布 Release)"
-    info "最新版本: ${VERSION}"
+    info "未指定版本,使用 latest 直接下载(跳过 GitHub API 往返)"
+    VERSION="latest"
+    DOWNLOAD_BASE="${GITHUB_RELEASES}/latest/download"
 else
     info "指定版本: ${VERSION}"
+    DOWNLOAD_BASE="${GITHUB_RELEASES}/download/${VERSION}"
 fi
 
 # ------------------ 下载链接构造 ------------------
-DOWNLOAD_URL="${GITHUB_RELEASES}/download/${VERSION}/${ARTIFACT_NAME}"
+DOWNLOAD_URL="${DOWNLOAD_BASE}/${ARTIFACT_NAME}"
+CHECKSUM_URL="${DOWNLOAD_BASE}/checksums.txt"
 info "下载链接: ${DOWNLOAD_URL}"
 
 # ------------------ 创建临时目录 ------------------
@@ -260,7 +253,6 @@ extract_expected_hash() {
 
 # ------------------ SHA256 校验 (可选) ------------------
 if [ "${SKIP_VERIFY}" = "false" ]; then
-    CHECKSUM_URL="${GITHUB_RELEASES}/download/${VERSION}/checksums.txt"
     info "尝试下载 checksums.txt 进行 SHA256 校验..."
     CHECKSUM_FILE="${TMP_DIR}/checksums.txt"
     http_get "${CHECKSUM_URL}" "${CHECKSUM_FILE}" 2>/dev/null || true

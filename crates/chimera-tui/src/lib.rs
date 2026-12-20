@@ -96,8 +96,8 @@ pub use focus::FocusManager;
 pub use panels::{
     BudgetPanel, ChatPanel, ChtcPanel, DecayPanel, EventStreamPanel, HealthPanel, HelpPanel,
     LogPanel, McpNodesPanel, MemoryPanel, MetricsDashboardPanel, Panel, ParliamentPanel,
-    QuestPanel, ResourceMonitorPanel, RouterPanel, SecurityPanel, SysinfoPanel, TaskManagerPanel,
-    TimelinePanel,
+    QuestPanel, ResourceMonitorPanel, RouterPanel, SchedulerMetrics, SchedulerStatsProvider,
+    SecurityPanel, SysinfoPanel, TaskManagerPanel, TimelinePanel,
 };
 pub use popup::{PopupKind, PopupStack, Severity};
 pub use render::{

@@ -128,7 +128,7 @@ impl AmbientMode {
     /// 批量;恢复集 = watchdog_paused 全量 drain(语义不变:只恢复自己挂起的)。
     async fn on_resource_recovered(&mut self, engine: &Arc<QuestEngine>, resource_type: &str) {
         info!(resource_type = %resource_type, "Ambient 资源看门狗:资源恢复,恢复挂起 Quest");
-        let paused: Vec<String> = self.watchdog_paused.drain().collect();
+        let paused: Vec<String> = self.watchdog_paused.iter().cloned().collect();
         let mut batch = tokio::task::JoinSet::new();
         for quest_id in paused {
             let engine = Arc::clone(engine);
@@ -140,10 +140,11 @@ impl AmbientMode {
         while let Some(joined) = batch.join_next().await {
             match joined {
                 Ok((quest_id, Ok(()))) => {
+                    self.watchdog_paused.remove(&quest_id);
                     debug!(quest_id = %quest_id, "Ambient 已恢复 Quest")
                 }
                 Ok((quest_id, Err(e))) => {
-                    warn!(quest_id = %quest_id, error = %e, "Ambient 恢复 Quest 失败")
+                    warn!(quest_id = %quest_id, error = %e, "Ambient 恢复 Quest 失败,保留跟踪待重试")
                 }
                 Err(e) => warn!(error = %e, "Ambient 恢复任务 JoinHandle 异常"),
             }
@@ -305,6 +306,25 @@ mod tests {
         assert!(ambient.watchdog_paused.contains("q-1"));
         let drained: Vec<_> = ambient.watchdog_paused.drain().collect();
         assert_eq!(drained, vec!["q-1".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn failed_resume_keeps_quest_tracked() {
+        let engine = Arc::new(QuestEngine::new(event_bus::EventBus::new()));
+        let mut ambient = AmbientMode {
+            watchdog_paused: HashSet::new(),
+            last_tidy: Instant::now(),
+            last_checkpoint: Instant::now(),
+            config: AmbientModeConfig::default(),
+        };
+        ambient.watchdog_paused.insert("missing-quest".into());
+
+        ambient.on_resource_recovered(&engine, "test").await;
+
+        assert!(
+            ambient.watchdog_paused.contains("missing-quest"),
+            "恢复失败的 Quest 必须留在看门狗集合内等待下次重试"
+        );
     }
 
     #[test]

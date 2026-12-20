@@ -1,5 +1,13 @@
 # Chimera CLI v3.4.0-omega 统一架构设计与Rust侧实现规范 —— 二十三篇前沿论文融合权威版
 
+> **L9 冲突收口注记（2026-12-19，ADR-400）**：本蓝图与代码的 C-01~C-10 冲突已按 `docs/architecture/ADR-400-l9-state-runtime-persistence-hook-policy.md` 裁决：
+> §4.1 L9 九 crate 提法作废（现行 6 crate，Ambient/SearchTree/LongTermCredit 为 `quest-engine` 内嵌模块）；
+> §14 缺失的 §14.4 及 `long_term_credit.rs` 悬空章节引用已清理，能力以代码为准；
+> §16.4 `StopRuling` 实名 `StopRulingIssued`，由 `quest-engine::runtime` 经注入端口发布；`ParentSelected`/`VariantApproved` 无真实输入不发布、不再由 L10 合成；
+> §9.1 `paddock_sandbox.rs` 在盘不存在，实存 `seccore` `sandbox.rs`/`os_backend.rs`；
+> `nexus-hook` 为声明式 argv 直接 exec（非 shell）、`ProcessFence` 仅静态校验非 OS 沙箱，默认 feature 关闭；
+> 依赖清单以各 crate `Cargo.toml` 为准；未接线的 `CheckpointWal` 已退役，检查点主格式为 `.cpk` 原子信封并过渡双写旧格式。
+
 > **⚠ v3.5 追加标注（2026-10-08，与本文现有横幅同一意图，不另立口径）**：本文属**历史设计蓝图**，不得照单施工；具体作废项：
 > §4.1 各层括号内约 40 个新 crate 提案（已全部作废或已以模块落地，现 39 crate）、§18.1 “十层防御矩阵”（防御面唯一权威源 =
 > `docs/architecture/nine-layer-defense-map.md`）、§18.2 `FUSION_UNLEARNABLE_RULES` 19 条（仓内实存 6 条且有 `len()==6` 断言门）、
@@ -25,6 +33,9 @@
 > **E. §6.1 实现规范示例与红线相悖，勿照抄**：示例 `use nexus_contracts::{ExperienceCard, ...}` 不可编译（`nexus-contracts` 为 **mod 级导出、无根 re-export**，实际写法 `nexus_contracts::experience_card::{...}`，见 `experience_card_bus.rs:37`）；示例用 `mpsc::UnboundedSender` 与 Top-K `sort_by`，而现行实现为 **bounded** mpsc（容量 4096，`bus/mod.rs:49`）与 `select_nth_unstable*`（`agents.md` §4.1/§6.2 红线）。
 >
 > **F. 依赖铁律现为红**：2026-09-21 现测 `scripts/check_dependency_rules.sh` → EXIT=1，失败项 `[GAP-A] gsoe-evolution -> decay-engine`；裁决在途 `docs/reports/Q3-adjudication-inner-ring-gate-2026-09-21.md`。
+> **F-订正（2026-11-30，L5 W-V1 终验现测）**：上述「现为红」已过期——ADR-187（2026-09-24）裁决 `gsoe-evolution -> decay-engine` 为合法向下边并登记 `scripts/dep_edge_freeze.txt:231`，内环 Check A 已双侧退役（环分区为 NOT-ENFORCED 设计意图）；2026-11-30 现测 `check_dependency_rules.ps1` EXIT=0（48 crate 层级映射 48/48 全过）。本注 F 保留作历史快照，读者勿据此行事。
+>
+> **G. 2026-12-12 追加校正（W-V8 P1 契约面收敛）**：§3 / §3.1 标题写「OMEGA **十**定律」而表内实为 **11** 行（Ω₁~Ω₉ + Ω₁₀/Ω₁₁）——现行权威为 **OMEGA 十一定律**，权威定义源为 **ADR-170**（`docs/architecture/ADR-170-omega-11th-laws.md`）与 `.trae/rules/nuxus规则.md` §1.1a / `docs/architecture/CODE_WIKI.md` §1.2。本注仅补口径指向，**§3.1 表格内容一字不改**（历史蓝图档案化政策：只加注不改写）。
 >
 > 下方 2026-09-02/06 横幅段保留为该时点核对记录。
 > **权威基线**：v2.28.0-omega（发布提交 af62e44 已落 2026-09-02，tag 待推）· 43 crates（28 生产可达 / 14 冻结孤岛 + 1 GATED（mca-gateway，ADR-177））· 144 NexusEvent（types.rs 单表，event_types.rs 镜像已退役）· 11,587 tests / 485 target（2026-09-02 重测，以实测为准）· ADR 主编号至 182（新编号段自 ADR-183 起）

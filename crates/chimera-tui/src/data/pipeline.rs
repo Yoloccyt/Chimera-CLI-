@@ -265,6 +265,8 @@ impl TuiDataSource for StubDataSource {
                 timestamp: Utc::now(),
             }],
             frozen_capabilities: vec!["demo-cap".into()],
+            // R-05:stub 无违规,如实置 0(事件流派生计数,不伪造非零)
+            sandbox_violation_count: 0,
         };
 
         snapshot.health_metrics = HealthMetrics {

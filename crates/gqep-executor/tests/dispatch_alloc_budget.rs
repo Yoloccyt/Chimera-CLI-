@@ -38,7 +38,7 @@ unsafe impl GlobalAlloc for CountingAlloc {
 #[global_allocator]
 static GLOBAL: CountingAlloc = CountingAlloc;
 
-use gqep_executor::tool_runtime::{BatchLimits, DispatchRequest, ToolRuntime};
+use gqep_executor::tool_runtime::{BatchLimits, DispatchRequest, SandBoxedDispatchChain};
 use gqep_executor::ToolExecutor;
 
 /// 回显执行器 — 载荷 String 分配是执行器自身语义(非派发开销),计入预算
@@ -51,13 +51,13 @@ impl ToolExecutor for EchoExecutor {
     }
 }
 
-fn allow_runtime() -> ToolRuntime {
+fn allow_runtime() -> SandBoxedDispatchChain {
     use seccore::execpolicy::{ExecPolicy, ExecPolicyRule, PolicyAction, RulePattern};
     let policy = Arc::new(ExecPolicy::new().add_rule(ExecPolicyRule {
         pattern: RulePattern::new("bench.echo", "*"),
         action: PolicyAction::Allow,
     }));
-    ToolRuntime::new(Arc::new(EchoExecutor), policy).expect("生产装配链应构造成功")
+    SandBoxedDispatchChain::new(Arc::new(EchoExecutor), policy).expect("生产装配链应构造成功")
 }
 
 fn request() -> DispatchRequest {

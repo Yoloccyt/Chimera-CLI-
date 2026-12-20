@@ -6,7 +6,6 @@
 //! # 类型职责
 //! - `ContextId`:上下文唯一标识(基于 nexus_core::id_newtype! 宏)
 //! - `ContextEntry`:缓存条目载体,content 使用 `Arc<str>` 实现 Producer/Verifier 共享
-//! - `AccessPattern`:访问模式快照(当前上下文 + 转移计数列表)
 //! - `CacheStats`:缓存运行时统计(命中率、驱逐数、条目数)
 //!
 //! # 设计决策(WHY)
@@ -112,18 +111,6 @@ impl std::fmt::Debug for ContextEntry {
             .field("access_count", &self.access_count())
             .finish()
     }
-}
-
-/// 访问模式快照 — 某个上下文的转移计数列表
-///
-/// 由 `AccessPatternLearner::get_pattern` 返回,用于调试与模式分析。
-/// `transitions` 是 `(目标 ContextId, 转移计数)` 的列表,按计数降序排列。
-#[derive(Debug, Clone)]
-pub struct AccessPattern {
-    /// 当前上下文 ID
-    pub current: ContextId,
-    /// 转移计数列表(目标上下文 → 计数),按计数降序
-    pub transitions: Vec<(ContextId, u32)>,
 }
 
 /// 缓存运行时统计 — 命中率、驱逐数、条目数

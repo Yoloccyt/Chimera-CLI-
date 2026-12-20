@@ -133,7 +133,7 @@ trigger: always_on
 | 核心哲学 | **OMEGA 十一定律**: Ω₁-Sparse · Ω₂-Compress · Ω₃-Evolve · Ω₄-Event · Ω₅-Credit · Ω₆-Reuse · Ω₇-Locate · Ω₈-Assess · Ω₉-Preserve · Ω₁₀-Card · Ω₁₁-Synthesize |
 | 设计来源 | Claude Code 尸检 + Hermes 基因 + Qoder 骨骼 + 五大模型灵魂 |
 | 创新总数 | 40+ 个(22 个第一代 + 15 个第三代 + PROBE/MCA/PROBE-Sparse/Token-Eff 等增量) |
-| 当前版本 | 见 `Cargo.toml` -> `workspace.package.version`(本文件不登记版本号) <!-- v2.29.0-omega 同步: 2026-10-11;Concord TUI 重构 W0~W11 波次收口 --> |
+| 当前版本 | 见 `Cargo.toml` -> `workspace.package.version`(本文件不登记版本号) <!-- v2.9.30-omega 同步: 2026-12-19;L9 Quest 层深度重构与运行时加固 --> |
 | 测试规模 | 测试基线见 `docs/reports/` 最新回归报告 |
 
 ### 1.2 当前开发阶段
@@ -148,7 +148,7 @@ trigger: always_on
 
 * **实现状态**:全部 crate 已实现(计数见 `Cargo.toml`,2026-10-11 现取 39 个成员),**零 Stub**;零 `todo!()`/`unimplemented!()`;依赖铁律**双源现为绿(NOT-ENFORCED 环分区,ADR-187,2026-09-24)**:原唯一红项 `[GAP-A] gsoe-evolution -> decay-engine` 系 L5→L4 **合法向下边**,内环 Check A(`is_inner_ring()`/`is_inner_base()` 函数)已从 `check_dependency_rules.{sh,ps1}` 双侧退役删除,该边已登记 `scripts/dep_edge_freeze.txt`;环分区(内环/外环)自此为设计意图而非机器强制,外环→内环方向由棘轮门 G-75/G-76(`scripts/check_outer_inner_ratchet.py`)只防增长;残余跨层渗透仅 ADR-048/185 收编的 gqep→qeep 一条合法向下边(历史:2026-09-21 曾测 EXIT=1、2026-08-29 曾称双源 EXIT=0,均为过期结论);error 体系完整分层(库层 thiserror / 应用层 anyhow;`error.rs` 计数以 `crates/**/error.rs` 递归现取,本文件不登记)
 
-* **当前焦点(2026-10-11)**:① **v2.29.0-omega 已本地发布(2026-09-27),tag 未 push**(上一已发 tag v2.28.2-omega = 2026-09-08)——四维深审运行期质量批次 + 架构减法(ADR-193,41→39)+ mlc L2 分层检索(ADR-192),发布流程以 [CONTRIBUTING.md](../../CONTRIBUTING.md) §6 为唯一权威源;② R2 解冻影子期(≥14 天,ADR-053 rev4 + ADR-054 治理签署)+ ADR-065\~068 MCA 体系双轨验证(`--features mca`;`mca-gateway` 经 ADR-177 为长期 GATED,不是孤岛);③ 可达性棘轮 2026-10-02 实测 **30 生产可达 / 0 冻结孤岛 / 9 GATED**(以 `scripts/check_crate_reachability.sh` 现取);④ **★ RL 开发闸门(Rust-First,2026-08-15 治理决策,持续有效):现阶段只做 Rust 侧;Python 侧(RL 版)训练服务仅保留规划(C-4 协议契约 `rl-client-protocol.md` 不动,Python 服务实体禁止实施),待整个 Rust 系统彻底成熟并稳定运行后(R2 解冻 + 稳定性观察期通过)再开启 RL**
+* **当前焦点(2026-12-19)**:① **v2.9.30-omega 已发布（tag `v2.9.30-omega`）**——收口 L9 Quest 层深度重构与运行时加固（ADR-400/401）+ SchedulerStats 接入 /metrics 与 TUI;上一发布 v2.29.0-omega（2026-09-27 本地发布）——四维深审运行期质量批次 + 架构减法(ADR-193,41→39)+ mlc L2 分层检索(ADR-192),发布流程以 [CONTRIBUTING.md](../../CONTRIBUTING.md) §6 为唯一权威源;② R2 解冻影子期(≥14 天,ADR-053 rev4 + ADR-054 治理签署)+ ADR-065\~068 MCA 体系双轨验证(`--features mca`;`mca-gateway` 经 ADR-177 为长期 GATED,不是孤岛);③ 可达性棘轮 2026-10-02 实测 **30 生产可达 / 0 冻结孤岛 / 9 GATED**(以 `scripts/check_crate_reachability.sh` 现取);④ **★ RL 开发闸门(Rust-First,2026-08-15 治理决策,持续有效):现阶段只做 Rust 侧;Python 侧(RL 版)训练服务仅保留规划(C-4 协议契约 `rl-client-protocol.md` 不动,Python 服务实体禁止实施),待整个 Rust 系统彻底成熟并稳定运行后(R2 解冻 + 稳定性观察期通过)再开启 RL**
 
 * **参照**:`CHANGELOG.md` v1.0.0 起完整汇总(尾号以文件现取,2026-10-11 在途 [2.29.0-omega];含 v2.20.0 PROBE / v2.21.0 CLI LLM / v2.22.0 MCA token / v2.24.0 Phase 9 / v2.25.0 Milestone B / v2.26.0 Concord TUI / v2.27.0 Phase 10 / v2.28.0 Phase 1-5 Ch12 / v2.29.0 四维深审与架构减法 版本章节) + §3.4 第三阶段开发规则 + `docs/reports/milestone-*-execution-report.md`（A 份实名为 `milestone-A-v3.0.0-execution-report.md`），四份阶段执行报告 + `docs/reports/phase{1,2,3,4,5}-wave*-closure.md` 五份 Ch12 波次收官报告 + `docs/tui/tui-refactor-implementation-plan.md` Concord TUI 重构实施计划 + `docs/reports/phase10-cross-layer-closure-report.md` Phase 10 收编报告
 

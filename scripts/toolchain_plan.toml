@@ -1,0 +1,126 @@
+# scripts/toolchain_plan.toml — govd 真 DAG（needs）首吃清单（L5 Task 11 / 冲突裁决 C-06）
+#
+# 用法：
+#   py -3 -m scripts.govd list  --manifest scripts/toolchain_plan.toml --profile local
+#   py -3 scripts/run_gate_manifest.py --engine govd --manifest scripts/toolchain_plan.toml --jobs 4
+#   （或等价的 py -3 -m scripts.govd run --manifest scripts/toolchain_plan.toml --profile local --jobs 4）
+#
+# 结构（真依赖 = 门级语义：前置门**完成**下游才点火；与 exclusive 资源互斥正交——
+# needs 管依赖先后，exclusive 管同一 target/ 的 cargo 并发互踩）：
+#
+#   TC-PREFLIGHT ─┬→ TC-FMT ─┐
+#                 └→ TC-CHECK ├→ TC-CLIPPY → TC-TEST ─┬→ TC-BENCH
+#                     │                               │
+#                     └→ TC-AUDIT（与 TC-TEST 并行：共依赖 TC-CHECK，互不依赖）
+#
+# 所有 cargo 任务 exclusive="cargo"（同一 target/ 的文件锁 + ADR-300 D4 回归期
+# 禁并发）；preflight/audit 非 cargo 任务不占 cargo 键。
+#
+# kind 全为 light：本清单是**调度能力**的首吃而非重量级回归（超时是守卫；真正的
+# heavy 回归仍登记在 gate_manifest.toml 的 G-12..G-15）。宿主注意：cargo fmt 在
+# Windows 长路径宿主会 os error 206（classify 归 ENV → 不可判定 rc=2），其真判据
+# 档是 Linux CI（与 tasks.toml R-01 的纪律一致）；cargo bench 需要本机装有 bench
+# 目标对应的 nightly 工具链，缺工具链时归 ENV 而非红。
+
+[[gate]]
+id = "TC-PREFLIGHT"
+spec_ref = "L5 Task 11 toolchain_plan"
+cmd = "{python} scripts/check_perf_redlines.py --static-only"
+expect = 0
+kind = "light"
+group = "perf"
+concurrency = 4
+resource = "io"
+priority = "Critical"
+needs = []
+timeout_s = 300
+note = "perf 红线静态面（秒级 preflight）：任何 cargo 动作之前先确认性能契约静态面未破"
+
+[[gate]]
+id = "TC-FMT"
+spec_ref = "L5 Task 11 toolchain_plan"
+cmd = "cargo fmt --all -- --check"
+expect = 0
+kind = "light"
+group = "rust-build"
+concurrency = 1
+resource = "cpu"
+exclusive = "cargo"
+priority = "High"
+needs = ["TC-PREFLIGHT"]
+timeout_s = 600
+note = "格式只读门；本机长路径宿主判 ENV（os error 206），Linux CI 才是真判据档（同 tasks.toml R-01 纪律）"
+
+[[gate]]
+id = "TC-CHECK"
+spec_ref = "L5 Task 11 toolchain_plan"
+cmd = "cargo check --workspace --all-targets"
+expect = 0
+kind = "light"
+group = "rust-build"
+concurrency = 1
+resource = "cpu"
+exclusive = "cargo"
+priority = "High"
+needs = ["TC-PREFLIGHT"]
+timeout_s = 1800
+note = "全量类型检查：clippy 与 audit 的共同前置（audit 只需依赖图与清单可读，故只依赖 check）"
+
+[[gate]]
+id = "TC-CLIPPY"
+spec_ref = "L5 Task 11 toolchain_plan"
+cmd = "cargo clippy --workspace --all-targets --jobs 2 -- -D warnings"
+expect = 0
+kind = "light"
+group = "rust-build"
+concurrency = 1
+resource = "cpu"
+exclusive = "cargo"
+priority = "High"
+needs = ["TC-FMT", "TC-CHECK"]
+timeout_s = 1800
+note = "lint 门：fmt 与 check 都过才值得烧 clippy 的编译时间（--jobs 2 为 OOM 缓解口径）"
+
+[[gate]]
+id = "TC-TEST"
+spec_ref = "L5 Task 11 toolchain_plan"
+cmd = "cargo test --workspace --no-fail-fast --jobs 2"
+expect = 0
+kind = "light"
+group = "rust-build"
+concurrency = 1
+resource = "cpu"
+exclusive = "cargo"
+priority = "High"
+needs = ["TC-CLIPPY"]
+timeout_s = 3600
+note = "全量回归（--no-fail-fast 全台账口径）；与 TC-AUDIT 并行：二者无相互依赖，只共享 TC-CHECK 前置"
+
+[[gate]]
+id = "TC-BENCH"
+spec_ref = "L5 Task 11 toolchain_plan"
+cmd = "cargo bench --workspace --jobs 2"
+expect = 0
+kind = "light"
+group = "perf"
+concurrency = 1
+resource = "cpu"
+exclusive = "cargo"
+priority = "Low"
+needs = ["TC-TEST"]
+timeout_s = 3600
+note = "bench 链尾（聚合 criterion 证据）；最低优先级——回归未过时不该烧 bench 的墙钟"
+
+[[gate]]
+id = "TC-AUDIT"
+spec_ref = "L5 Task 11 toolchain_plan"
+cmd = "cargo audit --deny unmaintained --deny unsound"
+expect = 0
+kind = "light"
+group = "security"
+concurrency = 4
+resource = "net"
+priority = "Medium"
+needs = ["TC-CHECK"]
+timeout_s = 600
+note = "依赖安全审计；与 TC-TEST 并行（audit 不碰 target/，不取 cargo 独占键）；命令口径以 audit.yml 为权威"

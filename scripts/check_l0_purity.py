@@ -143,6 +143,23 @@ FILE_EXEMPT = [
     ("src/testutil/test_scale.rs", "AMBIENT-INPUT",
      "reads CHIMERA_TEST_TIMEOUT_SCALE for test waits only; ADR-033 exception "
      "registry lists test_scale"),
+    # x-23 Task 8 (2026-12): two deliberate SHARED-STATE shapes, both pinned by
+    # plan sec-3.2 (authoritative) and bounded against interior-mutability drift:
+    # 1) WorkflowSubmission.handlers: HashMap<WorkflowKind, Arc<dyn WorkflowTask>>
+    #    -- immutable-shared handler ownership across the submit boundary (one
+    #    handler may back several same-kind nodes; the port outlives the call).
+    #    WorkflowTask is Send+Sync with no &mut self surface.
+    # 2) WorkflowContext.cancelled: Arc<AtomicBool> -- the cross-layer
+    #    cooperative-cancellation flag (kernel sets, task observes). Shared
+    #    mutation is the TYPE's contract here; the write protocol is one-way
+    #    (kernel -> task) and lives outside L0 in the kernel/adapter.
+    # ADR-216's SHARED-STATE class targets locks/atomics smuggled into
+    # read-only-shared contract data; both shapes above are the interface
+    # itself, not smuggled state -- hence a file-level exemption with this
+    # record rather than a redesign of the authoritative spec.
+    ("src/spec/workflow_contract.rs", "SHARED-STATE",
+     "plan sec-3.2 pinned shapes: Arc<dyn WorkflowTask> handlers (Send+Sync, no &mut) "
+     "and Arc<AtomicBool> cancel flag (one-way kernel->task write protocol)"),
 ]
 
 # Test-tail exclusion: a `#[cfg(test)]` line starts an excluded tail only when the

@@ -471,7 +471,7 @@ fn test_gsoe_engine_instantiable_with_default_features() {
     use gsoe_evolution::engine::GsoeEvolutionEngine;
 
     let config = GsoeConfig::default();
-    let engine = GsoeEvolutionEngine::new(config);
+    let engine = GsoeEvolutionEngine::try_new(config).expect("默认配置应构造成功");
     // 引用 engine 确保实例化成功(不调用 evolve_once 避免依赖 EventBus)
     let _ = &engine;
 }

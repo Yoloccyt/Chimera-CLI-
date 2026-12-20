@@ -30,6 +30,8 @@ use gqep_executor::tool_runtime::{
     BatchLimits, BatchOutcome, DispatchError, DispatchOutcome, DispatchRequest,
 };
 use gqep_executor::MAX_GATHER_FANOUT;
+use nexus_contracts::tool_effects::SideEffectIndex;
+use nexus_contracts::tool_name::{canonical_name, parse_tool_name};
 use nexus_contracts::{MultimodalInput, Quest, UserIntent};
 use quest_engine::decompose::DependencyMode;
 use std::collections::HashMap;
@@ -175,7 +177,7 @@ pub fn build_batch_requests(quest: &Quest) -> Vec<DispatchRequest> {
         .collect()
 }
 
-/// 经组合根唯一 ToolRuntime 批量执行 Quest 任务（F-13 首个生产调用方）
+/// 经组合根唯一 SandBoxedDispatchChain 批量执行 Quest 任务（F-13 首个生产调用方）
 ///
 /// # 语义契约
 /// - 有界并发 + 输入序结果（`results[i]` ↔ 任务列表第 i 项,gqep 契约）;
@@ -481,6 +483,16 @@ pub async fn execute_with_ctx(
     //    事件(M2 本层超时兜底,engine 只消费不持有发布权)。
     let bus = &ctx.bus;
     let engine = &ctx.engine;
+    // 无头单次运行也使用同一 L9 生命周期桥；Ambient 留给长驻 TUI/宿主。
+    // R3-W1：运行时所有权归 AppContext（幂等共享，命令层不再直启 QuestRuntime）。
+    let _l9_runtime = ctx.ensure_quest_runtime(
+        std::sync::Arc::new(engine.clone()),
+        quest_engine::QuestRuntimeConfig {
+            ambient: false,
+            lifecycle_bridge: true,
+        },
+        crate::composition::default_quest_runtime_ports(None),
+    );
 
     // 2. 封装 UserIntent(UUIDv7 时间有序,便于审计追溯)
     let intent = UserIntent {
@@ -512,7 +524,7 @@ pub async fn execute_with_ctx(
     // 4. 输出 / 执行
     if execute {
         // ADR-247(F-02/F-13):授权已通过——Quest 分解结果映射为 text.echo 批量,
-        // 经组合根唯一 ToolRuntime 有界并发派发(F-13 首个生产调用方),结果按
+        // 经组合根唯一 SandBoxedDispatchChain 有界并发派发(F-13 首个生产调用方),结果按
         // ADR-060 矩阵归因退出码。W3 起逐批归因统一由 ToolBatchAttributed 承载,
         // 本处 tracing::info! 为过渡态(不新增事件变体,棘轮余量 I2 顶格)。
         let outcome = execute_quest_tool_batch(ctx, &quest).await?;
@@ -641,6 +653,36 @@ pub async fn llm_answer(
     llm_answer_with(bus, prompt, &crate::llm::approval::CliApproval::new(*perm)).await
 }
 
+/// 用户 `omega.yaml declared_side_effects` → LLM 面查表索引（W3b 配置流打通）
+///
+/// WHY 键归一到 canonical 斜杠格式：LLM tools 表发布的是 `descriptor.name`
+/// （`mcp:<server>/<tool>`），而配置声明沿用计划面点号历史格式（omega.yaml 惯例，
+/// 见 `tool_effects.rs` SideEffectIndex 键格式说明）——不归一则 LLM 面按斜杠名
+/// 查表恒 miss，用户声明静默失效。解析失败的键原样透传（lookup miss ⇒ fail-closed）。
+fn declared_index_from_config(mcp: &crate::config_types::McpConfig) -> SideEffectIndex {
+    SideEffectIndex::from_declarations(mcp.declared_side_effects.iter().map(|entry| {
+        let key = match parse_tool_name(&entry.tool) {
+            Ok(parsed) => canonical_name(&parsed),
+            Err(_) => entry.tool.clone(),
+        };
+        (key, entry.effect)
+    }))
+}
+
+/// 灰度逃生门（ADR-325 D4 / L2 Round-2 方案 §7 W3b）
+///
+/// `CHIMERA_LLM_SIDE_EFFECT_RESOLVER=off`（或 `0`/`false`）⇒ declared 索引置空
+/// ⇒ `resolve_llm_side_effect` 逐位退化为旧 descriptor-only 判定（等价性由构造
+/// 保证：三级全空时 resolver 恰为单源查表，见 tool_loop.rs 锁测试）。默认开。
+fn llm_side_effect_resolver_enabled() -> bool {
+    !matches!(
+        std::env::var("CHIMERA_LLM_SIDE_EFFECT_RESOLVER")
+            .ok()
+            .as_deref(),
+        Some("off") | Some("0") | Some("false")
+    )
+}
+
 /// [`llm_answer`] 的审批注入版
 ///
 /// WHY 拆两层：CLI/chat 有 stdin 可以用 `CliApproval` 逐条问人，而 TUI 拥有终端
@@ -651,15 +693,30 @@ pub async fn llm_answer_with(
     prompt: &str,
     approval: &dyn crate::llm::approval::ToolApproval,
 ) -> Result<crate::llm::LlmLoopOutcome> {
+    // 共享 ToolPlane 的首次装配决定进程内策略与 MCP 发现快照，必须先加载真实配置。
+    let config = crate::config::load(None)
+        .map_err(|e| ChimeraCliError::ConfigError(format!("配置加载失败: {e}")))?;
+    llm_answer_with_config(bus, prompt, approval, &config).await
+}
+
+/// 显式配置版 LLM 入口；首次共享装配前由调用方提供完整配置。
+pub async fn llm_answer_with_config(
+    bus: &event_bus::EventBus,
+    prompt: &str,
+    approval: &dyn crate::llm::approval::ToolApproval,
+    config: &ChimeraConfig,
+) -> Result<crate::llm::LlmLoopOutcome> {
     use crate::llm::tool_loop::{LlmToolLoop, LlmToolLoopConfig};
 
-    // WHY 默认配置：build_llm_client 的口径走 env + 内置默认，
-    // chat 的 repl_loop 与 TUI 编排器都只持 bus（Arc 廉价共享，同源事件面）
-    let config = ChimeraConfig::default();
-    let client = crate::composition::build_llm_client(&config)?;
+    let declared_index = if llm_side_effect_resolver_enabled() {
+        declared_index_from_config(&config.mcp)
+    } else {
+        SideEffectIndex::empty()
+    };
+    let client = crate::composition::build_llm_client(config)?;
     // ADR-234 S4：执行面进程内只装配一次，这里取的是共享实例；工具声明全集
     // 也是装配点取好的**借用**，不再每次应答重跑一遍 clone + sort。
-    let plane = crate::composition::shared_tool_plane()
+    let plane = crate::composition::ensure_tool_plane_from_config(config)
         .map_err(|e| ChimeraCliError::EngineError(format!("工具执行面装配失败: {e}")))?;
     let chain = LlmToolLoop::new(
         client,
@@ -671,6 +728,7 @@ pub async fn llm_answer_with(
         .run(
             prompt,
             plane.descriptors(),
+            &declared_index,
             &crate::call_budget::cancel_root().clone(),
             approval,
         )
@@ -691,6 +749,9 @@ fn llm_loop_to_cli_error(error: crate::llm::LlmLoopError) -> ChimeraCliError {
             ChimeraCliError::ConfigError(format!("LLM provider 不可用: {message}"))
         }
         LlmLoopError::Client(other) => ChimeraCliError::EngineError(other.to_string()),
+        LlmLoopError::BatchConservation { expected, actual } => ChimeraCliError::EngineError(
+            format!("工具批回执不守恒: expected={expected}, actual={actual}"),
+        ),
     }
 }
 
@@ -787,6 +848,36 @@ mod tests {
         assert!(
             saw_quest_created,
             "QuestCreated 应在组合根共享 bus 上可见（命令不再自建私有 bus）"
+        );
+    }
+
+    /// R3-W1：run 不再自建 QuestRuntime，运行时收归 AppContext 并幂等共享。
+    #[tokio::test]
+    async fn run_reuses_context_owned_quest_runtime() {
+        let ctx = composition::build(&ChimeraConfig::default()).expect("装配应成功");
+        let perm = PermissionCtx::default();
+        let gate = PermissionGate::new(false);
+        execute_with_ctx(&ctx, "分析依赖并给出优化建议", false, &gate, &perm, false)
+            .await
+            .expect("run 正常路径应成功");
+        let owned = ctx
+            .quest_runtime()
+            .expect("run 必须经 AppContext::ensure_quest_runtime 持有运行时");
+        assert!(
+            owned.handle_count() >= 1,
+            "run 的运行时必须已启动生命周期桥"
+        );
+        let again = ctx.ensure_quest_runtime(
+            std::sync::Arc::new(ctx.engine.clone()),
+            quest_engine::QuestRuntimeConfig {
+                ambient: false,
+                lifecycle_bridge: true,
+            },
+            composition::default_quest_runtime_ports(None),
+        );
+        assert!(
+            std::sync::Arc::ptr_eq(&owned, &again),
+            "再次 ensure 必须返回 run 使用的同一运行时（无第二份实例）"
         );
     }
 

@@ -157,6 +157,10 @@ fn parse_mcp_body(rest: &str, sep: char, raw: &str) -> Result<ParsedToolName, To
 }
 
 #[cfg(test)]
+// 测试模块 unwrap 是 Rust 惯例（E-5 针对生产码）；本文件测试面缺 allow 头系
+// W1 遗留，本地 clippy 1.97.0 在 -D warnings 下假红（CI 钉定 1.97.1 口径差异
+// 连带暴露），随 W4b 批次补齐（ADR-325 施工）。
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
     // proptest 断言/假设宏(prop_assert_eq/prop_assume)经 prelude 导入 ——

@@ -83,8 +83,9 @@ use super::{is_critical_mpsc_event, EventBus};
 /// 供运维观测接线覆盖率。Normal 级静默丢弃,避免日志噪声。
 ///
 /// # §6.2 红线双通道(2026-06-29)
-/// Critical 安全/治理告警事件(is_critical_mpsc_event 清单,当前 18 类;第三轮
-/// T1.3 纠漂——旧值 14 未计入 v2.3 的 CertifyIssued/FailureRegistered)
+/// Critical 安全/治理告警事件(is_critical_mpsc_event 清单,当前 17 类;第三轮
+/// T1.3 纠漂——旧值 14 未计入 v2.3 的 CertifyIssued/FailureRegistered;
+/// ADR-333 前批 U3 删 ErrorSignatureMatched 后 18→17)
 /// 额外走 mpsc 旁路通道,确保在 broadcast Lagged 场景下
 /// 仍能被 `subscribe_critical_events` 订阅者接收。旁路通道未初始化时
 /// (无 Critical 订阅者)投递到保底 sink(B-a,M0;原为 warn 告警后放弃)。
@@ -476,7 +477,7 @@ impl EventBus {
     ///
     /// 1. **无条件 vs 条件旁路**:本方法**无条件**走 mpsc 旁路;
     ///    [`publish_blocking`](Self::publish_blocking) 仅对 `is_critical_mpsc_event`
-    ///    清单内事件走旁路(当前 18 类)。清单外的 Critical 事件(生产实例:
+    ///    清单内事件走旁路(当前 17 类)。清单外的 Critical 事件(生产实例:
     ///    `NexusEvent::AgentContextOverflow`,chimera-mas 的预算越界告警)
     ///    改用 `publish_blocking` 会**丢失 mpsc 旁路投递保证**——
     ///    该保证正是调用点选择本方法的理由(见 `chimera-mas/src/context/budget.rs`)。

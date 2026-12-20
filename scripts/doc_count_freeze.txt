@@ -22,7 +22,7 @@
 #   (docs still say "9 categories" in crates/event-bus), workspace 43 members.
 # =============================================================================
 
-nexus_event_variants = 155
+nexus_event_variants = 150
 event_topic_variants = 10
 workspace_crates = 48
 # B5/ADR-312 (2026-11-15): -TokenLedgerRecorded (token_ledger subsystem retired,
@@ -33,6 +33,12 @@ workspace_crates = 48
 # ADR-193 subtraction trend, ruled by the owner; see ADR-222 D2/D5.
 # ADR-309 (2026-11-15, W4-1): +nexus-compute (L0-B core foundation, compute/
 # extracted from nexus-core), 46 -> 47; see ADR-309 D4.
+# ADR-333 前批 U3 (2026-11-22, user-authorized): -ErrorSignatureMatched
+# (Critical/Security; sole production publisher seccore
+# error_signature_collector::extract_and_publish retired with the W3-B
+# frequency-clustering state machine, zero production consumers), 151 -> 150;
+# ordinal 142 hole kept per ADR-197. Six-lock batch: enum decl + registry row +
+# mpsc bypass list + count locks + ownership ledger + registration surfaces.
 
 # --- drift registry: doc declarations currently disagreeing with the lock ---
 # format: drift = <file> | <metric> | <declared>

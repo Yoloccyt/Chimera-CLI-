@@ -7,7 +7,7 @@
 #   外部进程仍可经线帧反序列化物化任何变体。因此**不得**据本账本删事件契约，
 #   只能据它决定"要不要在本仓接一个 emit 点"。语义出处：ADR-188 决策 1 措辞边界。
 # 消一行 = 该变体拿到真实生产者（门会同时把该行判为 STALE 红，提醒删行）。
-# ⚠ `--emit` 重刷会丢掉**人工判定前缀**（RESERVED-BY-ADR-* / HONEST-DEGRADE，现 2 行），
+# ⚠ `--emit` 重刷会丢掉**人工判定前缀**（RESERVED-BY-ADR-* / HONEST-DEGRADE，现 4 行），
 #   重刷后须按 ADR-188 决策 1-c 的两栏表重新贴回。
 AgentConsultResponded  #  prod_ctor=0 test_ctor=8 consumers=crates/chimera-mas/src/knowledge/expert_consult.rs,crates/chimera-mas/src/knowledge/mutual_inquiry.rs
 AffinityCapabilityNegotiated  #  prod_ctor=0 test_ctor=3 consumers=crates/efficiency-monitor/src/affinity_metrics.rs,crates/event-bus/src/membrane.rs 仅 doc 声明发布未接线；本行系 2026-09-25 恢复(前次删除为门 cfg(test) 邻接盲点伪偿还，见 check_event_ownership._next_item_line 注)
@@ -15,7 +15,6 @@ AgentHeartbeat  #  prod_ctor=0 test_ctor=17 consumers=crates/chimera-mas/src/orc
 BenchmarkMetricsCollected  #  RESERVED-BY-ADR-159 决策4/ADR-160:70 正式预留(禁删)，无自然发布流；prod_ctor=0 test_ctor=2 consumers=crates/event-bus/src/membrane.rs
 DpoPairGenerated  #  prod_ctor=0 test_ctor=2 consumers=-
 ModelRouteSelected  #  prod_ctor=0 test_ctor=6 consumers=crates/chimera-tui/src/panels/event_stream.rs,crates/chimera-tui/src/panels/log.rs
-QuestCompleted  #  prod_ctor=0 test_ctor=11 consumers=crates/chimera-cli/src/quest_loop.rs,crates/chimera-tui/src/chat_cards.rs,crates/chimera-tui/src/data/sync.rs,crates/chimera-tui/src/panels/event_stream.rs,crates/chimera-tui/src/panels/log.rs 内构造均为测试夹具；2026-09-25 恢复误删行
 QuestListUpdated  #  prod_ctor=0 test_ctor=7 consumers=crates/chimera-tui/src/data/pipeline.rs,crates/chimera-tui/src/data/sync.rs,crates/chimera-tui/src/panels/event_stream.rs,crates/chimera-tui/src/panels/log.rs
 RouterStatsReported  #  prod_ctor=0 test_ctor=5 consumers=crates/chimera-tui/src/data/sync.rs,crates/event-bus/src/membrane.rs,crates/osa-coordinator/src/six_dimension.rs
 TuiActionProgressed  #  prod_ctor=0 test_ctor=6 consumers=crates/chimera-cli/src/commands/chat.rs
@@ -32,4 +31,9 @@ R2FreezeViolation  #  prod_ctor=0 test_ctor=13 consumers=crates/event-bus/src/bu
 R2FreezeRollbackFailed  #  prod_ctor=0 test_ctor=11 consumers=crates/event-bus/src/bus.rs,crates/event-bus/src/membrane.rs R2FreezeViolation（回滚失败告警无生产发出点）
 R1ShadowRollbackFailed  #  prod_ctor=0 test_ctor=9 consumers=crates/event-bus/src/bus.rs,crates/event-bus/src/membrane.rs 本身也零生产构造，见 N-6）
 FailureRegistered  #  prod_ctor=0 test_ctor=4 consumers=crates/event-bus/src/bus.rs 旁路清单在册但无生产者；TUI 侧已如实判 NotForTui（event_coverage_drift_test.rs:157）
-# total 154 variant(s): 136 owned / 18 without a production ctor
+AffinityUnknownField  #  RESERVED-BY-ADR-334 F4/ADR-188 D1: prod_ctor=0 test_ctor=1 consumers=- — repo-wiki 原生产者已按 W0-F4 摘除（形态判定永不匹配的语义错配，repo-wiki/src/lib.rs:202）；mca-gateway（GATED，ADR-177）仅注释声明未构造；事件契约保留，待真实未知字段留痕接线
+VariantApproved  #  RESERVED-BY-ADR-400 D4/ADR-398 Q-R2-2/ADR-188 D1: prod_ctor=0 test_ctor=3 consumers=crates/gsoe-evolution/src/operators/variant_subscriber.rs — L10 合成路径已移除（不伪造 L5 基线）；事件契约保留，待 L5 真实基线接口接线
+# total 150 variant(s): 132 owned / 18 without a production ctor
+# (ADR-333 前批 U3,2026-11-22: ErrorSignatureMatched 行已随变体六锁删除。
+#  本行计数由 `check_event_ownership.py --emit` 实读派生;此前手抄值曾两度漂移
+#  (135/16、135/15 均与门实读不符),现以 --emit 输出为唯一权威。)

@@ -42,6 +42,9 @@ fn make_app() -> TuiApp {
     })
     .expect("TuiApp::new should succeed");
     app.state_mut().view_mode = crate::types::ViewMode::Dashboard;
+    // step() 经 render_frame_v3 读终端尺寸；测试进程无 TTY（Linux 会 ENOTTY），
+    // 预置缓存尺寸使帧预算/退出终帧测试在无终端环境稳定运行。
+    app.cached_term_size = Some((TEST_W, TEST_H));
     app
 }
 

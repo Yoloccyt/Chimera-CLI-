@@ -23,8 +23,9 @@ async fn test_run_meets_requirements_immediately() {
     let requirements = ImprovementRequirements::new("rust-workspace", 0.0, 5);
     let mut pipeline = SelfImprovementPipeline::new();
     let gate = MockCiGate::with_passing_result();
+    let workspace = tempfile::tempdir().expect("创建测试工作树失败");
 
-    let result = pipeline.run(&requirements, &gate).await;
+    let result = pipeline.run(&requirements, &gate, workspace.path()).await;
     assert_eq!(result.iterations, 0, "达标即停,不进入迭代");
     assert!(result.final_score >= 0.0);
     assert!(result.meets_requirements);
@@ -37,8 +38,9 @@ async fn test_run_iterates_until_max() {
     let requirements = ImprovementRequirements::new("rust-workspace", 1.0, 3);
     let mut pipeline = SelfImprovementPipeline::new();
     let gate = MockCiGate::with_passing_result();
+    let workspace = tempfile::tempdir().expect("创建测试工作树失败");
 
-    let result = pipeline.run(&requirements, &gate).await;
+    let result = pipeline.run(&requirements, &gate, workspace.path()).await;
     assert_eq!(result.iterations, 3, "应迭代至 max_iterations");
     assert!(!result.meets_requirements);
 }

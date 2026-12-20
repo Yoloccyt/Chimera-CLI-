@@ -1,4 +1,4 @@
-//! Agent 元数据与类型定义 — 占位实现(Task 7 将完善)
+//! Agent 元数据与类型定义 — 层级、上下文窗口与状态信息
 //!
 //! 本文件定义 MAS 子系统的核心 Agent 类型体系:
 //! - `AgentType`: Agent 层级类型(RootOrchestrator / MainAgent / SubAgent / GrandAgent / ExpertAgent)

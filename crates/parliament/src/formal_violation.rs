@@ -94,6 +94,11 @@ pub fn enforce_and_audit(
 /// # 订阅时序
 /// 本函数内部先 `subscribe` 再 `tokio::spawn`（§4.4 反模式 3 红线）。
 pub fn spawn_formal_violation_subscriber(bus: EventBus) {
+    std::mem::drop(spawn_formal_violation_subscriber_handle(bus));
+}
+
+/// 启动 FormalViolation 订阅任务并返回 JoinHandle（供上层收容/取消）
+pub fn spawn_formal_violation_subscriber_handle(bus: EventBus) -> tokio::task::JoinHandle<()> {
     let mut rx = bus.subscribe();
     tokio::spawn(async move {
         loop {
@@ -113,10 +118,16 @@ pub fn spawn_formal_violation_subscriber(bus: EventBus) {
                     );
                 }
                 Ok(_) => {}
-                Err(_) => break, // 通道关闭,退出
+                Err(event_bus::EventBusError::SlowConsumerDropped { lag, .. }) => {
+                    warn!(lag, "FormalViolation 订阅者滞后丢帧，继续消费");
+                }
+                Err(e) => {
+                    warn!(error = %e, "FormalViolation 订阅通道关闭，退出");
+                    break;
+                }
             }
         }
-    });
+    })
 }
 
 #[cfg(test)]

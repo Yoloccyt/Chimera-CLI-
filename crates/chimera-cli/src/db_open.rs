@@ -14,9 +14,11 @@
 //! "记录所在线程 + 故意慢"的闭包，直接证明生产码走的是 blocking 池；否则测到的只是
 //! 测试自己抄的副本（本仓纪律：手抄夹具测不到生产码）。
 
+use event_bus::EventBus;
 use repo_wiki::WikiStore;
 use std::path::PathBuf;
 
+use crate::config_types::RepoWikiConfig;
 use crate::error::ChimeraCliError;
 
 /// 在 blocking 线程池执行一次同步工作，返回其结果
@@ -44,6 +46,70 @@ pub async fn open_wiki_store(db_path: PathBuf) -> Result<WikiStore, ChimeraCliEr
     on_blocking_thread(move || {
         WikiStore::open(&db_path)
             .map_err(|e| ChimeraCliError::EngineError(format!("WikiStore 打开失败: {e}")))
+    })
+    .await?
+}
+
+/// 在 blocking 线程打开 WikiStore 并注入事件总线（写线程的 `WikiUpdated` 投递面）
+///
+/// WHY 与 [`open_wiki_store`] 并存而非改签名：既有调用点零改动（ADR-357 DEC-L5-17），
+/// 只有真正需要事件投递的装配面走本入口。
+/// WHY 注入放在同一 blocking 段：`with_event_bus` 写的是 store 内部的
+/// `Arc<Mutex<Option<EventBus>>>` 插槽，写线程在提交后路径即时读取，open 后注入同样可见。
+pub async fn open_wiki_store_with_bus(
+    db_path: PathBuf,
+    bus: EventBus,
+) -> Result<WikiStore, ChimeraCliError> {
+    on_blocking_thread(move || {
+        WikiStore::open(&db_path)
+            .map_err(|e| ChimeraCliError::EngineError(format!("WikiStore 打开失败: {e}")))
+            .map(|store| store.with_event_bus(bus))
+    })
+    .await?
+}
+
+/// 在 blocking 线程按 L10 配置打开 WikiStore（**配置化入口**，P1 收敛）
+///
+/// # WHY 必须新增而非改旧签名
+/// 旧入口 [`open_wiki_store`] / [`open_wiki_store_with_bus`] 走
+/// `WikiStore::open` = `WikiConfig { db_path, ..Default::default() }`，
+/// 维度/读池/写队列全部锁死在默认值。若 `wiki` 走配置而 `grep` 走默认，同一个 DB
+/// 会被两套 `vector_dim` / `read_pool_size` 打开 ⇒ 维度不一致直接触发
+/// `EmbeddingDimensionMismatch`，读池/写队列也会分裂。
+/// 旧入口**签名零改动保留**（既有测试与外部装配面不破），但生产调用点已清零。
+///
+/// # 参数
+/// - `db_path`：已由调用点展开 `~` 的物理路径（映射函数自身不做路径语义处理）。
+/// - `cfg`：L10 `repo_wiki` 段；映射与 fail-closed 校验见
+///   [`crate::config_mapping::repo_wiki_config_to_wiki_config_with_db_path`]。
+pub async fn open_wiki_store_with_config(
+    db_path: PathBuf,
+    cfg: &RepoWikiConfig,
+) -> Result<WikiStore, ChimeraCliError> {
+    let wiki_config =
+        crate::config_mapping::repo_wiki_config_to_wiki_config_with_db_path(cfg, db_path)?;
+    on_blocking_thread(move || {
+        WikiStore::open_with_config(wiki_config)
+            .map_err(|e| ChimeraCliError::EngineError(format!("WikiStore 打开失败: {e}")))
+    })
+    .await?
+}
+
+/// 同 [`open_wiki_store_with_config`]，并注入事件总线（写线程 `WikiUpdated` 投递面）
+///
+/// WHY 注入放在同一 blocking 段：`with_event_bus` 写的是 store 内部的
+/// `Arc<Mutex<Option<EventBus>>>` 插槽，写线程在提交后路径即时读取，open 后注入同样可见。
+pub async fn open_wiki_store_with_bus_and_config(
+    db_path: PathBuf,
+    bus: EventBus,
+    cfg: &RepoWikiConfig,
+) -> Result<WikiStore, ChimeraCliError> {
+    let wiki_config =
+        crate::config_mapping::repo_wiki_config_to_wiki_config_with_db_path(cfg, db_path)?;
+    on_blocking_thread(move || {
+        WikiStore::open_with_config(wiki_config)
+            .map_err(|e| ChimeraCliError::EngineError(format!("WikiStore 打开失败: {e}")))
+            .map(|store| store.with_event_bus(bus))
     })
     .await?
 }

@@ -408,12 +408,13 @@ fn assess_risk(program: &str, args: &[String]) -> u8 {
 /// 则存在被奖励黑客(reward hacking)游戏化的风险。编译期常量确保
 /// 任何变更必须经代码审查 + ADR 记录(同 `ImmutableSurface` 设计哲学)。
 ///
-/// # 第 2 条红线的当前覆盖范围（⭐ R2 T-16 采纳默认路径 A：实测后收窄措辞）
+/// # 第 2 条红线的当前覆盖范围（⭐ ADR-330 W-B 起：生产单点接入，2026-11-22 复核）
 ///
-/// 实测（ADR-225 T-16 / M72）：`Sandbox::audit_and_execute` 的**生产调用数为 0**
-/// （唯一调用方是 `tests/security/owasp_top10.rs`），真实命令执行走
+/// 实测（ADR-330 W-B 后现势）：`Sandbox::audit_and_execute` 的**生产调用 = 1 处**
+/// —— `chimera-cli::tool_plane::process` 的 `ProcessToolProvider::invoke`
+/// （ADR-330 W-B 把判决与执行合并到同一沙箱链，兑现 ADR-225 T-16）；
 /// `gqep-executor::exec_tool_executor`（ExecPolicy）与 `nexus-hook::executor`
-/// （ProcessFence），二者**不写 Merkle 链**；`AuditChain` 亦无持久化/导出 API。
+/// （ProcessFence）两条旁路执行路径仍**不写 Merkle 链**；`AuditChain` 亦无持久化/导出 API。
 /// 所以本行的真实含义是「**已入链的记录不可篡改**」（`verify()` 能检出对 outcome 的篡改，
 /// 由 C-64a 的拒绝口接线在 OWASP 套件里真实执行），而不是「生产的所有执行都有链」。
 /// 状态标为 **DORMANT-ONLY**：接线到两条真实执行路径属另一次功效变更（ADR-225 T-16 B/C）。

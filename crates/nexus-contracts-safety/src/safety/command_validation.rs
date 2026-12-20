@@ -66,6 +66,42 @@ pub struct Command {
     pub args: Vec<String>,
     /// 环境变量映射(用户显式设置,非继承)
     pub env: HashMap<String, String>,
+    /// 子进程工作目录(`None` = 沿用父进程 cwd,既有语义不变)。
+    ///
+    /// # WHY 新增(W-V8 前置 ⑤,ADR-373 DEC-L5-105 缺口 5)
+    ///
+    /// 沙箱执行层此前**从不**设置 `current_dir`,导致 `cargo --locked --workspace`
+    /// 这类对工作树敏感的调用在**父进程 cwd** 上执行,可能对**错误的工作树**判绿。
+    /// 该字段让「spawn 后由调用方自行监管超时」的调用方能把子进程钉在目标工作树上。
+    ///
+    /// # WHY `Option<String>` 而非 `Option<PathBuf>`
+    ///
+    /// L0 是纯契约层,不承担路径语义——规范化 / 存在性校验 / `..` 逃逸判定都属 L4
+    /// 执行层职责;且本结构的 `program` / `args` / `env` 已是 `String`,保持同一表示层
+    /// 让 serde 往返与 `PartialEq` 语义零歧义。L4 侧在**唯一**消费点用
+    /// `current_dir`(接受 `AsRef<Path>`)落地。
+    ///
+    /// # WHY `#[serde(default)]`
+    ///
+    /// additive 语义:既有序列化负载不含此字段,缺省必须仍可反序列化,不得使既有
+    /// wire 形态失效。
+    ///
+    /// # 判决口径不变
+    ///
+    /// `validate_command` **不**把 `cwd` 纳入拦截模式匹配对象(匹配对象仍只有
+    /// `program` + `args`),故本字段**不引入任何新拒绝**,既有判定逐字不变。
+    ///
+    /// # WHY 不提供 `.cwd(...)` builder(实测受阻)
+    ///
+    /// G-105(`check_l0_pubfn_ratchet.py`)是 L0 `pub fn` 面的 **only-decrease 棘轮**:
+    /// 新增一个不在 `scripts/l0_pubfn_freeze.txt` 的 `pub fn` 即报 `[GAP] NEW`。
+    /// 实测(2026-12-13):加上 `pub fn cwd` 后该门由 **6 条红升为 7 条**
+    /// (`safety/command_validation::cwd` NEW)。本波次硬约束为「既有红条目数
+    /// **零增加**」且「**禁止新增豁免行**」⇒ 不得为它登记 baseline 行,故本字段
+    /// **仅以 `pub` 字段面暴露**,调用方直接赋值 `cmd.cwd = Some(...)`。
+    /// 这不损可用性:`Command` 全字段 `pub`,赋值路径与 builder 等价。
+    #[serde(default)]
+    pub cwd: Option<String>,
 }
 
 impl Command {
@@ -75,6 +111,7 @@ impl Command {
             program: program.into(),
             args: Vec::new(),
             env: HashMap::new(),
+            cwd: None,
         }
     }
 

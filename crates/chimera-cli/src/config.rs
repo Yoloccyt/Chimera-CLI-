@@ -193,7 +193,14 @@ fn normalize_path(path: &Path) -> PathBuf {
     result
 }
 
-/// 只解析并校验路径，不加载 15 段配置；供 `config path` / `config init` 使用。
+/// 是否对 `cost` 命令启用懒加载配置（默认启用；两项回退开关显式关闭时全量加载）。
+pub fn cost_lazy_enabled() -> bool {
+    let eager = std::env::var("CHIMERA_CONFIG_EAGER").ok().as_deref() == Some("1");
+    let lazy_off = std::env::var("CHIMERA_LAZY_CONFIG").ok().as_deref() == Some("0");
+    !eager && !lazy_off
+}
+
+/// 只解析并校验路径，不加载 16 段配置；供 `config path` / `config init` 使用。
 ///
 /// 语义：`--config` 显式路径优先；否则 `~/.chimera/omega.yaml`。
 pub fn resolve_config_path(config_path: Option<PathBuf>) -> Result<PathBuf> {
@@ -279,8 +286,42 @@ thinking_toggle:
 repo_wiki:
   auto_generate: true
   db_path: "~/.chimera/wiki.db"
-  embedding_dim: 256
+  # P1 配置面收敛:8 项 L5 存储面参数全部可调,默认值与 L5 WikiConfig::default() 同值。
+  # 旧键 embedding_dim 是历史上从未生效的死配置,现已废弃:只写它不会改维度(仍按默认
+  # 512 开库)并会告警一次;与 vector_dim 并存且不等时映射入口显式失败——维度静默选一
+  # 会让 HNSW 索引与条目嵌入错配。请改用 vector_dim。
+  vector_dim: 512
   auto_update_on_commit: true
+  wal_enabled: true
+  read_pool_size: 2
+  fts_enabled: true
+  hnsw:
+    max_nb_connection: 16
+    max_elements: 10000
+    max_layer: 16
+    ef_construction: 200
+    # ef_search 缺省 = 自适应模式(按索引规模定档 50/100/200)
+  hybrid_search:
+    rrf_k: 60
+    dense_weight: 1.0
+    sparse_weight: 1.0
+  write_queue_capacity: 1024
+
+workflow:
+  # P1 配置面收敛:L5 WorkflowPort 端口资源界(装配期一次性读取)。
+  # 各项默认值与 L5 WorkflowPortConfig::default() 同值;0 值启动间隔 = 只限并发不限间隔。
+  # 例外 run_timeout_ms:默认钉生产基线 900000(= 重构前 composition.rs 硬编码的 900s),
+  # 不是 L5 库默认 300000——取库默认会把 CI 评估的运行级 deadline 从 900s 缩到 300s。
+  max_runs: 64
+  max_parallel: 8
+  run_timeout_ms: 900000
+  db_read_concurrency: 8
+  cpu_concurrency: 8
+  io_concurrency: 8
+  subprocess_concurrency: 4
+  io_start_interval_ms: 0
+  subprocess_start_interval_ms: 0
+  aging_tick_threshold: 256
 
 model_router:
   strategy: "Auto"  # CostOptimized / SpeedOptimized / QualityOptimized / Auto / Failover
@@ -390,6 +431,19 @@ tool_policy:
   #   - pattern: "git push"
   #     action: "ask"
 
+hooks:
+  # ADR-327:Hook 审计链(nexus-hook L9 复活面,修订 ADR-229 D5)。
+  # enabled=false(默认) ⇒ 组合根不注册 HookedToolProvider,零行为;
+  # 需 --features hooks 构建面接线(enabled=true 才生效)。挂载 TOML 格式
+  # (默认 ~/.chimera/hooks.toml):trust = trusted/ask/untrusted(仅 trusted
+  # 执行,fail-closed) + [[pre_tool_use]]/[[post_tool_use]] 规则(可中断:
+  # Pre 非零退出码拒否该次工具调用)。Pre 触发预算 pre_timeout_ms 超时 =
+  # 放行 + warn(审计面故障不拦截执行);PostToolUse fire-and-forget 审计。
+  enabled: false
+  trust: "ask"
+  pre_timeout_ms: 5000
+  # config_path: "~/.chimera/hooks.toml"
+
 mcp:
   # ADR-255:默认不分发任何 server 条目。mcp-mesh 当前为私有 2PC TCP 帧协议
   # (ADR-253 §4),不实现 MCP JSON-RPC、无认证透传——标准 MCP 服务器
@@ -437,7 +491,7 @@ monitoring:
 "#
 }
 
-// === LazyConfig:15 section 按需懒加载(Task 4 / E1;ADR-246 增 tool_policy) ===
+// === LazyConfig:16 section 按需懒加载(Task 4 / E1;ADR-246 增 tool_policy;W-H 增 hooks) ===
 //
 // WHY 懒加载:`load()` 通过 `figment.extract::<ChimeraConfig>()` 一次性反序列化
 // 全部 15 个顶层 section。实际 CLI 运行往往只用其中一部分(如 `chimera quest list`
@@ -486,7 +540,7 @@ impl<T> LazySection<T> {
     }
 }
 
-/// 懒加载配置容器:持有 Figment provider,15 个 section 按需首次访问时解析。
+/// 懒加载配置容器:持有 Figment provider,16 个 section 按需首次访问时解析。
 ///
 /// 与 [`load`] 的区别:`load` 立即全量 `extract::<ChimeraConfig>()`;
 /// [`LazyConfig::new`] 只构建 provider 链不 extract,各 getter 首次调用时
@@ -503,6 +557,7 @@ pub struct LazyConfig {
     quest: LazySection<QuestConfig>,
     thinking_toggle: LazySection<ThinkingToggleConfig>,
     repo_wiki: LazySection<RepoWikiConfig>,
+    workflow: LazySection<WorkflowConfig>,
     model_router: LazySection<ModelRouterConfig>,
     osa: LazySection<OsaConfig>,
     kvbsr: LazySection<KvbsrConfig>,
@@ -511,6 +566,7 @@ pub struct LazyConfig {
     gqep: LazySection<GqepConfig>,
     seccore: LazySection<SeccoreConfig>,
     tool_policy: LazySection<ToolPolicyConfig>,
+    hooks: LazySection<HooksConfig>,
     mcp: LazySection<McpConfig>,
     evolution: LazySection<EvolutionConfig>,
     monitoring: LazySection<MonitoringConfig>,
@@ -522,7 +578,7 @@ impl LazyConfig {
     /// `config_path` 为 `None` 时使用 [`default_config_path`]。
     /// 配置文件不存在时不报错(与 [`load`] 一致),仅使用默认值 + 环境变量。
     ///
-    /// WHY 只构建 provider 不 extract:15 个 section 的反序列化推迟到首次访问,
+    /// WHY 只构建 provider 不 extract:16 个 section 的反序列化推迟到首次访问,
     /// 消除启动期未使用 section 的解析开销。
     pub fn new(config_path: Option<PathBuf>) -> Result<Self> {
         // 与 `load` 共用路径校验（防 `..` 穿越），避免懒加载成为绕过路径安全的缺口。
@@ -541,6 +597,7 @@ impl LazyConfig {
             quest: LazySection::new(),
             thinking_toggle: LazySection::new(),
             repo_wiki: LazySection::new(),
+            workflow: LazySection::new(),
             model_router: LazySection::new(),
             osa: LazySection::new(),
             kvbsr: LazySection::new(),
@@ -549,6 +606,7 @@ impl LazyConfig {
             gqep: LazySection::new(),
             seccore: LazySection::new(),
             tool_policy: LazySection::new(),
+            hooks: LazySection::new(),
             mcp: LazySection::new(),
             evolution: LazySection::new(),
             monitoring: LazySection::new(),
@@ -577,6 +635,12 @@ impl LazyConfig {
     pub fn repo_wiki(&self) -> Result<&RepoWikiConfig> {
         self.repo_wiki
             .get_or_try_init(|| extract_section(&self.figment, "repo_wiki"))
+    }
+
+    /// L5 工作流端口资源界配置（P1 配置面收敛）。
+    pub fn workflow(&self) -> Result<&WorkflowConfig> {
+        self.workflow
+            .get_or_try_init(|| extract_section(&self.figment, "workflow"))
     }
 
     /// 模型路由器配置。
@@ -627,6 +691,12 @@ impl LazyConfig {
             .get_or_try_init(|| extract_section(&self.figment, "tool_policy"))
     }
 
+    /// Hook 审计链配置（W-H / ADR-327）。
+    pub fn hooks(&self) -> Result<&HooksConfig> {
+        self.hooks
+            .get_or_try_init(|| extract_section(&self.figment, "hooks"))
+    }
+
     /// MCP 网格配置。
     pub fn mcp(&self) -> Result<&McpConfig> {
         self.mcp
@@ -656,7 +726,7 @@ impl LazyConfig {
             .map_err(|e| anyhow::anyhow!("config field `enable_strategy_cap`: {e}"))
     }
 
-    /// 聚合全部 15 section 为完整 [`ChimeraConfig`]。
+    /// 聚合全部 16 section 为完整 [`ChimeraConfig`]。
     ///
     /// WHY 会触发所有未访问 section 的解析:仅用于需要完整配置的场景;
     /// 若只需部分 section,优先用对应 getter 避免全量解析。
@@ -666,6 +736,7 @@ impl LazyConfig {
             quest: self.quest()?.clone(),
             thinking_toggle: self.thinking_toggle()?.clone(),
             repo_wiki: self.repo_wiki()?.clone(),
+            workflow: self.workflow()?.clone(),
             model_router: self.model_router()?.clone(),
             osa: self.osa()?.clone(),
             kvbsr: self.kvbsr()?.clone(),
@@ -674,6 +745,7 @@ impl LazyConfig {
             gqep: self.gqep()?.clone(),
             seccore: self.seccore()?.clone(),
             tool_policy: self.tool_policy()?.clone(),
+            hooks: self.hooks()?.clone(),
             mcp: self.mcp()?.clone(),
             evolution: self.evolution()?.clone(),
             monitoring: self.monitoring()?.clone(),

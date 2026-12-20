@@ -346,28 +346,7 @@ fn test_context_compressed_serialization() {
     assert_eq!(event.severity(), EventSeverity::Normal);
 }
 
-// 测试 13:CapabilityTiered(CMT 能力分层迁移)序列化往返
-#[test]
-fn test_capability_tiered_serialization() {
-    let event = NexusEvent::CapabilityTiered {
-        metadata: EventMetadata::new("cmt-tiering"),
-        capability_id: "cap-001".into(),
-        from_tier: "Hot".into(),
-        to_tier: "Warm".into(),
-        reason: "decay priority below threshold".into(),
-    };
-
-    let json_str = event_bus::serialize_json(&event).unwrap();
-    let decoded = event_bus::deserialize_json(&json_str).unwrap();
-    assert_eq!(decoded, event, "JSON 往返应保持一致");
-
-    let msgpack_bytes = event_bus::serialize_msgpack(&event).unwrap();
-    let decoded_mp = event_bus::deserialize_msgpack(&msgpack_bytes).unwrap();
-    assert_eq!(decoded_mp, event, "MessagePack 往返应保持一致");
-
-    assert_eq!(event.type_name(), "CapabilityTiered");
-    assert_eq!(event.severity(), EventSeverity::Normal);
-}
+// ADR-329 W-C: 测试 13（CapabilityTiered 序列化往返）随变体退役删除。
 
 // 测试 14:BlocksRebalanced(KVBSR 块重平衡)序列化往返
 #[test]

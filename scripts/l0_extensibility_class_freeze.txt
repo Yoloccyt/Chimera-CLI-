@@ -25,7 +25,7 @@
 #   NEW public types with no row are red, and a row whose type moved/disappeared is STALE
 #   red -- so a W3-style physical move must re-key rows in the same commit.
 #
-# CLAIM types=250 listed=250 open=67 closed=183
+# CLAIM types=298 listed=298 open=67 closed=231
 #
 # CURRENT STATE (machine-verified: G-115 recomputes the CLAIM line above from the live tree
 # plus these rows on every run, so this paragraph can no longer rot in silence -- ADR-218):
@@ -124,8 +124,7 @@ ENUM | type=seams/memory_strategy::MemoryTaskPhase | class=closed
 ENUM | type=seams/parliament_policy::ActivationStrategy | class=closed
 ENUM | type=seams/parliament_policy::ParliamentPolicy | class=closed
 ENUM | type=seams/policy::SelectorPolicy | class=closed
-ENUM | type=seams/prefetch::PrefetchPolicy | class=closed
-ENUM | type=seams/prefetch::PrefetchStrategy | class=closed
+ENUM | type=seams/rl_types::PrefetchStrategy | class=closed
 ENUM | type=seams/recall_quota::RecallQuota | class=closed
 ENUM | type=seams/recall_quota::RecallQuotaPolicy | class=closed
 ENUM | type=seams/reward::RewardLayer | class=closed
@@ -162,6 +161,11 @@ ENUM | type=spec/tool_dispatch::DispatchError | class=closed
 ENUM | type=spec/tool_plan::PlanError | class=closed
 ENUM | type=spec/tool_plan::SideEffectDecl | class=closed
 ENUM | type=spec/tool_plan::ToolOp | class=closed
+ENUM | type=spec/workflow_contract::ResourceClass | class=closed
+ENUM | type=spec/workflow_contract::WorkflowError | class=closed
+ENUM | type=spec/workflow_contract::WorkflowKind | class=closed
+ENUM | type=spec/workflow_contract::WorkflowNodeState | class=closed
+ENUM | type=spec/workflow_contract::WorkflowRunState | class=closed
 ENUM | type=vector_math/vector::VectorBackend | class=closed
 STRUCT | type=core_domain/checkpoint::Checkpoint | class=closed
 STRUCT | type=core_domain/domain::Quest | class=closed
@@ -311,3 +315,50 @@ ENUM | type=spec/tool_name::ToolNameError | class=closed | reason=W1: 双格式�
 STRUCT | type=spec/tool_effects::SideEffectIndex | class=open | reason=W3: 数据容器随 W3b LLM 面演进（descriptor 源/来源标注字段），下游构造必经 from_declarations/empty
 ENUM | type=spec/tool_result::ToolExecStatus | class=open | reason=W4: 归因变体随覆盖实现方演进（route 细分/Overloaded 精确形态，下游须保留 catch-all 臂）；#[non_exhaustive] 已标
 STRUCT | type=spec/tool_result::ToolExecResult | class=open | reason=W4: 结果载体随审计字段（耗时/重试计数）演进，下游构造必经 ok/failed/with_truncated；#[non_exhaustive] 已标
+# A14/L5：正式证据、知识契约与工具访问类型均为封闭契约。
+ENUM | type=spec/formal_dtos::DenialDimension | class=closed
+ENUM | type=spec/formal_dtos::RlUpdateTarget | class=closed
+ENUM | type=spec/formal_dtos::ScopeVerdict | class=closed
+ENUM | type=spec/formal_dtos::UnfreezeDecision | class=closed
+ENUM | type=spec/formal_props::FormalEvidenceError | class=closed
+ENUM | type=spec/formal_props::FormalPropertyId | class=closed
+ENUM | type=spec/knowledge::EmbeddingError | class=closed
+ENUM | type=spec/knowledge::KnowledgeError | class=closed
+ENUM | type=spec/tool_access::ResourceRef | class=closed
+ENUM | type=spec/tool_access::ToolClass | class=closed
+STRUCT | type=spec/formal_dtos::InvariantEdge | class=closed
+STRUCT | type=spec/formal_dtos::InvariantNode | class=closed
+STRUCT | type=spec/formal_dtos::LineageEdge | class=closed
+STRUCT | type=spec/formal_dtos::LineageGraph | class=closed
+STRUCT | type=spec/formal_dtos::LineageNode | class=closed
+STRUCT | type=spec/formal_dtos::MutationSpec | class=closed
+STRUCT | type=spec/formal_props::CandidateDigest | class=closed
+STRUCT | type=spec/formal_props::EvidenceBinding | class=closed
+STRUCT | type=spec/formal_props::FormalEvidence | class=closed
+STRUCT | type=spec/formal_props::ProposalId | class=closed
+STRUCT | type=spec/formal_props::SignalCounts | class=closed
+STRUCT | type=spec/knowledge::EmbeddingSpec | class=closed
+STRUCT | type=spec/knowledge::EncoderId | class=closed
+STRUCT | type=spec/knowledge::IdempotencyKey | class=closed
+STRUCT | type=spec/knowledge::KnowledgeHit | class=closed
+STRUCT | type=spec/knowledge::KnowledgeQuery | class=closed
+STRUCT | type=spec/knowledge::QueryEmbedding | class=closed
+STRUCT | type=spec/knowledge::SearchLimit | class=closed
+STRUCT | type=spec/knowledge::WikiEntry | class=closed
+STRUCT | type=spec/knowledge::WikiEntryId | class=closed
+STRUCT | type=spec/tool_access::AccessSet | class=closed
+STRUCT | type=spec/workflow_contract::DagId | class=closed
+STRUCT | type=spec/workflow_contract::DagSpec | class=closed
+STRUCT | type=spec/workflow_contract::NodeId | class=closed
+STRUCT | type=spec/workflow_contract::NodeSpec | class=closed
+STRUCT | type=spec/workflow_contract::ResourceBudget | class=closed
+STRUCT | type=spec/workflow_contract::WorkflowContext | class=closed
+STRUCT | type=spec/workflow_contract::WorkflowNodeSnapshot | class=closed
+STRUCT | type=spec/workflow_contract::WorkflowOutput | class=closed
+STRUCT | type=spec/workflow_contract::WorkflowRunId | class=closed
+STRUCT | type=spec/workflow_contract::WorkflowSnapshot | class=closed
+STRUCT | type=spec/workflow_contract::WorkflowSubmission | class=closed
+STRUCT | type=spec/workflow_contract::RetryPolicy | class=closed
+# W-V7 P3（L5 错误分类契约，spec 5.2.1）：重试分类枚举为封闭契约 —— 新增分类会破坏
+# L5 错误实现与调度策略的穷尽 match，且 error_map.rs 的信封映射逐变体钉死，不允许静默扩档。
+ENUM | type=spec/l5_error::RetryClass | class=closed

@@ -123,11 +123,12 @@ slo_display = "1us"
 redline_display = "0.8us"
 
 [[slo]]
-name = "wiki_knn_100k"
+name = "wiki_knn_100k_median"
 crate = "repo-wiki"
 bench_file = "wiki_knn_slo"
-# filter 实测对齐（2026-09-25）：实际 group id 为 wiki_knn_100k_slo/p95_latency
-filter = "wiki_knn_100k_slo/p95_latency"
+# Criterion time 行是 median 点估计；p95/p99 仅在 bench 内作为诊断输出。
+statistic = "median"
+filter = "wiki_knn_100k_slo/median_latency"
 slo_sec = 0.050000000
 redline_sec = 0.040000000
 unit = "ms"

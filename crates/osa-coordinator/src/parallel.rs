@@ -40,8 +40,8 @@
 
 use std::sync::{Arc, OnceLock};
 
-use nexus_contracts::{MemoryStrategy, MemoryStrategyProvider, OmniSparseMasks};
 use nexus_compute::{bridge, ComputeError, DispatchPlan, TaskKind};
+use nexus_contracts::{MemoryStrategy, MemoryStrategyProvider, OmniSparseMasks};
 
 use crate::config::OsaConfig;
 use crate::coordinator::compute_omni_mask_hash;

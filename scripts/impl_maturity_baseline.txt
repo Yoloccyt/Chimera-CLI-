@@ -3,14 +3,11 @@
 # One row per (crate, label). Increase = RED. Row reaching 0 = delete the row.
 # An allowance must not outlive the debt it allowed.
 chimera-cli.NOT-IMPL-CN=7  # crates/chimera-cli/src/action_orchestrator.rs:15 (+1: exec_plan.rs:39「未实现」为 6475027/ADR-244 的 UnwiredToolExecutor fail-closed 文档声明——诚实失败注释而非未完成功能;基线 7b7e571 设于 10-26,晚于该提交 11-06,故计数滞后,2026-11-07 M0 补账)
-chimera-cli.PLACEHOLDER-EN=1  # crates/chimera-cli/src/composition.rs:80 (EvolutionOrchestrator::step 在 feature="r2_unfreeze" 档内自述 placeholder 并无条件返回 Ok(()),即 R2 fail-closed 熔断路径现状永远放行;CI 从未启用该 feature,故现网不可达 —— 记账而非豁免:解冻前必须实装或删除)
-chimera-mas.NOT-IMPL-CN=7  # crates/chimera-mas/src/quadrant.rs:341
-chimera-mas.PLACEHOLDER-CN=2  # crates/chimera-mas/src/delegation.rs:1
+chimera-mas.NOT-IMPL-CN=6  # crates/chimera-mas/src/quadrant.rs:341
 chimera-mas.SIMPLIFIED-CN=1  # crates/chimera-mas/src/archive/compressor.rs:325
 chimera-tui.SIMPLIFIED-CN=1  # crates/chimera-tui/src/viz/line_chart.rs:79
 chtc-bridge.MOCK-ONLY=5  # crates/chtc-bridge/src/adapters/emacs.rs:3
 gqep-executor.SIMPLIFIED-CN=1  # crates/gqep-executor/src/toolplan_runner.rs:293
-gsoe-evolution.PLACEHOLDER-CN=1  # crates/gsoe-evolution/src/policy/grpo.rs:13
 mca-gateway.NOT-IMPL-CN=4  # crates/mca-gateway/src/adapters.rs:47 (+capability_probe.rs:176, coalescing.rs:64, cost_guard.rs:202 —— GATED crate(ADR-177)装配期注入未交付面的诚实「未实现」声明,ADR-300 R12 合流新增 3 处;W0 2026-11-15 补账)
 mcp-mesh.NOT-IMPL-CN=1  # crates/mcp-mesh/src/error.rs:157
 mcp-mesh.PLACEHOLDER-CN=7  # crates/mcp-mesh/src/mesh.rs:12
@@ -21,11 +18,13 @@ mtpe-executor.PSEUDO=1  # crates/mtpe-executor/src/predictor.rs:35
 mtpe-executor.SIMPLIFIED-CN=2  # crates/mtpe-executor/src/fallback.rs:14
 nmc-encoder.DEFERRED=1  # crates/nmc-encoder/src/perceptors/desktop.rs:17
 nmc-encoder.PLACEHOLDER-CN=14  # crates/nmc-encoder/src/config.rs:14
-parliament.NOT-IMPL-CN=3  # crates/parliament/src/ahirt.rs:290
-parliament.PLACEHOLDER-CN=11  # crates/parliament/src/ahirt.rs:637
-parliament.SIMPLIFIED-CN=1  # crates/parliament/src/adaptive_strategy.rs:42
-pvl-layer.PLACEHOLDER-CN=6  # crates/pvl-layer/src/producer.rs:11
+parliament.NOT-IMPL-CN=3  # crates/parliament/src/ahirt.rs:291
+parliament.PLACEHOLDER-CN=10  # crates/parliament/src/ahirt.rs:638（ROTATE 11→10：A-10/A-19 后 --emit 实测 10，只减，L8 2026-12-17）
+# parliament.SIMPLIFIED-CN=1 已退役（A-10 注释清理移除「简化实现」旧标记，--emit 实测 0，L8 2026-12-17 删行）
+pvl-layer.PLACEHOLDER-CN=8  # crates/pvl-layer/src/producer.rs:11（+2：第三波 V3 注释诚实化批次——verifier.rs from_seccore doc 如实标注「占位实现」×2；真实债务：dynamic-blacklist feature 门控桩，SIMPLIFIED-CN=1 同源登记）
 pvl-layer.SIMPLIFIED-CN=1  # crates/pvl-layer/src/verifier.rs:123
-seccore.DEFERRED=1  # crates/seccore/src/asa.rs:529
-seccore.PLACEHOLDER-CN=2  # crates/seccore/src/asa.rs:155
+# seccore.PLACEHOLDER-CN=1 已退役（ADR-331 W-L4-4,2026-11-22）:escalation.rs:40
+# DefaultEscalationHandler 措辞精确化为「安全默认实现（fail-closed）」——它是
+# 完备的安全默认而非未完工占位（拒绝即契约目的,行为锁测试覆盖）;gqep-executor
+# NOT-IMPL-CN=1 GAP（scheduler.rs:114 叙述性假阳性）同批措辞清偿
 # advisory (not scored): 100 location(s)

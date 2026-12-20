@@ -3,7 +3,7 @@
 //! v2.9.0-omega Task 1.4:替换 NotImplemented 占位,真实调用 Parliament::deliberate。
 //!
 //! # 流程
-//! 1. 使用组合根共享的 EventBus + QuestEngine + Parliament(dispatch 级单例)
+//! 1. 使用组合根共享的 EventBus + QuestEngine + 每次调用新建的 Parliament（非单例）
 //! 2. 将 proposal 文本封装为 UserIntent,经 QuestEngine::create_quest 分解为 Quest
 //!    (对齐 §5.2 数据流:用户输入 → Quest 分解 → Parliament 审议)
 //! 3. 从 Quest 构建 Proposal(proposal_id / quest_id / content / risk_level)
@@ -72,7 +72,7 @@ pub async fn execute_with_ctx(
     tracing::info!(proposal = %proposal, "议会审议提案");
 
     // 1. 共享 bus/engine 来自组合根（C12）；Parliament 与 QuestEngine
-    //    各持 bus 引用（EventBus Clone = Arc 廉价共享）。
+    //    各持 bus 引用（EventBus Clone = Arc 廉价共享）；每次调用新建 Parliament（无跨调用状态）。
     //    WHY bus 引用:M2 的 call_with_budget 还需持 bus 发布
     //    OperationTimedOut 事件(本层超时兜底)。
     let bus = &ctx.bus;
@@ -80,7 +80,13 @@ pub async fn execute_with_ctx(
     // WI-D1：默认主干恒绿（cross_vendor_debate: None）；仅当组合根给出激活输入
     // (config.model_router.cross_vendor_debate=true 且去重 provider>=2) 时才注入
     // 跨厂商辩论。from_provider_names 内部 fail-safe（不足/去相关失败→None）。
-    let base_parliament = Parliament::new(ParliamentConfig::default(), bus.clone());
+    let base_parliament = Parliament::try_new(ParliamentConfig::default(), bus.clone())
+        .map_err(|e| ChimeraCliError::EngineError(format!("议会配置无效: {e}")))?;
+    // W2 A-09：若组合根持有共享策略封顶守卫则注入（默认 enable_strategy_cap=false → None）
+    let base_parliament = match &ctx.strategy_cap {
+        Some(cap) => base_parliament.with_strategy_cap(std::sync::Arc::clone(cap)),
+        None => base_parliament,
+    };
     let parliament = match &ctx.cross_vendor_providers {
         Some(names) => match CrossVendorDebate::from_provider_names(
             names,

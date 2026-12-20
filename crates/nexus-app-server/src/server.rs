@@ -327,6 +327,18 @@ impl AppServer {
         self.sessions.len()
     }
 
+    /// 会话存储可观测快照（ADR-329 W-F / O-3 闭环：ADR-328 W6 的遗留移交项）
+    ///
+    /// 返回 `None` = 纯内存模式（store 未装配,与 [`Self::persist_turn`] 的
+    /// `StoreNotConfigured` 同语义）；`Some` = 双写模式下的实时快照
+    /// （flush 失败计数 / 队列深度 / 最近批事件数）。**进程边界注意**：
+    /// CbmrWriter 计数器是进程本地的——`chimera doctor` 独立进程读不到
+    /// serve 长驻进程的计数,本 getter 供**持有 AppServer 的宿主进程**消费
+    /// （serve 健康端点 / 运行时监视器）。
+    pub fn store_observability(&self) -> Option<session_store::FlushObservability> {
+        self.store.as_ref().map(|w| w.observability_snapshot())
+    }
+
     /// 处理客户端操作（AppOp → AppEvent 流）
     ///
     /// # 返回
@@ -510,7 +522,11 @@ impl AppServer {
     /// （`ItemAppendPayload`）。批量 append 后单次 flush（微批写收益;
     /// 与 persist_turn 的 flush 分离——不动其既有路径与 Offset 返回语义）。
     /// N-4 best-effort 姿态由调用方维持（失败仅 warn,内存语义保留）。
-    pub async fn persist_items(&self, thread_id: &ThreadId, items: &[Item]) -> Result<(), ServerError> {
+    pub async fn persist_items(
+        &self,
+        thread_id: &ThreadId,
+        items: &[Item],
+    ) -> Result<(), ServerError> {
         let store = self.store.as_ref().ok_or(ServerError::StoreNotConfigured)?;
         let session_id = SessionId::new(thread_id.as_str());
         for item in items {
@@ -954,10 +970,7 @@ mod tests {
         // 模拟断线: 客户端持 last_item_id = 首 Item
         let snap = server.snapshot(&tid).expect("快照存在");
         let last_id = &snap.items[0].item_id;
-        let replay = server
-            .replay_since(&tid, last_id)
-            .await
-            .expect("回放成功");
+        let replay = server.replay_since(&tid, last_id).await.expect("回放成功");
         assert_eq!(replay.len(), 1, "回放 last_item_id 之后的增量");
         assert_eq!(replay[0].item_id.as_str(), snap.items[1].item_id.as_str());
     }
@@ -1095,12 +1108,16 @@ mod tests {
             .persist_turn(&tid, &TurnId::new("turn-1"))
             .await
             .expect("落盘");
-        assert_eq!(off.seq, 4, "流 = thread.started(0)+turn.submit(1)+item.append(2,3),显式 persist seq=4");
+        assert_eq!(
+            off.seq, 4,
+            "流 = thread.started(0)+turn.submit(1)+item.append(2,3),显式 persist seq=4"
+        );
 
         // 经 replay 重建会话（纯段文件回放,不依赖内存 DashMap）
         // ADR-292 D1 schema 后流构成:thread.started + turn.submit + item.append×2
         // + 显式 turn.submit——D1 事件类型 append-only 追加,turn.submit 序不变
-        let tree = session_store::TreeIndex::open(&dir.path().join("sessions.sqlite3"))
+        // 读池 0 = 读写共用单连接（本测试只验回放正确性,不测读池并发面）
+        let tree = session_store::TreeIndex::open(&dir.path().join("sessions.sqlite3"), 0)
             .expect("重开树索引");
         let stream = session_store::replay(
             &tree,
@@ -1110,7 +1127,11 @@ mod tests {
         )
         .expect("replay");
         let items = stream.collect().expect("collect");
-        assert_eq!(items.len(), 5, "thread.started(1) + turn.submit(2) + item.append(2)");
+        assert_eq!(
+            items.len(),
+            5,
+            "thread.started(1) + turn.submit(2) + item.append(2)"
+        );
         let expected_types = [
             session_store::EVENT_TYPE_THREAD_STARTED,
             "turn.submit",
@@ -1233,6 +1254,35 @@ mod tests {
             .await
             .expect("启动成功");
         assert_eq!(server.session_count(), 1);
+    }
+
+    /// ADR-329 W-F（O-3 闭环）:store_observability getter 的灰度语义两向夹具
+    /// ——纯内存 None / 双写 Some(快照计数同源)。"谁改回去必红":删 getter 或
+    /// 翻转 Option 语义,本测试即红。
+    #[tokio::test]
+    async fn store_observability_none_in_memory_some_when_wired() {
+        // 纯内存模式 ⇒ None（store 未装配）
+        let server = AppServer::new(AppServerConfig::default());
+        assert!(
+            server.store_observability().is_none(),
+            "纯内存模式应返回 None"
+        );
+
+        // 双写模式 ⇒ Some,且 flush_failures_total 与 writer 计数同源（初始 0）
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut cfg = session_store::StoreConfig::with_dir(dir.path());
+        cfg.spawn_flush_loop = false;
+        let store = session_store::CbmrWriter::new(cfg).expect("store");
+        let server = AppServer::with_session_store(
+            AppServerConfig::default(),
+            Box::new(InMemoryBackend),
+            store,
+        );
+        let snap = server
+            .store_observability()
+            .expect("双写模式应返回 Some(快照)");
+        assert_eq!(snap.flush_failures_total, 0, "初始失败计数 0");
+        assert_eq!(snap.pending_events, 0, "初始队列深度 0");
     }
 
     #[tokio::test]

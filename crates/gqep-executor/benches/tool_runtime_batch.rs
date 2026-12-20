@@ -2,7 +2,7 @@
 //!
 //! 三组对照（同进程同轮采样，只做相对比较）：
 //! - `serial_*`：逐条 `dispatch().await`（优化前的唯一路径）
-//! - `parallel_*`：`ToolRuntime::execute_batch`（有界并发 + 输入序回填）
+//! - `parallel_*`：`SandBoxedDispatchChain::execute_batch`（有界并发 + 输入序回填）
 //! - `overhead_*`：零延迟下的编排开销（boxed future + 波次调度），用于确认
 //!   并行入口在"无 I/O"场景不会比串行更慢（否则该点应回退）
 //!
@@ -21,7 +21,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
-use gqep_executor::tool_runtime::{BatchLimits, DispatchRequest, ToolRuntime};
+use gqep_executor::tool_runtime::{BatchLimits, DispatchRequest, SandBoxedDispatchChain};
 use gqep_executor::ToolExecutor;
 use seccore::execpolicy::{ExecPolicy, ExecPolicyRule, PolicyAction, RulePattern};
 
@@ -47,8 +47,8 @@ fn allow_policy() -> Arc<ExecPolicy> {
     }))
 }
 
-fn runtime(delay_ms: u64) -> ToolRuntime {
-    ToolRuntime::new(Arc::new(DelayExecutor { delay_ms }), allow_policy())
+fn runtime(delay_ms: u64) -> SandBoxedDispatchChain {
+    SandBoxedDispatchChain::new(Arc::new(DelayExecutor { delay_ms }), allow_policy())
         .expect("合成执行者的四环装配应成功")
 }
 

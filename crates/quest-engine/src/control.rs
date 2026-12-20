@@ -152,7 +152,7 @@ mod tests {
     use nexus_events::EventMetadata;
     use std::sync::Arc;
 
-    use crate::QuestEngine;
+    use crate::{QuestEngine, QuestLifecycleState};
 
     fn make_intent(text: &str) -> UserIntent {
         UserIntent {
@@ -236,10 +236,11 @@ mod tests {
         };
         handle_control_event(&engine, request).await.unwrap();
 
-        // Quest 应已从注册表移除
-        assert!(
-            engine.get_quest(&quest.quest_id).is_none(),
-            "取消后 Quest 应从注册表移除"
+        // 取消后 Quest 保留 tombstone，状态可查询
+        assert_eq!(
+            engine.quest_state(&quest.quest_id),
+            Some(QuestLifecycleState::Cancelled),
+            "取消后 Quest 必须保留为 Cancelled tombstone"
         );
 
         // 应发布 QuestCancelled 事件
@@ -322,10 +323,11 @@ mod tests {
         };
         handle_control_event(&engine, ruling).await.unwrap();
 
-        // Quest 应已从注册表移除(停止策略驱动停止)
-        assert!(
-            engine.get_quest(&quest.quest_id).is_none(),
-            "StopRulingIssued 后 Quest 应从注册表移除"
+        // Quest 应保留为 Cancelled tombstone(停止策略驱动停止)
+        assert_eq!(
+            engine.quest_state(&quest.quest_id),
+            Some(QuestLifecycleState::Cancelled),
+            "StopRulingIssued 后 Quest 必须保留为 Cancelled tombstone"
         );
 
         // 应发布 QuestCancelled 事件(取消路径的既有契约)

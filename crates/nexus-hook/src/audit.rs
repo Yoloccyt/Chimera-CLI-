@@ -1,10 +1,11 @@
-//! Hook 审计 — 全量执行记录（P3-T3，v4.0 WI-24）
+//! Hook 审计 — 有界执行记录（P3-T3，v4.0 WI-24）
 //!
 //! 对应架构层: L9 Quest（nexus-hook，ADR-146）
 //!
-//! 审计条目记录:事件/命令/退出码/耗时/中断标志;可接 session-store
-//! （预留:审计为 append-only,与"model-visible means logged"不变量对齐）。
+//! 审计缓冲默认上限 4096 条；满时淘汰最旧并累计 `dropped` 计数，可接 session-store。
 
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 /// 单条审计记录
@@ -24,11 +25,16 @@ pub struct HookAuditEntry {
     pub sandbox_denied: bool,
 }
 
-/// Hook 审计 — append-only 记录（线程安全）
+/// 审计缓冲硬上限，防止长跑进程无界增长。
+const MAX_AUDIT_ENTRIES: usize = 4096;
+
+/// Hook 审计 — 有界记录（线程安全）
 #[derive(Debug, Default)]
 pub struct HookAudit {
     /// 审计条目
-    entries: std::sync::Mutex<Vec<HookAuditEntry>>,
+    entries: std::sync::Mutex<VecDeque<HookAuditEntry>>,
+    /// 满容量淘汰计数
+    dropped: AtomicUsize,
 }
 
 impl HookAudit {
@@ -38,12 +44,14 @@ impl HookAudit {
         Self::default()
     }
 
-    /// 追加条目
+    /// 追加条目（有界：超过上限时淘汰最旧并累计 dropped）
     pub fn push(&self, entry: HookAuditEntry) {
-        self.entries
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .push(entry);
+        let mut entries = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+        if entries.len() >= MAX_AUDIT_ENTRIES {
+            entries.pop_front();
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+        entries.push_back(entry);
     }
 
     /// 条目数（诊断）
@@ -58,13 +66,21 @@ impl HookAudit {
         self.len() == 0
     }
 
+    /// 因容量上限被淘汰的条目数。
+    #[must_use]
+    pub fn dropped(&self) -> usize {
+        self.dropped.load(Ordering::Relaxed)
+    }
+
     /// 快照（审计导出/接 session-store）
     #[must_use]
     pub fn snapshot(&self) -> Vec<HookAuditEntry> {
         self.entries
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .clone()
+            .iter()
+            .cloned()
+            .collect()
     }
 
     /// 中断次数（诊断）
@@ -105,6 +121,24 @@ pub struct NoopAuditSink;
 
 impl AuditSink for NoopAuditSink {
     fn push_audit(&self, _entry: &HookAuditEntry) {}
+}
+
+/// 结构化日志审计汇出 — `with_config` 生产便捷构造的默认落点。
+#[derive(Debug, Default)]
+pub struct TracingAuditSink;
+
+impl AuditSink for TracingAuditSink {
+    fn push_audit(&self, entry: &HookAuditEntry) {
+        tracing::info!(
+            event = ?entry.event,
+            command = %entry.command,
+            exit_code = ?entry.exit_code,
+            duration_ms = entry.duration_ms,
+            interrupted = entry.interrupted,
+            sandbox_denied = entry.sandbox_denied,
+            "hook audit"
+        );
+    }
 }
 
 /// 审计条目构造辅助（executor 内部使用）
@@ -177,5 +211,23 @@ mod tests {
         let a = HookAudit::new();
         assert_eq!(a.avg_duration_ms(), 0.0);
         assert_eq!(a.interrupted_count(), 0);
+        assert_eq!(a.dropped(), 0);
+    }
+
+    #[test]
+    fn audit_overflow_tracks_dropped_entries() {
+        let a = HookAudit::new();
+        for _ in 0..(MAX_AUDIT_ENTRIES + 3) {
+            a.push(make_entry(
+                LifecycleEvent::PostToolUse,
+                "true",
+                Some(0),
+                Duration::from_millis(1),
+                false,
+                false,
+            ));
+        }
+        assert_eq!(a.len(), MAX_AUDIT_ENTRIES);
+        assert_eq!(a.dropped(), 3);
     }
 }

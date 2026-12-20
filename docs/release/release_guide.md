@@ -1,6 +1,6 @@
 # Chimera CLI (NEXUS-OMEGA) — 发布与安装指南
 
-> **版本**: 以 `Cargo.toml` `workspace.package.version` 为权威源（2026-10-11 现取 = `2.29.0-omega`,2026-09-27 本地发布、tag 未 push;**最新已发布 tag = `v2.28.2-omega`(2026-09-08)**;下方安装示例的 tag 一律以 GitHub Releases 实际存在的最新 `-omega` tag 为准）
+> **版本**: 以 `Cargo.toml` `workspace.package.version` 为权威源（2026-12-19 现取 = `2.9.30-omega`,本次 tag `v2.9.30-omega`;下方安装示例的 tag 一律以 GitHub Releases 实际存在的最新 `-omega` tag 为准）
 > **代号**: NEXUS-OMEGA (Omni-Model Engineering Generative Architecture)
 > **技术栈**: Rust 2021 edition · Tokio async · Workspace 多 crate（**crate 数以 `Cargo.toml` `workspace.members` 为准**,2026-10-11 = 39；装配面/可达性以 `scripts/check_crate_reachability.sh` 现测为准）
 > **协作流程**: 分支 / 提交 / PR / 标签发布规则的唯一权威源是根目录 [CONTRIBUTING.md](../../CONTRIBUTING.md)（含 GPG 条件签名与 tag 重指流程),本文件只讲安装与发布操作
@@ -9,7 +9,7 @@
 
 > ## ⚠ 2026-09-21 可执行性校正（本指南多处命令/名称与代码不符，以下为实测结论）
 >
-> 1. **二进制名只有一个：`chimera`**（`crates/chimera-cli/Cargo.toml:156` `[[bin]] name = "chimera"`，本地实测 `./target/release/chimera --version` → `chimera 2.28.2-omega`）。下文出现的 `chimela` 并非可用命令入口：`aether`/`chimela` 只是 CI 版本校验的**兼容前缀**（`.github/workflows/release.yml:451` 接受 `^(aether|chimera|chimela)`）与 `install.ps1` 的**安装目录名**（默认 `…\Programs\chimela`）。请统一用 `chimera` 调用。
+> 1. **二进制名只有一个：`chimera`**（`crates/chimera-cli/Cargo.toml:156` `[[bin]] name = "chimera"`，本地实测 `./target/release/chimera --version` → `chimera 2.9.30-omega`）。下文出现的 `chimela` 并非可用命令入口：`aether`/`chimela` 只是 CI 版本校验的**兼容前缀**（`.github/workflows/release.yml:451` 接受 `^(aether|chimera|chimela)`）与 `install.ps1` 的**安装目录名**（默认 `…\Programs\chimela`）。请统一用 `chimera` 调用。
 > 2. **`generate` 子命令不存在**——`crates/chimera-cli/src/cli.rs` 的 `Commands` enum 无该变体（全文件 `generate` 零命中）。代码生成请走 `chimera run`（或 `llm` / `agent`）。完整清单以该 enum 为准。
 > 3. **Release 产物名是 `chimera-*` 而非 `chimela-*`**——`.github/workflows/release.yml:52` `artifact_name: chimera-windows-x86_64.exe`，`:549` 同。下文产物清单已按此订正。
 > 4. **默认配置路径是 `~/.chimera/omega.yaml`**（`crates/chimera-cli/src/config.rs:34`、`cli.rs:77`）。下文 `~/.aether/omega.yaml` 为旧值；注：`cli.rs:521` 的一处注释仍残留 `.aether`，属代码注释待修。
@@ -56,15 +56,15 @@ curl -fsSL https://raw.githubusercontent.com/Yoloccyt/Chimera-CLI-/main/install.
 ### Linux / macOS — 指定版本
 
 ```bash
-# 将 vX.Y.Z-omega 换成 GitHub Releases 上实际存在的最新 tag（2026-10-11 时点最新已发布 = v2.28.2-omega）
-curl -fsSL https://raw.githubusercontent.com/Yoloccyt/Chimera-CLI-/main/install.sh | sh -s -- --version vX.Y.Z-omega
+# 将 v2.9.30-omega 换成 GitHub Releases 上实际存在的最新 tag（2026-12-19 当前版本 = v2.9.30-omega）
+curl -fsSL https://raw.githubusercontent.com/Yoloccyt/Chimera-CLI-/main/install.sh | sh -s -- --version v2.9.30-omega
 ```
 
 ### Docker
 
 ```bash
-docker pull ghcr.io/yoloccyt/chimera-cli:vX.Y.Z-omega
-docker run --rm ghcr.io/yoloccyt/chimera-cli:vX.Y.Z-omega --version
+docker pull ghcr.io/yoloccyt/chimera-cli:v2.9.30-omega
+docker run --rm ghcr.io/yoloccyt/chimera-cli:v2.9.30-omega --version
 ```
 
 ---

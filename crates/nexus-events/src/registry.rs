@@ -22,8 +22,8 @@
 //!   注册表逐变体生成取元数据臂,与手写表逐字等价。
 //!
 //! # 双清单同步红线(刻意保留的人工清单)
-//! bus.rs `is_critical_mpsc_event`(18 个 mpsc 旁路变体)与
-//! `LANE_FORBIDDEN_SHARD`(22 个 Critical 变体名)**不**由本注册表生成,
+//! bus.rs `is_critical_mpsc_event`(17 个 mpsc 旁路变体)与
+//! `LANE_FORBIDDEN_SHARD`(21 个 Critical 变体名)**不**由本注册表生成,
 //! 维持独立手写清单 —— 这是设计特性而非疏漏:两张独立清单 + 守护测试
 //! 互锁(bus.rs `test_mpsc_required_events_hit_both_lists` 等)使
 //! "severity 定级"与"mpsc 旁路判定"的漂移可被双向捕获;若二者同源于
@@ -180,10 +180,8 @@ define_event_registry! {
     // Week 3 扩展:HCW/CMT/KVBSR 跨层通信事件
     ContextWindowSwitched => Normal, Memory;
     ContextCompressed => Normal, Memory;
-    CapabilityTiered => Normal, Memory;
-    // L3 深度优化:四层统计快照(归属 Memory 臂,与 CapabilityTiered 同族;
-    // 原 topic.rs 行内注释"Storage 归类"为历史误笔,实际映射以臂为准)
-    CapabilityTierStatsReported => Normal, Memory;
+    // ADR-329 W-C（2026-11-21）: CapabilityTiered/CapabilityTierStatsReported
+    // 随 CMT 四层机器退役（零生产构造点在册,序数 35/36 空洞保留）。
     BlocksRebalanced => Normal, Routing;
     // Week 4 扩展:执行优化层(L6 + L7)跨层通信事件
     ExpertActivated => Normal, Routing;
@@ -198,7 +196,7 @@ define_event_registry! {
     PredictionMade => Normal, Execution;
     PredictionStatsReported => Normal, Execution;
     PredictionRolledBack => Normal, Execution;
-    CachePrefetched => Normal, Storage;
+    // ADR-329 W-B: CachePrefetched 随 scc-cache 预取面退役（序数 49 空洞保留）。
     CacheStatsReported => Normal, Storage;
     ExpertRouted => Normal, Routing;
     EntropyBalanced => Normal, Routing;
@@ -227,8 +225,7 @@ define_event_registry! {
     // Week 6 扩展:SSRA 融合完成事件
     SsraFusionCompleted => Normal, Execution;
     GsoePolicyUpdated => Normal, Knowledge;
-    // Week 6 扩展:LSCT 层级切换事件
-    LsctTierSwitched => Normal, Storage;
+    // ADR-329 W-C: LsctTierSwitched 随 LSCT 层退役（序数 69 空洞保留）。
     McpMeshTransactionCompleted => Normal, System;
     CsnSubstitutionTriggered => Normal, System;
     SesaActivationCompleted => Normal, Routing;
@@ -354,8 +351,9 @@ define_event_registry! {
     VariantApproved => Normal, Parliament;
     // §16.4(Phase 10 Wave 4):三因子父本选择结果(L5 → L6/L9)
     ParentSelected => Normal, Knowledge;
-    // [Critical·mpsc] §16.4:错误签名匹配丢失导致 Debug 算子无法检索同签名兄弟
-    ErrorSignatureMatched => Critical, Security;
+    // ErrorSignatureMatched 已退役（ADR-333 前批 U3，2026-11-22 用户授权）——原注册行
+    // `ErrorSignatureMatched => Critical, Security;` 随变体删除（构造面随 seccore
+    // W3-B 归零）;mpsc 旁路/分片禁区清单同步移除,bus/mod.rs 常量 18→17、22→21。
     // NOTE(B5/ADR-312): TokenLedgerRecorded 已随 token_ledger 子系统退役
     // （零生产发布点；变体锁 156→155 同批）。
     // §16.4:自我评估更新(L10 RuntimeAuditor → L9)
@@ -383,18 +381,18 @@ mod tests {
 
     /// Critical 变体规模 —— 与 `event-bus` 侧常量的**对齐点**。
     ///
-    /// WHY 单一权威:全量 155 变体的总数与三档分布(Critical/Info/Normal)由
+    /// WHY 单一权威:全量 150 变体的总数与三档分布(Critical/Info/Normal)由
     /// `crates/event-bus/tests/variant_count_test.rs` 的
     /// `VARIANT_COUNT_LOCK`/`CRITICAL_LOCK` 持有,本 crate **不重复**那份
-    /// 155 条构造清单(两份清单会各自漂移)。此处只锁「本文件 severity() 判为
+    /// 150 条构造清单(两份清单会各自漂移)。此处只锁「本文件 severity() 判为
     /// Critical 的构造样本集合」的规模,与 `event-bus/src/bus/mod.rs` 的
     /// `CRITICAL_TOTAL` 同值;任何定级改动(如 SandboxViolation
     /// Normal→Critical)都会让本断言与外部锁同时红灯。
-    const EXPECTED_CRITICAL_TOTAL: usize = 22;
+    const EXPECTED_CRITICAL_TOTAL: usize = 21;
 
-    /// 全部 22 个 Critical 变体的最小构造样本。
+    /// 全部 21 个 Critical 变体的最小构造样本。
     ///
-    /// 名单 = 注册表中 `Critical` 定级行。其中 18 个是 `bus::is_critical_mpsc_event()`
+    /// 名单 = 注册表中 `Critical` 定级行。其中 17 个是 `bus::is_critical_mpsc_event()`
     /// 的 mpsc 旁路成员;差的 4 个(CheckpointSaved / ConsensusReached /
     /// SlowConsumerDropped / OrphanCallDetected)历史上只走 broadcast,
     /// 故本集合 ⊇ mpsc 旁路集合。
@@ -520,11 +518,7 @@ mod tests {
                 reason: "r".into(),
                 preserve_best: true,
             },
-            NexusEvent::ErrorSignatureMatched {
-                metadata: EventMetadata::new("probe"),
-                error_hash: "h".into(),
-                matched_card_ids: vec![],
-            },
+            // ErrorSignatureMatched 样本已随变体退役删除（ADR-333 前批 U3，2026-11-22）。
             NexusEvent::CertifyIssued {
                 metadata: EventMetadata::new("probe"),
                 claim_ref: "c".into(),

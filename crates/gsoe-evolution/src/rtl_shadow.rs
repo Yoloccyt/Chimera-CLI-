@@ -25,8 +25,13 @@
 //! - 审批自动度（approval_autonomy）：上下文签名 → 自动度先验
 //!
 //! 周度 Shadow 报告（`shadow_report`）供议会审阅（ADR-142）。
+//!
+//! # 容量上限
+//! 影子表**有界**：`(上下文签名, 候选类型)` 条目数上限见 `SHADOW_TABLE_CAP`，
+//! 超容按**创建序**淘汰最旧条目。淘汰只丢历史统计——本表仍是**只读 Shadow**，
+//! 无任何策略生效路径（R2 红线：转正须议会审批 ADR-142）。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 /// 反馈信号（可验证奖励的输入事件）
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -110,6 +115,20 @@ impl CandidateStats {
     }
 }
 
+/// 影子表容量上限（`(上下文签名, 候选类型)` 条目数上限）。
+///
+/// # WHY 1024
+/// 与同 crate `operators/feedback.rs` 的 `VISIT_MAP_CAP` / `APPROVED_CAP` 同量级。
+/// 影子表每条约 200 B（两个 `String` + EWMA 统计 + 哈希桶开销），1024 条上限 ⇒
+/// 常驻约 200 KB；超出后按**创建序**淘汰最旧条目，与 feedback.rs「所有容器
+/// 超容即淘汰最旧项」的纪律同构。
+///
+/// # WHY 有界不改变任何语义
+/// 本表是**只读 Shadow**：`prior` / `shadow_report` 仅供统计与议会审阅，
+/// **无任何策略生效路径**（R2 红线：转正须议会审批 ADR-142）。淘汰只丢历史统计，
+/// 不影响任何执行决策，也不新增任何转正/生效路径。
+const SHADOW_TABLE_CAP: usize = 1024;
+
 /// RTL Shadow 收集器 — 记录 (context_signature, decision, outcome)
 ///
 /// 影子表结构：签名 → 候选类型 → 统计先验。**只读 Shadow**：无任何
@@ -118,6 +137,12 @@ impl CandidateStats {
 pub struct AsyncFeedbackCollector {
     /// 影子表（签名 → 候选 → 统计）
     shadow: HashMap<ContextSignature, HashMap<CandidateKind, CandidateStats>>,
+    /// 条目创建序队列（(签名, 候选)），超容时从队首淘汰最旧条目。
+    ///
+    /// WHY 需要它：`shadow` 是 HashMap 无序，淘汰「最旧条目」必须有一份插入序真值。
+    /// WHY 长度有界：**仅新建条目才入队**，故队列长度恒等于存活条目数（≤ 上限），
+    /// 队列自身不会成为第二个无界增长面。
+    order: VecDeque<(ContextSignature, CandidateKind)>,
 }
 
 impl AsyncFeedbackCollector {
@@ -133,19 +158,61 @@ impl AsyncFeedbackCollector {
     /// - `signature`：上下文签名（决策场景）
     /// - `kind`：候选策略类型
     /// - `signal`：可验证奖励信号
+    ///
+    /// # 容量与淘汰
+    /// 已有 `(签名, 候选)` 条目 ⇒ 原地更新统计（不新建、不动创建序队列）；
+    /// 新条目 ⇒ 登记**创建序**并入队，随后若总量超容则淘汰最旧条目。
+    ///
+    /// # WHY 按创建序而非 LRU
+    /// feedback.rs 的 visit/approved 走 LRU（最近写入者保留）。本表用**创建序**：
+    /// 影子条目一旦创建，其统计只增不减，而创建序队列的长度必须恒等于存活条目数
+    /// （否则队列自身无界）；「最近写入者保留」需每次写都重排队列或另建序号表，
+    /// 对本表（纯只读统计、为**近期**上下文提供先验）收益低于复杂度。
     pub fn record(
         &mut self,
         signature: ContextSignature,
         kind: CandidateKind,
         signal: FeedbackSignal,
     ) {
+        // 已有条目：原地更新统计（不新建 ⇒ 不入创建序队列）。
+        if let Some(stats) = self
+            .shadow
+            .get_mut(&signature)
+            .and_then(|kinds| kinds.get_mut(&kind))
+        {
+            stats.record(signal.reward());
+            return;
+        }
+        // 新条目：登记创建序后按容量淘汰最旧条目。
         let stats = self
             .shadow
-            .entry(signature)
+            .entry(signature.clone())
             .or_default()
             .entry(kind)
             .or_default();
         stats.record(signal.reward());
+        self.order.push_back((signature, kind));
+        self.evict_overflow();
+    }
+
+    /// 超出容量上限时淘汰最旧条目（创建序队首）。
+    ///
+    /// WHY 连带清空签名桶：`shadow_size()` 计的是 `(签名, 候选)` 对数，空的内层桶
+    /// 不计数，但若留下空桶，签名键本身会无界增长 ⇒ 容量上限就管不住内存。
+    fn evict_overflow(&mut self) {
+        while self.shadow_size() > SHADOW_TABLE_CAP {
+            let Some((signature, kind)) = self.order.pop_front() else {
+                break;
+            };
+            let mut bucket_empty = false;
+            if let Some(kinds) = self.shadow.get_mut(&signature) {
+                kinds.remove(&kind);
+                bucket_empty = kinds.is_empty();
+            }
+            if bucket_empty {
+                self.shadow.remove(&signature);
+            }
+        }
     }
 
     /// 查询候选统计先验（Shadow 只读）
@@ -322,5 +389,40 @@ mod tests {
             b.shadow_report(),
             "同序列必须逐项一致(Ω₂)"
         );
+    }
+
+    #[test]
+    fn shadow_table_is_bounded_and_evicts_oldest() {
+        let mut c = AsyncFeedbackCollector::new();
+
+        // 未超限：条目数 == 实际插入数（上限不改变小规模下的既有语义）。
+        let under_cap = SHADOW_TABLE_CAP / 2;
+        for i in 0..under_cap {
+            c.record(
+                ContextSignature::new(format!("task-{i}"), "execute"),
+                CandidateKind::RoutePreference,
+                FeedbackSignal::TestPassed,
+            );
+        }
+        assert_eq!(c.shadow_size(), under_cap);
+
+        // 远超上限：总量恒 == 上限（不再增长）。
+        let oldest = ContextSignature::new("task-0", "execute");
+        for i in under_cap..(SHADOW_TABLE_CAP * 2) {
+            c.record(
+                ContextSignature::new(format!("task-{i}"), "execute"),
+                CandidateKind::RoutePreference,
+                FeedbackSignal::TestPassed,
+            );
+            assert!(
+                c.shadow_size() <= SHADOW_TABLE_CAP,
+                "影子表必须恒有界：插入后 size = {} > 上限 {SHADOW_TABLE_CAP}",
+                c.shadow_size()
+            );
+        }
+        assert_eq!(c.shadow_size(), SHADOW_TABLE_CAP);
+
+        // 被淘汰的最旧条目读回 0.0（与 record 语义一致：无记录即无先验）。
+        assert_eq!(c.prior(&oldest, CandidateKind::RoutePreference), 0.0);
     }
 }

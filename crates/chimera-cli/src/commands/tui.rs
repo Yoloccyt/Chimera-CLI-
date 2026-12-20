@@ -87,6 +87,27 @@ impl chimera_tui::panels::ExperienceCardStatsProvider for MlcCardStatsProvider {
     }
 }
 
+/// 调度控制面统计适配器：把 `mas-sched` 快照映射为 TUI 状态栏自足类型。
+#[derive(Debug)]
+struct TuiSchedulerStatsProvider(std::sync::Arc<mas_sched::SimplePeerScheduler>);
+
+impl chimera_tui::panels::SchedulerStatsProvider for TuiSchedulerStatsProvider {
+    fn scheduler_stats(&self) -> chimera_tui::panels::SchedulerMetrics {
+        let stats = self.0.stats_snapshot();
+        chimera_tui::panels::SchedulerMetrics {
+            claims_granted: stats.claims_granted,
+            claims_denied: stats.claims_denied,
+            denied_quota_exceeded: stats.denied_quota_exceeded,
+            denied_rate_limited: stats.denied_rate_limited,
+            expired_reaped: stats.expired_reaped,
+            handoffs_ok: stats.handoffs_ok,
+            active_leases: stats.active_leases,
+            total_leases: stats.total_leases,
+            declared_peer_limits: stats.declared_peer_limits,
+        }
+    }
+}
+
 /// tui 臂 Quest 栈装配（M9 装配收敛）— 从共享 AppContext 派生会话引擎 + 控制订阅者
 ///
 /// # 参数
@@ -108,7 +129,7 @@ fn assemble_quest_stack(
     ctx: &AppContext,
     checkpoint_dir: std::path::PathBuf,
 ) -> (Arc<quest_engine::QuestEngine>, tokio::task::JoinHandle<()>) {
-    let engine = crate::composition::build_checkpoint_engine(&ctx.bus, checkpoint_dir);
+    let engine = Arc::new(ctx.engine.with_checkpoint_capability(checkpoint_dir));
     let control_handle =
         quest_engine::spawn_control_subscriber(Arc::clone(&engine), ctx.bus.clone());
     (engine, control_handle)
@@ -188,46 +209,9 @@ pub async fn execute_with_ctx(
     // B2:策展配置在 tui_config 被 move 进 TuiApp 前提取(编排器 compact 消费)
     let curation_cfg = tui_config.curation.clone();
 
-    // WI-01 协议模式: TUI 数据层经 AppOp/AppEvent 协议面与核心交互
-    // (核心-表面分离 dogfooding——Quest 生命周期走协议面,其他面板默认空;
-    // A1 双跑窗口过渡态,直联路径(DataPipeline)保留)
+    // WI-01 协议模式独立成函数，保持组合根主体可读且受 fn-length 棘轮约束。
     if protocol {
-        tracing::info!("TUI 协议模式: Quest 生命周期经 AppOp/AppEvent 协议面驱动");
-        let mut protocol_ds = chimera_tui::ProtocolDataSource::new(
-            chimera_tui::DataSourceConfig::from_tui_config(&tui_config),
-        );
-        protocol_ds
-            .start_session("tui-protocol", "run-1")
-            .await
-            .context("协议会话启动失败")?;
-        let mut app = chimera_tui::TuiApp::with_data_source(tui_config, Box::new(protocol_ds))
-            .context("TUI 初始化失败")?;
-        app = chimera_tui::TuiApp::with_event_bus(app, bus.clone());
-        // /bench 一期：安装 build.rs 静态计数 provider（总基准数/阈值总数真实，
-        // 运行时性能指标诚实 N/A）；未安装则面板维持 awaiting 态。
-        app.install_bench_provider(std::sync::Arc::new(
-            crate::bench_provider::StaticBenchProvider,
-        ));
-
-        // Quest 编排器保留(EventBus 双向控制: TUI ↔ 编排器回环)
-        let engine = crate::composition::build_engine(&bus);
-        let mut handles = RuntimeHandles {
-            control: Some(quest_engine::spawn_control_subscriber(
-                Arc::clone(&engine),
-                bus.clone(),
-            )),
-            quest: Some(crate::orchestrator::spawn_quest_orchestrator(
-                bus.clone(),
-                Arc::clone(&engine),
-                orchestrator_config_from_env(),
-            )),
-            ..Default::default()
-        };
-
-        let run_result = app.run().context("TUI 协议模式运行失败");
-        handles.abort_all();
-        tracing::info!("TUI 协议模式退出");
-        return run_result;
+        return execute_protocol_tui(ctx, bus, tui_config).await;
     }
 
     // M4 review fix:启动 quest-engine 控制事件订阅者,
@@ -271,10 +255,23 @@ pub async fn execute_with_ctx(
     // (与 TuiBible 回退同款错误处理准则)。
     let (pipeline, experience_result) = tokio::join!(
         build_data_pipeline(subscriber, &tui_config),
-        crate::experience_loop::spawn_experience_loop(
+        crate::experience_loop::spawn_experience_loop_with_scheduler(
             bus.clone(),
             Arc::clone(&engine),
             config.enable_strategy_cap,
+            // W1-A（P-4）：进程唯一沙箱所有者 —— 拦截率报告器与命令执行链
+            // 共享同一沙箱实例（SecurityInterceptionReported 不再低估）。
+            crate::tool_plane::shared_sandbox_owner(),
+            // Task 7(D-20):组合根唯一进化反馈接线束 —— 经验闭环与 evolve
+            // 编排器共享同一 router/反馈状态,不再各自建第二实例。
+            ctx.evolution_feedback_plane.clone(),
+            // W-V8 P5（ADR-372）：L5 指标 registry 只读句柄 —— 既有
+            // CHIMERA_METRICS_DUMP_PATH 落盘路径追加编码 L5 段（D-17 残留闭合）。
+            // 句柄不触发惰性打开：wiki 平面未开时落盘写显式降级标记。
+            Some(ctx.workflow.l5_registry_source()),
+            Some(Arc::clone(&ctx.sched)),
+            // N9：`monitoring.prometheus.enabled` 作为 metrics dump 总开关（死配置转正）。
+            config.monitoring.prometheus.enabled,
         )
     );
     // WHY 下划线前缀持有:绑定存活至函数结束,保持后台任务与 Arc 句柄生命周期。
@@ -309,12 +306,28 @@ pub async fn execute_with_ctx(
             &handles.mlc,
         ))));
     }
+    app.install_scheduler_stats_provider(Arc::new(TuiSchedulerStatsProvider(Arc::clone(
+        &ctx.sched,
+    ))));
+
+    // W-H-TUI（ADR-327）：hook 审计计数注入状态栏（--features hooks 门控；
+    // 非 hooks 构建零代码零符号——状态栏零变化）。与 protocol 分支同源装配。
+    #[cfg(feature = "hooks")]
+    app.install_hook_audit_provider(std::sync::Arc::new(
+        crate::tool_plane::hooked_provider::TuiHookAuditStatsProvider,
+    ));
 
     // §16.1 L9 组件装配(Phase 10 审计修复 Wave 2):Ambient Mode 后台常驻订阅器 +
-    // Quest 生命周期组件桥。WHY 抽成 spawn_l9_sidecars：本函数是组合根装配序列，
-    // 直接内联已把长度顶到 §6.1 的 200 行红线；这两条链路自成一组（只依赖 bus+engine），
-    // 移出后调用处一眼可读，句柄仍由本作用域持有到函数结束。
-    let (_ambient_handle, _quest_loop) = spawn_l9_sidecars(&bus, &engine);
+    // Quest 生命周期组件桥。R3-W1：运行时所有权归 AppContext（幂等共享）——
+    // 传 TUI 带检查点能力的引擎视图（与 ctx.engine 浅共享状态，Ambient 检查点可用）。
+    let card_bus = experience_loop_handles
+        .as_ref()
+        .map(|handles| Arc::clone(&handles.card_bus));
+    let _runtime = ctx.ensure_quest_runtime(
+        Arc::clone(&engine),
+        quest_engine::QuestRuntimeConfig::default(),
+        crate::composition::default_quest_runtime_ports(card_bus),
+    );
 
     // Concord W10 T10.2(ADR-082):启动协议握手应答器 — 响应 TUI 启动时
     // 发布的 TuiHello,协商兼容级别并回 TuiHelloAck(SEC-4 一次性);
@@ -369,34 +382,57 @@ pub async fn execute_with_ctx(
     run_result
 }
 
-/// §16.1 L9 组件装配(Phase 10 审计修复 Wave 2)——Ambient 常驻订阅器 + Quest 生命周期桥。
-///
-/// 1. Ambient Mode 后台常驻订阅器(资源看门狗/记忆整理/检查点调度,
-///    BudgetExceeded/ResourceRecovered/CheckpointSaved 双通道;NoopTidyHook
-///    默认——真实记忆整理由 mlc-engine 接线方注入,依赖倒置先例)。
-/// 2. Quest 生命周期组件桥:QuestCreated/Progress/Completed 事件驱动
-///    LongTaskMap + SearchTreeManager + LongTermCreditAssigner 真实运行。
-///
-/// WHY 返回句柄而不是在函数内丢弃:`execute_with_ctx` 必须把这两条后台链路的绑定
-/// 存活到函数结束(进程 teardown 语义),句柄若在 helper 内被 drop 就提前撤销了该承诺。
-/// WHY 两条链路都在此同步订阅后再 spawn:§4.4 红线 #3(broadcast 不缓存历史,
-/// `subscribe()` 必须先于 `tokio::spawn()`,否则启动瞬间的事件静默丢失)。
-fn spawn_l9_sidecars(
-    bus: &event_bus::EventBus,
-    engine: &Arc<quest_engine::QuestEngine>,
-) -> (
-    tokio::task::JoinHandle<()>,
-    crate::quest_loop::QuestLoopHandles,
-) {
-    let ambient = quest_engine::spawn_ambient_subscriber(
-        bus.clone(),
-        Arc::clone(engine),
-        quest_engine::AmbientModeConfig::default(),
-        Arc::new(quest_engine::NoopTidyHook),
+/// WI-01 协议模式：协议数据源、控制/编排器与运行期清理自成生命周期。
+async fn execute_protocol_tui(
+    ctx: &AppContext,
+    bus: event_bus::EventBus,
+    tui_config: chimera_tui::TuiConfig,
+) -> Result<()> {
+    tracing::info!("TUI 协议模式: Quest 生命周期经 AppOp/AppEvent 协议面驱动");
+    let mut protocol_ds = chimera_tui::ProtocolDataSource::new(
+        chimera_tui::DataSourceConfig::from_tui_config(&tui_config),
     );
-    let quest_loop =
-        crate::quest_loop::spawn_quest_lifecycle_bridge(bus.clone(), Arc::clone(engine));
-    (ambient, quest_loop)
+    protocol_ds
+        .start_session("tui-protocol", "run-1")
+        .await
+        .context("协议会话启动失败")?;
+    let mut app = chimera_tui::TuiApp::with_data_source(tui_config, Box::new(protocol_ds))
+        .context("TUI 初始化失败")?;
+    app = chimera_tui::TuiApp::with_event_bus(app, bus.clone());
+    app.install_bench_provider(std::sync::Arc::new(
+        crate::bench_provider::StaticBenchProvider,
+    ));
+    app.install_scheduler_stats_provider(Arc::new(TuiSchedulerStatsProvider(Arc::clone(
+        &ctx.sched,
+    ))));
+    #[cfg(feature = "hooks")]
+    app.install_hook_audit_provider(std::sync::Arc::new(
+        crate::tool_plane::hooked_provider::TuiHookAuditStatsProvider,
+    ));
+
+    // 复用组合根共享引擎视图（浅 Clone 共享 Quest 注册表与 EventBus），不再新建空状态源。
+    let engine = Arc::new(ctx.engine.clone());
+    let _runtime = ctx.ensure_quest_runtime(
+        Arc::clone(&engine),
+        quest_engine::QuestRuntimeConfig::default(),
+        crate::composition::default_quest_runtime_ports(None),
+    );
+    let mut handles = RuntimeHandles {
+        control: Some(quest_engine::spawn_control_subscriber(
+            Arc::clone(&engine),
+            bus.clone(),
+        )),
+        quest: Some(crate::orchestrator::spawn_quest_orchestrator(
+            bus.clone(),
+            Arc::clone(&engine),
+            orchestrator_config_from_env(),
+        )),
+        ..Default::default()
+    };
+    let run_result = app.run().context("TUI 协议模式运行失败");
+    handles.abort_all();
+    tracing::info!("TUI 协议模式退出");
+    run_result
 }
 
 /// v3-engine M2(ADR-061):CLI flag 优先,设置 env var 让 TuiApp 在渲染时
@@ -505,7 +541,7 @@ async fn build_data_pipeline(
 ///
 /// WHY 抽成函数而非内联在 `execute_with_ctx`：后者是组合根装配序列，物理行数本就贴着
 /// §6.1 的 200 行红线走，把通道对与它的三条 WHY 内联进去即越线（本批实测 195 → 205）；
-/// 与同文件 `build_overwindow_handle` / `spawn_l9_sidecars` 的既有处置一致——装配步骤
+/// 与同文件 `build_overwindow_handle` 的既有处置一致——装配步骤
 /// 各自成函数，调用处一眼可读。
 ///
 /// WHY 必须在 `app.run()` 之前调用：若晚于帧循环启动，任务侧发来的请求在本帧取不到，
@@ -649,6 +685,30 @@ mod tests {
             saw_checkpoint_saved,
             "CheckpointSaved 应在组合根共享 bus 上可见(检查点事件流不落私有总线)"
         );
+    }
+
+    /// R3-W1：TUI 派生检查点引擎视图与 AppContext 共享同一运行时（不另起第二份）。
+    #[tokio::test]
+    async fn tui_runtime_is_owned_by_app_context_and_shared() {
+        let ctx = composition::build(&ChimeraConfig::default()).expect("装配应成功");
+        let tmp = tempfile::tempdir().expect("临时检查点目录应可创建");
+        let (engine, control_handle) = assemble_quest_stack(&ctx, tmp.path().to_path_buf());
+        let first = ctx.ensure_quest_runtime(
+            Arc::clone(&engine),
+            quest_engine::QuestRuntimeConfig::default(),
+            composition::default_quest_runtime_ports(None),
+        );
+        let second = ctx.ensure_quest_runtime(
+            Arc::new(ctx.engine.clone()),
+            quest_engine::QuestRuntimeConfig::default(),
+            composition::default_quest_runtime_ports(None),
+        );
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "TUI 检查点视图与组合根引擎视图共享同一状态，不得启动第二份运行时"
+        );
+        assert!(first.handle_count() >= 1);
+        control_handle.abort();
     }
 
     /// M9 源码守卫:tui.rs **生产代码段**(#[cfg(test)] 模块之前、剥除行注释后)

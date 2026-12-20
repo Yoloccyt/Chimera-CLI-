@@ -15,8 +15,11 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }
-# L1-R1(2026-11,随 v2.30 重构批):tokio 全 crate(src/tests/benches)零使用,
-# 系 B2/ADR-311 RL/resilience 面退役后的孤儿依赖,摘除( freeze 台账同批)。
+# L1-R1(2026-11,随 v2.30 重构批):tokio 曾是孤儿依赖(RL/resilience 面退役后零使用)
+# 而摘除;2026-11-20 ADR-328 D3/W5-1:IO 调度原语(io_dispatch)需要 spawn_blocking
+# 与信号量背压 ⇒ tokio 重新入依赖。WHY 落 L1 而不是 L0:L0 是纯类型契约面、禁 tokio
+# 依赖(ADR-033),而 IO 调度原语必须能 spawn_blocking ⇒ 只能落 L1(L3→L1 向下合法)。
+tokio = { workspace = true }
 # event-bus: WS-4A ClvSnapshotReported 事件发布(L1 Core → L1 Core 同层互引合规)
 # WHY 合规: §2.2 同层互引允许 L(N)→L(N);event-bus 不依赖 nexus-core(零环,
 # payloads.rs ClvSummary::from_clv_slice 已解耦),故 nexus-core→event-bus 无环。
@@ -50,6 +53,8 @@ criterion = { workspace = true }
 proptest = { workspace = true }
 rmp-serde = { workspace = true }
 serde_json = { workspace = true }
+# futures:无 tokio runtime 时驱动 async 的降级同步路径测试(io_dispatch::run_blocking)
+futures = { workspace = true }
 # L1-R1:chrono 唯一使用点 tests/types.rs:354(Utc::now 时间戳断言),降为 dev 面
 chrono = { workspace = true }
 

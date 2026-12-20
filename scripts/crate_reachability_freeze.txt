@@ -95,6 +95,12 @@
 #   "已在 Cargo.toml 声明为 optional 依赖"，**不得读作"已接进启动链"**（那正是风险 R-5
 #   "拿 optional/feature 宣布岛屿清偿"的本族形状）。本订正不改任何计数行，只封误读。
 
+# --- A9 ownership correction (ADR-340, 2026-11-28) ---
+# Removing the unused chimera-cli->faae-router ghost edge exposes the expert-routing
+# crate as intentionally unwired. It has no production consumer; keep the capability
+# GATED rather than inventing a fake composition-root call.
+faae-router   # ADR-340 expert routing retained without a production consumer
+
 # --- module-level islands (ADR-160 blind spot; R3 F-R3-02) — ALL RETIRED 2026-09-03 ---
 # The 4 dead-module debts (osa-coordinator::cheap_index, hcw-window::CompressionPipeline,
 # hcw-window::compressor::trim_to_budget, osa-coordinator::skill_plan) were removed in the
@@ -105,3 +111,5 @@
 #   可达性棘轮成立（optional 声明 + feature 数组即计入 reachable），不等于生产码已消费。
 #   实测这 7 者在 crates/chimera-cli 的 src/tests/benches 零引用，被 G-56/G-57 判为 DECORATIVE
 #   （见 scripts/gated_wiring_baseline.txt），消化排期 B3-B4。⇒ reachable != wired，两账分开。
+
+nmc-encoder   # ADR-362 dependency inversion: L5 repo-wiki no longer consumes it in production; capability kept on the dev face and the mtpe-executor optional/GATED path

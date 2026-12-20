@@ -10,25 +10,31 @@
 #              lineage-dag / critic-monotonicity / preference-consistency /
 #              causal-consistency / learning-monotonicity / decay-consistency /
 #              invariant-closure
-#            实装 checker（src 内 `pub struct` 型验证器，7 个）
-#              LineageChecker(gsoe/formal/lineage_checker.rs:146)
-#              CriticMonotonicityChecker(gsoe/formal/critic_monotonicity.rs:27)
-#              invariant_closure 模块(gsoe/formal/invariant_closure.rs)
-#              DecayConsistencyChecker(decay-engine/formal.rs:96)
+#            实装 checker（`pub struct` 型验证器，8 个）
+#              LineageChecker(decay-engine/formal/lineage_checker.rs)
+#              CriticMonotonicityChecker(decay-engine/formal/critic_monotonicity.rs)
+#              invariant_closure 模块(decay-engine/formal/invariant_closure.rs)
+#              DecayConsistencyChecker(decay-engine/formal/decay_consistency.rs)
 #              CausalConsistencyChecker(根 E2E 夹具 tests/e2e/causal_consistency_support.rs;
 #                                      L1-B-3 波次 2026-11-16 自 event-bus/src/formal.rs 迁出:
 #                                      生产面零消费 ⇒ 迁入测试夹具,验证能力不减)
+#              PreferenceConsistencyChecker(根 E2E 夹具 tests/e2e/preference_consistency_support.rs;
+#                                      ADR-331 W-L4-2 2026-11-22 补真 checker:宿主 auto-dpo 已随
+#                                      ADR-172 退役,以无 auto-dpo 依赖的纯函数 checker 恢复,
+#                                      零生产消费者口径同 causal 夹具)
 #              LearningMonotonicityChecker(omega-learner/formal.rs)
 #              ConsensusSafetyChecker(parliament/formal/consensus_safety.rs:50)
 #
-#          ⇒ **两边各有一项对不上**：名册里的 `preference-consistency` 全库无 checker
-#          （其宿主 auto-dpo 已随 ADR-172 删除），而实装的 `consensus-safety` 不在名册里。
-#          ADR-052 §53/55、ADR-053 §33/56 又把“7/7 属性达成”当 R2 解冻前置证据 ⇒
-#          **换名册 = 改一条已签署 R2 证据的内容**，需新 ADR，本轮不擅改。
+#          ⇒ **preference-consistency 错配已消解（ADR-331 W-L4-2，2026-11-22）**：
+#          其宿主 auto-dpo 随 ADR-172 退役后，ADR-331 以无 auto-dpo 依赖的纯函数
+#          checker 恢复该属性（根 E2E 夹具 tests/e2e/preference_consistency_support.rs，
+#          按 L1-B-3 causal checker 同口径宿测试侧——零生产消费者不进生产 crate），
+#          名册↔checker 对账自此闭合。实装的 `consensus-safety` 仍不在名册里
+#          （NOT-IN-LEDGER 登记维持；纳名册 = 改 ADR-052/053 引用的名册内容，另批裁决）。
 #
-#          于是本门承担“本轮能做的全部”：把这对不上变成**机器可见且不可扩大**的事实——
-#          名册每行必须有 checker 或带理由豁免；checker 每行必须入名册或带理由登记；
-#          已登记项一旦失效（checker 文件被删、名册已修好）即判红，不许留僵尸登记。
+#          本门继续承担：名册每行必须有 checker 或带理由豁免；checker 每行必须入名册
+#          或带理由登记；已登记项一旦失效（checker 文件被删、名册已修好）即判红，
+#          不许留僵尸登记。
 #
 # 退出码: 0=对账闭合 / 1=GAP(未登记的错配) 或 STALE(登记失效) / 2=不可判定
 #         (名册源或 checker 路径读不出、表格式非法、未知旗标)。
@@ -46,10 +52,12 @@ PROVIDER = "crates/nexus-contracts/src/spec/formal_props.rs"
 # 名册 id -> checker 落点（“checker” = 该属性唯一的 src 侧验证器文件或模块文件）。
 # 每条都是本轮现取的行号级证据；checker 文件被移动/删除 ⇒ 本门必红。
 ROSTER = [
-    ("lineage-dag", "crates/gsoe-evolution/src/formal/lineage_checker.rs"),
-    ("critic-monotonicity", "crates/gsoe-evolution/src/formal/critic_monotonicity.rs"),
-    ("invariant-closure", "crates/gsoe-evolution/src/formal/invariant_closure.rs"),
-    ("decay-consistency", "crates/decay-engine/src/formal.rs"),
+    ("lineage-dag", "crates/decay-engine/src/formal/lineage_checker.rs"),
+    ("critic-monotonicity", "crates/decay-engine/src/formal/critic_monotonicity.rs"),
+    # ADR-331 W-L4-2:preference checker 恢复,宿根 E2E 夹具(零生产消费者口径)
+    ("preference-consistency", "tests/e2e/preference_consistency_support.rs"),
+    ("invariant-closure", "crates/decay-engine/src/formal/invariant_closure.rs"),
+    ("decay-consistency", "crates/decay-engine/src/formal/decay_consistency.rs"),
     ("causal-consistency", "tests/e2e/causal_consistency_support.rs"),
     ("learning-monotonicity", "crates/omega-learner/src/formal.rs"),
     ("consensus-safety", "crates/parliament/src/formal/consensus_safety.rs"),
@@ -59,27 +67,19 @@ ROSTER = [
 #   kind: NO-CHECKER = 名册有 id 但无 checker；NOT-IN-LEDGER = 实装 checker 未入名册
 #   exit  : 消解它所需的动作（两条都不是“本轮可自决”的动作，故登记而非顺手改）
 LEDGER_EXEMPT = [
-    {
-        "id": "preference-consistency",
-        "kind": "NO-CHECKER",
-        "reason": "名册第 3 位，但全库无验证器：其宿主 auto-dpo 已随 ADR-172 退役"
-                  "（现测 `crates/*/src` 内 preference 相关 checker 0 命中）。ADR-052 §53/55 与 "
-                  "ADR-053 §33/56 把“7/7 属性达成”列为 R2 解冻前置证据 ⇒ 从名册删它等于改一条"
-                  "已签署证据的内容，需新 ADR（建议与 consensus-safety 同批处理）。",
-        "exit": "新 ADR：删名册位或补真 checker（二者都会改变 R2 证据集内容）",
-    },
+    # preference-consistency 的 NO-CHECKER 登记已随 ADR-331 W-L4-2 补真 checker 而消解（2026-11-22 删行）
     {
         "id": "consensus-safety",
         "kind": "NOT-IN-LEDGER",
         "reason": "实装验证器 `ConsensusSafetyChecker`（parliament/src/formal/consensus_safety.rs:50）"
                   "存在且属 L0 枚举 `PropertyCategory::ConsensusSafety` 四类型之一，但名册里没有它 ⇒ "
                   "“7 属性”少算了一个真验证器。加它同样改变 ADR-052/053 引用的名册内容 ⇒ 需新 ADR。",
-        "exit": "新 ADR：把 consensus-safety 纳入名册（与 preference-consistency 同批）",
+        "exit": "新 ADR：把 consensus-safety 纳入名册（独立于 ADR-331 已消解的 preference 位，另批裁决）",
     },
 ]
 
-ID_IN_PROVIDER = re.compile(r'^\s*"([a-z][a-z-]+)"\.into\(\),?\s*$', re.M)
-BLOCK_START = "impl FormalResultProvider for EmptyFormalProvider"
+ENUM_START = "pub enum FormalPropertyId"
+ENUM_VARIANT = re.compile(r'^\s*([A-Z][A-Za-z0-9]*)\s*,\s*$', re.M)
 PUB_STRUCT = re.compile(r"^\s*pub struct \w+", re.M)
 
 
@@ -91,22 +91,27 @@ def read(rel, root=ROOT):
         return path, fh.read()
 
 
-def parse_ledger_ids(root=ROOT):
-    """从唯一 src 侧枚举（EmptyFormalProvider）解析名册 id 集合。
+def _kebab_case(name):
+    return re.sub(r'(?<!^)(?=[A-Z])', '-', name).lower()
 
-    WHY 只取该函数体内：`"xxx".into()` 在别处也出现（PropertySpec id 等），
-    全文正则会把非名册 id 混进来 ⇒ 名册集合必须是“provider 体内的那一段”。
+
+def parse_ledger_ids(root=ROOT):
+    """从唯一 src 侧封闭枚举 `FormalPropertyId` 解析名册 id 集合。
+
+    A7 后证据绑定使用强类型枚举,不再从测试用 EmptyFormalProvider 的字符串
+    投影取真源;枚举变体经稳定 kebab-case 映射为审计 id。
     """
     _path, src = read(PROVIDER, root)
-    start = src.find(BLOCK_START)
+    start = src.find(ENUM_START)
     if start < 0:
-        raise RuntimeError("名册源缺失：%s 内找不到 %s" % (PROVIDER, BLOCK_START))
+        raise RuntimeError("名册源缺失：%s 内找不到 %s" % (PROVIDER, ENUM_START))
     tail = src[start:]
     end = tail.find("\n}\n")
     body = tail[:end] if end > 0 else tail
-    ids = ID_IN_PROVIDER.findall(body)
+    variants = ENUM_VARIANT.findall(body)
+    ids = [_kebab_case(name) for name in variants]
     if not ids:
-        raise RuntimeError("名册解析为空（provider 体被改写？不静默放行）")
+        raise RuntimeError("名册解析为空（FormalPropertyId 枚举被改写？不静默放行）")
     return ids
 
 
@@ -204,24 +209,18 @@ def main(argv):
 # --selftest：合成 root + 合成名册源，逐条锁“会红”的形状。
 # 夹具数由本门自报（写死数字就会漂，同 G-92 的教训）。
 # ---------------------------------------------------------------------------
-_PROVIDER_TMPL = """pub struct EmptyFormalProvider;
-impl FormalResultProvider for EmptyFormalProvider {
-    fn collect_results(&self) -> Vec<(String, VerificationResult)> {
-        vec![
+_PROVIDER_TMPL = """pub enum FormalPropertyId {
 %s
-        ]
-    }
 }
 """
 
 
 def _ids_block(ids):
-    """必须与真源**同形**（id 独占一行）：否则名册解析读到 0 条，
-    夹具会把“自己写错”当成“门退 2”而误判为有牙。"""
+    """生成与真源同形的封闭枚举变体行。"""
     return "\n".join(
-        '            (\n                "%s".into(),\n'
-        '                VerificationResult::Skipped {\n                    reason: "no data".into(),\n'
-        '                },\n            ),' % i for i in ids)
+        "        %s," % "".join(part[:1].upper() + part[1:] for part in ident.split("-"))
+        for ident in ids
+    )
 
 
 def _mk(root, rel, text):
@@ -315,11 +314,12 @@ def selftest():
                   rc8 == 2 and "消解出口" in "\n".join(out8)))
     # C9 未知旗标 ⇒ 退 2
     cases.append(("C9 未知旗标退 2", "rc=%s" % (r9 := main(["--porcelain"])), r9 == 2))
-    # C10 真树判定：本轮事实（名册 7、checker 7、错配 2 且均已登记）应为绿
+    # C10 真树判定：本轮事实（名册 7、checker 8[ADR-331 W-L4-2 补 preference]、
+    # 错配 1[consensus-safety NOT-IN-LEDGER]且已登记）应为绿
     rc10, out10, s10 = check(ROOT, ROSTER, LEDGER_EXEMPT)
     cases.append(("C10 真树对账闭合（错配已登记）",
                   "rc=%s, ledger=%s, checkers=%s" % (rc10, s10.get("ledger"), s10.get("checkers")),
-                  rc10 == 0 and s10.get("ledger") == 7 and s10.get("checkers") == 7))
+                  rc10 == 0 and s10.get("ledger") == 7 and s10.get("checkers") == 8))
 
     print("=== G-95 selftest：形式化名册与实装 checker 对账门 ===")
     failed = 0

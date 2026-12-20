@@ -37,6 +37,8 @@ nexus-core = { workspace = true }
 # L0 Contracts:formal_props::VerificationResult(InvariantHealthReporter 汇总属性 #7
 # 三验证结果,Phase 8.4)。L9→L0 向下依赖恒允许(§2.2)。
 nexus-contracts = { workspace = true }
+# L0-B：A2 起通用 HNSW 向量存储直连 nexus-compute。
+nexus-compute = { workspace = true }
 # L1 Core:跨层通信唯一通道,发布 7 个 Agent 相关 NexusEvent 变体(ADR-026 决策 2)
 event-bus = { workspace = true }
 # ADR-322:L0-B 事件目录(NexusEvent + payloads + EventTopic);直连此处,不再经 event-bus 的 compat-2x re-export
@@ -51,26 +53,13 @@ parliament = { workspace = true }
 # model-router 已按 ADR-172 退役"跨模型路由契约"地位(mca-gateway 为唯一在役
 # LLM 通道),本 crate 对其无依赖边——历史"复用 model-router"注释为失实登记,
 # C7 一致性收口订正(2026-09-04)
-# L5 Knowledge:WikiRetriever 复用 repo-wiki FTS5 全文检索 + 内存 KNN(Task 18 §18.10)
-repo-wiki = { workspace = true }
-# L2 Memory:WikiRetriever 可选 NMC 文本编码器(P1-2 dense 通道查询嵌入)
-# WHY L9→L2 向下依赖合规(§2.2 L(N)→L(N-1) 允许);无编码器时检索退化 sparse-only。
-nmc-encoder = { workspace = true }
-# L5 Knowledge:InvariantHealthReporter 复用 gsoe-evolution FormalVerifier M2 属性 #7
-# (InvariantClosureChecker)对 INV-7/8/9 检查结果做全系统传递闭包元验证(Phase 8.4)。
-# WHY L9→L5 向下依赖合规(§2.2):gsoe-evolution 不依赖 chimera-mas(见 invariants.rs
-# §P2-7 双实现说明),无循环依赖风险。
-# 另:shadow 模块复用 UnfreezeScope(R2 解冻范围 fail-closed 白名单,ADR-053
-# 备忘录 §五 B-4 "编排范围"职责)。
-gsoe-evolution = { workspace = true }
+# L4 Security:formal 验证器、R2 解冻范围/governor 与 ShadowModeCircuitBreaker。
+# 实现归 L4;L9→L4 向下依赖合规(§2.2)。
+decay-engine = { workspace = true }
 # L7 Execution:shadow 模块消费 pvl-layer 的 Verification/ProcessScore 作为外部
 # 证据门 A/B 维证据源(ADR-053 备忘录 §五 B-5:chimera-mas 新增 pvl-layer 依赖
 # + AHIRT 门禁语义接线)。WHY L9→L7 向下依赖合规(§2.2,先例:gqep-executor)。
 pvl-layer = { workspace = true }
-# L4 Security:shadow 模块复用 ShadowModeCircuitBreaker(fail-closed 熔断,含 S-2.1
-# ResetAuthorization 问责凭证),不重实现熔断逻辑(ADR-053 备忘录 §五 B-4
-# "编排熔断"职责)。WHY L9→L4 向下依赖合规(§2.2,先例:qeep-protocol)。
-decay-engine = { workspace = true }
 # L9 Quest(同层):GEA 门控专家激活——委托前激活 + 结果回填能力画像闭环
 # (M12 / ADR-185 D1+D2;接线=兑现 feedback.rs:7-12 书面设计,非新造需求)。
 # Check D 内部依赖 11→12 ≤16(WI-29 界内)。
@@ -82,9 +71,10 @@ rand = { workspace = true }
 regex = { workspace = true }
 
 [dev-dependencies]
-# 注：INV-9 双源对账测（tests/invariants_test.rs 固定样本集 + tests/inv9_parity_proptest.rs
-# 随机图与顺序无关性）直接用已有的**生产**依赖 `gsoe-evolution`（:63，L9→L5 向下，
-# 已册 `dep_edge_freeze.txt`），因此**零新增依赖边**：曾在 [dev-dependencies] 再加一条同名录项是多余的，已删。
+# L5 Knowledge(dev):INV-9 双实现对账测试保留 gsoe-evolution 镜像。
+# A6 后 src/ 的 formal/governance 生产消费已全部改走 L4 decay-engine；
+# gsoe-evolution 仅 tests 使用,故迁出生产依赖面。
+gsoe-evolution = { workspace = true }
 # tokio 测试支持(完整 features + test-util 用于 pause/freezing 时间)
 tokio = { workspace = true, features = ["full", "test-util"] }
 # L2 Memory / L3 Storage:mas_benchmark 基准专用(bench 属 dev 面,非生产装配边)

@@ -4,7 +4,7 @@
 //! BACKEND:  memory
 //! PRODUCERS: 15 AhirtProbeCompleted,CapabilityFrozen,CertifyIssued,ConsensusReached,CrossVendorNegotiation…
 //! CONSUMERS: 2 chimera-cli,chimera-mas
-//! MATURITY: NOT-IMPL-CN|PLACEHOLDER-CN|SIMPLIFIED-CN
+//! MATURITY: NOT-IMPL-CN|PLACEHOLDER-CN
 //! CRATE-CONTRACT END
 //! 对抗性议会 — 5 角色对抗性审议与决策治理
 //!
@@ -72,9 +72,7 @@ pub mod config;
 /// 确保 Skeptic 与 Producer 使用不同厂商通道，修复同源相关失败(病理 D3)。
 pub mod cross_vendor;
 pub mod debate;
-pub mod delegation;
 pub mod error;
-pub mod event_pipeline;
 /// FormalVerifier L4 骨架 — Parliament 形式化验证模块
 ///
 /// 共识安全性的形式化验证：Security 一票否决不可覆盖 + 2/3 多数阈值正确性。
@@ -91,6 +89,8 @@ pub mod immune_system;
 /// 承载 `omega-learner` 异步下发的 `ParliamentPolicy`,为 `Parliament::deliberate_with_policy`
 /// 提供策略感知能力。所有方法线程安全(`RwLock` 保护),C4 合规三层 fallback。
 pub mod learner_holder;
+/// Parliament 实例级观测快照（无锁原子计数，弱一致）
+pub mod observability;
 /// MCA P7 跨厂商去相关 — Parliament 角色的 provider 绑定侧表(ADR-067)
 ///
 /// Producer/Verifier/Skeptic 三方厂商绑定 + 去相关校验(同源相关失败修复),
@@ -98,7 +98,6 @@ pub mod learner_holder;
 pub mod provider_affinity;
 pub mod reasoning;
 pub mod roles;
-pub mod scheduler;
 /// 策略封顶守卫 — ratio 反馈驱动的审议深度降级封顶(推理悖论红线风控)
 ///
 /// 消费 `CoordinationRatioReported` 事件,滞后带状态机维护审议策略上界
@@ -170,7 +169,8 @@ pub use ahirt::{
 pub use concentration_probe::ProviderConcentrationProbe;
 pub use config::{AhirtConfig, ParliamentConfig};
 pub use debate::{DpoPair, DpoPairGenerator, Parliament};
-pub use error::ParliamentError;
+pub use error::{ParliamentError, ParliamentErrorKind};
+pub use observability::{ParliamentObservability, ParliamentObservabilitySnapshot};
 pub use provider_affinity::{validate_cross_provider, ProviderAffinityRegistry, ProviderBinding};
 // MCA P2-1:跨厂商辩论公开 API
 pub use cross_vendor::{
@@ -178,8 +178,10 @@ pub use cross_vendor::{
     CrossVendorFallback,
 };
 // ImmuneSystem facade（ADR-046）：关键类型重导出,简化外部导入
-// WHY 不重导出 `ProbeType` / `Severity`：前者与 `ahirt::ProbeType` 冲突,
-// 后者与 `veto::Severity` 冲突,需通过 `parliament::immune_system::types::` 全路径访问。
+// R3-T4 消歧：免疫侧类型改名为 `ImmuneProbeType` / `ParadoxSeverity`，旧名
+// `ProbeType` / `Severity` 仅作为 `immune_system::types` 内的 deprecated 类型别名保留；
+// 根导出 `parliament::ProbeType` 仍为 `ahirt::ProbeType`，`parliament::Severity` 仍为
+// `veto::Severity`（不新增根重导出）。
 // WHY 从子模块路径 re-export：immune_system.rs 私有 `use` 已将同名符号引入作用域,
 // 若在 immune_system.rs 内 `pub use` 会触发 E0252,故 lib.rs 直接从子模块路径导入。
 pub use immune_system::evolution_hack::EvolutionHackProbe;
@@ -188,9 +190,7 @@ pub use immune_system::memory_paradox::MemoryParadoxProbe;
 pub use immune_system::reasoning_trap::ReasoningTrapProbe;
 pub use immune_system::types::{ImmuneSystemError, ParadoxProbe, ParadoxReport, ParadoxRiskReport};
 // 直接定义在 immune_system.rs 的符号（非子模块重导出）,可直接导入
-pub use immune_system::{
-    compute_cascade_risk, immune_system_status, ImmuneSystem, ImmuneSystemStatus, StabilityMirror,
-};
+pub use immune_system::{compute_cascade_risk, ImmuneSystem, StabilityMirror};
 // P4-W14.3 S5 接缝:Parliament 激活策略学习器持有器
 pub use learner_holder::ParliamentLearnerHolder;
 pub use reasoning::{transition, ReasoningEvent, ReasoningState};
@@ -204,15 +204,20 @@ pub use adaptive_strategy::{AdaptiveStrategyConfig, AdaptiveStrategySelector, Sy
 // ADR-064:质量趋势分析器公开 API
 pub use quality_trend::{QualityReport, QualityTrendAnalyzer};
 // 悖论风险实时监控仪表盘公开 API
-// WHY 不重导出 ParadoxRiskReport:与 immune_system::types::ParadoxRiskReport 冲突(E0252),
-// 外部需通过 `parliament::paradox_dashboard::ParadoxRiskReport` 全路径访问。
-pub use paradox_dashboard::{AlertSeverity, ParadoxRiskAlert, ParadoxRiskDashboard, RiskLevel};
+// R3-T4 消歧：仪表盘报告改名为 `ParadoxDashboardReport`（旧名 `ParadoxRiskReport` 仅作
+// paradox_dashboard 模块内的 deprecated 类型别名保留）；根导出 `parliament::ParadoxRiskReport`
+// 仍是 immune_system::types 的免疫风险报告，未改。外部经
+// `parliament::paradox_dashboard::ParadoxDashboardReport` 全路径访问。
+pub use paradox_dashboard::{
+    AlertSeverity, ParadoxRiskAlert, ParadoxRiskDashboard, ParadoxSignalKind, ParadoxSignals,
+    RiskLevel,
+};
 pub use types::{
     Consensus, DebateResult, DeliberationCache, Opinion, Proposal, ProposalKey, Role, RoleId,
     RoleProfile,
 };
 // polish-v2.7 P3:变体池与审议公开 API 重导出(ADR-051)
-pub use variant_pool::VariantPool;
+pub use variant_pool::{VariantAdmissionTicket, VariantPool};
 pub use variant_review::{ReviewDecision, VariantReview};
 pub use veto::{
     IntentRule, MaliciousIntentRuleBook, MaliciousIntentType, RuleAction, Severity, Skeptic,

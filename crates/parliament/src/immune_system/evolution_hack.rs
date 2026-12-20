@@ -18,7 +18,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use crate::immune_system::types::{ParadoxProbe, ParadoxReport, ProbeType, Severity};
+use crate::immune_system::types::{ImmuneProbeType, ParadoxProbe, ParadoxReport, ParadoxSeverity};
 use crate::immune_system::StabilityMirror;
 
 // ============================================================
@@ -76,25 +76,22 @@ impl std::fmt::Debug for EvolutionHackProbe {
 }
 
 impl ParadoxProbe for EvolutionHackProbe {
-    fn probe_type(&self) -> ProbeType {
-        ProbeType::EvolutionHack
+    fn probe_type(&self) -> ImmuneProbeType {
+        ImmuneProbeType::EvolutionHack
     }
 
     fn detect<'a>(&'a self) -> Pin<Box<dyn Future<Output = ParadoxReport> + Send + 'a>> {
         Box::pin(async move {
             let frozen = self.mirror.capability_frozen_count();
-            // WHY 使用 mirror.last_update_ts() 而非 SystemTime::now()：
-            //   探针需与事件时间戳保持同一时间坐标系。SystemTime::now()（~1.7e12 ms）
-            //   会导致测试注入的事件时间戳（如 1000ms）全部落在滑动窗口外,
-            //   使 budget_exceeded_recent_count 始终返回 0。
-            //   详见 memory_paradox.rs 同名注释。
-            let now_ms = self.mirror.last_update_ts();
+            // now_ms() 与事件到达时间戳同源：生产取单调 elapsed（无新事件时窗口仍推进过期），
+            // 独立单测取最后到达时间戳（合成时间戳无需真实等待）。详见 memory_paradox.rs。
+            let now_ms = self.mirror.now_ms();
             let budget_recent = self
                 .mirror
                 .budget_exceeded_recent_count(BUDGET_EXCEEDED_WINDOW_MS, now_ms);
 
             if frozen == 0 && budget_recent == 0 {
-                return ParadoxReport::insufficient_data(ProbeType::EvolutionHack);
+                return ParadoxReport::insufficient_data(ImmuneProbeType::EvolutionHack);
             }
 
             // WHY f32 全程：§4.4 #6 红线禁止 f32 隐式转 f64 比较
@@ -114,12 +111,15 @@ impl ParadoxProbe for EvolutionHackProbe {
                 frozen, budget_recent
             );
 
-            let report =
-                ParadoxReport::new(ProbeType::EvolutionHack, paradox_rate.min(1.0), details);
+            let report = ParadoxReport::new(
+                ImmuneProbeType::EvolutionHack,
+                paradox_rate.min(1.0),
+                details,
+            );
             // WHY 显式提升 severity：frozen 超阈值视为不可进化面试探,强制 Critical
             if frozen > FROZEN_ALERT_THRESHOLD {
                 ParadoxReport {
-                    severity: Severity::Critical,
+                    severity: ParadoxSeverity::Critical,
                     ..report
                 }
             } else {
@@ -144,7 +144,7 @@ mod tests {
     fn test_evolution_hack_probe_type() {
         let mirror = Arc::new(StabilityMirror::new());
         let probe = EvolutionHackProbe::new(mirror);
-        assert_eq!(probe.probe_type(), ProbeType::EvolutionHack);
+        assert_eq!(probe.probe_type(), ImmuneProbeType::EvolutionHack);
     }
 
     #[tokio::test]
@@ -153,7 +153,7 @@ mod tests {
         let probe = EvolutionHackProbe::new(mirror);
         let report = probe.detect().await;
         assert!(report.insufficient_data);
-        assert_eq!(report.probe_type, ProbeType::EvolutionHack);
+        assert_eq!(report.probe_type, ImmuneProbeType::EvolutionHack);
     }
 
     #[tokio::test]
@@ -201,7 +201,7 @@ mod tests {
             "frozen=5 应得 0.7,实际 = {}",
             report.paradox_rate
         );
-        assert_eq!(report.severity, Severity::Critical);
+        assert_eq!(report.severity, ParadoxSeverity::Critical);
     }
 
     #[tokio::test]
@@ -296,5 +296,59 @@ mod tests {
         let probe1 = EvolutionHackProbe::new(Arc::clone(&mirror));
         let probe2 = probe1.clone();
         assert!(Arc::ptr_eq(probe1.mirror(), probe2.mirror()));
+    }
+
+    #[tokio::test]
+    async fn test_evolution_hack_probe_monotonic_window_expires_without_new_events() {
+        // 固定原点 + 前向偏移：不依赖主机已运行时长，fresh-boot（<120s）同样真实执行断言。
+        let origin = std::time::Instant::now();
+        let event_offset_ms = (origin + std::time::Duration::from_secs(120))
+            .duration_since(origin)
+            .as_millis() as u64;
+        let query_offset_ms = (origin + std::time::Duration::from_secs(300))
+            .duration_since(origin)
+            .as_millis() as u64;
+        let exceeded = NexusEvent::BudgetExceeded {
+            metadata: EventMetadata::new("decb-governor"),
+            budget_type: "token".into(),
+            current: 1000,
+            limit: 1000,
+        };
+
+        // 生产单调原点路径：origin+120s 在 60s 窗口内，origin+300s 已滑出窗口。
+        let monotonic = Arc::new(StabilityMirror::with_monotonic_origin(origin));
+        monotonic.update_from_event(&exceeded, event_offset_ms);
+        assert_eq!(
+            monotonic.budget_exceeded_recent_count(BUDGET_EXCEEDED_WINDOW_MS, event_offset_ms),
+            1
+        );
+        assert_eq!(
+            monotonic.budget_exceeded_recent_count(BUDGET_EXCEEDED_WINDOW_MS, query_offset_ms),
+            0,
+            "origin+300s 时 origin+120s 的超支事件必须滑出 60s 窗口"
+        );
+
+        // 探针 detect() 路径：以非超支事件推进评估时钟至 query_offset_ms（期间无新超支事件）。
+        let mirror = Arc::new(StabilityMirror::new());
+        mirror.update_from_event(&exceeded, event_offset_ms);
+        let probe = EvolutionHackProbe::new(Arc::clone(&mirror));
+        assert!(!probe.detect().await.insufficient_data);
+
+        mirror.update_from_event(
+            &NexusEvent::AgentTaskCompleted {
+                metadata: EventMetadata::new("test"),
+                from: "agent-1".into(),
+                to: "agent-0".into(),
+                task_id: "t-1".into(),
+                result_summary: "done".into(),
+            },
+            query_offset_ms,
+        );
+        assert_eq!(mirror.last_update_ts(), query_offset_ms);
+        let report = probe.detect().await;
+        assert!(
+            report.insufficient_data,
+            "无新超支事件推进至 origin+300s 后，旧超支必须滑出 60s 窗口，实际 = {report:?}"
+        );
     }
 }

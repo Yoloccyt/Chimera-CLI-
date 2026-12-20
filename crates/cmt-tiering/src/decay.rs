@@ -47,11 +47,6 @@ impl DecayCalculator {
         Ok(Self { tau_seconds })
     }
 
-    /// 从配置创建衰减计算器
-    pub fn from_config(config: &crate::config::CmtConfig) -> Result<Self, CmtError> {
-        Self::new(config.decay_tau_seconds)
-    }
-
     /// 返回时间常数 τ(秒)
     pub fn tau_seconds(&self) -> u64 {
         self.tau_seconds
@@ -269,9 +264,8 @@ mod tests {
     }
 
     #[test]
-    fn test_from_config() {
-        let config = crate::config::CmtConfig::default();
-        let calc = DecayCalculator::from_config(&config).unwrap();
-        assert_eq!(calc.tau_seconds(), 86400);
+    fn test_tau_seconds_is_exposed() {
+        let calc = DecayCalculator::new(86_400).expect("构造");
+        assert_eq!(calc.tau_seconds(), 86_400);
     }
 }

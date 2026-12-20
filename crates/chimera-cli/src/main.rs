@@ -1,15 +1,15 @@
 //! `chimera` 二进制入口 — NEXUS-OMEGA CLI 主程序
 //!
 //! 启动流程(目标 < 40ms median，见 scripts/check_cli_startup):
-//! 1. Task 2.3:安装 human-panic hook(release 模式输出友好提示)
-//! 2. Clap 解析命令行参数(同步,极快)——**在建 runtime 之前**，`--version/--help`
-//!    在此直接退出，不再为其创建 tokio runtime(性能重构 D4)
+//! 1. Clap 解析命令行参数(同步,极快)——`--version/--help` 在此直接退出,
+//!    不建 runtime、不装 panic hook、不读环境诊断变量
+//! 2. 安装 human-panic hook(release 模式输出友好提示)与测试专用 panic 入口
 //! 3. 初始化颜色模式(Task 1.12:`--no-color` flag)
 //! 4. 初始化 tracing 日志订阅器
 //! 5. 按命令需要加载配置(默认值 < file < env)——`help/completions/config(init|path)`
 //!    不消费配置字段，用 `ChimeraConfig::default()` 占位，省 14 段 Figment 解析(D5)
-//! 6. 按命令类选 runtime flavor(默认多线程；`CHIMERA_RT_FLAVOR=auto` 时 NoContext
-//!    走 current_thread)并 `block_on` 分发
+//! 6. 按命令类选 runtime flavor(默认: NoContext 走 current_thread、FullContext
+//!    走多线程；`CHIMERA_RT_FLAVOR=multi` 强制全多线程回退)并 `block_on` 分发
 //!
 //! 注意:main 中不做重活(如数据库连接、模型加载),这些延迟到子命令内部按需初始化,
 //! 确保 `chimera --version` 等快速命令的响应时间。
@@ -57,15 +57,17 @@ fn main() -> std::process::ExitCode {
     // 便于在真实运行中定位启动税来源（--version/--help 在 parse 阶段退出，不产生日志）。
     let started = std::time::Instant::now();
 
-    // Task 2.3:安装 human-panic hook(必须在所有可能 panic 的代码之前)
+    // 1. 解析 CLI(包含 --version/--help 的快速退出,不进入后续流程,也不建 runtime)
+    //    WHY 先 parse 再装 panic hook:`--version/--help` 在此直接退出,
+    //    不必为一次版本/帮助查询付 hook 安装与环境变量读取的启动税。
+    let cli = Cli::parse();
+
+    // 2. Task 2.3:安装 human-panic hook(必须在后续业务代码可能 panic 之前)
     //
     // WHY 宏而非函数调用:`setup_panic!()` 是声明式宏,在编译期展开为 panic hook 注册代码,
     // 通过 `std::panic::set_hook` 安装全局 hook。宏在 debug 构建中展开为 no-op,
     // 保留默认 panic handler(含完整 backtrace 便于开发调试);release 构建中展开为
     // human-panic 的友好提示(含"请将以下信息提交给开发者"+ 简化 backtrace)。
-    //
-    // WHY main 函数第一行:panic hook 是进程级全局状态,必须在任何可能 panic 的代码之前安装。
-    // 宏展开为 block expression,只能在函数体内调用(非 item context)。
     human_panic::setup_panic!();
 
     // Task 2.3:测试专用 panic 触发入口(仅 CHIMERA_PANIC_TEST=1 时生效)
@@ -73,8 +75,8 @@ fn main() -> std::process::ExitCode {
     // WHY 环境变量而非 CLI flag:测试专用入口不应暴露给用户;环境变量不会污染 --help 输出;
     // 子进程测试通过 `.env("CHIMERA_PANIC_TEST", "1")` 设置最简洁。
     //
-    // WHY 在 Cli::parse() 之前:确保测试能可靠触发 panic,不依赖 CLI 参数解析
-    // (避免无子命令时进入 TUI 模式阻塞测试进程)。
+    // WHY 在后续流程之前:确保测试能可靠触发 panic 并覆盖 panic hook 安装链路
+    // (使用无参数调用;`--version/--help` 已在 parse 阶段退出)。
     if std::env::var("CHIMERA_PANIC_TEST")
         .ok()
         .filter(|v| v == "1")
@@ -83,10 +85,7 @@ fn main() -> std::process::ExitCode {
         panic!("CHIMERA_PANIC_TEST=1:故意触发 panic 以验证 panic hook 安装");
     }
 
-    // 1. 解析 CLI(包含 --version/--help 的快速退出,不进入后续流程,也不建 runtime)
-    let cli = Cli::parse();
-
-    // 2. Task 1.12:初始化全局颜色模式(`--no-color` flag 或 `NO_COLOR` 环境变量)
+    // 3. Task 1.12:初始化全局颜色模式(`--no-color` flag 或 `NO_COLOR` 环境变量)
     //    WHY 在 tracing 之前:颜色模式影响后续所有 output helper,且不依赖日志
     output::init_color_mode(cli.no_color);
 
@@ -121,7 +120,9 @@ fn main() -> std::process::ExitCode {
     //    Figment 三源合并解析。`CHIMERA_CONFIG_EAGER=1` 强制全量加载（回滚开关）。
     let config_started = std::time::Instant::now();
     let eager = std::env::var("CHIMERA_CONFIG_EAGER").ok().as_deref() == Some("1");
-    let need_full_config = eager || spec::needs_full_config(cli.command.as_ref());
+    let cost_lazy = matches!(cli.command.as_ref(), Some(chimera_cli::cli::Commands::Cost))
+        && config::cost_lazy_enabled();
+    let need_full_config = eager || (spec::needs_full_config(cli.command.as_ref()) && !cost_lazy);
     let cfg_owned: ChimeraConfig = if need_full_config {
         match config::load(cli.config.clone()) {
             Ok(c) => c,
@@ -152,7 +153,8 @@ fn main() -> std::process::ExitCode {
         tracing::debug!("startup phase: config skipped (needs_full_config=false)");
     }
 
-    // 5. 建 runtime（D4）：默认多线程；CHIMERA_RT_FLAVOR=auto 且 NoContext 走 current_thread。
+    // 5. 建 runtime（D4）：NoContext 默认 current_thread（免 worker 线程启动税/内存）；
+    //    FullContext 默认多线程；CHIMERA_RT_FLAVOR=multi 强制全多线程回退。
     //    放在配置加载之后:配置错误已在 runtime 创建前以正确退出码返回，不为其建线程池。
     let rt_started = std::time::Instant::now();
     let runtime = match build_runtime(spec::classify(cli.command.as_ref())) {
@@ -210,7 +212,7 @@ fn exit_with(cli: &Cli, e: anyhow::Error) -> std::process::ExitCode {
     }
 }
 
-/// 按命令类选择 tokio runtime flavor（D4，默认多线程=原 `#[tokio::main]` 行为）。
+/// 按命令类选择 tokio runtime flavor。
 ///
 /// 纯判定委托 [`use_current_thread`]，本函数只负责按判定构建 builder。
 /// `enable_all()` 保证时间/IO reactor 可用（NoContext 命令如 grep 走 `spawn_blocking`、
@@ -264,13 +266,18 @@ fn resolve_rt_workers() -> Option<usize> {
 
 /// 是否对 `class` 命令使用 current_thread runtime（纯函数，便于表驱动测试）。
 ///
-/// 仅当 `CHIMERA_RT_FLAVOR=auto` 且命令为 `NoContext` 时为 true。默认（未设 env）
-/// 一律 false → 全命令多线程，与改造前 `#[tokio::main]` 行为逐位等价。
+/// 默认（未设 env）与 `CHIMERA_RT_FLAVOR=auto` 一致：NoContext 命令走
+/// current_thread，省去创建多线程 worker 池的启动税与常驻内存；FullContext
+/// 仍走多线程。`CHIMERA_RT_FLAVOR=multi` 强制全多线程（回退开关）；未知值
+/// fail-safe 走多线程。
 /// WHY 保守:current_thread 上 `block_in_place`/`Handle::block_on` 会 panic;NoContext
 /// 命令可达路径当前无此类调用（唯一 `block_in_place` 在 overwindow_bridge，且已用
-/// `on_multi_thread_runtime()` flavor 守卫走直调分支），故仅放开 NoContext。
+/// `on_multi_thread_runtime()` flavor 守卫走直调分支），故默认放开 NoContext。
 fn use_current_thread(class: spec::CommandClass, raw: Option<&str>) -> bool {
-    raw == Some("auto") && class == spec::CommandClass::NoContext
+    match raw {
+        None | Some("auto") => class == spec::CommandClass::NoContext,
+        Some(_) => false,
+    }
 }
 
 /// 核心运行逻辑(MCA 装配 + 命令分发)
@@ -350,16 +357,17 @@ mod tests {
 
     // --- 性能重构 D4:runtime flavor 选择矩阵（纯函数，无 runtime 依赖）---
 
-    /// `use_current_thread` 仅在 `auto` + NoContext 时为 true；默认(未设/其它值)全多线程。
+    /// `use_current_thread`：默认/auto 仅 NoContext 走 current_thread；multi 与未知值全多线程。
     #[test]
     fn use_current_thread_matrix() {
         use spec::CommandClass::{FullContext, NoContext};
-        // 默认（未设 env）：全多线程
-        assert!(!use_current_thread(NoContext, None));
+        // 默认（未设 env）：NoContext 走 current_thread，FullContext 多线程
+        assert!(use_current_thread(NoContext, None));
         assert!(!use_current_thread(FullContext, None));
-        // 显式 multi：全多线程
+        // 显式 multi：全多线程（回退开关）
         assert!(!use_current_thread(NoContext, Some("multi")));
-        // auto：仅 NoContext 走 current_thread
+        assert!(!use_current_thread(FullContext, Some("multi")));
+        // auto：NoContext 走 current_thread
         assert!(use_current_thread(NoContext, Some("auto")));
         assert!(!use_current_thread(FullContext, Some("auto")));
         // 未知值 fail-safe 多线程

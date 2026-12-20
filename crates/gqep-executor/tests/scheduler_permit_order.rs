@@ -39,6 +39,12 @@ impl SpeedProvider {
             side_effect: SideEffectDecl::ReadOnly,
             timeout_ms: 5_000,
             max_concurrency: 8,
+
+            max_rps: 0,
+            max_burst: 0,
+            tool_class: nexus_contracts::spec::tool_access::ToolClass::Io,
+            // 本夹具只测 provider/lane 取序，不访问资源。
+            access: nexus_contracts::spec::tool_access::AccessSet::default(),
             input_schema: None,
         }
     }
@@ -94,13 +100,16 @@ fn runtime(
     }
     let scheduler = Arc::new(BoundedToolScheduler::new(lane, lane, 64, per_provider));
     let cfg = ToolRuntimeConfig {
-        interactive_inflight: lane,
-        background_inflight: lane,
-        max_waiters: 64,
-        max_provider_inflight: per_provider,
         ..ToolRuntimeConfig::default()
     };
-    Arc::new(ToolRuntime::new(Arc::new(registry), None, scheduler, cfg))
+    Arc::new(ToolRuntime::new(
+        Arc::new(registry),
+        Arc::new(seccore::execpolicy::ExecPolicy::with_default_action(
+            seccore::execpolicy::PolicyAction::Allow,
+        )),
+        scheduler,
+        cfg,
+    ))
 }
 
 /// 病形：车道 4、每 provider 2；4 条慢调用（400ms）先入队，4 条快调用随后。

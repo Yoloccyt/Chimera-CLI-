@@ -34,6 +34,8 @@ pub struct ChimeraConfig {
     pub thinking_toggle: ThinkingToggleConfig,
     /// Repo Wiki 知识库
     pub repo_wiki: RepoWikiConfig,
+    /// L5 工作流端口资源界（P1 配置面收敛；映射到 `WorkflowPortConfig`）
+    pub workflow: WorkflowConfig,
     /// 模型路由器
     pub model_router: ModelRouterConfig,
     /// 全维稀疏架构(OSA)
@@ -64,6 +66,40 @@ pub struct ChimeraConfig {
     /// 封顶变更发布 `ParliamentStrategyCapChanged` 观测事件。
     #[serde(default)]
     pub enable_strategy_cap: bool,
+    /// Hook 审计链(W-H / ADR-327:nexus-hook L9 复活面,修订 ADR-229 D5)
+    ///
+    /// 默认 `enabled=false`:零默认行为变化(组合根不注册 HookedToolProvider);
+    /// `hooks` feature(--features hooks)门控执行面接线,数据段无条件存在
+    /// (serde 形状跨 feature 稳定,G-69 对拍门单一形态)。
+    #[serde(default)]
+    pub hooks: HooksConfig,
+}
+
+/// Hook 审计链设置(W-H / ADR-327)
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(default)]
+pub struct HooksConfig {
+    /// 审计链开关(默认 false:组合根不注册 HookedToolProvider,零行为)
+    pub enabled: bool,
+    /// hook 挂载 TOML 路径(None = `~/.chimera/hooks.toml`,格式见
+    /// nexus-hook `HookConfig::from_toml`:trust + [[pre_tool_use]]/[[post_tool_use]])
+    pub config_path: Option<String>,
+    /// 项目信任级别(trusted/ask/untrusted;nexus-hook 语义:仅 trusted 执行,
+    /// ask=未确认不执行 fail-closed,untrusted=一律不执行)
+    pub trust: String,
+    /// PreToolUse 触发预算(ms;超时=放行+warn,审计面故障不拦截执行,ADR-327 D3)
+    pub pre_timeout_ms: u64,
+}
+
+impl Default for HooksConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            config_path: None,
+            trust: "ask".to_string(),
+            pre_timeout_ms: 5_000,
+        }
+    }
 }
 
 /// Nexus 元信息
@@ -176,18 +212,153 @@ pub struct ThresholdEntry {
     pub risk: String,
 }
 
-/// Repo Wiki 知识库配置
+/// `vector_dim` 的默认值（与 L5 `WikiConfig::default().vector_dim` 同值，与 CLV 512 维对齐）
+///
+/// WHY 提为具名常量而不是在两处写 `512`：映射入口的「仅旧键存在 ⇒ 取默认值」
+/// 分支（见 `crate::config_mapping`）与本结构 `Default` 必须取同一个数，
+/// 写字面量就是第二个真值源（本仓已有三次双源死：.sh/.ps1 谓词、
+/// event_types 镜像、layer map）。
+pub const DEFAULT_VECTOR_DIM: u32 = 512;
+
+/// Repo Wiki 知识库配置（P1 配置面收敛：8 项 L5 存储面参数全部可调）
+///
+/// # WHY 从 4 字段扩到 11 字段
+/// 重构前 L10 只有 `auto_generate` / `db_path` / `embedding_dim` /
+/// `auto_update_on_commit` 四个键，而 L5 存储面真正决定行为的 8 项
+/// （`vector_dim` / `wal_enabled` / `read_pool_size` / `fts_enabled` /
+/// `hnsw` / `hybrid_search` / `write_queue_capacity`）全部锁死在
+/// `WikiConfig::default()` 里 —— 用户改 `omega.yaml` 无效，属「配置面谎报」。
+/// 本结构把它们提升为可配置项，经 `crate::config_mapping` 映射到 L5。
+///
+/// # 默认值口径
+/// 每一项默认值都与 L5 `WikiConfig::default()` **同值**，使「配置面扩张」
+/// 不改变任何未显式配置用户的运行时行为（契约测试组 1 逐字段锁定）。
+///
+/// # 维度双键（口径 B：旧键 `embedding_dim` 必须是**死字段**）
+/// `embedding_dim` 历史上是**零消费者**死配置：重构前生产恒以
+/// `WikiConfig::default().vector_dim = 512` 开库，写在 `omega.yaml` 里的
+/// 256 从未生效。若把它 alias 到 `vector_dim`，这个死键会**复活**——
+/// 既有 512 维 SQLite 库会被 256 维打开 ⇒ `BLOB length mismatch`，
+/// 数据面直接不可用。故本结构**不给 `vector_dim` 加 alias**，旧键由独立死字段
+/// [`RepoWikiConfig::embedding_dim`] 承接，仅用于冲突检测与废弃告警，
+/// 判定规则全部落在映射入口（见 `crate::config_mapping`）。
+///
+/// # WHY 需要 `from = RepoWikiConfigWire`
+/// 映射入口要区分「`vector_dim` 缺省」与「`vector_dim` 显式写出」：
+/// 前者 + 旧键存在 ⇒ 必须忽略旧键取默认 512（与重构前逐字等价），
+/// 后者 + 旧键不等 ⇒ 必须显式失败。派生 `Deserialize` 的容器级
+/// `#[serde(default)]` 会把「缺省」与「等于默认值」压成同一个 `u32`，
+/// 这条信息在加载边界就丢了，故由 Wire 以 `Option<u32>` 承接两个维度键。
 #[derive(Serialize, Deserialize, Debug, Clone)]
-#[serde(default)]
+#[serde(from = "RepoWikiConfigWire")]
 pub struct RepoWikiConfig {
     /// 是否自动生成 Wiki
     pub auto_generate: bool,
     /// Wiki 数据库路径
     pub db_path: String,
-    /// 嵌入向量维度
-    pub embedding_dim: u32,
+    /// 嵌入向量维度（默认 [`DEFAULT_VECTOR_DIM`]；**不**接受旧键 `embedding_dim`）
+    pub vector_dim: u32,
+    /// 已废弃的旧键 `embedding_dim`（**死字段**：只承接旧配置里的键，**绝不参与映射**）
+    ///
+    /// WHY `skip_serializing_if`：缺省时不得把 `null` 写进 `config show` 输出
+    /// （一个从未被消费的键不值得在输出面占位）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embedding_dim: Option<u32>,
     /// 提交时自动更新
     pub auto_update_on_commit: bool,
+    /// 是否启用 SQLite WAL 模式（默认 true）
+    pub wal_enabled: bool,
+    /// 只读连接池大小（默认 2；L5 `validate()` 裁决 `1..=MAX_READ_POOL_SIZE`）
+    pub read_pool_size: usize,
+    /// 是否启用 FTS5 全文索引（默认 true；false 强制走 LIKE 降级路径）
+    pub fts_enabled: bool,
+    /// HNSW 索引参数（线格式与 L5 `HnswConfig` 同构，映射是纯搬运）
+    pub hnsw: RepoWikiHnswConfig,
+    /// RAG 混合检索 RRF 融合参数（线格式与 L5 `HybridSearchConfig` 同构）
+    pub hybrid_search: RepoWikiHybridSearchConfig,
+    /// 有界写队列容量（默认 1024；L5 `validate()` 裁决 `1..=MAX_WRITE_QUEUE_CAPACITY`）
+    pub write_queue_capacity: usize,
+    /// `vector_dim` 是否由用户在配置里**显式写出**（仅维度冲突检测用）
+    ///
+    /// WHY 必须留痕：没有它就无法区分「仅旧键存在」（⇒ 忽略旧键 + 告警）
+    /// 与「两键并存且不等」（⇒ 显式失败），两者的处置完全相反。
+    /// `#[serde(skip)]`：它是加载边界的副产物，既不进配置文件也不进输出面。
+    #[serde(skip)]
+    vector_dim_explicit: bool,
+}
+
+/// `RepoWikiConfig` 的 serde 加载边界镜像（仅反序列化用，不导出）
+///
+/// # WHY 存在
+/// 见 [`RepoWikiConfig`] 的「WHY 需要 `from = RepoWikiConfigWire`」：唯一职责是把
+/// 「`vector_dim` 是否显式写出」这条信息从加载边界带到结构上，其余字段纯搬运。
+///
+/// # WHY 默认值委托给 `RepoWikiConfig::default()`
+/// 镜像结构不得成为第二个默认值来源；`Default` 逐字段委托给
+/// [`RepoWikiConfig::default()`]，任一默认值改动只需改一处。
+#[derive(Deserialize)]
+#[serde(default)]
+struct RepoWikiConfigWire {
+    auto_generate: bool,
+    db_path: String,
+    /// `None` = 配置里没写 `vector_dim`（≠ 写了 512）
+    vector_dim: Option<u32>,
+    /// `None` = 配置里没写旧键 `embedding_dim`
+    embedding_dim: Option<u32>,
+    auto_update_on_commit: bool,
+    wal_enabled: bool,
+    read_pool_size: usize,
+    fts_enabled: bool,
+    hnsw: RepoWikiHnswConfig,
+    hybrid_search: RepoWikiHybridSearchConfig,
+    write_queue_capacity: usize,
+}
+
+impl Default for RepoWikiConfigWire {
+    fn default() -> Self {
+        let base = RepoWikiConfig::default();
+        Self {
+            auto_generate: base.auto_generate,
+            db_path: base.db_path,
+            // 两个维度键的缺省语义都是「未写出」，不是「写出默认值」
+            vector_dim: None,
+            embedding_dim: None,
+            auto_update_on_commit: base.auto_update_on_commit,
+            wal_enabled: base.wal_enabled,
+            read_pool_size: base.read_pool_size,
+            fts_enabled: base.fts_enabled,
+            hnsw: base.hnsw,
+            hybrid_search: base.hybrid_search,
+            write_queue_capacity: base.write_queue_capacity,
+        }
+    }
+}
+
+impl From<RepoWikiConfigWire> for RepoWikiConfig {
+    fn from(wire: RepoWikiConfigWire) -> Self {
+        Self {
+            auto_generate: wire.auto_generate,
+            db_path: wire.db_path,
+            vector_dim: wire.vector_dim.unwrap_or(DEFAULT_VECTOR_DIM),
+            embedding_dim: wire.embedding_dim,
+            auto_update_on_commit: wire.auto_update_on_commit,
+            wal_enabled: wire.wal_enabled,
+            read_pool_size: wire.read_pool_size,
+            fts_enabled: wire.fts_enabled,
+            hnsw: wire.hnsw,
+            hybrid_search: wire.hybrid_search,
+            write_queue_capacity: wire.write_queue_capacity,
+            vector_dim_explicit: wire.vector_dim.is_some(),
+        }
+    }
+}
+
+impl RepoWikiConfig {
+    /// `vector_dim` 是否由用户在配置里显式写出（仅维度冲突检测用，不参与映射）
+    #[must_use]
+    pub(crate) fn vector_dim_is_explicit(&self) -> bool {
+        self.vector_dim_explicit
+    }
 }
 
 impl Default for RepoWikiConfig {
@@ -195,8 +366,157 @@ impl Default for RepoWikiConfig {
         Self {
             auto_generate: true,
             db_path: "~/.aether/wiki.db".to_string(),
-            embedding_dim: 256,
+            // WHY 512 而非历史 256：重构前 `embedding_dim`(256) 是零消费者死配置，
+            // 真实落库维度恒为 L5 `WikiConfig::default().vector_dim` = 512（与 CLV 对齐）。
+            // 默认取 512 才能保证「配置面扩张不改运行时行为」。
+            vector_dim: DEFAULT_VECTOR_DIM,
+            // 死字段缺省为空：没有任何配置写出旧键时，映射面无冲突可判
+            embedding_dim: None,
             auto_update_on_commit: true,
+            wal_enabled: true,
+            read_pool_size: 2,
+            fts_enabled: true,
+            hnsw: RepoWikiHnswConfig::default(),
+            hybrid_search: RepoWikiHybridSearchConfig::default(),
+            write_queue_capacity: 1024,
+            vector_dim_explicit: false,
+        }
+    }
+}
+
+/// L10 侧 HNSW 参数段 —— 线格式与 L5 `repo_wiki::types::HnswConfig` 同构。
+///
+/// WHY 独立定义而非直接复用 L5 类型：依赖铁律禁止 L5 反向依赖 L10，但 L10→L5
+/// 向下依赖合法；这里刻意保持「配置段 = L5 结构的镜像」，让映射退化为纯搬运，
+/// 任何一侧字段漂移都会在映射/契约测试处立刻暴露。
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(default)]
+pub struct RepoWikiHnswConfig {
+    /// 每层最大连接数（M 参数）
+    pub max_nb_connection: usize,
+    /// 预分配容量提示（非硬性限制，仅优化分配）
+    pub max_elements: usize,
+    /// 最大层级
+    pub max_layer: usize,
+    /// 构建时 ef 参数
+    pub ef_construction: usize,
+    /// 搜索时 ef 参数；`None` = 自适应模式（按索引规模定档），是合法语义
+    #[serde(default)]
+    pub ef_search: Option<usize>,
+}
+
+impl Default for RepoWikiHnswConfig {
+    fn default() -> Self {
+        // 与 L5 `HnswConfig::default()` 逐字段同值（契约测试组 1 锁定）
+        Self {
+            max_nb_connection: 16,
+            max_elements: 10_000,
+            max_layer: 16,
+            ef_construction: 200,
+            ef_search: None,
+        }
+    }
+}
+
+/// L10 侧混合检索 RRF 参数段 —— 线格式与 L5 `repo_wiki::search::HybridSearchConfig` 同构。
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(default)]
+pub struct RepoWikiHybridSearchConfig {
+    /// RRF 参数 k（默认 60；k 越大对低排名越宽容）
+    pub rrf_k: usize,
+    /// dense 检索权重（默认 1.0）
+    pub dense_weight: f32,
+    /// sparse 检索权重（默认 1.0）
+    pub sparse_weight: f32,
+}
+
+impl Default for RepoWikiHybridSearchConfig {
+    fn default() -> Self {
+        // 与 L5 `HybridSearchConfig::default()` 逐字段同值（契约测试组 1 锁定）
+        Self {
+            rrf_k: 60,
+            dense_weight: 1.0,
+            sparse_weight: 1.0,
+        }
+    }
+}
+
+/// L5 工作流端口资源界配置（P1：把 `WorkflowPortConfig` 的 10 个字段提升为可配置）。
+///
+/// # WHY 只这 10 项 + `cpu_chunk_size`
+/// 它们一一映射到 `repo_wiki::workflow::WorkflowPortConfig`；
+/// `cpu_task_kind` 是计算面归因键（非用户可调项）不进配置段，保持 L5 默认
+/// `TaskKind::Generic`。P5（B-3）的 `max_retry_budget` / `idempotency_enabled`
+/// 仍未落地，本段**不**预留占位字段——空占位即死配置。
+/// `cpu_chunk_size` 于 W-V8 P3（ADR-370）落地：它是唯一必须由 L10 暴露、才能让
+/// 「分块执行体已注册」这件事真正可配的开关。
+///
+/// # 默认值口径
+/// 与 L5 `WorkflowPortConfig::default()` 同值（启动间隔 `0` = 只限并发不限间隔、
+/// `aging_tick_threshold = 256`），使「配置面收敛」不改变未显式配置用户的运行时行为。
+///
+/// # 例外：`run_timeout_ms` 默认 **900_000（900s）**，不是 L5 库默认 300_000
+/// 重构前生产在 `composition.rs` 硬编码 `WORKFLOW_RUN_TIMEOUT = 900s`（等待上限
+/// `WORKFLOW_WAIT_TIMEOUT = 900s + 30s 宽限 = 930s`）。若默认取 L5 库值 300s，
+/// CI 评估（`chimera evolve` 跑 `cargo test`）的运行级 deadline 会从 900s 缩到
+/// 300s —— 一次静默的行为回归。故本段默认钉住**生产基线**，契约测试组 1 亦按
+/// 生产基线断言（而非与 `WorkflowPortConfig::default()` 对拍）。
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(default)]
+pub struct WorkflowConfig {
+    /// 有界 RunRegistry 容量（满载拒绝新提交 = 显式背压）
+    pub max_runs: usize,
+    /// 全局在飞节点窗口上限
+    pub max_parallel: usize,
+    /// 运行级绝对 deadline（毫秒；默认 900_000 = 重构前生产硬编码的 900s）
+    pub run_timeout_ms: u64,
+    /// DbRead 并发上限
+    pub db_read_concurrency: usize,
+    /// Cpu 并发上限
+    pub cpu_concurrency: usize,
+    /// Io 并发上限
+    pub io_concurrency: usize,
+    /// Subprocess 并发上限
+    pub subprocess_concurrency: usize,
+    /// Io 相邻启动最小间隔（毫秒；`0` = 只限并发、不限启动间隔）
+    pub io_start_interval_ms: u64,
+    /// Subprocess 相邻启动最小间隔（毫秒；`0` = 只限并发、不限启动间隔）
+    pub subprocess_start_interval_ms: u64,
+    /// 优先级就绪队列防饥饿阈值（调度循环轮数；`0` = 关闭）
+    pub aging_tick_threshold: u64,
+    /// CPU 节点分块的工作单元上限（**默认 `0` = 不分块**，W-V8 P3 / ADR-370）
+    ///
+    /// # WHY 默认 0
+    /// `0` 时 L5 driver 走**单闭包**路径，与本字段引入前逐字等价（零行为变更）。
+    /// `> 0` 时该 kind 必须已注册分块执行体，否则 L5 分派面 fail-closed 拒绝
+    /// （稳定前缀 `CHUNKED_HANDLER_MISSING_PREFIX`）——不静默回退单闭包。
+    ///
+    /// # 旧配置兼容
+    /// 结构体级 `#[serde(default)]` 已覆盖缺省字段，旧 `omega.yaml` 缺本键时取 0；
+    /// 字段级 `#[serde(default)]` 显式再钉一次，避免未来去掉容器级属性时静默变成
+    /// 「缺键即反序列化失败」。
+    #[serde(default)]
+    pub cpu_chunk_size: usize,
+}
+
+impl Default for WorkflowConfig {
+    fn default() -> Self {
+        // 与 L5 `WorkflowPortConfig::default()` 逐字段同值，**唯一例外**是
+        // `run_timeout_ms`：生产基线是重构前 `composition.rs` 的
+        // `WORKFLOW_RUN_TIMEOUT = 900s`，不是 L5 库默认 300s（见结构体文档）。
+        Self {
+            max_runs: 64,
+            max_parallel: 8,
+            run_timeout_ms: 900_000,
+            db_read_concurrency: 8,
+            cpu_concurrency: 8,
+            io_concurrency: 8,
+            subprocess_concurrency: 4,
+            io_start_interval_ms: 0,
+            subprocess_start_interval_ms: 0,
+            aging_tick_threshold: 256,
+            // 0 = 不分块：默认配置与本字段引入前逐字等价（单闭包路径）
+            cpu_chunk_size: 0,
         }
     }
 }
@@ -585,6 +905,28 @@ pub struct ToolPolicyConfig {
     /// 规则表,声明顺序即优先序(先命中先裁决)
     #[serde(default)]
     pub rules: Vec<ToolPolicyRuleDef>,
+    /// 跨执行面预算仲裁面总池(ADR-333 D2):Some(t) 且 t>0 = 装配期注入
+    /// `BudgetArbiter`(全局在飞预算总池,fail-open,不做拒绝判定);
+    /// None 或 0 = 禁用 = 现状零行为变化。装配期能力面,非运行时开关
+    /// (ADR-034 灰度=能力场精神)。
+    #[serde(default)]
+    pub arbiter_total: Option<usize>,
+    /// 共享预算模式；缺省 Observe，保持旧 arbiter_total 配置 fail-open。
+    #[serde(default)]
+    pub arbiter_mode: ToolBudgetMode,
+}
+
+/// 共享执行预算的装配模式。
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolBudgetMode {
+    /// 不装配、不计数、不拒绝。
+    Off,
+    /// 装配并计数；饱和放行，保持旧行为。
+    #[default]
+    Observe,
+    /// 装配并计数；饱和显式 Overloaded，不无限排队。
+    Apply,
 }
 
 impl Default for ToolPolicyConfig {
@@ -592,6 +934,8 @@ impl Default for ToolPolicyConfig {
         Self {
             default_action: ToolPolicyAction::Allow,
             rules: Vec::new(),
+            arbiter_total: None,
+            arbiter_mode: ToolBudgetMode::Observe,
         }
     }
 }
@@ -960,6 +1304,11 @@ mod tests {
         assert!(
             cfg.tool_policy.rules.is_empty(),
             "tool_policy.rules 缺省必须为空"
+        );
+        // ADR-333 D2:仲裁面默认禁用(opt-in),缺省 None = 现状零行为变化
+        assert!(
+            cfg.tool_policy.arbiter_total.is_none(),
+            "tool_policy.arbiter_total 缺省必须为 None"
         );
         assert!(cfg.evolution.enabled, "evolution.enabled = true");
         assert!(

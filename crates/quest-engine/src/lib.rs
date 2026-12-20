@@ -2,7 +2,7 @@
 //! LAYER:    L9
 //! ROLE:     长期任务引擎 — Quest 分解、检查点持久化与思考模式治理
 //! BACKEND:  fs
-//! PRODUCERS: 12 CheckpointLoaded,CheckpointSaved,CoordinationRatioReported,ExecutionCompleted,NexusStateChanged…
+//! PRODUCERS: 13 CheckpointLoaded,CheckpointSaved,CoordinationRatioReported,ExecutionCompleted,NexusStateChanged…
 //! CONSUMERS: 2 chimera-cli,nexus-app-server
 //! MATURITY: TRUE
 //! CRATE-CONTRACT END
@@ -13,11 +13,11 @@
 //!
 //! # 核心职责
 //! - 从 `UserIntent` 分解任务图(DAG),校验无环后创建 Quest
-//! - 维护 Task 状态机(Pending→Running→Completed/Failed),广播进度事件
+//! - 维护 Task 状态机(Pending→Running→Completed/Failed/Cancelled),广播进度事件
 //! - TTG 自动思考模式治理:基于 Quest 复杂度与 DECB 预算档位自动选择 Fast/Standard/Deep
 //! - 模式切换通过 EventBus 发布 ThinkingModeSwitched 事件,供 Parliament 等下游订阅
-//! - 完成 Quest 时广播 ExecutionCompleted 事件
-//! - LHQP 检查点持久化:Quest 状态序列化为 MessagePack 落盘,崩溃后可恢复
+//! - 完成 Quest 时广播 ExecutionCompleted 与 QuestCompleted 终态事件(双写兼容期)
+//! - LHQP 检查点持久化:Quest 状态序列化为 MessagePack 落盘,崩溃后可恢复;保存后回写 `checkpoint_id`
 //!
 //! # 快速示例
 //! ```
@@ -64,13 +64,15 @@ pub mod metrics_sync;
 pub mod search_tree;
 
 // P3-T13c: Loop 终止记分卡（v4.0 WI-32:收敛×边际×配额三维打分）
+pub mod runtime;
 pub mod scorecard;
 /// P1-1: NexusStateChanged EventBus 适配器(L1 Core 深度优化,依赖倒置接线)
+pub mod security;
+pub mod state;
 pub mod state_listener;
 pub mod trajectory_exporter;
 pub mod ttg;
 pub mod types;
-pub mod wal;
 
 // === 关键类型重导出,简化外部导入 ===
 pub use arbitration::ArbitrationLayer;
@@ -96,6 +98,14 @@ pub use coordination_metrics::{
 };
 pub use engine::QuestEngine;
 pub use error::QuestError;
+pub use runtime::{
+    spawn_quest_lifecycle_bridge, spawn_quest_lifecycle_bridge_with_policy,
+    spawn_quest_lifecycle_bridge_with_ports, ExperienceCardSource, QuestLoopHandles, QuestRuntime,
+    QuestRuntimeConfig, QuestRuntimePorts, RuntimeStats, StopContext, StopDecision, StopPolicyPort,
+};
+pub use state::{
+    QuestLifecycleState, QuestSlot, TerminalEmissionState, TerminalEventKind, TerminalReason,
+};
 // Phase 9 §14.2: 长任务地图公开 API 重导出
 pub use long_task_map::{
     ExternalStorage, InMemoryExternalStorage, LongTaskMap, NodeStatus, StepResult, TaskEdge,
@@ -114,6 +124,8 @@ pub use metrics_sync::{
 };
 // P1-1: NexusState 状态变更 → NexusStateChanged 事件适配器
 pub use state_listener::{BusStateChangeListener, STATE_LISTENER_SOURCE};
+// W2-A(P-1): SandboxViolation L9 订阅载体 —— 打标计数面 + 订阅任务
+pub use security::{SecurityViolationFlags, SecurityViolationSink};
 // P4-W16.1.3: Quest 轨迹导出器类型重导出(供 L5 omega-learner / L9 efficiency-monitor 使用)
 pub use trajectory_exporter::{
     export_trajectory, export_trajectory_from_quest, ContextSummary, QuestTrajectory, TaskProgress,
