@@ -179,7 +179,7 @@ jobs:
   # Linux CI 承担。产物只做交叉比对不上传 Release(checksums.txt 断言 5 平台
   # 5 条目,上传会破坏该门禁)。
   #
-  # 交叉验证原理:nexus-core 的 `crossbuild_marker_output` 测试在两种
+  # 交叉验证原理:nexus-compute 的 `crossbuild_marker_output` 测试在两种
   # RUSTFLAGS 下分别输出 Deterministic/Audit 两模式的 reduce 位模式
   # (REDUCE_CROSSBUILD_ 前缀行)。跨构建逐位一致的契约属于 Audit 模式
   # (ADR-102:Deterministic 仅承诺 1e-6 容差——其块内 iter().sum() 被 LLVM
@@ -228,7 +228,7 @@ jobs:
         env:
           RUSTFLAGS: '-C target-cpu=x86-64-v3'
         run: |
-          cargo test --release -p nexus-core crossbuild_marker_output -- --nocapture \
+          cargo test --release -p nexus-compute crossbuild_marker_output -- --nocapture \
             | grep 'REDUCE_CROSSBUILD_audit' > /tmp/reduce-v3.txt
           cat /tmp/reduce-v3.txt
 
@@ -248,7 +248,7 @@ jobs:
         env:
           RUSTFLAGS: '-C target-cpu=native'
         run: |
-          cargo test --release -p nexus-core crossbuild_marker_output -- --nocapture \
+          cargo test --release -p nexus-compute crossbuild_marker_output -- --nocapture \
             | grep 'REDUCE_CROSSBUILD_audit' > /tmp/reduce-native.txt
           cat /tmp/reduce-native.txt
 
@@ -268,7 +268,7 @@ jobs:
   test:
     name: Test (ubuntu-latest)
     runs-on: ubuntu-latest
-    timeout-minutes: 30  # WHY: workspace 全量测试典型 5-12min,30min 兜底防卡死
+    timeout-minutes: 60  # WHY: workspace 全量测试冷缓存下编译+运行可超 30min，60min 兜底防冷启误杀（2026-12-20 实测 30m 超时）
     # WHY: 仅 tag 推送时触发测试,避免 workflow_dispatch 调试时重复跑全量测试
     if: startsWith(github.ref, 'refs/tags/v')
     # WHY: sccache 加速发布前全量测试编译(与 ci.yml check job 共享缓存)
