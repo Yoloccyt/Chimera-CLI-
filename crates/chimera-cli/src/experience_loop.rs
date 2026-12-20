@@ -352,7 +352,13 @@ async fn spawn_bus_sidecars(
         }
     }));
 
-    attach_observability(&nexus_bus, prometheus_enabled, l5_source, scheduler, &mut handles);
+    attach_observability(
+        &nexus_bus,
+        prometheus_enabled,
+        l5_source,
+        scheduler,
+        &mut handles,
+    );
     handles.push(quest_engine::spawn_metrics_subscriber(
         Arc::clone(&engine),
         &nexus_bus,
