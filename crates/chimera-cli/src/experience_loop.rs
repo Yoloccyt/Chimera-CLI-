@@ -306,6 +306,7 @@ pub async fn spawn_experience_loop_with_scheduler(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn spawn_bus_sidecars(
     nexus_bus: EventBus,
     engine: Arc<QuestEngine>,
