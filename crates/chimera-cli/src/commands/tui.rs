@@ -316,13 +316,16 @@ pub async fn execute_with_ctx(
     ));
 
     // §16.1 L9 组件装配(Phase 10 审计修复 Wave 2):Ambient Mode 后台常驻订阅器 +
-    // Quest 生命周期组件桥。WHY 抽成 spawn_l9_sidecars：本函数是组合根装配序列，
-    // 直接内联已把长度顶到 §6.1 的 200 行红线；这两条链路自成一组（只依赖 bus+engine），
-    // 移出后调用处一眼可读，句柄仍由本作用域持有到函数结束。
+    // Quest 生命周期组件桥。R3-W1：运行时所有权归 AppContext（幂等共享）——
+    // 传 TUI 带检查点能力的引擎视图（与 ctx.engine 浅共享状态，Ambient 检查点可用）。
     let card_bus = experience_loop_handles
         .as_ref()
         .map(|handles| Arc::clone(&handles.card_bus));
-    let _runtime = spawn_l9_sidecars(&bus, &engine, card_bus);
+    let _runtime = ctx.ensure_quest_runtime(
+        Arc::clone(&engine),
+        quest_engine::QuestRuntimeConfig::default(),
+        crate::composition::default_quest_runtime_ports(card_bus),
+    );
 
     // Concord W10 T10.2(ADR-082):启动协议握手应答器 — 响应 TUI 启动时
     // 发布的 TuiHello,协商兼容级别并回 TuiHelloAck(SEC-4 一次性);
@@ -407,7 +410,11 @@ async fn execute_protocol_tui(
 
     // 复用组合根共享引擎视图（浅 Clone 共享 Quest 注册表与 EventBus），不再新建空状态源。
     let engine = Arc::new(ctx.engine.clone());
-    let _runtime = spawn_l9_sidecars(&bus, &engine, None);
+    let _runtime = ctx.ensure_quest_runtime(
+        Arc::clone(&engine),
+        quest_engine::QuestRuntimeConfig::default(),
+        crate::composition::default_quest_runtime_ports(None),
+    );
     let mut handles = RuntimeHandles {
         control: Some(quest_engine::spawn_control_subscriber(
             Arc::clone(&engine),
@@ -424,31 +431,6 @@ async fn execute_protocol_tui(
     handles.abort_all();
     tracing::info!("TUI 协议模式退出");
     run_result
-}
-
-/// §16.1 L9 组件装配(Phase 10 审计修复 Wave 2)——Ambient 常驻订阅器 + Quest 生命周期桥。
-///
-/// 1. Ambient Mode 后台常驻订阅器(资源看门狗/记忆整理/检查点调度,
-///    BudgetExceeded/ResourceRecovered/CheckpointSaved 双通道;NoopTidyHook
-///    默认——真实记忆整理由 mlc-engine 接线方注入,依赖倒置先例)。
-/// 2. Quest 生命周期组件桥:QuestCreated/Progress/Completed 事件驱动
-///    LongTaskMap + SearchTreeManager + LongTermCreditAssigner 真实运行。
-///
-/// WHY 返回句柄而不是在函数内丢弃:`execute_with_ctx` 必须把这两条后台链路的绑定
-/// 存活到函数结束(进程 teardown 语义),句柄若在 helper 内被 drop 就提前撤销了该承诺。
-/// WHY 两条链路都在此同步订阅后再 spawn:§4.4 红线 #3(broadcast 不缓存历史,
-/// `subscribe()` 必须先于 `tokio::spawn()`,否则启动瞬间的事件静默丢失)。
-fn spawn_l9_sidecars(
-    bus: &event_bus::EventBus,
-    engine: &Arc<quest_engine::QuestEngine>,
-    card_bus: Option<Arc<event_bus::ExperienceCardBus>>,
-) -> quest_engine::QuestRuntime {
-    quest_engine::QuestRuntime::start_with_ports(
-        bus.clone(),
-        Arc::clone(engine),
-        quest_engine::QuestRuntimeConfig::default(),
-        crate::composition::default_quest_runtime_ports(card_bus),
-    )
 }
 
 /// v3-engine M2(ADR-061):CLI flag 优先,设置 env var 让 TuiApp 在渲染时
@@ -557,7 +539,7 @@ async fn build_data_pipeline(
 ///
 /// WHY 抽成函数而非内联在 `execute_with_ctx`：后者是组合根装配序列，物理行数本就贴着
 /// §6.1 的 200 行红线走，把通道对与它的三条 WHY 内联进去即越线（本批实测 195 → 205）；
-/// 与同文件 `build_overwindow_handle` / `spawn_l9_sidecars` 的既有处置一致——装配步骤
+/// 与同文件 `build_overwindow_handle` 的既有处置一致——装配步骤
 /// 各自成函数，调用处一眼可读。
 ///
 /// WHY 必须在 `app.run()` 之前调用：若晚于帧循环启动，任务侧发来的请求在本帧取不到，
@@ -701,6 +683,30 @@ mod tests {
             saw_checkpoint_saved,
             "CheckpointSaved 应在组合根共享 bus 上可见(检查点事件流不落私有总线)"
         );
+    }
+
+    /// R3-W1：TUI 派生检查点引擎视图与 AppContext 共享同一运行时（不另起第二份）。
+    #[tokio::test]
+    async fn tui_runtime_is_owned_by_app_context_and_shared() {
+        let ctx = composition::build(&ChimeraConfig::default()).expect("装配应成功");
+        let tmp = tempfile::tempdir().expect("临时检查点目录应可创建");
+        let (engine, control_handle) = assemble_quest_stack(&ctx, tmp.path().to_path_buf());
+        let first = ctx.ensure_quest_runtime(
+            Arc::clone(&engine),
+            quest_engine::QuestRuntimeConfig::default(),
+            composition::default_quest_runtime_ports(None),
+        );
+        let second = ctx.ensure_quest_runtime(
+            Arc::new(ctx.engine.clone()),
+            quest_engine::QuestRuntimeConfig::default(),
+            composition::default_quest_runtime_ports(None),
+        );
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "TUI 检查点视图与组合根引擎视图共享同一状态，不得启动第二份运行时"
+        );
+        assert!(first.handle_count() >= 1);
+        control_handle.abort();
     }
 
     /// M9 源码守卫:tui.rs **生产代码段**(#[cfg(test)] 模块之前、剥除行注释后)

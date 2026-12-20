@@ -484,8 +484,8 @@ pub async fn execute_with_ctx(
     let bus = &ctx.bus;
     let engine = &ctx.engine;
     // 无头单次运行也使用同一 L9 生命周期桥；Ambient 留给长驻 TUI/宿主。
-    let _l9_runtime = quest_engine::QuestRuntime::start_with_ports(
-        bus.clone(),
+    // R3-W1：运行时所有权归 AppContext（幂等共享，命令层不再直启 QuestRuntime）。
+    let _l9_runtime = ctx.ensure_quest_runtime(
         std::sync::Arc::new(engine.clone()),
         quest_engine::QuestRuntimeConfig {
             ambient: false,
@@ -848,6 +848,36 @@ mod tests {
         assert!(
             saw_quest_created,
             "QuestCreated 应在组合根共享 bus 上可见（命令不再自建私有 bus）"
+        );
+    }
+
+    /// R3-W1：run 不再自建 QuestRuntime，运行时收归 AppContext 并幂等共享。
+    #[tokio::test]
+    async fn run_reuses_context_owned_quest_runtime() {
+        let ctx = composition::build(&ChimeraConfig::default()).expect("装配应成功");
+        let perm = PermissionCtx::default();
+        let gate = PermissionGate::new(false);
+        execute_with_ctx(&ctx, "分析依赖并给出优化建议", false, &gate, &perm, false)
+            .await
+            .expect("run 正常路径应成功");
+        let owned = ctx
+            .quest_runtime()
+            .expect("run 必须经 AppContext::ensure_quest_runtime 持有运行时");
+        assert!(
+            owned.handle_count() >= 1,
+            "run 的运行时必须已启动生命周期桥"
+        );
+        let again = ctx.ensure_quest_runtime(
+            std::sync::Arc::new(ctx.engine.clone()),
+            quest_engine::QuestRuntimeConfig {
+                ambient: false,
+                lifecycle_bridge: true,
+            },
+            composition::default_quest_runtime_ports(None),
+        );
+        assert!(
+            std::sync::Arc::ptr_eq(&owned, &again),
+            "再次 ensure 必须返回 run 使用的同一运行时（无第二份实例）"
         );
     }
 

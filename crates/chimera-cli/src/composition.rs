@@ -1237,6 +1237,15 @@ pub struct AppContext {
     pub strategy_cap: Option<Arc<parliament::StrategyCapGuard>>,
     /// 组合根后台任务句柄（策略封顶订阅器等；与既有 handles 同生命周期语义）。
     pub background_tasks: Vec<tokio::task::JoinHandle<()>>,
+    /// 进程内唯一的 L9 无头运行时（首次 `ensure_quest_runtime` 调用时由组合根启动并缓存）。
+    ///
+    /// WHY 收归 AppContext（R3-W1）：run / TUI / app-server 三入口此前各自
+    /// `QuestRuntime::start_with_ports` 启动一份运行时；入口虽互斥，但运行时所有权分散在
+    /// 命令层。由组合根持有后入口只取用同一实例，进程内不再存在第二份生命周期桥/Ambient
+    /// 订阅（G-176 守卫命令层不得直启）。
+    quest_runtime: OnceLock<Arc<quest_engine::QuestRuntime>>,
+    /// 首次启动运行时所用配置（二次请求不一致时仅 warn；不随二次请求变化）。
+    quest_runtime_config: OnceLock<quest_engine::QuestRuntimeConfig>,
 }
 
 // 编译期断言：AppContext 必须可跨任务共享（防止未来 spawn 才暴露 !Send/!Sync）。
@@ -1244,6 +1253,60 @@ const _: fn() = || {
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<AppContext>();
 };
+
+impl AppContext {
+    /// 启动或复用进程内唯一的 L9 无头运行时（幂等）。
+    ///
+    /// # 参数
+    /// - `engine`：运行时观察的引擎视图。TUI 普通模式传带检查点能力的派生视图
+    ///   （`with_checkpoint_capability` 与原 `ctx.engine` 浅共享状态，保留 Ambient 检查点能力）；
+    ///   其余入口传 `ctx.engine` 的浅克隆视图（`Arc::new(ctx.engine.clone())`）。
+    /// - `config` / `ports`：仅在**首次**调用生效（三入口进程内互斥，正常路径只会有一次首调）；
+    ///   后续调用返回同一 `Arc`，配置不一致时 `warn!` 不二次启动。
+    ///
+    /// # 运行时要求
+    /// 必须在 tokio runtime 上下文中调用（内部 `tokio::spawn` 生命周期桥/Ambient 任务）。
+    ///
+    /// # 所有权
+    /// 返回的 `Arc<QuestRuntime>` 与 `AppContext` 共享强引用；全部 drop 时
+    /// `QuestRuntime::drop` 触发 `shutdown()`。需要等待退出时用 `shutdown_and_wait`。
+    #[must_use]
+    pub fn ensure_quest_runtime(
+        &self,
+        engine: Arc<quest_engine::QuestEngine>,
+        config: quest_engine::QuestRuntimeConfig,
+        ports: quest_engine::QuestRuntimePorts,
+    ) -> Arc<quest_engine::QuestRuntime> {
+        if let Some(existing) = self.quest_runtime.get() {
+            if let Some(&started) = self.quest_runtime_config.get() {
+                if started != config {
+                    tracing::warn!(
+                        ?config,
+                        ?started,
+                        "QuestRuntime 已启动；忽略不一致的配置请求（首次调用配置生效）"
+                    );
+                }
+            }
+            return Arc::clone(existing);
+        }
+        let runtime = self.quest_runtime.get_or_init(|| {
+            let _ = self.quest_runtime_config.set(config);
+            Arc::new(quest_engine::QuestRuntime::start_with_ports(
+                self.bus.clone(),
+                engine,
+                config,
+                ports,
+            ))
+        });
+        Arc::clone(runtime)
+    }
+
+    /// 已启动的 L9 无头运行时句柄（未调用过 `ensure_quest_runtime` 时为 `None`；诊断/测试用）。
+    #[must_use]
+    pub fn quest_runtime(&self) -> Option<Arc<quest_engine::QuestRuntime>> {
+        self.quest_runtime.get().map(Arc::clone)
+    }
+}
 
 /// 工具运行时策略 — 组合根从声明式配置源派生的 execpolicy 规则集与默认动作
 ///
@@ -1648,6 +1711,8 @@ pub fn build_with_sharding(
         _evolution_orchestrator_placeholder: std::marker::PhantomData,
         strategy_cap,
         background_tasks,
+        quest_runtime: OnceLock::new(),
+        quest_runtime_config: OnceLock::new(),
     })
 }
 
@@ -2001,8 +2066,16 @@ pub fn default_quest_runtime_ports(
 /// **best-effort 可观测**（replay 能力降级，但 turn 不失败）。
 pub async fn build_app_server(ctx: AppContext) -> AppServer {
     let ports = default_quest_runtime_ports(None);
-    let backend = Box::new(QuestBackend::with_engine_and_ports(
-        ctx.engine, ctx.bus, ports,
+    // R3-W1：运行时所有权归 AppContext（幂等共享，进程内唯一）。
+    // WHY 先 ensure 再 move：ensure 借用 &ctx 启动/取回 Arc；随后 engine/bus 移入后端，
+    // 后端持有同一 Arc（不再经 with_engine_and_ports 自启第二份运行时）。
+    let runtime = ctx.ensure_quest_runtime(
+        Arc::new(ctx.engine.clone()),
+        quest_engine::QuestRuntimeConfig::default(),
+        ports,
+    );
+    let backend = Box::new(QuestBackend::with_engine_and_shared_runtime(
+        ctx.engine, ctx.bus, runtime,
     ));
     let store_dir = session_store_dir();
     match session_store::CbmrWriter::open(session_store::StoreConfig::with_dir(&store_dir)).await {
@@ -2315,6 +2388,45 @@ mod tests {
         let ctx = build(&cfg).expect("装配应成功");
         assert!(ctx.strategy_cap.is_some());
         assert_eq!(ctx.background_tasks.len(), 1);
+    }
+
+    /// R3-W1：AppContext 持有进程内唯一 QuestRuntime（幂等共享，不重复启动）。
+    #[tokio::test]
+    async fn composition_quest_runtime_is_shared_single_instance() {
+        let ctx = build(&ChimeraConfig::default()).expect("装配应成功");
+        assert!(ctx.quest_runtime().is_none(), "未取用时不得急切启动运行时");
+        let first = ctx.ensure_quest_runtime(
+            Arc::new(ctx.engine.clone()),
+            quest_engine::QuestRuntimeConfig::default(),
+            default_quest_runtime_ports(None),
+        );
+        let second = ctx.ensure_quest_runtime(
+            Arc::new(ctx.engine.clone()),
+            quest_engine::QuestRuntimeConfig {
+                ambient: false,
+                lifecycle_bridge: true,
+            },
+            quest_engine::QuestRuntimePorts::default(),
+        );
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "重复 ensure 必须返回同一运行时实例（首次配置生效，不二次启动）"
+        );
+        assert!(
+            first.handle_count() >= 1,
+            "默认运行时至少持有生命周期桥后台任务"
+        );
+        let owned = ctx
+            .quest_runtime()
+            .expect("ensure 后 AppContext 必须持有运行时");
+        assert!(Arc::ptr_eq(&first, &owned));
+        assert!(
+            first
+                .shutdown_and_wait(std::time::Duration::from_secs(1))
+                .await,
+            "shutdown_and_wait 应能在超时内等待后台任务退出"
+        );
+        assert_eq!(first.handle_count(), 0);
     }
 
     /// WI-D1 验收：启用且默认 5 provider（去重 >=2）→ Some(去重名列表)。

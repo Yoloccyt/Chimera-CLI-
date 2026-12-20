@@ -43,7 +43,10 @@ pub trait ExperienceCardSource: Send + Sync {
 }
 
 /// 无头运行时启动选项。
-#[derive(Debug, Clone, Copy)]
+///
+/// R3-W1：派生 `PartialEq, Eq` 供组合根 `AppContext::ensure_quest_runtime` 校验
+/// 二次调用请求的配置是否与首次一致（不一致仅 warn，不二次启动）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct QuestRuntimeConfig {
     /// 是否启动 Ambient 后台订阅者。
     pub ambient: bool,

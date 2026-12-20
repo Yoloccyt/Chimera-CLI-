@@ -28,10 +28,13 @@ pub struct QuestBackend {
     /// 事件总线（引擎广播 QuestCreated 等）
     _bus: EventBus,
     /// L9 无头运行时；无 tokio 上下文时延迟为空。
-    _runtime: Option<QuestRuntime>,
+    ///
+    /// R3-W1：类型改为 `Arc<QuestRuntime>`，使组合根可将同一运行时注入
+    /// （`with_engine_and_shared_runtime`），进程内不再启动第二份。
+    _runtime: Option<Arc<QuestRuntime>>,
 }
 
-fn try_start_runtime(bus: &EventBus, engine: &QuestEngine) -> Option<QuestRuntime> {
+fn try_start_runtime(bus: &EventBus, engine: &QuestEngine) -> Option<Arc<QuestRuntime>> {
     try_start_runtime_with_ports(bus, engine, QuestRuntimePorts::default())
 }
 
@@ -39,14 +42,14 @@ fn try_start_runtime_with_ports(
     bus: &EventBus,
     engine: &QuestEngine,
     ports: QuestRuntimePorts,
-) -> Option<QuestRuntime> {
+) -> Option<Arc<QuestRuntime>> {
     tokio::runtime::Handle::try_current().is_ok().then(|| {
-        QuestRuntime::start_with_ports(
+        Arc::new(QuestRuntime::start_with_ports(
             bus.clone(),
             Arc::new(engine.clone()),
             QuestRuntimeConfig::default(),
             ports,
-        )
+        ))
     })
 }
 
@@ -81,7 +84,11 @@ impl QuestBackend {
         }
     }
 
-    /// 新建后端并注入 L9 运行时端口（生产组合根路径）。
+    /// 新建后端并注入 L9 运行时端口（独立使用场景：自启一份运行时）。
+    ///
+    /// WHY 组合根路径不再使用本构造器：R3-W1 起进程内唯一运行时由 `AppContext`
+    /// 持有（`ensure_quest_runtime`），经 [`Self::with_engine_and_shared_runtime`] 注入；
+    /// 本构造器仅保留给未接入组合根的独立宿主/测试。
     #[must_use]
     pub fn with_engine_and_ports(
         engine: QuestEngine,
@@ -93,6 +100,23 @@ impl QuestBackend {
             engine,
             _bus: bus,
             _runtime: runtime,
+        }
+    }
+
+    /// 新建后端并注入组合根持有的**共享** L9 运行时（不再自启第二份）。
+    ///
+    /// WHY：R3 起运行时所有权归 L10 组合根（`AppContext::ensure_quest_runtime`）；
+    /// 后端仅持有 `Arc` 保活（最后一个强引用释放时 `QuestRuntime::drop` 触发 shutdown）。
+    #[must_use]
+    pub fn with_engine_and_shared_runtime(
+        engine: QuestEngine,
+        bus: EventBus,
+        runtime: Arc<QuestRuntime>,
+    ) -> Self {
+        Self {
+            engine,
+            _bus: bus,
+            _runtime: Some(runtime),
         }
     }
 }
@@ -208,5 +232,42 @@ mod tests {
         let backend = QuestBackend::new(bus);
         let r = backend.interrupt_turn(&TurnId::new("turn-1")).await;
         assert!(r.is_ok());
+    }
+
+    /// R3-W1：注入组合根共享运行时后，QuestBackend 不得再自启第二份。
+    #[tokio::test]
+    async fn shared_runtime_injected_without_second_start() {
+        let bus = EventBus::new();
+        let engine = QuestEngine::new(bus.clone());
+        let runtime = Arc::new(QuestRuntime::start_with_ports(
+            bus.clone(),
+            Arc::new(engine.clone()),
+            QuestRuntimeConfig::default(),
+            QuestRuntimePorts::default(),
+        ));
+        let before = runtime.handle_count();
+        assert!(before > 0, "共享运行时必须持有后台任务");
+        let backend =
+            QuestBackend::with_engine_and_shared_runtime(engine.clone(), bus, Arc::clone(&runtime));
+        assert_eq!(
+            runtime.handle_count(),
+            before,
+            "注入共享运行时后句柄数不得翻倍（无第二份 QuestRuntime）"
+        );
+        let thread = Thread::new(
+            ThreadId::new("goal-shared::run-1"),
+            "goal-shared",
+            "run-1",
+            1,
+        );
+        let input = UserInput {
+            text: "共享运行时验证".into(),
+            extras: None,
+        };
+        backend
+            .submit_turn(&thread, &TurnId::new("turn-shared"), &input)
+            .await
+            .expect("共享运行时下真实引擎仍应可驱动");
+        assert_eq!(engine.list_quests().len(), 1, "Quest 必须对共享引擎可见");
     }
 }
