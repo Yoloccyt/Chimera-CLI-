@@ -92,8 +92,8 @@ pub struct QuestEngine {
     pending_samples: Arc<DashMap<String, PendingCoordSample>>,
     /// 卫星态注册表(quest_id → 最新组件态快照,卫星态接线工作包)
     ///
-    /// WHY 内存注册表而非直通组件:搜索树/任务地图由上游桥(chimera-cli
-    /// quest_loop)持有运行态,引擎只承载"最新快照"两个字段——
+    /// WHY 内存注册表而非直通组件:搜索树/任务地图由上游桥(quest-engine::runtime)
+    /// 持有运行态,引擎只承载"最新快照"两个字段——
     /// **写侧**:`set_satellite_state`(桥每次 record_step 后更新);
     /// **读侧**:`save_checkpoint` 读取并随主检查点同刻落盘(载荷富化,
     /// durability 语义不变),`satellite_state`(恢复路径读回)。

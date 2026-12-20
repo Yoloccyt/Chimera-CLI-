@@ -57,10 +57,11 @@ pub enum QuestError {
     #[error("checkpoint not found: {0}")]
     CheckpointNotFound(String),
 
-    /// WAL(写前日志)错误 — append/commit/recover 失败(P2-W7.2.4)
+    /// WAL(写前日志)错误变体 — 兼容保留（R3 注释纠偏）
     ///
-    /// WHY 独立变体:WAL 错误需与普通 CheckpointSaveFailed 区分,
-    /// 便于调用方针对性处理(如重试 WAL append 而非整个 save 流程)
+    /// WAL 已按 ADR-400 D3 退役（`wal.rs` 物理删除、`CheckpointWal` 无生产产出点）；
+    /// 该变体保留仅为兼容既有 `match` 臂，新代码不再产生，应改用
+    /// `CheckpointSaveFailed`/`CheckpointReadFailed`。
     #[error("wal error: {0}")]
     WalError(String),
 

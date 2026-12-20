@@ -7,9 +7,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use event_bus::{EventBus, EventReceiver};
+use nexus_contracts::safety::errors::{Recoverable, RecoveryStrategy};
 use nexus_contracts::{MultimodalInput, TaskStatus, UserIntent};
 use nexus_events::{NexusEvent, QuestStatus};
-use nexus_contracts::safety::errors::{Recoverable, RecoveryStrategy};
 use quest_engine::{QuestEngine, QuestError};
 use tempfile::tempdir;
 use tokio::sync::Barrier;
@@ -105,7 +105,13 @@ async fn cancel_keeps_tombstone_and_emits_both_terminal_events_once() {
     assert_eq!(
         events
             .iter()
-            .filter(|e| matches!(e, NexusEvent::QuestCompleted { status: QuestStatus::Cancelled, .. }))
+            .filter(|e| matches!(
+                e,
+                NexusEvent::QuestCompleted {
+                    status: QuestStatus::Cancelled,
+                    ..
+                }
+            ))
             .count(),
         1,
         "取消必须产生恰好一次 QuestCompleted{{Cancelled}}"
