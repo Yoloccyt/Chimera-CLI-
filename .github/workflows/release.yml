@@ -321,11 +321,14 @@ jobs:
           cargo nextest run --workspace --no-fail-fast --color never 2>&1 | tee /tmp/nextest.log
           rc=${PIPESTATUS[0]}
           if [ "$rc" -ne 0 ]; then
-            # 失败时把失败摘要写入单条 annotation（%0A 换行）与 job summary，
+            # 失败时把摘要与失败块写入单条 annotation（%0A 换行）与 job summary，
             # 避免仅剩 exit code 或受单 step 注解数量上限影响无法定位失败用例
-            summary=$(grep -aE 'FAIL \[|Summary \[|^error: ' /tmp/nextest.log | tail -60 \
+            summary=$(grep -aE 'Summary \[|^error: ' /tmp/nextest.log | tail -5 \
               | sed 's/%/%25/g' | awk 'BEGIN { ORS = "%0A" } { print }')
-            printf '::error title=nextest failures::%s\n' "$summary"
+            details=$(grep -aE -A18 '^ *FAIL \[' /tmp/nextest.log | tail -320 \
+              | sed 's/%/%25/g' | awk 'BEGIN { ORS = "%0A" } { print }')
+            printf '::error title=nextest summary::%s\n' "$summary"
+            printf '::error title=nextest failures::%s\n' "$details"
             {
               echo '### nextest failure summary'
               echo '```text'
