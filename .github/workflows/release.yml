@@ -318,11 +318,11 @@ jobs:
         shell: bash
         run: |
           set +e
-          cargo nextest run --workspace --no-fail-fast 2>&1 | tee /tmp/nextest.log
+          cargo nextest run --workspace --no-fail-fast --color never 2>&1 | tee /tmp/nextest.log
           rc=${PIPESTATUS[0]}
           if [ "$rc" -ne 0 ]; then
             # 失败时把失败摘要写入 GitHub annotation，避免仅剩 exit code 可读
-            grep -E '^ *(FAIL|Summary|error:)' /tmp/nextest.log | tail -80 | while IFS= read -r line; do
+            grep -aE 'FAIL|Summary|error:' /tmp/nextest.log | tail -80 | while IFS= read -r line; do
               printf '::error::%s\n' "$line"
             done
           fi
