@@ -9,8 +9,8 @@
 //!    生产不可达。**保留**：三态枚举完整性（删臂即把「未知」压成两态）；
 //! 2. `McpMesh` 生产构造的 `event_bus` 恒 `None` ⇒ mesh 事件零流量。**保留**：
 //!    命令面是一次性 ephemeral mesh，没有长驻订阅者，接总线等于虚构消费；
-//! 3. 审计第 6 维 `budget_discipline` 恒 NEUTRAL。**保留**，但文案必须自陈
-//!    「无载体」，不得让 NEUTRAL 被读成「预算纪律合格」。
+//! 3. 审计第 6 维 `budget_discipline` 无成本事件时返回 NEUTRAL。**保留**，
+//!    但文案必须自陈「没有证据」，不得让 NEUTRAL 被读成「预算纪律合格」。
 //!
 //! 判据分层（ADR-234）：行为断言（D1）+ 源码结构锁（D2/D3/D5）。
 
@@ -97,13 +97,18 @@ fn mcp_mesh_event_bus_none_is_deliberate() {
     }
 }
 
-/// ADR-276 D5：第 6 维必须自陈「无载体」，不得只给 NEUTRAL 数字。
+/// ADR-276 D5（A-12 后状态更新）：第 6 维无成本事件时返回 NEUTRAL，
+/// 必须自陈「没有证据」，不得让 NEUTRAL 被读成「预算纪律合格」。
 #[test]
-fn auditor_sixth_dimension_is_labelled_no_carrier() {
+fn auditor_sixth_dimension_neutral_is_evidenced_not_budget_health() {
     let src = read_src("crates/efficiency-monitor/src/auditor.rs");
     assert!(src.contains("ADR-276 D5"), "缺裁决登记标记");
     assert!(
-        src.contains("无载体"),
-        "必须显式写「无载体」—— NEUTRAL 单独出现会被读成「已评估且合格」"
+        src.contains("没有证据"),
+        "必须显式写「没有证据」—— NEUTRAL 单独出现会被读成「已评估且合格」"
+    );
+    assert!(
+        src.contains("不得被读成") && src.contains("预算纪律合格"),
+        "必须显式声明 NEUTRAL 不得读成「预算纪律合格」"
     );
 }
