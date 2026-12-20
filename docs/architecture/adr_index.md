@@ -685,3 +685,10 @@
 | ADR | 主题 | 决策 | 落地 |
 |---|---|---|---|
 | ADR-401 | L9 终态发布位图、检查点写入顺序与运行时/Hook/监控加固 | **D1** TerminalEmissionState 位图与终态事件失败补发/reconcile；**D2** legacy 先 `.sat` 后 `.bin`、schema 校验、信封 revision/位图元数据；**D3** QuestRuntimePorts 生产适配器、lag 对账、shutdown_and_wait、TUI 共享引擎；**D4** MonitorRuntime 与有界异步 JSONL；**D5** Hook bare basename 策略/直接 argv/审计补强；**D6** MAS 心跳清理、调度 replay_deterministic/plan、GEA TTL 清理；**D7** G-176 扩展 | `docs/architecture/ADR-401-l9-emission-persistence-runtime-hardening.md` |
+
+## 新增登记（2026-12-20 · L9 Quest Round 3）
+
+| ADR | 主题 | 决策 | 落地 |
+|---|---|---|---|
+| ADR-402 | L9 Round 3 边界契约与延期项裁决 | **D1** L9 固定义务/非职责与 L9→L8 允许边；**D2** 运行时所有权归 `AppContext`（`ensure_quest_runtime`）、`QuestBackend::with_engine_and_shared_runtime`、G-176 守卫；**D3** `peer_limits` 容量 1024、满表拒绝新 peer（复用 `QuotaExceeded` + `denied_peer_capacity`）、不淘汰声明；**D4** 跨层延期项（真实 L7 执行/OS 沙箱/多进程检查点/持久 outbox/legacy 退役）；**D5** 量化验收口径；**D6** 注释纠漂；**D7** 双 L9 分支收敛（round1 唯一主线、exec 不得直合） | `docs/architecture/ADR-402-l9-round3-boundary-and-deferred-adjudication.md` |
+| ADR-403 | L9 Round 3 收口：运行时所有权、调度容量与注释纠漂 | **D1** R3-W1 单运行时所有权（AppContext `OnceLock<Arc<QuestRuntime>>`）；**D2** R3-W2 `peer_limits` 容量治理（默认 1024/满表拒绝/独立计数/不淘汰）；**D3** R3-W3 注释纠漂；**D4** G-176 新守卫 + ADR/CODE_WIKI 同步；**D5** 验证与回滚（L9 1657/0/15，chimera-cli 673/0，bench-lite/覆盖率如实登记） | `docs/architecture/ADR-403-l9-round3-closure.md` |

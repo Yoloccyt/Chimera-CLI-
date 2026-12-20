@@ -758,7 +758,7 @@ L1   Core ─────── nexus-core · event-bus · nexus-events · nexus
 | **核心职责** | 多代理调度器**控制面**(纯调度,不碰工具执行):`PeerScheduler` trait 四原语 claim/renew\_lease/handoff/should\_run;`SimplePeerScheduler` 内存实现(租约表+配额+优先级);`ShadowScheduler` 影子包装(只决策不执行,良构序列可回放;旧日志缺完整输入计入 `ReplayReport::unreplayable` 并置 `replayable=false`,非良构决策计入 `mismatched` 显式暴露);与 nexus-subagent 分工:Claim 管长任务租约(TodoClaim/Lease/Quota/Handoff),Auction 管短任务派发;`plan` 模块提供控制面纯工具调用 DAG 校验/拓扑波次/重试裁决 |
 | **关键文件** | [lib.rs](file:///d:/Chimera%20CLI/crates/mas-sched/src/lib.rs) · [scheduler.rs](file:///d:/Chimera%20CLI/crates/mas-sched/src/scheduler.rs) · [shadow.rs](file:///d:/Chimera%20CLI/crates/mas-sched/src/shadow.rs) · [types.rs](file:///d:/Chimera%20CLI/crates/mas-sched/src/types.rs) · [error.rs](file:///d:/Chimera%20CLI/crates/mas-sched/src/error.rs) |
 | **关键类型** | `PeerScheduler`(trait) · `SimplePeerScheduler` · `ShadowScheduler`/`ShadowLog` · `TodoClaim` · `Lease` · `Quota` · `Handoff` |
-| **关键方法** | `claim()` · `renew_lease()` · `handoff()` · `should_run()` · `ShadowLog::replay()` · `SimplePeerScheduler::stats_snapshot()` |
+| **关键方法** | `claim()` · `renew_lease()` · `handoff()` · `should_run()` · `ShadowLog::replay()` · `SimplePeerScheduler::stats_snapshot()` · `SimplePeerScheduler::with_peer_capacity()`（R3-W2 声明表容量，默认 1024） |
 | **主要依赖** | nexus-contracts · thiserror · serde · serde_json（生产仅 L0；dev：proptest · tokio；以 `crates/mas-sched/Cargo.toml` 为准） |
 | **设计模式** | strangler 拆分 · 控制面/执行面分离 · 影子模式可回放 · 无自旋(Instant 时间戳非忙等) · 禁 feature 标志 |
 | **ADR 来源** | ADR-145(层归属 D-P3 定案);对应 v4.0 WI-29、九源手册 W16、Phase 3 T2 |
@@ -776,6 +776,13 @@ L1   Core ─────── nexus-core · event-bus · nexus-events · nexus
 | **设计模式** | 生命周期挂载点 · 声明式 argv 直接 exec（非 shell） · ProcessFence 静态校验 + 信任分级 + Pre 超时 fail-closed · 有界审计 |
 | **ADR 来源** | ADR-146(层归属 D-P4 定案);对应 v4.0 WI-24、九源手册 W16、Phase 3 T3 |
 | **装配态（v3.5 C-48 订正，2026-10-10；L9 批复核 2026-12-19）** | 上表能力面**已在 crate 内实装并有测**。生产宿主面为 `chimera-cli` 的 `hooks` feature：经 `tool_plane/hooked_provider.rs` 在 GATED feature 下构造并调用 Hook 执行链；默认构建该 feature 关闭，生产默认二进制仍不启用。审计缓冲有界 4096，`with_config` 默认注入 `TracingAuditSink`（结构化日志，不再静默 Noop）。`gated_wiring_baseline.txt` 仍登记 GATED，任何默认开启变更需安全评审与独立 ADR。 |
+
+#### L9 Round 3 收口（2026-12-20，ADR-402 / ADR-403）
+
+- **运行时所有权（R3-W1）**：`AppContext::ensure_quest_runtime(engine, config, ports)` 持有进程内唯一 `QuestRuntime`（`OnceLock<Arc<QuestRuntime>>`，幂等共享/首次配置生效）；`chimera-cli` 的 `run` / TUI（普通+协议）/ `build_app_server` 统一经此取用；`nexus-app-server` 新增 `QuestBackend::with_engine_and_shared_runtime(engine, bus, runtime)` 注入共享运行时（`with_engine_and_ports` 退回独立宿主用法）；G-176 新增命令层/组合根直启 `QuestRuntime` 守卫。
+- **调度容量（R3-W2）**：`mas-sched` 的 `peer_limits` 声明表硬容量上限 `DEFAULT_PEER_CAPACITY = 1024`（`with_peer_capacity`，0 钳到 1）；满表时新 peer 以既有 `DenyReason::QuotaExceeded` 拒绝（L0 闭枚举不新增变体）并单计 `denied_peer_capacity` / `nexus_mas_sched_denied_peer_capacity_total`；既有 peer 重声明不受限；不淘汰已声明条目（handoff 配额声明不变量保持）。
+- **注释纠漂（R3-W3）**：`efficiency-monitor/src/auditor.rs`（移除已删 `DecbCostCallback` 引用，改指 `record_consumption`/`spawn_cost_subscriber` 现状）、`quest-engine/src/error.rs`（`WalError` 标注 WAL 已按 ADR-400 D3 退役）、`quest-engine/src/engine.rs`（桥归属注释改指 `quest-engine::runtime`）。
+- **量化验收与证据**：见 `docs/reports/l9-round3-closure-report-2026-12-20.md`；跨层延期项与双 L9 分支收敛裁决见 ADR-402。
 
 ***
 
