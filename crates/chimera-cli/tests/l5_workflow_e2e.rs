@@ -381,7 +381,9 @@ async fn evolve_dag_evaluation_succeeds_when_step_loop_not_entered() {
 #[cfg(feature = "r2_unfreeze")]
 #[tokio::test]
 async fn evolve_dag_does_not_bypass_gate_with_violated_collector() {
-    use chimera_cli::composition::{EvolutionFeedbackPlane, EvolutionOrchestrator, WorkflowPlane};
+    use chimera_cli::composition::{
+        EvolutionFeedbackPlane, EvolutionOrchestrator, WorkflowPlane, WorkflowPlaneEnv,
+    };
     use decay_engine::ShadowModeCircuitBreaker;
     use event_bus::EventBus;
     use gsoe_evolution::formal_gate::FormalEvidenceCollector;
@@ -431,7 +433,10 @@ async fn evolve_dag_does_not_bypass_gate_with_violated_collector() {
     );
     let tmp = tempfile::tempdir().expect("创建临时目录失败");
     let db_path = tmp.path().join("wiki.db");
-    let workflow = WorkflowPlane::new(db_path.clone(), bus);
+    let workflow = WorkflowPlane::new(
+        db_path.clone(),
+        WorkflowPlaneEnv::from_config(&chimera_cli::config::ChimeraConfig::default(), bus),
+    );
     let request_path = tmp.path().join("evolve.json");
     let request = serde_json::json!({
         "descriptor": evolve_descriptor(),

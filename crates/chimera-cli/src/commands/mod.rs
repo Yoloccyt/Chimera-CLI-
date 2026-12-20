@@ -121,52 +121,21 @@ pub async fn dispatch(cli: &Cli, cfg: &ChimeraConfig) -> Result<()> {
             plan_max_steps,
             plan_budget_bytes,
         }) => {
-            // E3′：`--plan` 走声明式计划执行内核；否则既有 prompt 路径逐字不变。
-            let result = match plan {
-                Some(plan_path) => {
-                    exec::execute_plan_with_timeouts(
-                        ctx_ref(&ctx)?,
-                        plan_path,
-                        *plan_concurrency,
-                        cli.json,
-                        *op_timeout_ms,
-                        *plan_timeout_ms,
-                        *plan_strict,
-                        crate::exec_plan::PlanGuardOverrides {
-                            readonly: *plan_readonly,
-                            // u64→usize 用 try_from 饱和转换：32 位宿主上超大值退化为 usize::MAX，
-                            // 随后 apply() 会把它夹回默认上界（只能收紧），不会放宽。
-                            max_steps: (*plan_max_steps)
-                                .map(|v| usize::try_from(v).unwrap_or(usize::MAX)),
-                            budget_bytes: (*plan_budget_bytes)
-                                .map(|v| usize::try_from(v).unwrap_or(usize::MAX)),
-                        },
-                    )
-                    .await
-                }
-                None => match prompt {
-                    Some(prompt) => {
-                        exec::execute_with_ctx(ctx_ref(&ctx)?, prompt, cli.json, &perm).await
-                    }
-                    // clap `required_unless_present` 已拦截；保留防御性分支避免空 prompt 静默执行
-                    None => Err::<(), anyhow::Error>(
-                        ChimeraCliError::EngineError("exec 缺少 prompt（clap 应已拦截）".into())
-                            .into(),
-                    ),
-                },
-            };
-            crate::composition::shutdown_shared_tool_plane().await;
-            match result {
-                Ok(()) => Ok(()),
-                Err(e) => {
-                    if let Some(ce) = e.downcast_ref::<ChimeraCliError>() {
-                        eprintln!("exec error: {}", ce.message());
-                        std::process::exit(exec::exec_exit_code(ce) as i32);
-                    }
-                    eprintln!("exec error: {e:?}");
-                    std::process::exit(4); // 工具失败默认码
-                }
-            }
+            dispatch_exec(
+                &ctx,
+                &perm,
+                cli.json,
+                prompt,
+                plan,
+                plan_concurrency,
+                op_timeout_ms,
+                plan_timeout_ms,
+                plan_strict,
+                plan_readonly,
+                plan_max_steps,
+                plan_budget_bytes,
+            )
+            .await
         }
         // WI-01: serve 协议宿主（不消费 json/perm——协议面自身是 JSON）
         Some(Commands::Serve) => serve::execute_with_ctx(ctx_owned(&mut ctx)?, cfg).await,
@@ -211,32 +180,18 @@ pub async fn dispatch(cli: &Cli, cfg: &ChimeraConfig) -> Result<()> {
             json,
             limit,
         }) => {
-            let mode = if let Some(path) = ingest {
-                wiki::WikiMode::Ingest(path.clone())
-            } else if let Some(entity) = anchors {
-                wiki::WikiMode::Anchors(entity.clone())
-            } else if let Some(query) = skills {
-                wiki::WikiMode::Skills {
-                    query: query.clone(),
-                    outcome: *skill_outcome,
-                    limit: *limit,
-                    full_load: *full_load,
-                }
-            } else {
-                wiki::WikiMode::Search {
-                    query: query.clone().unwrap_or_default(),
-                    limit: *limit,
-                }
-            };
-            // 命令面注入的 store 与 DAG 写入面共用同一 broadcast 通道，避免第二条
-            // 事件流；纯只读且不产生 WikiUpdated 的打开点无需注入。
-            let app_ctx = ctx_ref(&ctx)?;
-            wiki::execute(
-                mode,
+            dispatch_wiki(
+                &ctx,
                 cfg,
-                cli.json || *json,
-                &app_ctx.workflow,
-                app_ctx.bus.clone(),
+                cli.json,
+                query,
+                ingest,
+                anchors,
+                skills,
+                skill_outcome,
+                full_load,
+                json,
+                limit,
             )
             .await
         }
@@ -322,6 +277,118 @@ pub async fn dispatch(cli: &Cli, cfg: &ChimeraConfig) -> Result<()> {
     };
     crate::composition::shutdown_shared_tool_plane().await;
     result
+}
+
+/// `Exec` 命令分派：`--plan` 声明式计划内核 / prompt 路径 + 退出码映射（含 `std::process::exit`）。
+///
+/// WHY 抽出：`dispatch` 超过单函数 200 行红线（fnlen 门）；参数与 `Commands::Exec`
+/// 字段一一对应按引用透传，行为与内联前逐字等价（含 `shutdown_shared_tool_plane` 与
+/// `exec_exit_code`/eprintln 文案）。
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_exec(
+    ctx: &Option<crate::composition::AppContext>,
+    perm: &PermissionCtx,
+    json: bool,
+    prompt: &Option<String>,
+    plan: &Option<std::path::PathBuf>,
+    plan_concurrency: &usize,
+    op_timeout_ms: &Option<u64>,
+    plan_timeout_ms: &Option<u64>,
+    plan_strict: &bool,
+    plan_readonly: &bool,
+    plan_max_steps: &Option<u64>,
+    plan_budget_bytes: &Option<u64>,
+) -> Result<()> {
+    // E3′：`--plan` 走声明式计划执行内核；否则既有 prompt 路径逐字不变。
+    let result = match plan {
+        Some(plan_path) => {
+            exec::execute_plan_with_timeouts(
+                ctx_ref(ctx)?,
+                plan_path,
+                *plan_concurrency,
+                json,
+                *op_timeout_ms,
+                *plan_timeout_ms,
+                *plan_strict,
+                crate::exec_plan::PlanGuardOverrides {
+                    readonly: *plan_readonly,
+                    // u64→usize 用 try_from 饱和转换：32 位宿主上超大值退化为 usize::MAX，
+                    // 随后 apply() 会把它夹回默认上界（只能收紧），不会放宽。
+                    max_steps: (*plan_max_steps).map(|v| usize::try_from(v).unwrap_or(usize::MAX)),
+                    budget_bytes: (*plan_budget_bytes)
+                        .map(|v| usize::try_from(v).unwrap_or(usize::MAX)),
+                },
+            )
+            .await
+        }
+        None => match prompt {
+            Some(prompt) => exec::execute_with_ctx(ctx_ref(ctx)?, prompt, json, perm).await,
+            // clap `required_unless_present` 已拦截；保留防御性分支避免空 prompt 静默执行
+            None => Err::<(), anyhow::Error>(
+                ChimeraCliError::EngineError("exec 缺少 prompt（clap 应已拦截）".into()).into(),
+            ),
+        },
+    };
+    crate::composition::shutdown_shared_tool_plane().await;
+    match result {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            if let Some(ce) = e.downcast_ref::<ChimeraCliError>() {
+                eprintln!("exec error: {}", ce.message());
+                std::process::exit(exec::exec_exit_code(ce) as i32);
+            }
+            eprintln!("exec error: {e:?}");
+            std::process::exit(4); // 工具失败默认码
+        }
+    }
+}
+
+/// `Wiki` 命令分派：ingest/anchors/skills/search 四模式 → 共享 `WorkflowPlane`。
+///
+/// WHY 抽出：同 `dispatch_exec`（`dispatch` 超 200 行红线）；`app_ctx.bus.clone()`
+/// 与 `workflow` 均来自 dispatch 共享 AppContext，事件流仍单源。
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_wiki(
+    ctx: &Option<crate::composition::AppContext>,
+    cfg: &ChimeraConfig,
+    global_json: bool,
+    query: &Option<String>,
+    ingest: &Option<std::path::PathBuf>,
+    anchors: &Option<String>,
+    skills: &Option<String>,
+    skill_outcome: &Option<crate::cli::SkillOutcome>,
+    full_load: &usize,
+    json: &bool,
+    limit: &usize,
+) -> Result<()> {
+    let mode = if let Some(path) = ingest {
+        wiki::WikiMode::Ingest(path.clone())
+    } else if let Some(entity) = anchors {
+        wiki::WikiMode::Anchors(entity.clone())
+    } else if let Some(query) = skills {
+        wiki::WikiMode::Skills {
+            query: query.clone(),
+            outcome: *skill_outcome,
+            limit: *limit,
+            full_load: *full_load,
+        }
+    } else {
+        wiki::WikiMode::Search {
+            query: query.clone().unwrap_or_default(),
+            limit: *limit,
+        }
+    };
+    // 命令面注入的 store 与 DAG 写入面共用同一 broadcast 通道，避免第二条
+    // 事件流；纯只读且不产生 WikiUpdated 的打开点无需注入。
+    let app_ctx = ctx_ref(ctx)?;
+    wiki::execute(
+        mode,
+        cfg,
+        global_json || *json,
+        &app_ctx.workflow,
+        app_ctx.bus.clone(),
+    )
+    .await
 }
 
 /// C12 单一装配点：仅 FullContext 命令构造共享上下文，NoContext 保持零装配税。

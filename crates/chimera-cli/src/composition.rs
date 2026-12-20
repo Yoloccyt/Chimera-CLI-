@@ -1450,6 +1450,162 @@ pub fn build_with_sharding(
     config: &ChimeraConfig,
     sharding: crate::spec::ShardingPolicy,
 ) -> Result<AppContext> {
+    let (bus, tool_batch_sink, feedback_sinks) = build_event_bus(sharding);
+    let engine = quest_engine_from_env(&bus);
+    // ADR-257 D1 案 β：QuestEngine 浅 Clone 共享给 SubAgentQuestEngine——
+    // 同一引擎状态的两个视图（Quest 注册表/事件总线共享，非独立副本）。
+    // D2：AppContext 持 Arc<tokio::sync::Mutex<…>>（join_next 收 &mut，
+    // JoinSet 所有权语义 ⇒ 同一实例 spawn/join 串行化，代价已登记 ADR-257）。
+    // D3：第一波仅装配 + 句柄暴露——「Quest 分解自动委托」机制不存在
+    // （deepdive §7.2 实证），驱动入口由命令面后续波次挂接，不虚构委托。
+    let subagent_engine = Arc::new(tokio::sync::Mutex::new(
+        nexus_app_server::SubAgentQuestEngine::new(engine.clone()).with_event_bus(bus.clone()),
+    ));
+    // M12(ADR-185 D1/D3):gea + gqep 组合根装配——与 bus 同生命周期,
+    // Arc 共享实例注入 mas orchestrator / doctor(非"构造即丢弃":
+    // agent 命令经 with_gea 消费 gea,doctor 经 gather_collected 消费 gqep)。
+    // gea 构造可失败(config 校验),失败即装配失败——mas_gea_config 为
+    // crate 内常量恒合法,此处 ? 仅保留未来配置面扩展的诚实错误路径。
+    // ADR-275（W9）：分段计时（零行为变化）。
+    //
+    // 下面四段（gea / gqep / sched / scc）彼此无数据依赖，只共享 `bus.clone()`——
+    // 是装配期并行的天然候选。但「可并行」不等于「值得并行」：并行要付线程
+    // spawn 的固定成本（≈293µs/线程，见 coordinator.rs 先例）。先用数据裁决，
+    // 再决定是否引入 `join!`/`thread::scope`；结论见 ADR-275 D2（否决并行）。
+    let phase_t = std::time::Instant::now();
+    let gea =
+        gea_activator::GeaActivator::new(chimera_mas::gea_bridge::mas_gea_config(), bus.clone())
+            .context("组合根装配 GeaActivator 失败(config 校验)")?;
+    // E01-E08 静态编制 → gea 动态画像(幂等,启动期一次性)
+    chimera_mas::gea_bridge::register_mas_experts(&gea);
+    let gea_ms = phase_t.elapsed().as_secs_f64() * 1000.0;
+
+    // P1 候选③（ADR-211 Accepted 2026-10-12）:mas-sched claim 准入调度器。
+    // WHY with_rate_limit: broker 护栏（防轮询风暴）随批携带；ephemeral 进程内
+    // 单次 claim 不触发阈值，跨进程防护留待常驻宿主（serve/tui）复用同一实例。
+    // 运行期开关为 env 三态 CHIMERA_SCHED_CLAIM（off 默认），非 feature。
+    let phase_t = std::time::Instant::now();
+    let sched = mas_sched::SimplePeerScheduler::with_rate_limit(60, 60_000);
+    let sched_ms = phase_t.elapsed().as_secs_f64() * 1000.0;
+
+    let phase_t = std::time::Instant::now();
+    // M13(ADR-161 路径①):scc-cache 组合根装配——默认配置(容量 256,零 IO 轻构造),
+    // 与 bus 同生命周期;doctor scc_cache 探针每次运行经 ctx.scc 真实消费
+    // stats()(非"构造即丢弃");CacheHit/Miss 事件仅由真实缓存访问触发,
+    // 装配本身零事件流量(零行为变化)。
+    let scc = scc_cache::SccCache::new(scc_cache::SccConfig::default(), bus.clone());
+    let scc_ms = phase_t.elapsed().as_secs_f64() * 1000.0;
+
+    // SharedToolPlane 预装配：四环链装配点在此提前触发共享单例（OnceLock 首调
+    // 决定缓存），LLM 面 `ensure_tool_plane_from_config` 后续取同一实例——MCP 会话池、
+    // 调度器、注册表全进程唯一。
+    let shared_plane = ensure_tool_plane_from_config(config)
+        .map_err(|e| anyhow::anyhow!("共享工具执行面装配失败（四环链前置）: {e:#}"))?;
+    let ToolRuntimeAssembly {
+        gqep,
+        tool_runtime,
+        gqep_ms,
+        tool_runtime_ms,
+    } = assemble_tool_runtime_chain(config, &bus, shared_plane, tool_batch_sink)?;
+    tracing::debug!(
+        gea_ms,
+        gqep_ms,
+        sched_ms,
+        scc_ms,
+        tool_runtime_ms,
+        "composition phase timings"
+    );
+    // ADR-258（P3/U-03）：hook.* 双轨注册面闭合——DynamicEventRegistry 生产
+    // 构造点落组合根（深审增补项 D1：EventBus 不持有该 registry，挂 L1 需动
+    // 结构已否决）；register_all 幂等注册 14 个 hook.* 生命周期事件（轨二,
+    // 不占 154 变体数）。r2_island_repayment feature 门控（nexus-hook 为
+    // GATED 轨道 optional 依赖——默认构建零符号/零边，可达性棘轮 38 不变）。
+    // 同步构造 + 同步注册，无 spawn ⇒ subscribe-before-spawn 纪律天然成立。
+    #[cfg(feature = "r2_island_repayment")]
+    let hook_registry = {
+        let registry = std::sync::Arc::new(event_bus::DynamicEventRegistry::new());
+        nexus_hook::event_bridge::HookEventBridge::register_all(&registry);
+        registry
+    };
+    // M4-P2: C3 Critical 旁路注册上提为 build() 标准装配步骤（subscribe 在
+    // engine 构造后、AppContext 移出前同步完成，§4.4 反模式 3 纪律）。
+    spawn_critical_subscriber(&bus);
+
+    // W2-A（P-1）：SandboxViolation L9 订阅载体装配 —— quest-engine 打标
+    // 计数面入 AppContext 供下游观测（TUI 等）；订阅任务句柄同
+    // spawn_critical_subscriber 先例不保留（纯消费型订阅者，无状态需回收）。
+    let security_flags = Arc::new(quest_engine::SecurityViolationFlags::default());
+    quest_engine::SecurityViolationSink::spawn_task(&bus, Arc::clone(&security_flags));
+
+    // Task 7(D-20):进化反馈接线束在组合根单点装配 —— router/feedback state/metric
+    // sinks 同源出生;下游(evolve 编排器、TUI experience_loop)只克隆不重建。
+    let evolution_feedback_plane = EvolutionFeedbackPlane::assemble(feedback_sinks);
+
+    // R2 解冻阶段③ 前置：进化编排器装配（T3.1,feature-gated）
+    #[cfg(feature = "r2_unfreeze")]
+    let evolution_orchestrator = build_evolution_orchestrator(&bus, &evolution_feedback_plane)?;
+    #[cfg(not(feature = "r2_unfreeze"))]
+    let _evolution_orchestrator: Option<()> = None;
+    tracing::debug!(
+        version = %config.nexus.version,
+        "AppContext assembled at composition root (C12, critical bypass wired, gea+gqep+scc wired)"
+    );
+    // 性能重构 P2-3：细分启动段——把「本命令实际是否分片」显式化，使 one-shot Off
+    // 与长驻 Auto 的差异可归因（`assemble_ms` 只覆盖整段，不足以证明分片税已去掉）。
+    // 必须在 `bus` 移入 AppContext 之前读 `sharding_enabled()`。
+    tracing::info!(
+        sharding_policy = ?sharding,
+        sharding_enabled = bus.sharding_enabled(),
+        "startup phase: shard"
+    );
+    let cross_vendor_providers = resolve_cross_vendor_providers(config);
+    // WHY 传组合根这唯一 bus 实例（clone 共享同一 broadcast 通道）：wiki 写线程
+    // 据此真实投递 `WikiUpdated`，auditor 的经验沉淀率分子才有真值
+    // （ADR-357 DEC-L5-17）。禁止在此新建第二个 bus。
+    let workflow_bus = bus.clone();
+    let (strategy_cap, background_tasks) = build_strategy_cap_guard(config, &bus);
+    let gea = Arc::new(gea);
+    let orchestrator =
+        Arc::new(chimera_mas::RootOrchestrator::new(bus.clone()).with_gea(Arc::clone(&gea)));
+    Ok(AppContext {
+        bus,
+        engine,
+        server_config: AppServerConfig::default(),
+        gea,
+        orchestrator,
+        gqep: Arc::new(gqep),
+        sched: Arc::new(sched),
+        scc,
+        subagent_engine,
+        #[cfg(feature = "r2_island_repayment")]
+        hook_registry,
+        tool_runtime: Arc::new(tool_runtime),
+        tool_plane: Arc::clone(shared_plane.runtime()),
+        cross_vendor_providers,
+        security_flags,
+        evolution_feedback_plane,
+        workflow: build_workflow_plane(config, workflow_bus)?,
+        #[cfg(feature = "r2_unfreeze")]
+        evolution_orchestrator,
+        #[cfg(not(feature = "r2_unfreeze"))]
+        _evolution_orchestrator_placeholder: std::marker::PhantomData,
+        strategy_cap,
+        background_tasks,
+        quest_runtime: OnceLock::new(),
+        quest_runtime_config: OnceLock::new(),
+    })
+}
+
+/// 构造组合根共享 `EventBus`：分片开关 → BusLogger + 计数器注册 → Critical WAL 可选接线。
+///
+/// 返回 `(bus, tool_batch_sink, feedback_sinks)`；sink 句柄需由调用方注入对应装配点。
+fn build_event_bus(
+    sharding: crate::spec::ShardingPolicy,
+) -> (
+    EventBus,
+    Arc<crate::metrics_sink::TelemetryBatchSink>,
+    FeedbackMetricSinks,
+) {
     let mut bus = EventBus::new();
     // D1：one-shot 命令在此关闭分片 opt-in，必须早于任何触发 try_enable_sharding
     // 的组件构造（gqep/scc）；显式 enable_sharding(n) 不受此开关影响（逃生门/测试）。
@@ -1489,6 +1645,11 @@ pub fn build_with_sharding(
             ),
         }
     }
+    (bus, tool_batch_sink, feedback_sinks)
+}
+
+/// 由 env 三态开关（`CHIMERA_QUEST_DEPENDENCY_MODE`）决定依赖推断模式的 `QuestEngine`。
+fn quest_engine_from_env(bus: &EventBus) -> QuestEngine {
     // WP-E（R7）：依赖推断模式经 env 三态开关接入（CHIMERA_QUEST_DEPENDENCY_MODE），
     // 默认未设 = Linear = 历史行为（分解器线性链 + run --execute 单批派发，逐字节等价）。
     // WHY 走 env 而非 ChimeraConfig：后者受 G-69 十五字段对拍门锁定，实验性开关
@@ -1500,68 +1661,39 @@ pub fn build_with_sharding(
             tracing::info!("Quest 依赖推断已切换 HeuristicDag（波次并行执行）");
         }
     }
-    let engine = QuestEngine::with_config(bus.clone(), quest_config);
-    // ADR-257 D1 案 β：QuestEngine 浅 Clone 共享给 SubAgentQuestEngine——
-    // 同一引擎状态的两个视图（Quest 注册表/事件总线共享，非独立副本）。
-    // D2：AppContext 持 Arc<tokio::sync::Mutex<…>>（join_next 收 &mut，
-    // JoinSet 所有权语义 ⇒ 同一实例 spawn/join 串行化，代价已登记 ADR-257）。
-    // D3：第一波仅装配 + 句柄暴露——「Quest 分解自动委托」机制不存在
-    // （deepdive §7.2 实证），驱动入口由命令面后续波次挂接，不虚构委托。
-    let subagent_engine = Arc::new(tokio::sync::Mutex::new(
-        nexus_app_server::SubAgentQuestEngine::new(engine.clone()).with_event_bus(bus.clone()),
-    ));
-    // M12(ADR-185 D1/D3):gea + gqep 组合根装配——与 bus 同生命周期,
-    // Arc 共享实例注入 mas orchestrator / doctor(非"构造即丢弃":
-    // agent 命令经 with_gea 消费 gea,doctor 经 gather_collected 消费 gqep)。
-    // gea 构造可失败(config 校验),失败即装配失败——mas_gea_config 为
-    // crate 内常量恒合法,此处 ? 仅保留未来配置面扩展的诚实错误路径。
-    // ADR-275（W9）：分段计时（零行为变化）。
-    //
-    // 下面四段（gea / gqep / sched / scc）彼此无数据依赖，只共享 `bus.clone()`——
-    // 是装配期并行的天然候选。但「可并行」不等于「值得并行」：并行要付线程
-    // spawn 的固定成本（≈293µs/线程，见 coordinator.rs 先例）。先用数据裁决，
-    // 再决定是否引入 `join!`/`thread::scope`；结论见 ADR-275 D2（否决并行）。
-    let phase_t = std::time::Instant::now();
-    let gea =
-        gea_activator::GeaActivator::new(chimera_mas::gea_bridge::mas_gea_config(), bus.clone())
-            .context("组合根装配 GeaActivator 失败(config 校验)")?;
-    // E01-E08 静态编制 → gea 动态画像(幂等,启动期一次性)
-    chimera_mas::gea_bridge::register_mas_experts(&gea);
-    let gea_ms = phase_t.elapsed().as_secs_f64() * 1000.0;
+    QuestEngine::with_config(bus.clone(), quest_config)
+}
 
+/// 工具运行时四环链装配产物（含分段计时读数，主函数统一记 `composition phase timings`）。
+struct ToolRuntimeAssembly {
+    /// GQEP 聚集执行器（与共享 ToolPlane 共用同一仲裁实例）
+    gqep: gqep_executor::GqepExecutor,
+    /// 强制沙箱四环链（policy → sandbox → route → transport）+ 批量归因出口
+    tool_runtime: gqep_executor::tool_runtime::SandBoxedDispatchChain,
+    /// GQEP 构造耗时（ms）
+    gqep_ms: f64,
+    /// 四环链装配累计耗时（ms；与拆分前 `phase_t` 口径一致，含 gqep 段）
+    tool_runtime_ms: f64,
+}
+
+/// 装配工具运行时四环链（ADR-240 W2-T1 + ADR-244 D1）+ GQEP 执行器。
+///
+/// WHY 在组合根：沙箱层是全局安全前置，命令层装配必然漏路径。
+/// WHY 只在此装配：传输环 delegate 若在命令层再装配一份，同进程会出现两种
+/// 传输语义（同名工具两种归因），且策略规则双源无编译期一致性保证。
+///
+/// W2（L2 方案 §7 W2-b）：transport delegate 从 CompositeToolExecutor
+/// (Builtin + Mcp-2PC 模拟) 切换为 UnifiedExecutorAdapter → 共享 tool_plane——
+/// 计划面 MCP 自此走 StdioTransport JSON-RPC 真执行，根除 2PC InProcessClient
+/// 语义伪造（方案病灶 P2；行为变化 = url 型假成功 → 显式失败 fail-loud，
+/// 批路径写类/未知 MCP 无放行位 → AskRequired fail-closed，见 ADR-32X）。
+fn assemble_tool_runtime_chain(
+    config: &ChimeraConfig,
+    bus: &EventBus,
+    shared_plane: &SharedToolPlane,
+    tool_batch_sink: Arc<crate::metrics_sink::TelemetryBatchSink>,
+) -> Result<ToolRuntimeAssembly> {
     // GQEP 在共享 ToolPlane 装配后构造，以获取同一个仲裁实例（见下方四环链）。
-    // P1 候选③（ADR-211 Accepted 2026-10-12）:mas-sched claim 准入调度器。
-    // WHY with_rate_limit: broker 护栏（防轮询风暴）随批携带；ephemeral 进程内
-    // 单次 claim 不触发阈值，跨进程防护留待常驻宿主（serve/tui）复用同一实例。
-    // 运行期开关为 env 三态 CHIMERA_SCHED_CLAIM（off 默认），非 feature。
-    let phase_t = std::time::Instant::now();
-    let sched = mas_sched::SimplePeerScheduler::with_rate_limit(60, 60_000);
-    let sched_ms = phase_t.elapsed().as_secs_f64() * 1000.0;
-
-    let phase_t = std::time::Instant::now();
-    // M13(ADR-161 路径①):scc-cache 组合根装配——默认配置(容量 256,零 IO 轻构造),
-    // 与 bus 同生命周期;doctor scc_cache 探针每次运行经 ctx.scc 真实消费
-    // stats()(非"构造即丢弃");CacheHit/Miss 事件仅由真实缓存访问触发,
-    // 装配本身零事件流量(零行为变化)。
-    let scc = scc_cache::SccCache::new(scc_cache::SccConfig::default(), bus.clone());
-    let scc_ms = phase_t.elapsed().as_secs_f64() * 1000.0;
-
-    // ADR-240 W2-T1 + ADR-244 D1：装配工具运行时四环链（policy → sandbox → route → transport）。
-    //
-    // WHY 在组合根：沙箱层是全局安全前置，命令层装配必然漏路径。
-    // WHY 只在此装配：传输环 delegate 若在命令层再装配一份，同进程会出现两种
-    // 传输语义（同名工具两种归因），且策略规则双源无编译期一致性保证。
-    //
-    // W2（L2 方案 §7 W2-b）：transport delegate 从 CompositeToolExecutor
-    // (Builtin + Mcp-2PC 模拟) 切换为 UnifiedExecutorAdapter → 共享 tool_plane——
-    // 计划面 MCP 自此走 StdioTransport JSON-RPC 真执行，根除 2PC InProcessClient
-    // 语义伪造（方案病灶 P2；行为变化 = url 型假成功 → 显式失败 fail-loud，
-    // 批路径写类/未知 MCP 无放行位 → AskRequired fail-closed，见 ADR-32X）。
-    // SharedToolPlane 预装配：四环链装配点在此提前触发共享单例（OnceLock 首调
-    // 决定缓存），LLM 面 `ensure_tool_plane_from_config` 后续取同一实例——MCP 会话池、
-    // 调度器、注册表全进程唯一。
-    let shared_plane = ensure_tool_plane_from_config(config)
-        .map_err(|e| anyhow::anyhow!("共享工具执行面装配失败（四环链前置）: {e:#}"))?;
     let phase_t = std::time::Instant::now();
     let gqep = gqep_executor::GqepExecutor::new(gqep_executor::GqepConfig::default(), bus.clone())
         .with_arbiter(shared_plane.runtime().shared_arbiter().cloned());
@@ -1581,139 +1713,74 @@ pub fn build_with_sharding(
     // TelemetryBatchSink 递增 BusLogger 计数器（None=改造前行为，L1 等价）。
     .with_batch_sink(tool_batch_sink);
     let tool_runtime_ms = phase_t.elapsed().as_secs_f64() * 1000.0;
-    tracing::debug!(
-        gea_ms,
+    Ok(ToolRuntimeAssembly {
+        gqep,
+        tool_runtime,
         gqep_ms,
-        sched_ms,
-        scc_ms,
         tool_runtime_ms,
-        "composition phase timings"
-    );
-    // ADR-258（P3/U-03）：hook.* 双轨注册面闭合——DynamicEventRegistry 生产
-    // 构造点落组合根（深审增补项 D1：EventBus 不持有该 registry，挂 L1 需动
-    // 结构已否决）；register_all 幂等注册 14 个 hook.* 生命周期事件（轨二,
-    // 不占 154 变体数）。r2_island_repayment feature 门控（nexus-hook 为
-    // GATED 轨道 optional 依赖——默认构建零符号/零边，可达性棘轮 38 不变）。
-    // 同步构造 + 同步注册，无 spawn ⇒ subscribe-before-spawn 纪律天然成立。
-    #[cfg(feature = "r2_island_repayment")]
-    let hook_registry = {
-        let registry = std::sync::Arc::new(event_bus::DynamicEventRegistry::new());
-        nexus_hook::event_bridge::HookEventBridge::register_all(&registry);
-        registry
-    };
-    // M4-P2: C3 Critical 旁路注册上提为 build() 标准装配步骤（subscribe 在
-    // engine 构造后、AppContext 移出前同步完成，§4.4 反模式 3 纪律）。
-    spawn_critical_subscriber(&bus);
-
-    // W2-A（P-1）：SandboxViolation L9 订阅载体装配 —— quest-engine 打标
-    // 计数面入 AppContext 供下游观测（TUI 等）；订阅任务句柄同
-    // spawn_critical_subscriber 先例不保留（纯消费型订阅者，无状态需回收）。
-    let security_flags = Arc::new(quest_engine::SecurityViolationFlags::default());
-    quest_engine::SecurityViolationSink::spawn_task(&bus, Arc::clone(&security_flags));
-
-    // Task 7(D-20):进化反馈接线束在组合根单点装配 —— router/feedback state/metric
-    // sinks 同源出生;下游(evolve 编排器、TUI experience_loop)只克隆不重建。
-    let evolution_feedback_plane = EvolutionFeedbackPlane::assemble(feedback_sinks);
-
-    // R2 解冻阶段③ 前置：进化编排器装配（T3.1,feature-gated）
-    #[cfg(feature = "r2_unfreeze")]
-    let evolution_orchestrator = {
-        // D-07(计划 Task 6): GSOE 状态持久化 — eager 打开独立 SQLite 状态库,
-        // 失败 fail-closed(错误上抛,绝不静默退回内存态,裁决 3)。
-        // 默认 ~/.chimera/gsoe/state.db;CHIMERA_GSOE_STATE_DB 可覆盖(测试封闭)。
-        let state_store = gsoe_evolution::SqliteEvolutionStateStore::open(
-            &gsoe_evolution::default_state_db_path(),
-        )
-        .map_err(|error| anyhow::anyhow!("GSOE 状态存储打开失败(fail-closed,拒绝装配): {error}"))?;
-        Some(
-            EvolutionOrchestrator::new(
-                // WHY 显式 `GsoeConfig::default()` 而非 `GsoeEvolutionEngine::default()`:
-                // 引擎未实现 Default(仅 new(GsoeConfig)),此前写法使 r2_unfreeze 分支从未编译通过。
-                GsoeEvolutionEngine::with_event_bus(GsoeConfig::default(), bus.clone()),
-                ShadowModeCircuitBreaker::with_event_bus(bus.clone()),
-                bus.clone(),
-                Arc::new(RuntimeFormalEvidenceCollector::new()),
-                // Task 7(D-20):注入组合根共享路由器,不再自建无 CardQuery 的第二实例。
-                evolution_feedback_plane.router.clone(),
-            )
-            .with_state_store(Arc::new(state_store)),
-        )
-    };
-    #[cfg(not(feature = "r2_unfreeze"))]
-    let _evolution_orchestrator: Option<()> = None;
-    tracing::debug!(
-        version = %config.nexus.version,
-        "AppContext assembled at composition root (C12, critical bypass wired, gea+gqep+scc wired)"
-    );
-    // 性能重构 P2-3：细分启动段——把「本命令实际是否分片」显式化，使 one-shot Off
-    // 与长驻 Auto 的差异可归因（`assemble_ms` 只覆盖整段，不足以证明分片税已去掉）。
-    // 必须在 `bus` 移入 AppContext 之前读 `sharding_enabled()`。
-    tracing::info!(
-        sharding_policy = ?sharding,
-        sharding_enabled = bus.sharding_enabled(),
-        "startup phase: shard"
-    );
-    // WI-D1：跨厂商辩论激活输入（opt-in，默认 None）。
-    // 启用条件：config.model_router.cross_vendor_debate == true 且去重后 provider >= 2；
-    // 否则保持 None（Parliament 走默认，行为与本字段引入前一致）。
-    // 仅在此存名字列表（provider id 字符串），把 ProviderId 亲和映射留在 parliament(L8)。
-    let cross_vendor_providers = if config.model_router.cross_vendor_debate {
-        let mut names: Vec<String> = Vec::new();
-        for p in &config.model_router.providers {
-            if !names.iter().any(|n| n == &p.id) {
-                names.push(p.id.clone());
-            }
-        }
-        if names.len() >= 2 {
-            Some(names)
-        } else {
-            tracing::warn!(
-                distinct = names.len(),
-                "cross_vendor_debate 已启用但去重 provider 不足 2，本次不激活"
-            );
-            None
-        }
-    } else {
-        None
-    };
-    // WHY 传组合根这唯一 bus 实例（clone 共享同一 broadcast 通道）：wiki 写线程
-    // 据此真实投递 `WikiUpdated`，auditor 的经验沉淀率分子才有真值
-    // （ADR-357 DEC-L5-17）。禁止在此新建第二个 bus。
-    let workflow_bus = bus.clone();
-    let (strategy_cap, background_tasks) = build_strategy_cap_guard(config, &bus);
-    let gea = Arc::new(gea);
-    let orchestrator =
-        Arc::new(chimera_mas::RootOrchestrator::new(bus.clone()).with_gea(Arc::clone(&gea)));
-    Ok(AppContext {
-        bus,
-        engine,
-        server_config: AppServerConfig::default(),
-        gea,
-        orchestrator,
-        gqep: Arc::new(gqep),
-        sched: Arc::new(sched),
-        scc,
-        subagent_engine,
-        #[cfg(feature = "r2_island_repayment")]
-        hook_registry,
-        tool_runtime: Arc::new(tool_runtime),
-        tool_plane: Arc::clone(shared_plane.runtime()),
-        cross_vendor_providers,
-        security_flags,
-        evolution_feedback_plane,
-        workflow: WorkflowPlane::new(
-            crate::commands::wiki::expand_db_path(&config.repo_wiki.db_path)?,
-            WorkflowPlaneEnv::from_config(config, workflow_bus),
-        ),
-        #[cfg(feature = "r2_unfreeze")]
-        evolution_orchestrator,
-        #[cfg(not(feature = "r2_unfreeze"))]
-        _evolution_orchestrator_placeholder: std::marker::PhantomData,
-        strategy_cap,
-        background_tasks,
-        quest_runtime: OnceLock::new(),
-        quest_runtime_config: OnceLock::new(),
     })
+}
+
+/// WI-D1：跨厂商辩论激活输入（opt-in，默认 None）。
+///
+/// 启用条件：config.model_router.cross_vendor_debate == true 且去重后 provider >= 2；
+/// 否则保持 None（Parliament 走默认，行为与本字段引入前一致）。
+/// 仅在此存名字列表（provider id 字符串），把 ProviderId 亲和映射留在 parliament(L8)。
+fn resolve_cross_vendor_providers(config: &ChimeraConfig) -> Option<Vec<String>> {
+    if !config.model_router.cross_vendor_debate {
+        return None;
+    }
+    let mut names: Vec<String> = Vec::new();
+    for p in &config.model_router.providers {
+        if !names.iter().any(|n| n == &p.id) {
+            names.push(p.id.clone());
+        }
+    }
+    if names.len() >= 2 {
+        Some(names)
+    } else {
+        tracing::warn!(
+            distinct = names.len(),
+            "cross_vendor_debate 已启用但去重 provider 不足 2，本次不激活"
+        );
+        None
+    }
+}
+
+/// R2 解冻阶段③ 前置：进化编排器装配（T3.1,feature-gated）。
+#[cfg(feature = "r2_unfreeze")]
+fn build_evolution_orchestrator(
+    bus: &EventBus,
+    feedback_plane: &EvolutionFeedbackPlane,
+) -> Result<Option<EvolutionOrchestrator>> {
+    // D-07(计划 Task 6): GSOE 状态持久化 — eager 打开独立 SQLite 状态库,
+    // 失败 fail-closed(错误上抛,绝不静默退回内存态,裁决 3)。
+    // 默认 ~/.chimera/gsoe/state.db;CHIMERA_GSOE_STATE_DB 可覆盖(测试封闭)。
+    let state_store = gsoe_evolution::SqliteEvolutionStateStore::open(
+        &gsoe_evolution::default_state_db_path(),
+    )
+    .map_err(|error| anyhow::anyhow!("GSOE 状态存储打开失败(fail-closed,拒绝装配): {error}"))?;
+    Ok(Some(
+        EvolutionOrchestrator::new(
+            // WHY 显式 `GsoeConfig::default()` 而非 `GsoeEvolutionEngine::default()`:
+            // 引擎未实现 Default(仅 new(GsoeConfig)),此前写法使 r2_unfreeze 分支从未编译通过。
+            GsoeEvolutionEngine::with_event_bus(GsoeConfig::default(), bus.clone()),
+            ShadowModeCircuitBreaker::with_event_bus(bus.clone()),
+            bus.clone(),
+            Arc::new(RuntimeFormalEvidenceCollector::new()),
+            // Task 7(D-20):注入组合根共享路由器,不再自建无 CardQuery 的第二实例。
+            feedback_plane.router.clone(),
+        )
+        .with_state_store(Arc::new(state_store)),
+    ))
+}
+
+/// 装配 L5 工作流平面（惰性打开 DB；共享组合根唯一 bus 实例，避免第二条事件流）。
+fn build_workflow_plane(config: &ChimeraConfig, bus: EventBus) -> Result<WorkflowPlane> {
+    Ok(WorkflowPlane::new(
+        crate::commands::wiki::expand_db_path(&config.repo_wiki.db_path)?,
+        WorkflowPlaneEnv::from_config(config, bus),
+    ))
 }
 
 /// 取工具执行面（Phase 3 / ADR-229）— 仅供 `chimera tool` 与 LLM/Quest 入口使用。

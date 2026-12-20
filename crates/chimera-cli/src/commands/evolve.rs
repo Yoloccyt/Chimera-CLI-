@@ -140,16 +140,7 @@ pub async fn execute(
     // 保证后续同步读取(显著性 streak/checkpoint)看到的是跨进程延续态。
     // flush 在干净状态下仅 hydrate、不落盘。
     orchestrator.flush_persistence().await?;
-    let path = request_path.to_path_buf();
-    let raw = tokio::task::spawn_blocking(move || std::fs::read_to_string(path))
-        .await
-        .map_err(|e| ChimeraCliError::EngineError(format!("读取进化请求任务失败: {e}")))
-        .and_then(|result| {
-            result.map_err(|e| ChimeraCliError::EngineError(format!("读取进化请求失败: {e}")))
-        })?;
-    let request: EvolutionRequest = serde_json::from_str(&raw)
-        .map_err(|e| ChimeraCliError::EngineError(format!("进化请求 JSON 解析失败: {e}")))?;
-    ensure!(request.steps <= 10_000, "steps 超过 10000 上限");
+    let request = load_evolution_request(request_path).await?;
 
     let registered_version = request
         .descriptor
@@ -207,22 +198,7 @@ pub async fn execute(
     }
     let rtl_rows = orchestrator.rtl_shadow_rows().len();
 
-    let operator_result = if let Some(operator) = &request.operator {
-        let result = orchestrator
-            .run_operator(gsoe_evolution::OperatorContext {
-                task_id: operator.task_id.clone(),
-                task_type: operator.task_type.clone(),
-                parent_card: None,
-                error_signature: None,
-                requirements: operator.requirements.clone(),
-                code: operator.code.clone(),
-                card_query: None,
-            })
-            .await?;
-        Some(format!("{:?}:{:.3}", result.operator, result.score))
-    } else {
-        None
-    };
+    let operator_result = run_operator_stage(orchestrator, request.operator.as_ref()).await?;
 
     let workspace_root = request
         .workspace_root
@@ -230,25 +206,13 @@ pub async fn execute(
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
     let ci_gate = CargoCiGate::new();
 
-    let improvement_iterations = if let Some(improvement) = &request.self_improvement {
-        ensure!(
-            improvement.min_score.is_finite() && (0.0..=1.0).contains(&improvement.min_score),
-            "self_improvement.min_score 必须为 [0,1] 有限数"
-        );
-        let requirements = ImprovementRequirements::new(
-            improvement.target_repo_kind.clone(),
-            improvement.min_score,
-            improvement.max_iterations,
-        );
-        Some(
-            orchestrator
-                .run_self_improvement(&requirements, &ci_gate, &workspace_root)
-                .await
-                .iterations,
-        )
-    } else {
-        None
-    };
+    let improvement_iterations = run_improvement_stage(
+        orchestrator,
+        request.self_improvement.as_ref(),
+        &ci_gate,
+        &workspace_root,
+    )
+    .await?;
 
     // D-19:AEGIS 接受的候选带物化 CI 证据;登记后仅设 A/B 候选,不自动 promote。
     // 汇总字段语义同步更名(accepted ≠ active,旧名把"候选登记"误报为"已激活")。
@@ -260,24 +224,14 @@ pub async fn execute(
             .as_ref()
             .and_then(|descriptor| gsoe_evolution::MetaAgentAdapter::adapt(descriptor).ok())
     });
-    let aegis_candidate_registered = if let Some(spec) = candidate_spec.clone() {
-        let verdict = orchestrator
-            .run_aegis(
-                &request.trajectories,
-                spec.clone(),
-                &ci_gate,
-                &workspace_root,
-            )
-            .await?;
-        if let Some(candidate) = verdict.accepted {
-            orchestrator.register_aegis_candidate(&spec, candidate)?;
-            1
-        } else {
-            0
-        }
-    } else {
-        0
-    };
+    let aegis_candidate_registered = run_aegis_stage(
+        orchestrator,
+        &request.trajectories,
+        candidate_spec.as_ref(),
+        &ci_gate,
+        &workspace_root,
+    )
+    .await?;
 
     // x-23 Task 10:前置评估编排 DAG（SpecValidate → CiEvaluate/FitnessEvaluate）。
     // 编排不越权:本阶段只做评估,提交门仍在下方 step 循环的 guarded 入口内;
@@ -313,8 +267,99 @@ pub async fn execute(
         steps_completed,
         state_revision,
     };
+    print_evolution_summary(&summary, json)
+}
+
+/// 读取并解析进化请求（阻塞文件 IO 走 `spawn_blocking`），并校验 steps 上限。
+async fn load_evolution_request(request_path: &Path) -> Result<EvolutionRequest> {
+    let path = request_path.to_path_buf();
+    let raw = tokio::task::spawn_blocking(move || std::fs::read_to_string(path))
+        .await
+        .map_err(|e| ChimeraCliError::EngineError(format!("读取进化请求任务失败: {e}")))
+        .and_then(|result| {
+            result.map_err(|e| ChimeraCliError::EngineError(format!("读取进化请求失败: {e}")))
+        })?;
+    let request: EvolutionRequest = serde_json::from_str(&raw)
+        .map_err(|e| ChimeraCliError::EngineError(format!("进化请求 JSON 解析失败: {e}")))?;
+    ensure!(request.steps <= 10_000, "steps 超过 10000 上限");
+    Ok(request)
+}
+
+/// 可选 operator 阶段：经编排器 `run_operator` 执行并格式化为 `operator:score` 摘要。
+async fn run_operator_stage(
+    orchestrator: &EvolutionOrchestrator,
+    operator: Option<&OperatorRequest>,
+) -> Result<Option<String>> {
+    let Some(operator) = operator else {
+        return Ok(None);
+    };
+    let result = orchestrator
+        .run_operator(gsoe_evolution::OperatorContext {
+            task_id: operator.task_id.clone(),
+            task_type: operator.task_type.clone(),
+            parent_card: None,
+            error_signature: None,
+            requirements: operator.requirements.clone(),
+            code: operator.code.clone(),
+            card_query: None,
+        })
+        .await?;
+    Ok(Some(format!("{:?}:{:.3}", result.operator, result.score)))
+}
+
+/// 可选自改进阶段：校验 `min_score` 后经编排器 `run_self_improvement` 执行。
+async fn run_improvement_stage(
+    orchestrator: &mut EvolutionOrchestrator,
+    improvement: Option<&ImprovementRequest>,
+    ci_gate: &CargoCiGate,
+    workspace_root: &Path,
+) -> Result<Option<u32>> {
+    let Some(improvement) = improvement else {
+        return Ok(None);
+    };
+    ensure!(
+        improvement.min_score.is_finite() && (0.0..=1.0).contains(&improvement.min_score),
+        "self_improvement.min_score 必须为 [0,1] 有限数"
+    );
+    let requirements = ImprovementRequirements::new(
+        improvement.target_repo_kind.clone(),
+        improvement.min_score,
+        improvement.max_iterations,
+    );
+    Ok(Some(
+        orchestrator
+            .run_self_improvement(&requirements, ci_gate, workspace_root)
+            .await
+            .iterations,
+    ))
+}
+
+/// AEGIS 阶段：运行裁决，`accepted` 候选经编排器登记（仅设候选，不自动 promote）。
+async fn run_aegis_stage(
+    orchestrator: &mut EvolutionOrchestrator,
+    trajectories: &[TrajectoryOutcome],
+    candidate_spec: Option<&HarnessSpec>,
+    ci_gate: &CargoCiGate,
+    workspace_root: &Path,
+) -> Result<usize> {
+    let Some(spec) = candidate_spec else {
+        return Ok(0);
+    };
+    let verdict = orchestrator
+        .run_aegis(trajectories, spec.clone(), ci_gate, workspace_root)
+        .await?;
+    if let Some(candidate) = verdict.accepted {
+        orchestrator.register_aegis_candidate(spec, candidate)?;
+        Ok(1)
+    } else {
+        Ok(0)
+    }
+}
+
+/// 输出进化汇总（`--json` 走 JSON envelope，否则人类可读摘要）。
+fn print_evolution_summary(summary: &EvolutionSummary, json: bool) -> Result<()> {
     if json {
-        output::print_json(&summary)?;
+        output::print_json(summary)?;
     } else {
         output::print_info(&format!(
             "进化编排完成: spec={registered_version:?}, ci_veto={ci_veto_after:?}, checkpoint={checkpoint_decision:?}, epts_paused={epts_paused:?}, rtl_rows={rtl_rows}, operator={operator_result:?}, aegis_candidate_registered={aegis_candidate_registered}, improvement_iterations={improvement_iterations:?}, steps={steps_completed}, state_revision={state_revision:?}",

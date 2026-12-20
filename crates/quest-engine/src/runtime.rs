@@ -232,46 +232,10 @@ fn spawn_quest_lifecycle_bridge_inner(
 
             match event {
                 NexusEvent::QuestCreated { quest_id, .. } => {
-                    // QuestCreated → 创建任务地图 + 搜索树根节点
-                    let Some(quest) = engine.get_quest(&quest_id) else {
-                        debug!(quest_id, "QuestCreated 但引擎无此 Quest,跳过桥接");
-                        continue;
-                    };
-                    let state = fresh_bridge_state(&quest_id, &quest);
-                    // 卫星态初始快照(root 节点)推给引擎:创建后即崩溃的极端场景,
-                    // 恢复路径也能拿到良构桥接态(而非依赖惰性重建的降级分支)
-                    let satellite = snapshot_satellite(&state.tree, &state.map);
-                    let mut table = states.lock().unwrap_or_else(|e| e.into_inner());
-                    table.insert(quest_id.clone(), state);
-                    drop(table);
-                    // 写侧接线:引擎下一次 save_checkpoint 随主检查点同刻落盘
-                    // (引擎侧统一携带避免配对竞态,见 engine.rs save_checkpoint WHY)
-                    match satellite {
-                        Ok(sat) => engine.set_satellite_state(&quest_id, sat),
-                        Err(e) => {
-                            debug!(quest_id, error = %e, "卫星态初始快照失败,引擎保留无卫星态")
-                        }
-                    }
-                    debug!(quest_id, "Quest 组件桥已装配(任务地图+搜索树)");
+                    bridge_on_quest_created(engine.as_ref(), &states, quest_id);
                 }
                 NexusEvent::CheckpointLoaded { quest_id, .. } => {
-                    // 恢复路径接线(卫星态接线工作包):restore_from_checkpoint 不重发
-                    // QuestCreated,CheckpointLoaded 是桥感知"该 Quest 已在本进程恢复"
-                    // 的唯一确定性事件。按引擎卫星态注册表重建桥接态,使 kill -9 后
-                    // record_step/终局归因链路不断;卫星态缺失(旧 checkpoint)时
-                    // restore_bridge_state 降级为等价重建(fresh 地图/树,链路可用性
-                    // 优先于历史保真)。
-                    let Some(quest) = engine.get_quest(&quest_id) else {
-                        debug!(quest_id, "CheckpointLoaded 但引擎无此 Quest,跳过桥接重建");
-                        continue;
-                    };
-                    let state = restore_bridge_state(&engine, &quest_id, &quest);
-                    let mut table = states.lock().unwrap_or_else(|e| e.into_inner());
-                    // WHY or_insert 而非 insert:惰性自愈可能已先建态(防御异常时序),
-                    // 覆盖会丢失其 record_step 历史;broadcast 单通道 FIFO 保证恢复后
-                    // 首个进度事件晚于本事件,正常时序下此处必然为空位插入
-                    table.entry(quest_id.clone()).or_insert(state);
-                    debug!(quest_id, "CheckpointLoaded:桥接态已按卫星态/等价重建");
+                    bridge_on_checkpoint_loaded(engine.as_ref(), &states, quest_id);
                 }
                 NexusEvent::QuestProgressUpdated {
                     quest_id,
@@ -279,59 +243,7 @@ fn spawn_quest_lifecycle_bridge_inner(
                     total,
                     ..
                 } => {
-                    // 进度更新 → 任务地图记录步骤(进度比例作为奖励信号)
-                    let satellite_update = {
-                        let mut table = states.lock().unwrap_or_else(|e| e.into_inner());
-                        // 恢复自愈(卫星态接线工作包):桥接态缺失 —— 典型场景为
-                        // CheckpointLoaded 广播先于桥 spawn 被错过(启动时序),或
-                        // Quest 先于桥创建。按卫星态/等价重建使 record_step/终局
-                        // 归因链路不断;终局 Quest 不重建(归因已在 QuestCompleted
-                        // 完成,重建只会遗留无人清理的孤儿状态)。
-                        if !table.contains_key(&quest_id) {
-                            if let Some(quest) = engine.get_quest(&quest_id) {
-                                let all_terminal = quest.tasks.iter().all(|t| {
-                                    matches!(
-                                        t.status,
-                                        nexus_contracts::task::TaskStatus::Completed
-                                            | nexus_contracts::task::TaskStatus::Failed
-                                            | nexus_contracts::task::TaskStatus::Cancelled
-                                    )
-                                });
-                                if !all_terminal {
-                                    let state = restore_bridge_state(&engine, &quest_id, &quest);
-                                    table.insert(quest_id.clone(), state);
-                                    debug!(quest_id, "桥接态缺失,已按卫星态/等价重建(惰性自愈)");
-                                }
-                            }
-                        }
-                        let Some(state) = table.get_mut(&quest_id) else {
-                            continue;
-                        };
-                        let progress = if total > 0 {
-                            completed as f32 / total as f32
-                        } else {
-                            0.0
-                        };
-                        let step = StepResult {
-                            state: format!("progress {completed}/{total}"),
-                            detail: format!("quest {quest_id} progress {completed}/{total}"),
-                            next_action: "continue".to_string(),
-                            action: "progress".to_string(),
-                            success: true,
-                        };
-                        state.map.record_step(&state.map_ref.clone(), &step);
-                        state.step_rewards.push(progress);
-                        // 写侧接线:组件态快照(锁内纯 CPU 小对象,无 IO 无 await);
-                        // Err 时跳过推送 —— 引擎保留上次快照,不用空值覆盖好快照
-                        snapshot_satellite(&state.tree, &state.map)
-                    };
-                    // 锁已释放(短临界区纪律:锁内不调用外部组件)
-                    match satellite_update {
-                        Ok(sat) => engine.set_satellite_state(&quest_id, sat),
-                        Err(e) => {
-                            debug!(quest_id, error = %e, "卫星态快照失败,引擎保留上次快照")
-                        }
-                    }
+                    bridge_on_quest_progress(engine.as_ref(), &states, &quest_id, completed, total);
                 }
                 NexusEvent::QuestCompleted {
                     quest_id,
@@ -339,82 +251,17 @@ fn spawn_quest_lifecycle_bridge_inner(
                     metadata,
                     ..
                 } => {
-                    // QuestCompleted → 搜索树终局节点 + 长时程信用分配 + 轨迹导出
-                    let state = {
-                        let mut table = states.lock().unwrap_or_else(|e| e.into_inner());
-                        table.remove(&quest_id)
-                    };
-                    let Some(mut state) = state else {
-                        continue;
-                    };
-                    let terminal_reward = terminal_reward(status);
-                    // 搜索树扩展终局节点(评分 = 终局奖励)
-                    let root_id = format!("root_{quest_id}");
-
-                    // 无真实经验卡/停止策略端口时不合成 ParentSelected/StopRuling/VariantApproved。
-                    let terminal_card = make_terminal_card(&quest_id, &root_id, terminal_reward);
-                    if let Err(e) = state.tree.expand_node(&root_id, terminal_card) {
-                        debug!(quest_id, error = %e, "终局节点扩展失败(深度门控)");
-                    }
-                    if let Some(source) = &card_source {
-                        if let Some(card) = source
-                            .cards_for(&quest_id)
-                            .into_iter()
-                            .max_by(|a, b| a.score.total_cmp(&b.score))
-                        {
-                            let event = NexusEvent::ParentSelected {
-                                metadata: EventMetadata::child_of(&metadata, "quest-engine"),
-                                task_id: quest_id.clone(),
-                                parent_node_id: card.node_id.to_string(),
-                                quality: card.three_factor.quality,
-                                progress: card.three_factor.progress,
-                                novelty: card.three_factor.novelty,
-                            };
-                            if let Err(e) = policy_bus.publish(event).await {
-                                debug!(quest_id, error = %e, "ParentSelected 发布失败");
-                            }
-                        }
-                    }
-                    // 长时程信用分配:进度步骤序列 + 终局奖励
-                    let credit_steps: Vec<CreditStep> = state
-                        .step_rewards
-                        .iter()
-                        .enumerate()
-                        .map(|(i, r)| CreditStep::new(format!("step_{i}"), i as u64 * 1000, *r))
-                        .collect();
-                    let credits = assigner.assign_discounted_return(&credit_steps, terminal_reward);
-                    let trajectory =
-                        assigner.export_rl_trajectory(&quest_id, &credit_steps, &credits);
-                    // 铁律6 导出闭环:v4.0 训练数据面预留——当前无下游消费,
-                    // 诚实记日志(不伪造投递);RL 闸门开启后经 RLClient 接线。
-                    info!(
+                    bridge_on_quest_completed(
+                        &states,
+                        &assigner,
+                        &policy_bus,
+                        &stop_policy,
+                        &card_source,
                         quest_id,
-                        steps = trajectory.states.len(),
-                        terminal_reward,
-                        "Quest 长时程信用分配完成,RLTrajectory 已导出(v4.0 预留)"
-                    );
-                    if let Some(policy) = &stop_policy {
-                        let context = StopContext {
-                            quest_id: quest_id.clone(),
-                            terminal_reward,
-                            step_rewards: state.step_rewards.clone(),
-                        };
-                        if let StopDecision::Stop {
-                            reason,
-                            preserve_best,
-                        } = policy.evaluate(&context)
-                        {
-                            let event = NexusEvent::StopRulingIssued {
-                                metadata: EventMetadata::new("quest-engine"),
-                                quest_id: quest_id.clone(),
-                                reason,
-                                preserve_best,
-                            };
-                            if let Err(e) = policy_bus.publish(event).await {
-                                debug!(quest_id, error = %e, "StopRulingIssued 发布失败");
-                            }
-                        }
-                    }
+                        status,
+                        metadata,
+                    )
+                    .await;
                 }
                 _ => {}
             }
@@ -423,6 +270,215 @@ fn spawn_quest_lifecycle_bridge_inner(
 
     QuestLoopHandles {
         join_handles: vec![handle],
+    }
+}
+
+/// `QuestCreated` → 创建任务地图 + 搜索树根节点，并推送初始卫星态快照。
+fn bridge_on_quest_created(
+    engine: &QuestEngine,
+    states: &Mutex<HashMap<String, QuestBridgeState>>,
+    quest_id: String,
+) {
+    // QuestCreated → 创建任务地图 + 搜索树根节点
+    let Some(quest) = engine.get_quest(&quest_id) else {
+        debug!(quest_id, "QuestCreated 但引擎无此 Quest,跳过桥接");
+        return;
+    };
+    let state = fresh_bridge_state(&quest_id, &quest);
+    // 卫星态初始快照(root 节点)推给引擎:创建后即崩溃的极端场景,
+    // 恢复路径也能拿到良构桥接态(而非依赖惰性重建的降级分支)
+    let satellite = snapshot_satellite(&state.tree, &state.map);
+    let mut table = states.lock().unwrap_or_else(|e| e.into_inner());
+    table.insert(quest_id.clone(), state);
+    drop(table);
+    // 写侧接线:引擎下一次 save_checkpoint 随主检查点同刻落盘
+    // (引擎侧统一携带避免配对竞态,见 engine.rs save_checkpoint WHY)
+    match satellite {
+        Ok(sat) => engine.set_satellite_state(&quest_id, sat),
+        Err(e) => {
+            debug!(quest_id, error = %e, "卫星态初始快照失败,引擎保留无卫星态")
+        }
+    }
+    debug!(quest_id, "Quest 组件桥已装配(任务地图+搜索树)");
+}
+
+/// `CheckpointLoaded` → 按引擎卫星态/等价重建桥接态（恢复路径接线）。
+fn bridge_on_checkpoint_loaded(
+    engine: &QuestEngine,
+    states: &Mutex<HashMap<String, QuestBridgeState>>,
+    quest_id: String,
+) {
+    // 恢复路径接线(卫星态接线工作包):restore_from_checkpoint 不重发
+    // QuestCreated,CheckpointLoaded 是桥感知"该 Quest 已在本进程恢复"
+    // 的唯一确定性事件。按引擎卫星态注册表重建桥接态,使 kill -9 后
+    // record_step/终局归因链路不断;卫星态缺失(旧 checkpoint)时
+    // restore_bridge_state 降级为等价重建(fresh 地图/树,链路可用性
+    // 优先于历史保真)。
+    let Some(quest) = engine.get_quest(&quest_id) else {
+        debug!(quest_id, "CheckpointLoaded 但引擎无此 Quest,跳过桥接重建");
+        return;
+    };
+    let state = restore_bridge_state(engine, &quest_id, &quest);
+    let mut table = states.lock().unwrap_or_else(|e| e.into_inner());
+    // WHY or_insert 而非 insert:惰性自愈可能已先建态(防御异常时序),
+    // 覆盖会丢失其 record_step 历史;broadcast 单通道 FIFO 保证恢复后
+    // 首个进度事件晚于本事件,正常时序下此处必然为空位插入
+    table.entry(quest_id.clone()).or_insert(state);
+    debug!(quest_id, "CheckpointLoaded:桥接态已按卫星态/等价重建");
+}
+
+/// `QuestProgressUpdated` → 任务地图记录步骤并推送卫星态快照（缺态时惰性自愈）。
+fn bridge_on_quest_progress(
+    engine: &QuestEngine,
+    states: &Mutex<HashMap<String, QuestBridgeState>>,
+    quest_id: &str,
+    completed: u32,
+    total: u32,
+) {
+    // 进度更新 → 任务地图记录步骤(进度比例作为奖励信号)
+    let satellite_update = {
+        let mut table = states.lock().unwrap_or_else(|e| e.into_inner());
+        // 恢复自愈(卫星态接线工作包):桥接态缺失 —— 典型场景为
+        // CheckpointLoaded 广播先于桥 spawn 被错过(启动时序),或
+        // Quest 先于桥创建。按卫星态/等价重建使 record_step/终局
+        // 归因链路不断;终局 Quest 不重建(归因已在 QuestCompleted
+        // 完成,重建只会遗留无人清理的孤儿状态)。
+        if !table.contains_key(quest_id) {
+            if let Some(quest) = engine.get_quest(quest_id) {
+                let all_terminal = quest.tasks.iter().all(|t| {
+                    matches!(
+                        t.status,
+                        nexus_contracts::task::TaskStatus::Completed
+                            | nexus_contracts::task::TaskStatus::Failed
+                            | nexus_contracts::task::TaskStatus::Cancelled
+                    )
+                });
+                if !all_terminal {
+                    let state = restore_bridge_state(engine, quest_id, &quest);
+                    table.insert(quest_id.to_string(), state);
+                    debug!(quest_id, "桥接态缺失,已按卫星态/等价重建(惰性自愈)");
+                }
+            }
+        }
+        let Some(state) = table.get_mut(quest_id) else {
+            return;
+        };
+        let progress = if total > 0 {
+            completed as f32 / total as f32
+        } else {
+            0.0
+        };
+        let step = StepResult {
+            state: format!("progress {completed}/{total}"),
+            detail: format!("quest {quest_id} progress {completed}/{total}"),
+            next_action: "continue".to_string(),
+            action: "progress".to_string(),
+            success: true,
+        };
+        state.map.record_step(&state.map_ref.clone(), &step);
+        state.step_rewards.push(progress);
+        // 写侧接线:组件态快照(锁内纯 CPU 小对象,无 IO 无 await);
+        // Err 时跳过推送 —— 引擎保留上次快照,不用空值覆盖好快照
+        snapshot_satellite(&state.tree, &state.map)
+    };
+    // 锁已释放(短临界区纪律:锁内不调用外部组件)
+    match satellite_update {
+        Ok(sat) => engine.set_satellite_state(quest_id, sat),
+        Err(e) => {
+            debug!(quest_id, error = %e, "卫星态快照失败,引擎保留上次快照")
+        }
+    }
+}
+
+/// `QuestCompleted` → 终局节点扩展、端口事件发布（仅真实输入）、信用分配与轨迹导出日志。
+///
+/// WHY `#[allow(clippy::too_many_arguments)]`：8 个参数与 `QuestCompleted` 事件字段 +
+/// 运行时端口一一对应；拆分前为同一 `match` 分支，拆为私有 helper 避免再引入中间装箱。
+#[allow(clippy::too_many_arguments)]
+async fn bridge_on_quest_completed(
+    states: &Mutex<HashMap<String, QuestBridgeState>>,
+    assigner: &LongTermCreditAssigner,
+    policy_bus: &EventBus,
+    stop_policy: &Option<Arc<dyn StopPolicyPort>>,
+    card_source: &Option<Arc<dyn ExperienceCardSource>>,
+    quest_id: String,
+    status: nexus_events::QuestStatus,
+    metadata: EventMetadata,
+) {
+    // QuestCompleted → 搜索树终局节点 + 长时程信用分配 + 轨迹导出
+    let state = {
+        let mut table = states.lock().unwrap_or_else(|e| e.into_inner());
+        table.remove(&quest_id)
+    };
+    let Some(mut state) = state else {
+        return;
+    };
+    let terminal_reward = terminal_reward(status);
+    // 搜索树扩展终局节点(评分 = 终局奖励)
+    let root_id = format!("root_{quest_id}");
+
+    // 无真实经验卡/停止策略端口时不合成 ParentSelected/StopRuling/VariantApproved。
+    let terminal_card = make_terminal_card(&quest_id, &root_id, terminal_reward);
+    if let Err(e) = state.tree.expand_node(&root_id, terminal_card) {
+        debug!(quest_id, error = %e, "终局节点扩展失败(深度门控)");
+    }
+    if let Some(source) = card_source {
+        if let Some(card) = source
+            .cards_for(&quest_id)
+            .into_iter()
+            .max_by(|a, b| a.score.total_cmp(&b.score))
+        {
+            let event = NexusEvent::ParentSelected {
+                metadata: EventMetadata::child_of(&metadata, "quest-engine"),
+                task_id: quest_id.clone(),
+                parent_node_id: card.node_id.to_string(),
+                quality: card.three_factor.quality,
+                progress: card.three_factor.progress,
+                novelty: card.three_factor.novelty,
+            };
+            if let Err(e) = policy_bus.publish(event).await {
+                debug!(quest_id, error = %e, "ParentSelected 发布失败");
+            }
+        }
+    }
+    // 长时程信用分配:进度步骤序列 + 终局奖励
+    let credit_steps: Vec<CreditStep> = state
+        .step_rewards
+        .iter()
+        .enumerate()
+        .map(|(i, r)| CreditStep::new(format!("step_{i}"), i as u64 * 1000, *r))
+        .collect();
+    let credits = assigner.assign_discounted_return(&credit_steps, terminal_reward);
+    let trajectory = assigner.export_rl_trajectory(&quest_id, &credit_steps, &credits);
+    // 铁律6 导出闭环:v4.0 训练数据面预留——当前无下游消费,
+    // 诚实记日志(不伪造投递);RL 闸门开启后经 RLClient 接线。
+    info!(
+        quest_id,
+        steps = trajectory.states.len(),
+        terminal_reward,
+        "Quest 长时程信用分配完成,RLTrajectory 已导出(v4.0 预留)"
+    );
+    if let Some(policy) = stop_policy {
+        let context = StopContext {
+            quest_id: quest_id.clone(),
+            terminal_reward,
+            step_rewards: state.step_rewards.clone(),
+        };
+        if let StopDecision::Stop {
+            reason,
+            preserve_best,
+        } = policy.evaluate(&context)
+        {
+            let event = NexusEvent::StopRulingIssued {
+                metadata: EventMetadata::new("quest-engine"),
+                quest_id: quest_id.clone(),
+                reason,
+                preserve_best,
+            };
+            if let Err(e) = policy_bus.publish(event).await {
+                debug!(quest_id, error = %e, "StopRulingIssued 发布失败");
+            }
+        }
     }
 }
 
