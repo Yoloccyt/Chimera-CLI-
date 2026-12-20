@@ -698,3 +698,9 @@
 | ADR | 主题 | 决策 | 落地 |
 |---|---|---|---|
 | ADR-404 | 治理门禁 D7 清零：fn 拆分与四账本复核收口 | **D1** 拆 4 个超 200 行函数（runtime bridge 232→79、evolve::execute 202→139、dispatch 243→198、build_with_sharding 269→149），`fnlen_baseline` 仅删 1 行；**D2** G-105 追加 6 个 `workflow_contract` new/as_str 复核行；**D3** G-91 删 18 STALE + 27 GAP 逐名带理由复核登记（baseline 172==gaps 172）；**D4** G-123 `--write` 重建派生台账（rows=80）；**D5** G-66 登记 `VariantApproved`/`AffinityUnknownField`（RESERVED-BY-ADR-400 D4 / ADR-334 F4 + footer 132/18）；**D6** G-51 叙述性「未实现」措辞清偿（不增 allowance）+ 删 STALE 行；**D7** 修 `l5_workflow_e2e` r2_unfreeze 编译 | `docs/architecture/ADR-404-governance-gates-d7-closure.md` |
+
+## 新增登记（2026-12-20 · L5 算子路由 card_query 适用性守卫）
+
+| ADR | 主题 | 决策 | 落地 |
+|---|---|---|---|
+| ADR-405 | L5 算子路由适用性守卫：card_query 能力纳入 is_applicable 并先注入后选择 | **D1** CrossoverOperator/DebugOperator 的 is_applicable 增加 context.card_query.is_some()（适用即可执行）；**D2** prepare_execute 先注入 router 查询后选择（覆盖语义不变）；**D3** 测试更新/新增（xecute_skips_history_operators_without_router_query、router/four_operators 4 新测、closed-loop 对拍注入 NoopCardQuery、volve_gated_surfaces 子进程隔离 CHIMERA_GSOE_STATE_DB）；**D4** 边界（直接 execute 无 query 仍 HistoryUnavailable）；**D5** 回滚 | docs/architecture/ADR-405-l5-operator-router-cardquery-guard.md |
