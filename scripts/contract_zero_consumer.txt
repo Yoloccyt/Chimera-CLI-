@@ -22,9 +22,12 @@
 # Why there is no minimum: `zero` is the debt -- wiring types up drives it to
 # 0, and a floor there would make this gate's green depend on the defect.
 #
-# CLAIM defs=247 zero=74 one=70 ge2=103 gap=144 baseline=144 rows=74 sum=OK
+# CLAIM defs=313 zero=80 one=92 ge2=141 gap=172 baseline=172 rows=80 sum=OK
+Admission | consumers=0 | declared_in=spec/tool_admission
 AgreementTrendPoint | consumers=0 | declared_in=safety/calibration
 BadCaseConversion | consumers=0 | declared_in=safety/calibration
+BlueprintSource | consumers=0 | declared_in=spec/blueprint
+BlueprintStep | consumers=0 | declared_in=spec/blueprint
 CalibrationSample | consumers=0 | declared_in=safety/calibration
 CertifyPayload | consumers=0 | declared_in=safety/adjudication
 CertifyVerdict | consumers=0 | declared_in=safety/adjudication
@@ -45,7 +48,6 @@ ExtractionFormat | consumers=0 | declared_in=spec/harness_dimensions
 FailureFixStatus | consumers=0 | declared_in=safety/adjudication
 FailureRecord | consumers=0 | declared_in=safety/adjudication
 FallbackStrategy | consumers=0 | declared_in=spec/harness_dimensions
-FormalProperty | consumers=0 | declared_in=spec/formal_props
 FormalResultProvider | consumers=0 | declared_in=spec/formal_props
 GateCoverage | consumers=0 | declared_in=safety/calibration
 GateVerdict | consumers=0 | declared_in=safety/calibration
@@ -59,6 +61,7 @@ InvariantViolation | consumers=0 | declared_in=memory/archive_monotonicity
 JudgeTier | consumers=0 | declared_in=safety/calibration
 MemPiAction | consumers=0 | declared_in=seams/rl_types
 MemoryManagementContract | consumers=0 | declared_in=spec/harness_dimensions
+MemoryPyramidLevel | consumers=0 | declared_in=memory/memory_pyramid
 MetadataBridge | consumers=0 | declared_in=core_domain/event_v2
 ModalityKind | consumers=0 | declared_in=mca/affinity
 ModelConfig | consumers=0 | declared_in=mca/omni_message
@@ -71,21 +74,24 @@ OutputProcessingContract | consumers=0 | declared_in=spec/harness_dimensions
 PeakPeriod | consumers=0 | declared_in=mca/affinity
 PlanEdge | consumers=0 | declared_in=spec/tool_plan
 PlanViolation | consumers=0 | declared_in=spec/blueprint
+PolicyFormat | consumers=0 | declared_in=seams/rl_hooks
+PrefetchStrategy | consumers=0 | declared_in=seams/rl_types
 PricingTier | consumers=0 | declared_in=mca/context_capability
+ProceduralBlueprint | consumers=0 | declared_in=spec/blueprint
 ProjectedMatrix | consumers=0 | declared_in=vector_math/mcsm
 QuotaError | consumers=0 | declared_in=memory/quota
 QuotaLimits | consumers=0 | declared_in=memory/quota
 RLAction | consumers=0 | declared_in=seams/rl_types
+RLExperience | consumers=0 | declared_in=seams/rl_types
 RLHook | consumers=0 | declared_in=seams/rl_hooks
 RLState | consumers=0 | declared_in=seams/rl_types
-Recoverable | consumers=0 | declared_in=safety/errors
-RecoveryStrategy | consumers=0 | declared_in=safety/errors
 RetentionPolicy | consumers=0 | declared_in=spec/harness_dimensions
 RewardLayer | consumers=0 | declared_in=seams/reward
 ScanHit | consumers=0 | declared_in=safety/sensitive
 ScanVerdict | consumers=0 | declared_in=safety/sensitive
 SegmentCreationReason | consumers=0 | declared_in=memory/token_evidence
 SensitiveKind | consumers=0 | declared_in=safety/sensitive
+SerializedPolicy | consumers=0 | declared_in=seams/rl_hooks
 ServiceTier | consumers=0 | declared_in=mca/affinity
 StopStrategyConfig | consumers=0 | declared_in=spec/harness_dimensions
 TaskOrchestrationContract | consumers=0 | declared_in=spec/harness_dimensions

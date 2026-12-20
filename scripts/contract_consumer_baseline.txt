@@ -19,11 +19,9 @@ BehaviorContract
 BlockedPattern
 BlueprintSource
 BlueprintStep
-BoxFuture  # x-23 Task 8 评审修复 R1: 端口/任务异步面统一 future 别名（计划 §3.2 权威形状），Task 9 内核接线中
 CalibrationSample
 
 CapabilityTokenStatus
-CertifyPayload
 CertifyPayload
 CertifyVerdict
 ClaimPayload
@@ -71,7 +69,6 @@ GroundingCheckOutcome
 GroundingRequirement
 HarnessConfigContract
 HarnessMeta
-HarnessSpec
 HarnessSpecError
 HopSpec
 HumanLabel
@@ -93,8 +90,6 @@ MonthlyEvalReport
 NamespaceQuota
 NamespaceQuotaV2
 NegotiationFidelity
-NodeId  # x-23 Task 8: L0 工作流 DAG 契约，Task 9/10 接线中
-NodeSpec  # x-23 Task 8: L0 工作流 DAG 契约，Task 9/10 接线中
 NormalizedThreeFactor
 OmniMessage
 OmniSparseMasks
@@ -120,13 +115,9 @@ RLHook
 RLState
 RecallQuota
 RecallQuotaPolicy
-Recoverable
-RecoveryStrategy
 ReqId
 ResourceBudget  # x-23 Task 8: L0 工作流 DAG 契约，Task 9/10 接线中
-ResourceClass  # x-23 Task 8: L0 工作流 DAG 契约，Task 9/10 接线中
 RetentionPolicy
-RetryPolicy
 RewardLayer
 RewardSpec
 SamplingParams
@@ -167,17 +158,39 @@ VerifiedWithStrength
 VerifierKind
 WeightedList
 # x-23 Task 8（L0 工作流 DAG 契约，关 C-05）：以下 12 个 workflow_* 定义为零消费者新契约，
-# 计划内消费者 = Task 9 共享 DAG 内核 + Task 10 L5 handler/装配；接线后按 only-shrink 纪律删行。
-WorkflowContext  # x-23 Task 8: L0 工作流 DAG 契约，Task 9/10 接线中
-WorkflowError  # x-23 Task 8: L0 工作流 DAG 契约，Task 9/10 接线中
-WorkflowKind  # x-23 Task 8: L0 工作流 DAG 契约，Task 9/10 接线中
+# 10 个已达 ≥2 消费者按 only-shrink 纪律删行（R4 D7 复核，2026-12-20 同批）；
+# 余下 3 个（WorkflowNodeSnapshot / WorkflowRunId / WorkflowType）仍 <2 消费者，继续登记待接线。
 WorkflowNodeSnapshot  # x-23 Task 8: L0 工作流 DAG 契约，Task 9/10 接线中
-WorkflowNodeState  # x-23 Task 8: L0 工作流 DAG 契约，Task 9/10 接线中
-WorkflowOutput  # x-23 Task 8: L0 工作流 DAG 契约，Task 9/10 接线中
-WorkflowPort  # x-23 Task 8: L0 工作流 DAG 契约（对象安全端口），Task 9/10 接线中
 WorkflowRunId  # x-23 Task 8: L0 工作流 DAG 契约，Task 9/10 接线中
-WorkflowRunState  # x-23 Task 8: L0 工作流 DAG 契约，Task 9/10 接线中
-WorkflowSnapshot  # x-23 Task 8: L0 工作流 DAG 契约，Task 9/10 接线中
-WorkflowSubmission  # x-23 Task 8: L0 工作流 DAG 契约，Task 9/10 接线中
-WorkflowTask  # x-23 Task 8: L0 工作流 DAG 契约（对象安全执行体），Task 9/10 接线中
 WorkflowType
+
+
+# R4 D7 复核登记（2026-12-20）：以下 27 个 GAP 经审计证据复核后带理由登记；
+# 证据/消费者数/计划消费方见 ADR-404 附录与 docs/reports/d7-governance-gates-closure-2026-12-20.md。
+Admission  # ADR-310 D5 准入枚举；同族已接 L10 tool_loop，待 L7 gqep §8 P-B 接线（现 0 消费）
+BatchPlan  # ADR-310 D5/ADR-325 D4：chimera-cli tool_loop 单消费；L7 gqep P-B 待接线
+BatchPolicy  # ADR-310 D5/ADR-325 D4：cli tool_loop 单消费；L7 gqep P-B 待接线
+BatchReport  # ADR-310 D5/ADR-325 D4：cli tool_loop/client 单消费；L7 gqep 待接线
+CallOutcome  # ADR-310 D5 四段守恒值：cli tool_loop 单消费；L7 gqep P-B 待接线
+EffectClass  # ADR-310 D5 副作用三态：cli tool_loop 单消费；L7 gqep 真值源归一等接线
+PlannedCall  # ADR-310 D5：cli tool_loop 单消费；L7 gqep P-B 待接线
+TruncationCause  # ADR-310 D5：cli tool_loop 单消费；L7 gqep P-B 待接线
+Checkpoint  # ADR-033 Task 3.10：LHQP 快照；nexus-core 再导出已退役(ADR-311 B4d)，仅 quest-engine 直连
+DenialDimension  # A6：decay-engine 唯一消费；gsoe 经 decay-engine 二跳 re-export 不计数
+EmbeddingError  # ADR-344 D1：repo-wiki 端口实现单消费；MAS 仅命名 TextEmbeddingPort
+EmbeddingSpec  # ADR-344 D1：repo-wiki 端口单消费；MAS 仅依赖端口 trait
+EncoderId  # ADR-344 D1：repo-wiki 单消费；MAS/cli 经端口间接使用
+FormalEvidenceError  # A6：gsoe formal_gate/error 单消费；cli 仅用 FormalEvidence 族
+IdempotencyKey  # ADR-344：repo-wiki 写面单消费；L10 KnowledgePorts 写装配待接线
+KnowledgeHit  # ADR-344 D1：repo-wiki 端口单消费（另有本地同名 agent_grep 类型）
+LineageEdge  # A6：decay-engine lineage_checker 单消费；gsoe 仅二跳 re-export
+LineageNode  # A6：decay-engine 单消费；gsoe 仅二跳 re-export
+MultimodalInput  # ADR-054 D6：生产仅 chimera-cli；quest-engine 仅测试；Week 6 三变体未启用
+MutationSpec  # A6：decay-engine lineage_checker 单消费；gsoe 仅二跳 re-export
+ParsedToolName  # W1/L2 §6.1（ADR-32X）：chimera-cli 单消费；W2 计划面适配器待接线
+PermissionMode  # WI-01/WI-23：nexus-app-server 单消费；seccore 注释示待组合根映射
+PrefetchStrategy  # ADR-329 W-B：RLAction::Prefetch 载荷；RL 域零消费待训练面接线
+QueryEmbedding  # ADR-344 D1：repo-wiki 端口单消费；MAS 未命名该 DTO
+SegmentMetadata  # v3.4 §5.3：pvl-layer 单消费；文档所列 L1 token-ledger 已退役(ADR-312)
+ToolNameError  # W1/L2 §6.1（ADR-32X）：chimera-cli 单消费；W2 计划面适配器待接线
+VariantId  # ADR-051/049：parliament 单消费；L5 gsoe AEGIS 变体登记待接线
