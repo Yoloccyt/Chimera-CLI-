@@ -148,7 +148,11 @@ fn card(id: &str, score: f32) -> ExperienceCard {
 }
 
 #[tokio::test]
-async fn execute_rejects_history_operators_without_router_query() {
+async fn execute_skips_history_operators_without_router_query() {
+    // router 未注入 card_query 时注入阶段置 None（覆盖语义：context 自带的会被丢弃，
+    // 见 execute_injects_router_query_and_propagates_failures）：
+    // 历史类算子（Crossover/Debug）不满足 `is_applicable`，即使历史聚合分更高也不会
+    // 被选中——回退到可执行的 Draft，而非选中后必然 HistoryUnavailable（旧 flaky 根因）。
     let mut crossover_router = EvolutionOperatorRouter::new(OperatorSelectionStrategy::Greedy);
     crossover_router.record_result("t", AtomicOperator::Draft, 0.1, ExecutionStatus::Success);
     crossover_router.record_result(
@@ -161,10 +165,15 @@ async fn execute_rejects_history_operators_without_router_query() {
     crossover_ctx.card_query = Some(Arc::new(MockCardQuery {
         cards: vec![card("c1", 0.8), card("c2", 0.7)],
     }));
-    assert!(matches!(
-        crossover_router.execute("t", &crossover_ctx).await,
-        Err(OperatorError::HistoryUnavailable)
-    ));
+    let result = crossover_router
+        .execute("t", &crossover_ctx)
+        .await
+        .expect("无历史查询应回退到可执行的 Draft");
+    assert_eq!(
+        result.operator,
+        AtomicOperator::Draft,
+        "Crossover 需要 card_query 能力，无查询时不得被选中"
+    );
 
     let mut debug_router = EvolutionOperatorRouter::new(OperatorSelectionStrategy::Greedy);
     debug_router.record_result("t", AtomicOperator::Draft, 0.1, ExecutionStatus::Success);
@@ -177,10 +186,15 @@ async fn execute_rejects_history_operators_without_router_query() {
         error_summary: "E0308".into(),
         error_hash: "hash-x".into(),
     });
-    assert!(matches!(
-        debug_router.execute("t", &debug_ctx).await,
-        Err(OperatorError::HistoryUnavailable)
-    ));
+    let result = debug_router
+        .execute("t", &debug_ctx)
+        .await
+        .expect("无历史查询应回退到可执行的 Draft");
+    assert_eq!(
+        result.operator,
+        AtomicOperator::Draft,
+        "Debug 需要 card_query 能力，无查询时不得被选中"
+    );
 }
 
 #[tokio::test]

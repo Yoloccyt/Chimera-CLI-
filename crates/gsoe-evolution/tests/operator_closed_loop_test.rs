@@ -329,7 +329,11 @@ proptest! {
             AtomicOperator::Draft, AtomicOperator::Improve,
             AtomicOperator::Debug, AtomicOperator::Crossover,
         ];
+        // 无 card_query 时 Crossover 不再适用（is_applicable 能力守卫）→ 适用集只剩
+        // Draft；给上下文注入 query 才能让对拍的适用集回到 [Draft, Crossover]。
         let applicable = [AtomicOperator::Draft, AtomicOperator::Crossover];
+        let mut ctx = default_context();
+        ctx.card_query = Some(Arc::new(NoopCardQuery));
 
         let mut router = EvolutionOperatorRouter::new(OperatorSelectionStrategy::Greedy);
         for (task_idx, op_idx, raw_score) in &records {
@@ -341,13 +345,36 @@ proptest! {
 
         for task in &task_keys {
             router.apply_strategy(OperatorSelectionStrategy::Greedy);
-            let got = router.select_operator(task, &default_context());
+            let got = router.select_operator(task, &ctx);
             prop_assert_eq!(got, Some(legacy_greedy(&history, task, &applicable)));
 
             router.apply_strategy(OperatorSelectionStrategy::ThreeFactor);
-            let got = router.select_operator(task, &default_context());
+            let got = router.select_operator(task, &ctx);
             prop_assert_eq!(got, Some(legacy_three_factor(&history, task, &applicable)));
         }
+    }
+}
+
+/// 空查询替身：只用于满足 is_applicable 的 `card_query` 能力判定（对拍不执行查询）。
+struct NoopCardQuery;
+
+#[async_trait::async_trait]
+impl gsoe_evolution::CardQuery for NoopCardQuery {
+    async fn query_by_error_signature(
+        &self,
+        _error_hash: &str,
+        _limit: usize,
+    ) -> Result<Vec<ExperienceCard>, gsoe_evolution::CardQueryError> {
+        Ok(Vec::new())
+    }
+
+    async fn query_by_three_factor(
+        &self,
+        _task_id: &str,
+        _min_quality: f32,
+        _k: usize,
+    ) -> Result<Vec<ExperienceCard>, gsoe_evolution::CardQueryError> {
+        Ok(Vec::new())
     }
 }
 

@@ -199,19 +199,24 @@ impl EvolutionOperatorRouter {
     /// 返回的 [`PreparedExecution`] 持有 `Arc<dyn AtomicOperatorTrait>` 与已注入
     /// 查询的上下文，可在**释放路由器锁之后**再 `await` 执行——满足"禁止持锁跨
     /// await"红线（§4.4-1，faae-router 先例）。本方法为纯同步短临界区。
+    ///
+    /// WHY 先注入后选择：`Debug/Crossover` 的 `is_applicable` 要求 `card_query`
+    /// 可用；旧顺序用未注入的 `context` 选算子，注入的查询对适用性判定不可见，
+    /// 且无查询时 ThreeFactor softmax 会随机采到必败的 Crossover（HistoryUnavailable）。
+    /// 注入语义不变：路由器查询覆盖（未注入则置 None，不保留 context 自带的）。
     pub fn prepare_execute(
         &mut self,
         task_type: &str,
         context: &OperatorContext,
     ) -> Result<PreparedExecution, OperatorError> {
+        let mut injected = context.clone();
+        injected.card_query = self.card_query.clone();
         let selected = self
-            .select_operator(task_type, context)
+            .select_operator(task_type, &injected)
             .ok_or_else(|| OperatorError::ExecutionFailed("No applicable operator".to_string()))?;
         let operator = self.operators.get(&selected).cloned().ok_or_else(|| {
             OperatorError::ExecutionFailed(format!("Operator not registered: {selected:?}"))
         })?;
-        let mut injected = context.clone();
-        injected.card_query = self.card_query.clone();
         Ok(PreparedExecution {
             operator,
             context: injected,
@@ -712,5 +717,69 @@ mod tests {
         let result = prepared.execute().await.expect("锁外执行成功");
         assert_eq!(result.operator, AtomicOperator::Draft);
         assert_eq!(result.execution_status, ExecutionStatus::Success);
+    }
+
+    struct EmptyCardQuery;
+
+    #[async_trait::async_trait]
+    impl CardQuery for EmptyCardQuery {
+        async fn query_by_error_signature(
+            &self,
+            _error_hash: &str,
+            _limit: usize,
+        ) -> Result<Vec<ExperienceCard>, crate::four_operators::CardQueryError> {
+            Ok(Vec::new())
+        }
+
+        async fn query_by_three_factor(
+            &self,
+            _task_id: &str,
+            _min_quality: f32,
+            _k: usize,
+        ) -> Result<Vec<ExperienceCard>, crate::four_operators::CardQueryError> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[tokio::test]
+    async fn prepare_execute_without_query_never_picks_history_operators() {
+        // 回归：ThreeFactor + softmax 委托在空历史下曾 50% 采到 Crossover
+        // （is_applicable 恒 true 但 execute 需 card_query → HistoryUnavailable），
+        // 是 evolve_gated_surfaces 两个 orchestrator 测试 flaky 的根因。
+        // 无 card_query 能力时 Crossover/Debug 不适用，恒选 Draft 且执行成功。
+        let selector = ThreeFactorSelector::new(1.414, 0.1, 1.0);
+        let mut router = EvolutionOperatorRouter::new(OperatorSelectionStrategy::ThreeFactor)
+            .with_three_factor_selector(selector);
+        for _ in 0..20 {
+            let prepared = router
+                .prepare_execute("code_gen", &context("build parser"))
+                .expect("无历史查询时仍应有可执行算子");
+            assert_eq!(prepared.operator_type(), AtomicOperator::Draft);
+            let result = prepared.execute().await.expect("Draft 恒可执行");
+            assert_eq!(result.operator, AtomicOperator::Draft);
+        }
+    }
+
+    #[test]
+    fn prepare_execute_injects_router_query_before_applicability_check() {
+        // 先注入后选择：router 注入的 query 对 is_applicable 可见，Crossover 重新可选。
+        let mut router = EvolutionOperatorRouter::new(OperatorSelectionStrategy::Greedy)
+            .with_card_query(std::sync::Arc::new(EmptyCardQuery));
+        router.record_result(
+            "code_gen",
+            AtomicOperator::Draft,
+            0.1,
+            ExecutionStatus::Success,
+        );
+        router.record_result(
+            "code_gen",
+            AtomicOperator::Crossover,
+            0.9,
+            ExecutionStatus::Success,
+        );
+        let prepared = router
+            .prepare_execute("code_gen", &context("build parser"))
+            .expect("准备成功");
+        assert_eq!(prepared.operator_type(), AtomicOperator::Crossover);
     }
 }

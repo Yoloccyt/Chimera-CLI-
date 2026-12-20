@@ -323,7 +323,10 @@ impl AtomicOperatorTrait for DebugOperator {
     }
 
     fn is_applicable(&self, context: &OperatorContext) -> bool {
-        context.parent_card.is_some() && context.error_signature.is_some()
+        // execute 必须能查到历史修复方案；无 card_query 时选中必然 HistoryUnavailable。
+        context.parent_card.is_some()
+            && context.error_signature.is_some()
+            && context.card_query.is_some()
     }
 }
 
@@ -382,8 +385,10 @@ impl AtomicOperatorTrait for CrossoverOperator {
         }
     }
 
-    fn is_applicable(&self, _context: &OperatorContext) -> bool {
-        true
+    fn is_applicable(&self, context: &OperatorContext) -> bool {
+        // execute 必须能查到三因子候选；无 card_query 时选中必然 HistoryUnavailable
+        // （ThreeFactor softmax 探索会随机踩到，必须在此收口）。
+        context.card_query.is_some()
     }
 }
 
@@ -655,5 +660,43 @@ mod tests {
         assert_eq!(ImproveOperator.estimate_cost(&ctx).estimated_tokens, 3000);
         assert_eq!(DebugOperator.estimate_cost(&ctx).estimated_tokens, 2000);
         assert_eq!(CrossoverOperator.estimate_cost(&ctx).estimated_tokens, 4000);
+    }
+
+    #[test]
+    fn history_operators_not_applicable_without_card_query() {
+        // is_applicable 必须覆盖 card_query 能力：否则选中后 execute 必报
+        // HistoryUnavailable（router 层 ThreeFactor softmax 随机踩中的 flaky 根因）。
+        let mut ctx = base_context();
+        ctx.parent_card = Some(parent_card(0.4));
+        ctx.error_signature = Some(ErrorSignature {
+            error_type: "compile_error".into(),
+            error_location: "src/x.rs".into(),
+            error_summary: "E0308".into(),
+            error_hash: "hash-x".into(),
+        });
+        assert!(
+            !DebugOperator.is_applicable(&ctx),
+            "Debug 需要 card_query 能力"
+        );
+        assert!(
+            !CrossoverOperator.is_applicable(&ctx),
+            "Crossover 需要 card_query 能力"
+        );
+
+        ctx.card_query = Some(Arc::new(MockCardQuery { cards: Vec::new() }));
+        assert!(DebugOperator.is_applicable(&ctx));
+        assert!(CrossoverOperator.is_applicable(&ctx));
+    }
+
+    #[test]
+    fn draft_and_improve_applicability_unchanged() {
+        let mut ctx = base_context();
+        assert!(DraftOperator.is_applicable(&ctx), "Draft 无前置依赖");
+        assert!(!ImproveOperator.is_applicable(&ctx), "Improve 需要父卡片");
+        ctx.parent_card = Some(parent_card(0.4));
+        assert!(
+            ImproveOperator.is_applicable(&ctx),
+            "Improve 不依赖 card_query"
+        );
     }
 }

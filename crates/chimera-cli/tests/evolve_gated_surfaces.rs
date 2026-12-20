@@ -135,6 +135,13 @@ async fn evolve_command_executes_real_request() {
             request_path.to_str().unwrap(),
             "--json",
         ])
+        // WHY: GSOE 状态库默认落在 ~/.chimera/gsoe/state.db（跨运行共享）；
+        // 不隔离时第二次起 spec 注册必报 VersionConflict（2026-12-01 遗留的
+        // gated-surface-test v1 即为此因）。用 CHIMERA_GSOE_STATE_DB 封闭到 tempdir。
+        .env(
+            gsoe_evolution::STATE_DB_PATH_ENV,
+            tmp.path().join("gsoe-state.db"),
+        )
         .output()
         .unwrap();
     assert!(
