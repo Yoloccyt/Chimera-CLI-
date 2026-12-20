@@ -738,9 +738,13 @@ mod tests {
         assert_eq!(table[0].0, "mcp.acme.search");
         assert_eq!(table[0].1, SideEffectDecl::ReadOnly);
         let access = counting.declared_access("mcp.acme.search");
-        assert!(access.iter().any(|resource| matches!(resource,
-            nexus_contracts::spec::tool_access::ResourceRef::Path(path) if path == "repo\\search"
-        )), "资源声明必须穿透计数层+超时层，实得 {access:?}");
+        assert!(
+            access.iter().any(|resource| matches!(resource,
+                nexus_contracts::spec::tool_access::ResourceRef::Path(path)
+                    if path.replace('\\', "/") == "repo/search"
+            )),
+            "资源声明必须穿透计数层+超时层，实得 {access:?}"
+        );
     }
 
     /// 单操作超时三层收敛：CLI/配置默认 → 计划级 → 全局 gather（>0 才参与）

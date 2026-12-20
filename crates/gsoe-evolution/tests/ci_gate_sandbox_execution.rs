@@ -397,11 +397,13 @@ fn g8_env_allowlist_is_explicit_and_narrow() -> TestResult {
         "TEMP",
         "TMP",
         "USERPROFILE",
+        "HOME",
+        "TMPDIR",
     ];
     assert_eq!(
         CI_GATE_SANDBOX_ENV_ALLOWLIST.as_slice(),
         expected.as_slice(),
-        "env 白名单必须恰为探针验证过的 6 项;放宽即等于取消沙箱"
+        "env 白名单必须恰为探针验证过的 8 项;放宽即等于取消沙箱"
     );
 
     // 白名单之外的变量必须被沙箱 env 策略拒绝(零信任最小权限)。

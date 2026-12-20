@@ -134,7 +134,17 @@ async fn unknown_or_conflicting_writes_are_serial() {
     let unknown = run(vec![], &["u0", "u1"]).await;
     assert_eq!(unknown, (1, 0));
     let same = run(
-        vec![("w0", path("repo/src")), ("w1", path("REPO/SRC/file.rs"))],
+        vec![
+            ("w0", path("repo/src")),
+            (
+                "w1",
+                path(if cfg!(windows) {
+                    "REPO/SRC/file.rs"
+                } else {
+                    "repo/src/file.rs"
+                }),
+            ),
+        ],
         &["w0", "w1"],
     )
     .await;

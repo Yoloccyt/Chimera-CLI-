@@ -359,7 +359,9 @@ async fn test_sandbox_timeout_kills_long_running_process() {
         .args(["/C", "ping", "-n", "30", "127.0.0.1"])
         .env("PATH", std::env::var("PATH").unwrap_or_default());
     #[cfg(not(windows))]
-    let cmd = Command::new("sleep").arg("30");
+    let cmd = Command::new("sleep")
+        .arg("30")
+        .env("PATH", std::env::var("PATH").unwrap_or_default());
 
     #[cfg(windows)]
     let policy = CommandPolicy::default_secure().allow_command("cmd");

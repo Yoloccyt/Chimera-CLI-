@@ -50,7 +50,7 @@ use super::gate::CiGateError;
 /// 4 层防御,与 L0 `nexus-contracts-safety` 的 `command_validation.rs` 安全决策一致。
 const PRODUCTION_PROGRAMS: [&str; 4] = ["cargo", "git", "taskkill", "kill"];
 
-/// 沙箱子进程**显式注入**的环境变量白名单(6 项)。
+/// 沙箱子进程**显式注入**的环境变量白名单(8 项)。
 ///
 /// # WHY 是显式白名单而不是继承全部
 ///
@@ -71,6 +71,8 @@ const PRODUCTION_PROGRAMS: [&str; 4] = ["cargo", "git", "taskkill", "kill"];
 /// | `PATH` | **必需** | 程序解析 + `cargo test` 的链接器(`gcc`)查找 |
 /// | `TEMP` / `TMP` | **必需** | 缺则链接器报 `Cannot create temporary file in C:\WINDOWS\: Permission denied`(实测 rc=101) |
 /// | `USERPROFILE` | **必需(兜底)** | Windows `GetTempPath` 在无 `TMP`/`TEMP` 时回落主目录;缺 `TEMP`/`TMP` 且缺本项时链接同样失败 |
+/// | `HOME` | **必需(Unix)** | 类 Unix 下 rustup/cargo 默认以 `$HOME` 定位工具链与配置;缺则 `cargo --version` 失败 |
+/// | `TMPDIR` | **必需(Unix)** | Unix `std::env::temp_dir` 读 `TMPDIR`;缺则临时文件回落 `/tmp`,沙箱内可写性不可保证 |
 ///
 /// 已实测**不必要**并因此**排除**的变量:`SystemRoot` / `windir` / `COMSPEC` /
 /// `PATHEXT` / `HOMEDRIVE` / `HOMEPATH` / `APPDATA` / `LOCALAPPDATA` /
@@ -81,16 +83,18 @@ const PRODUCTION_PROGRAMS: [&str; 4] = ["cargo", "git", "taskkill", "kill"];
 ///
 /// # 残留风险(必须据实理解)
 ///
-/// 被 `cargo test --locked --workspace` 运行的**测试进程**同样只看到这 6 个变量;
+/// 被 `cargo test --locked --workspace` 运行的**测试进程**同样只看到这 8 个变量;
 /// 任何读取其它 env 的夹具会看到「变量不存在」。本波次未在沙箱内跑全量 workspace 测试
 /// (嵌套 cargo 会与外层争用构建锁),该残留风险登记在 ADR-375 §5。
-pub const CI_GATE_SANDBOX_ENV_ALLOWLIST: [&str; 6] = [
+pub const CI_GATE_SANDBOX_ENV_ALLOWLIST: [&str; 8] = [
     "PATH",
     "CARGO_HOME",
     "RUSTUP_HOME",
     "TEMP",
     "TMP",
     "USERPROFILE",
+    "HOME",
+    "TMPDIR",
 ];
 
 /// ci_gate 专用命令策略:`default_secure()` **逐字保留全部 20 条 blocked_patterns**,
@@ -119,7 +123,7 @@ fn build_env_policy() -> EnvPolicy {
 ///
 /// WHY 需要在 `default_secure()` 之上追加:`validate_env` 对非白名单变量一律拒绝
 /// (零信任最小权限),而 `cargo` 在 `env_clear()` 下确实需要这 6 个变量才能工作
-/// (见常量 doc 的逐变量探针证据)。追加的是**具名枚举的 6 项**,不是「继承全部」。
+/// (见常量 doc 的逐变量探针证据)。追加的是**具名枚举的 8 项**,不是「继承全部」。
 fn build_sandbox_env_policy() -> EnvPolicy {
     let mut policy = EnvPolicy::default_secure();
     for key in CI_GATE_SANDBOX_ENV_ALLOWLIST {

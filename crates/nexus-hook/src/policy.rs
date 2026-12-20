@@ -107,6 +107,9 @@ impl HookPolicy {
             || path.is_absolute()
             || program.contains('/')
             || program.contains('\\')
+            // Windows drive prefix 在 Linux 上只是普通 basename，这里显式跨平台拒绝
+            || program.as_bytes().get(1) == Some(&b':')
+            || program.ends_with(':')
         {
             #[cfg(test)]
             if self.allow_absolute_paths && path.is_absolute() && !program.contains("..") {

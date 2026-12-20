@@ -1341,6 +1341,17 @@ pub enum ParliamentAlertSeverity {
     Critical,
 }
 
+impl ParliamentAlertSeverity {
+    /// 用户可见严重度标签（避免 Debug 串泄漏）。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Clear => "Clear",
+            Self::Warning => "Warning",
+            Self::Critical => "Critical",
+        }
+    }
+}
+
 /// 免疫/悖论风险的事件派生快照。
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ImmuneProbeSnapshot {

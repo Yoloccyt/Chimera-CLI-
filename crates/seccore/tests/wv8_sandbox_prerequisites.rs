@@ -124,13 +124,16 @@ fn spawn_honors_cwd_by_failing_on_missing_directory() {
 }
 
 /// `cwd` 指向真实目录 ⇒ `spawn` 成功(正向锁,防止上一条断言被「任何失败都算」蒙混)。
-#[test]
-fn spawn_succeeds_with_existing_cwd() {
+#[tokio::test]
+async fn spawn_succeeds_with_existing_cwd() {
     let mut sandbox = Sandbox::with_default_policy();
     let cmd = Command {
         program: "whoami".to_string(),
         args: Vec::new(),
-        env: HashMap::new(),
+        env: HashMap::from([(
+            "PATH".to_string(),
+            std::env::var("PATH").unwrap_or_default(),
+        )]),
         cwd: Some(std::env::temp_dir().to_string_lossy().into_owned()),
     };
 
@@ -224,8 +227,8 @@ async fn spawn_piped_mode_yields_readable_stdout() {
 // =============================================================================
 
 /// 白名单内 env 注入 ⇒ spawn 成功。
-#[test]
-fn spawn_accepts_whitelisted_env() {
+#[tokio::test]
+async fn spawn_accepts_whitelisted_env() {
     let mut sandbox = Sandbox::with_default_policy();
     let cmd = Command::new("whoami").env("PATH", std::env::var("PATH").unwrap_or_default());
 

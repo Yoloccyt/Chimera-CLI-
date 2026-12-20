@@ -369,8 +369,8 @@ mod tests {
     #[test]
     fn thousand_registrations_query_under_10ms() {
         let reg = DynamicEventRegistry::new();
-        let started = std::time::Instant::now();
-        // 1000 注册（External 空间配额 64 会拒绝 936 个——改用多空间轮换）
+        // 输入构造（format! + Arc）在计时外完成，计时只覆盖注册/查询热路径；
+        // 原实现把 2000 次 format! 计入 10ms 预算，runner 负载下会假红。
         let namespaces = [
             EventNamespace::Mcp,
             EventNamespace::SubAgent,
@@ -378,10 +378,16 @@ mod tests {
             EventNamespace::External,
             EventNamespace::Builtin,
         ];
+        let events: Vec<_> = (0..1_000usize)
+            .map(|i| test_event(namespaces[i % namespaces.len()], &format!("perf-{i}")))
+            .collect();
+        let query_ids: Vec<_> = (0..1_000usize)
+            .map(|i| EventTypeId::new(format!("external.perf-{i}")))
+            .collect();
+
+        let started = std::time::Instant::now();
         let mut registered = 0usize;
-        for i in 0..1_000usize {
-            let ns = namespaces[i % namespaces.len()];
-            let ev = test_event(ns, &format!("perf-{i}"));
+        for ev in events {
             if reg.register(ev) != RegisterOutcome::QuotaExceeded {
                 registered += 1;
             }
@@ -389,9 +395,8 @@ mod tests {
         // 5 空间 × 64 配额 = 320 上限;注册数 ≤ 320（配额强制）
         assert!(registered > 0);
         // 查询全部注册的事件（含未注册的 miss 路径）
-        for i in 0..1_000usize {
-            let id = EventTypeId::new(format!("external.perf-{i}"));
-            let _ = reg.get(&id);
+        for id in &query_ids {
+            let _ = reg.get(id);
         }
         let elapsed = started.elapsed();
         assert!(
