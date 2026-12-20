@@ -1131,10 +1131,10 @@ impl QuestEngine {
         Ok(())
     }
 
-    /// 取消指定 Quest,从活跃注册表移除并发布 QuestCancelled 状态变更事件
+    /// 取消指定 Quest，保留 Cancelled tombstone 并发布 QuestCancelled 状态变更事件
     ///
-    /// WHY M5:消费 TUI 发布的 QuestCancelRequested 请求,将 Quest 从注册表移除,
-    /// 并通过 EventBus 反馈状态变更,完成取消控制闭环。
+    /// WHY M5:消费 TUI 发布的 QuestCancelRequested 请求,将 Quest 标记为 Cancelled
+    /// 并保留可查询终态,通过 EventBus 反馈状态变更,完成取消控制闭环。
     ///
     /// # 幂等语义(与 pause_quest 的 Err 行为不同)
     /// 取消不存在的 quest_id 时记录 warn 并返回 Ok:取消操作的目标状态
