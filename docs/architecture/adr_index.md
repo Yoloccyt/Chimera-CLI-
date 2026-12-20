@@ -692,3 +692,9 @@
 |---|---|---|---|
 | ADR-402 | L9 Round 3 边界契约与延期项裁决 | **D1** L9 固定义务/非职责与 L9→L8 允许边；**D2** 运行时所有权归 `AppContext`（`ensure_quest_runtime`）、`QuestBackend::with_engine_and_shared_runtime`、G-176 守卫；**D3** `peer_limits` 容量 1024、满表拒绝新 peer（复用 `QuotaExceeded` + `denied_peer_capacity`）、不淘汰声明；**D4** 跨层延期项（真实 L7 执行/OS 沙箱/多进程检查点/持久 outbox/legacy 退役）；**D5** 量化验收口径；**D6** 注释纠漂；**D7** 双 L9 分支收敛（round1 唯一主线、exec 不得直合） | `docs/architecture/ADR-402-l9-round3-boundary-and-deferred-adjudication.md` |
 | ADR-403 | L9 Round 3 收口：运行时所有权、调度容量与注释纠漂 | **D1** R3-W1 单运行时所有权（AppContext `OnceLock<Arc<QuestRuntime>>`）；**D2** R3-W2 `peer_limits` 容量治理（默认 1024/满表拒绝/独立计数/不淘汰）；**D3** R3-W3 注释纠漂；**D4** G-176 新守卫 + ADR/CODE_WIKI 同步；**D5** 验证与回滚（L9 1657/0/15，chimera-cli 673/0，bench-lite/覆盖率如实登记） | `docs/architecture/ADR-403-l9-round3-closure.md` |
+
+## 新增登记（2026-12-20 · 治理门禁 D7 清零）
+
+| ADR | 主题 | 决策 | 落地 |
+|---|---|---|---|
+| ADR-404 | 治理门禁 D7 清零：fn 拆分与四账本复核收口 | **D1** 拆 4 个超 200 行函数（runtime bridge 232→79、evolve::execute 202→139、dispatch 243→198、build_with_sharding 269→149），`fnlen_baseline` 仅删 1 行；**D2** G-105 追加 6 个 `workflow_contract` new/as_str 复核行；**D3** G-91 删 18 STALE + 27 GAP 逐名带理由复核登记（baseline 172==gaps 172）；**D4** G-123 `--write` 重建派生台账（rows=80）；**D5** G-66 登记 `VariantApproved`/`AffinityUnknownField`（RESERVED-BY-ADR-400 D4 / ADR-334 F4 + footer 132/18）；**D6** G-51 叙述性「未实现」措辞清偿（不增 allowance）+ 删 STALE 行；**D7** 修 `l5_workflow_e2e` r2_unfreeze 编译 | `docs/architecture/ADR-404-governance-gates-d7-closure.md` |
