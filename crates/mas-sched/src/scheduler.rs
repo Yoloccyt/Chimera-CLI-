@@ -77,6 +77,8 @@ pub struct SchedulerStats {
     pub denied_duration_exceeds_quota: u64,
     /// 因频率护栏拒绝
     pub denied_rate_limited: u64,
+    /// 因 peer 声明表（`peer_limits`）容量上限拒绝的新 peer claim 数（R3-W2）
+    pub denied_peer_capacity: u64,
     /// 成功续期数
     pub renewals_renewed: u64,
     /// 续期发现租约过期数
@@ -99,7 +101,7 @@ pub struct SchedulerStats {
     pub total_leases: usize,
     /// 快照时未过期租约数
     pub active_leases: usize,
-    /// 快照时已声明的 peer 上限条目数（随成功 claim 的 distinct peer 增长，当前无硬上限）
+    /// 快照时已声明的 peer 上限条目数（随成功 claim 的 distinct peer 增长；上限 `peer_capacity`，默认 1024）
     pub declared_peer_limits: usize,
 }
 
@@ -126,6 +128,9 @@ impl SchedulerStats {
              # HELP nexus_mas_sched_denied_rate_limited_total Denied: rate limited\n\
              # TYPE nexus_mas_sched_denied_rate_limited_total counter\n\
              nexus_mas_sched_denied_rate_limited_total {}\n\
+             # HELP nexus_mas_sched_denied_peer_capacity_total Denied: peer limits table capacity reached\n\
+             # TYPE nexus_mas_sched_denied_peer_capacity_total counter\n\
+             nexus_mas_sched_denied_peer_capacity_total {}\n\
              # HELP nexus_mas_sched_renewals_renewed_total Renewed leases\n\
              # TYPE nexus_mas_sched_renewals_renewed_total counter\n\
              nexus_mas_sched_renewals_renewed_total {}\n\
@@ -168,6 +173,7 @@ impl SchedulerStats {
             self.denied_quota_exceeded,
             self.denied_duration_exceeds_quota,
             self.denied_rate_limited,
+            self.denied_peer_capacity,
             self.renewals_renewed,
             self.renewals_expired,
             self.renewals_not_renewable,
@@ -192,6 +198,7 @@ struct SchedulerCounters {
     denied_quota_exceeded: u64,
     denied_duration_exceeds_quota: u64,
     denied_rate_limited: u64,
+    denied_peer_capacity: u64,
     renewals_renewed: u64,
     renewals_expired: u64,
     renewals_not_renewable: u64,
@@ -216,7 +223,10 @@ struct SchedulerState {
     /// 否则空闲 peer 的声明被清除后可被连续 handoff 突破原上限（0→1 放行、1→2 因无条目
     /// 再次放行）。条目规模只随"曾成功 claim 的 distinct peer"增长（成功 claim 才写入），
     /// 不同于 `ClaimRateGovernor` 按任意尝试 peer_id 建条目，不构成输入放大。
-    /// 当前未设硬容量上限，后续需按 peer 生命周期/上限淘汰策略治理（AD-4 登记）。
+    /// 容量上限 `SimplePeerScheduler::peer_capacity`（默认 1024，R3-W2）：满表后**新** peer
+    /// 的 claim 在扣限流费前以 `DenyReason::QuotaExceeded` 拒绝并计入 `denied_peer_capacity`；
+    /// 既有 peer 重新声明仍放行（不增长表）；**不淘汰**任何已声明条目（保持空闲声明对
+    /// handoff 的约束不变量）。
     peer_limits: HashMap<String, usize>,
     /// 拒绝/过期/配额统计计数（单锁内与状态同事务）
     counters: SchedulerCounters,
@@ -250,6 +260,12 @@ impl SchedulerState {
     }
 }
 
+/// `peer_limits` 声明表默认容量上限（R3-W2，Q-8 默认值：1024 peer）。
+///
+/// 满表后新 peer 的 claim 被拒绝（`DenyReason::QuotaExceeded` + `denied_peer_capacity`），
+/// 既有 peer 重新声明不受限；不淘汰已声明条目（声明保留不变量优先）。
+pub const DEFAULT_PEER_CAPACITY: usize = 1024;
+
 /// 内存调度器 — 租约表 + peer 声明配额表 + 配额校验
 #[derive(Debug)]
 pub struct SimplePeerScheduler {
@@ -260,6 +276,9 @@ pub struct SimplePeerScheduler {
     rate_governor: Option<Mutex<ClaimRateGovernor>>,
     /// 限流窗口时钟基准（`claim` 内换算 `now_ms` 注入 governor，无忙等/无自旋）
     claim_clock: Instant,
+    /// `peer_limits` 声明表容量上限（默认 [`DEFAULT_PEER_CAPACITY`]；经
+    /// [`SimplePeerScheduler::with_peer_capacity`] 设置，`0` 钳到 `1`）。
+    peer_capacity: usize,
 }
 
 impl Default for SimplePeerScheduler {
@@ -268,6 +287,7 @@ impl Default for SimplePeerScheduler {
             state: Mutex::new(SchedulerState::default()),
             rate_governor: None,
             claim_clock: Instant::now(),
+            peer_capacity: DEFAULT_PEER_CAPACITY,
         }
     }
 }
@@ -292,6 +312,7 @@ impl SimplePeerScheduler {
             denied_quota_exceeded: c.denied_quota_exceeded,
             denied_duration_exceeds_quota: c.denied_duration_exceeds_quota,
             denied_rate_limited: c.denied_rate_limited,
+            denied_peer_capacity: c.denied_peer_capacity,
             renewals_renewed: c.renewals_renewed,
             renewals_expired: c.renewals_expired,
             renewals_not_renewable: c.renewals_not_renewable,
@@ -327,6 +348,17 @@ impl SimplePeerScheduler {
         }
     }
 
+    /// 设置 `peer_limits` 声明表容量上限（`0` 钳到 `1`，与 `ShadowLog::with_capacity` 同先例）。
+    ///
+    /// 满表后**新** peer 的 claim 以 [`DenyReason::QuotaExceeded`] 拒绝并计入
+    /// `denied_peer_capacity`（而非并发配额拒绝计数）；既有 peer 重新声明不受限；
+    /// 不淘汰已声明条目（保留 handoff 配额声明不变量）。默认 [`DEFAULT_PEER_CAPACITY`]。
+    #[must_use]
+    pub fn with_peer_capacity(mut self, capacity: usize) -> Self {
+        self.peer_capacity = capacity.max(1);
+        self
+    }
+
     /// 频率护栏校验（仅在启用限流时）：放行返回 `Ok(())`，超频返回 `Err(RateLimited)`。
     ///
     /// 只在 `claim` 通过任务/配额/时长校验后调用：被拒请求不消耗频率窗口配额；
@@ -348,7 +380,8 @@ impl SimplePeerScheduler {
     /// 以指定时刻 `now` 执行 claim（`claim` 委托此函数；测试可注入确定性时间避免 sleep 抖动）
     ///
     /// 判定顺序（WHY）：时长 → 锁内任务独占（同任务过期租约自动回收接管）→ 配额 →
-    /// 频率护栏 → 提交。频率护栏放最后：被任务独占/配额/时长拒绝的请求不得消耗认领
+    /// 声明表容量（新 peer 满表拒绝）→ 频率护栏 → 提交。频率护栏放最后：被任务独占/配额/时长/
+    /// 容量拒绝的请求不得消耗认领
     /// 窗口配额；限流命中也不修改任何状态。全部状态在同一 `Mutex` 内提交，不存在跨临界区
     /// 的中间窗口；本模块无 async，无持锁跨 await。
     pub(crate) fn claim_at(&self, claim: &TodoClaim, now: Instant) -> ClaimOutcome {
@@ -386,7 +419,19 @@ impl SimplePeerScheduler {
             return ClaimOutcome::Denied(DenyReason::QuotaExceeded);
         }
 
-        // 4. 所有状态校验通过后才扣频率配额（被拒请求不误计费）。
+        // 4. peer 声明表容量（R3-W2）：仅对**新** peer 生效（既有 peer 更新声明不增长表）。
+        //    满表以既有 `DenyReason::QuotaExceeded` 拒绝新 peer——L0 `DenyReason` 为 closed 枚举
+        //    （l0_extensibility_class_freeze），不新增变体；独立计数 `denied_peer_capacity` 可区分。
+        //    先于限流判定：被拒请求不消耗频率窗口配额（与任务独占/配额/时长拒绝同序）。
+        if !state.peer_limits.contains_key(&claim.peer_id)
+            && state.peer_limits.len() >= self.peer_capacity
+        {
+            state.counters.claims_denied += 1;
+            state.counters.denied_peer_capacity += 1;
+            return ClaimOutcome::Denied(DenyReason::QuotaExceeded);
+        }
+
+        // 5. 所有状态校验通过后才扣频率配额（被拒请求不误计费）。
         // 锁序固定 state → rate_governor（全模块唯一取用顺序，无反向路径）。
         if let Err(reason) = self.check_rate_limit(&claim.peer_id) {
             state.counters.claims_denied += 1;
@@ -394,7 +439,7 @@ impl SimplePeerScheduler {
             return ClaimOutcome::Denied(reason);
         }
 
-        // 5. 原子提交：学习 peer 声明上限 + 插入/覆盖租约
+        // 6. 原子提交：学习 peer 声明上限 + 插入/覆盖租约
         let lease = Lease {
             task_id: claim.task_id.clone(),
             peer_id: claim.peer_id.clone(),
@@ -1512,5 +1557,112 @@ mod tests {
         assert!(text.contains("nexus_mas_sched_claims_denied_total 3"));
         assert!(text.contains("nexus_mas_sched_declared_peer_limits 1"));
         assert!(!text.contains("# EOF"));
+        assert_eq!(stats.denied_peer_capacity, 0);
+    }
+
+    /// R3-W2：peer 声明表满（新 peer）→ 拒绝且计入 denied_peer_capacity，既有 peer 仍可重声明。
+    #[test]
+    fn peer_capacity_rejects_new_peer_when_full_and_counts() {
+        let s = SimplePeerScheduler::new().with_peer_capacity(2);
+        let mut a = claim("t-a", "peer-a");
+        a.quota.max_concurrent = 4;
+        let mut b = claim("t-b", "peer-b");
+        b.quota.max_concurrent = 4;
+        let mut c = claim("t-c", "peer-c");
+        c.quota.max_concurrent = 4;
+        assert!(matches!(s.claim(&a), ClaimOutcome::Granted(_)));
+        assert!(matches!(s.claim(&b), ClaimOutcome::Granted(_)));
+        // 表已满：新 peer 拒绝
+        assert_eq!(
+            s.claim(&c),
+            ClaimOutcome::Denied(DenyReason::QuotaExceeded),
+            "peer_limits 满表时新 peer 必须以既有 QuotaExceeded 拒绝（L0 闭枚举）"
+        );
+        // 既有 peer 重声明仍放行（不增长表）
+        let mut a2 = claim("t-a2", "peer-a");
+        a2.quota.max_concurrent = 2;
+        assert!(
+            matches!(s.claim(&a2), ClaimOutcome::Granted(_)),
+            "既有 peer 重新声明不受容量上限限制"
+        );
+        let stats = s.stats_snapshot();
+        assert_eq!(stats.declared_peer_limits, 2, "声明表规模恒 ≤ 容量上限");
+        assert_eq!(stats.denied_peer_capacity, 1, "满表拒绝单独计数");
+        assert_eq!(stats.denied_quota_exceeded, 0, "不得计入并发配额拒绝");
+        assert_eq!(stats.claims_denied, 1);
+        assert_eq!(stats.claims_granted, 3);
+        let text = stats.render_prometheus();
+        assert!(text.contains("nexus_mas_sched_denied_peer_capacity_total 1"));
+    }
+
+    /// R3-W2：容量边界——恰满 N 个 distinct peer 放行，第 N+1 个拒绝；重声明会刷新上限值。
+    #[test]
+    fn peer_capacity_boundary_exact_and_redeclare_updates_limit() {
+        let s = SimplePeerScheduler::new().with_peer_capacity(2);
+        let mut a = claim("t1", "p1");
+        a.quota.max_concurrent = 3;
+        let mut b = claim("t2", "p2");
+        b.quota.max_concurrent = 3;
+        assert!(matches!(s.claim(&a), ClaimOutcome::Granted(_)));
+        assert!(matches!(s.claim(&b), ClaimOutcome::Granted(_)));
+        assert_eq!(s.stats_snapshot().declared_peer_limits, 2);
+        // p2 重新声明更大上限：条目原地更新而非新增
+        let mut b2 = claim("t3", "p2");
+        b2.quota.max_concurrent = 5;
+        assert!(matches!(s.claim(&b2), ClaimOutcome::Granted(_)));
+        assert_eq!(s.stats_snapshot().declared_peer_limits, 2, "重声明不增长表");
+        {
+            let state = s.state.lock().unwrap();
+            assert_eq!(state.peer_limits.get("p2"), Some(&5));
+        }
+        // 第 3 个 distinct peer 拒绝
+        let mut d = claim("t4", "p3");
+        d.quota.max_concurrent = 1;
+        assert_eq!(s.claim(&d), ClaimOutcome::Denied(DenyReason::QuotaExceeded));
+        assert_eq!(s.stats_snapshot().declared_peer_limits, 2);
+        assert_eq!(s.stats_snapshot().denied_peer_capacity, 1);
+    }
+
+    /// R3-W2：容量拒绝发生在限流扣费前 —— 被拒的新 peer 不进入限流窗口跟踪。
+    #[test]
+    fn peer_capacity_denial_does_not_consume_rate_limit_token() {
+        let s = SimplePeerScheduler::with_rate_limit(1, 100_000).with_peer_capacity(1);
+        let mut a = claim("t1", "p1");
+        a.quota.max_concurrent = 100;
+        assert!(matches!(s.claim(&a), ClaimOutcome::Granted(_)));
+        // 新 peer 撞满表容量：拒绝且不进入频率护栏跟踪（未被扣费）
+        let mut b = claim("t2", "p2");
+        b.quota.max_concurrent = 100;
+        assert_eq!(s.claim(&b), ClaimOutcome::Denied(DenyReason::QuotaExceeded));
+        let tracked = s
+            .rate_governor
+            .as_ref()
+            .map(|g| g.lock().unwrap().tracked_agents())
+            .unwrap_or(0);
+        assert_eq!(
+            tracked, 1,
+            "容量拒绝必须发生在限流扣费前（p2 不得进入限流窗口）"
+        );
+        // p1 已有 1 次（上限 1），本次才撞限流 → p1 的窗口仍按 1 计
+        assert_eq!(
+            s.claim(&claim("t3", "p1")),
+            ClaimOutcome::Denied(DenyReason::RateLimited)
+        );
+    }
+
+    /// R3-W2：容量 0 钳到 1（与 ShadowLog::with_capacity 同先例），至少容纳 1 个声明。
+    #[test]
+    fn peer_capacity_zero_clamps_to_one() {
+        let s = SimplePeerScheduler::new().with_peer_capacity(0);
+        assert!(matches!(
+            s.claim(&claim("t1", "p1")),
+            ClaimOutcome::Granted(_)
+        ));
+        assert_eq!(
+            s.claim(&claim("t2", "p2")),
+            ClaimOutcome::Denied(DenyReason::QuotaExceeded)
+        );
+        assert_eq!(s.stats_snapshot().declared_peer_limits, 1);
+        assert_eq!(s.stats_snapshot().denied_peer_capacity, 1);
     }
 }

@@ -48,7 +48,7 @@ pub mod types;
 
 pub use broker_guardrail::ClaimRateGovernor;
 pub use error::SchedError;
-pub use scheduler::{PeerScheduler, SchedulerStats, SimplePeerScheduler};
+pub use scheduler::{PeerScheduler, SchedulerStats, SimplePeerScheduler, DEFAULT_PEER_CAPACITY};
 pub use shadow::{ShadowDecision, ShadowLog, ShadowScheduler};
 pub use types::{
     ClaimOutcome, DenyReason, Lease, Priority, Quota, RenewOutcome, ShouldRunVerdict, TaskId,
