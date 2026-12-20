@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 # ============================================================
 # Chimera CLI (NEXUS-OMEGA) — 一键安装脚本 (Windows PowerShell)
 #
@@ -221,9 +221,14 @@ if ([string]::IsNullOrEmpty($InstallDir)) {
 
 $script:RepoOwner = 'Yoloccyt'
 $script:RepoName = 'Chimera-CLI-'
-$script:GitHubApi = "https://api.github.com/repos/$($script:RepoOwner)/$($script:RepoName)"
 $script:GitHubReleases = "https://github.com/$($script:RepoOwner)/$($script:RepoName)/releases"
 $script:BinName = 'chimera'
+# 缓存 curl.exe 路径:Windows 10 1803+ 自带,原生下载比 Invoke-WebRequest 更快、内存更低
+$script:CurlPath = $null
+$curlCmd = Get-Command curl.exe -ErrorAction SilentlyContinue
+if ($curlCmd -and $curlCmd.Source) {
+    $script:CurlPath = $curlCmd.Source
+}
 
 # ------------------ 颜色输出函数 ------------------
 function Write-Info    { param([string]$Msg) Write-Host "[INFO] $Msg" -ForegroundColor Cyan }
@@ -305,42 +310,29 @@ if (-not [string]::IsNullOrEmpty($Version) -and $Version -ne 'local' -and $Versi
     }
 }
 
-# ------------------ 版本解析 ------------------
-# 若未指定版本且非本地文件模式,通过 GitHub API 获取 latest
-if (-not $localFileMode -and [string]::IsNullOrEmpty($Version)) {
-    Write-Info '未指定版本,正在获取最新版本号...'
-    try {
-        $headers = @{ 'User-Agent' = 'chimela-install-script' }
-        # 私有仓库支持: 若设置了 GITHUB_TOKEN,使用鉴权
-        if ($env:GITHUB_TOKEN) {
-            $headers['Authorization'] = "Bearer $($env:GITHUB_TOKEN)"
-        }
-        $requestParams = @{ Uri = "$($script:GitHubApi)/releases/latest"; Headers = $headers; ErrorAction = 'Stop' }
-        if ($script:CommonWebRequestParams.ContainsKey('Proxy')) {
-            $requestParams['Proxy'] = $script:CommonWebRequestParams['Proxy']
-        }
-        $release = Invoke-RestMethod @requestParams
-        $Version = $release.tag_name
-        if ([string]::IsNullOrEmpty($Version)) {
-            Die '无法解析最新版本号 (仓库可能未发布 Release)'
-        }
-        Write-Info "最新版本: $Version"
-    } catch {
-        Die "无法访问 GitHub API: $($_.Exception.Message)
-可能原因与解决方案:
-  1) 网络连接问题 → 检查能否访问 https://api.github.com
-  2) 企业防火墙/DPI 阻断 → 使用 -Proxy 参数,或先手动下载后用 -LocalFile 安装
-     示例: .\install.ps1 -Proxy 'http://proxy.company.com:8080'
-     示例: .\install.ps1 -LocalFile 'C:\Users\$env:USERNAME\Downloads\chimela-windows-x86_64.exe' -Version v2.9.30-omega
-  3) 仓库为私有 (需设置 `$env:GITHUB_TOKEN)
-  4) GitHub API 速率限制"
+# ------------------ 版本与下载基址解析 ------------------
+# 未指定版本直接走 Releases 的 latest/download 重定向,省去一次 GitHub API
+# 往返与 JSON 解析(更快、内存更低,并绕开匿名 API 限流)。
+if (-not $localFileMode) {
+    if ([string]::IsNullOrEmpty($Version)) {
+        $Version = 'latest'
+        Write-Info '未指定版本，使用 latest 直接下载（跳过 GitHub API 往返）'
+    } else {
+        Write-Info "指定版本: $Version"
     }
-} elseif (-not $localFileMode) {
-    Write-Info "指定版本: $Version"
+}
+
+$downloadBase = if ($localFileMode) {
+    ''
+} elseif ($Version -eq 'latest') {
+    "$($script:GitHubReleases)/latest/download"
+} else {
+    "$($script:GitHubReleases)/download/$Version"
 }
 
 # ------------------ 下载链接构造 ------------------
-$downloadUrl = "$($script:GitHubReleases)/download/$Version/$artifactName"
+$downloadUrl = "$downloadBase/$artifactName"
+$checksumUrl = "$downloadBase/checksums.txt"
 if (-not $localFileMode) {
     Write-Info "下载链接: $downloadUrl"
 }
@@ -348,8 +340,8 @@ if (-not $localFileMode) {
 # ------------------ 下载辅助函数 ------------------
 # WHY: 企业网络/DPI 防火墙常见阻断策略是在数据传输阶段中断连接,单次重试不足。
 #      此函数提供三层降级策略:
-#        1. Invoke-WebRequest + 重试(默认,支持代理)
-#        2. curl.exe (Win10+ 1803 内置,绕开 PS 5.1 WebRequest 限制)
+#        1. curl.exe (Win10+ 1803 内置,原生下载:启动快、内存低)
+#        2. Invoke-WebRequest + 重试(支持代理)
 #        3. Start-BitsTransfer (支持断点续传,适合不稳定网络)
 #      每层失败后自动 fallback 到下一层,确保尽可能完成下载。
 function Invoke-DownloadWithRetry {
@@ -362,7 +354,34 @@ function Invoke-DownloadWithRetry {
         [int]$MaxRetries = 3
     )
 
-    # ---- 1. Invoke-WebRequest 模式 (带重试 + 指数退避) ----
+    # ---- 1. curl.exe 首选 (Win10+ 1803 内置,绕开 PS 5.1 WebRequest 开销) ----
+    if ($script:CurlPath) {
+        try {
+            $curlArgs = @(
+                '-fSL', '-o', $OutFile,
+                '--connect-timeout', 15,
+                '--max-time', $TimeoutSec,
+                '--retry', $MaxRetries,
+                '--retry-delay', 2
+            )
+            if ($Headers.ContainsKey('Authorization')) {
+                $curlArgs += '-H'; $curlArgs += "Authorization: $($Headers['Authorization'])"
+            }
+            if ($ProxyParams.ContainsKey('Proxy')) {
+                $curlArgs += '-x'; $curlArgs += $ProxyParams['Proxy']
+            }
+            $curlArgs += $Url
+            & $script:CurlPath @curlArgs 2>&1 | Out-Null
+            if ($LASTEXITCODE -eq 0 -and (Test-Path $OutFile) -and (Get-Item $OutFile).Length -gt 0) {
+                return 'curl'
+            }
+            Write-WarnMsg "curl.exe 下载失败 (退出码 $LASTEXITCODE),尝试其他下载方式..."
+        } catch {
+            Write-WarnMsg "curl.exe 下载失败: $($_.Exception.Message)"
+        }
+    }
+
+    # ---- 2. Invoke-WebRequest 模式 (带重试 + 指数退避) ----
     for ($attempt = 1; $attempt -le $MaxRetries; $attempt++) {
         try {
             $requestParams = @{
@@ -388,34 +407,6 @@ function Invoke-DownloadWithRetry {
             } else {
                 Write-WarnMsg "下载第 $attempt/$MaxRetries 次失败: $($_.Exception.Message)"
             }
-        }
-    }
-
-    # ---- 2. curl.exe 回退 (Win10+ 1803 内置,绕开 PS 5.1 限制) ----
-    $curlPath = Get-Command curl.exe -ErrorAction SilentlyContinue
-    if ($curlPath) {
-        Write-WarnMsg '尝试 curl.exe 作为回退下载方式...'
-        try {
-            $curlArgs = @(
-                '-L', '-o', $OutFile,
-                '--max-time', $TimeoutSec,
-                '--retry', $MaxRetries,
-                '--retry-delay', 2
-            )
-            if ($Headers.ContainsKey('Authorization')) {
-                $curlArgs += '-H'; $curlArgs += "Authorization: $($Headers['Authorization'])"
-            }
-            if ($ProxyParams.ContainsKey('Proxy')) {
-                $curlArgs += '-x'; $curlArgs += $ProxyParams['Proxy']
-            }
-            $curlArgs += $Url
-            & $curlPath @curlArgs 2>&1 | Out-Null
-            if ($LASTEXITCODE -eq 0 -and (Get-Item $OutFile).Length -gt 0) {
-                Write-Ok 'curl.exe 下载成功'
-                return 'curl'
-            }
-        } catch {
-            Write-WarnMsg "curl.exe 回退失败: $($_.Exception.Message)"
         }
     }
 
@@ -472,7 +463,7 @@ try {
             if ($env:GITHUB_TOKEN) {
                 $headers['Authorization'] = "Bearer $($env:GITHUB_TOKEN)"
             }
-            # 三层降级下载: Invoke-WebRequest(重试×3) → curl.exe → BITS
+            # 三层降级下载: curl.exe → Invoke-WebRequest(重试×3) → BITS
             $downloadParams = @{
                 Url         = $downloadUrl
                 OutFile     = $downloadedFile
@@ -511,21 +502,39 @@ try {
     # ------------------ SHA256 校验 (可选) ------------------
     # WHY: 本地文件模式下网络不可达,跳过 checksum 下载(由用户自行确保本地 binary 来源可信)
     if (-not $SkipVerify -and -not $localFileMode) {
-        $checksumUrl = "$($script:GitHubReleases)/download/$Version/checksums.txt"
         Write-Info '尝试下载 checksums.txt 进行 SHA256 校验...'
         $checksumFile = Join-Path $tempDir 'checksums.txt'
         $checksumAvailable = $false
         try {
-            $headers = @{ 'User-Agent' = 'chimela-install-script' }
-            if ($env:GITHUB_TOKEN) {
-                $headers['Authorization'] = "Bearer $($env:GITHUB_TOKEN)"
+            if ($script:CurlPath) {
+                $curlArgs = @(
+                    '-fSL', '-o', $checksumFile,
+                    '--connect-timeout', 15,
+                    '--max-time', 60,
+                    '--retry', 2,
+                    '--retry-delay', 1
+                )
+                if ($env:GITHUB_TOKEN) {
+                    $curlArgs += '-H'; $curlArgs += "Authorization: Bearer $($env:GITHUB_TOKEN)"
+                }
+                if ($script:CommonWebRequestParams.ContainsKey('Proxy')) {
+                    $curlArgs += '-x'; $curlArgs += $script:CommonWebRequestParams['Proxy']
+                }
+                $curlArgs += $checksumUrl
+                & $script:CurlPath @curlArgs 2>&1 | Out-Null
+                if ($LASTEXITCODE -ne 0) { throw "curl.exe 退出码 $LASTEXITCODE" }
+            } else {
+                $headers = @{ 'User-Agent' = 'chimela-install-script' }
+                if ($env:GITHUB_TOKEN) {
+                    $headers['Authorization'] = "Bearer $($env:GITHUB_TOKEN)"
+                }
+                $requestParams = $script:CommonWebRequestParams.Clone()
+                $requestParams['Uri'] = $checksumUrl
+                $requestParams['OutFile'] = $checksumFile
+                $requestParams['Headers'] = $headers
+                Invoke-WebRequest @requestParams
             }
-            $requestParams = $script:CommonWebRequestParams.Clone()
-            $requestParams['Uri'] = $checksumUrl
-            $requestParams['OutFile'] = $checksumFile
-            $requestParams['Headers'] = $headers
-            Invoke-WebRequest @requestParams
-            if ((Get-Item $checksumFile).Length -gt 0) {
+            if ((Test-Path $checksumFile) -and (Get-Item $checksumFile).Length -gt 0) {
                 $checksumAvailable = $true
             }
         } catch {
