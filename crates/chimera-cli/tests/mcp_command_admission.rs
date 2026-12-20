@@ -75,7 +75,7 @@ async fn mcp_call_policy_deny_blocks_before_transaction() {
         .await
         .expect_err("策略 Deny 必须在事务之前短路");
 
-    let msg = format!("{err:?}");
+    let msg = err.to_string();
     assert!(msg.contains("PermissionDenied"), "应归为权限拒绝: {msg}");
     assert!(
         msg.contains("policy:denied: policy rejected tool 'mcp.dead.text.echo'"),

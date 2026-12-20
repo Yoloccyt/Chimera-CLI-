@@ -1411,14 +1411,19 @@ async fn kill_process_tree(pid: u32) -> Result<(), SecCoreError> {
 /// 或进程已先于调用退出导致返回非零,均返回 `Err`(fail-closed),不伪造成功。
 #[cfg(not(windows))]
 async fn kill_process_tree(pid: u32) -> Result<(), SecCoreError> {
-    let status = TokioCommand::new("kill")
-        .args(["-KILL", &format!("-{pid}")])
-        .status()
+    // `--` 结束选项解析，避免部分 kill 实现把负 PGID 当成选项；stderr 随错误
+    // 上抛，便于区分 ESRCH / 权限 / 参数解析失败（CI 失败时不能只剩布尔状态）。
+    let output = TokioCommand::new("kill")
+        .args(["-s", "KILL", "--", &format!("-{pid}")])
+        .output()
         .await
         .map_err(|e| SecCoreError::SandboxError(format!("kill 失败: {e}")))?;
-    if !status.success() {
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(SecCoreError::SandboxError(format!(
-            "kill -KILL -{pid} 未成功"
+            "kill -s KILL -- -{pid} 未成功: {} ({})",
+            output.status,
+            stderr.trim()
         )));
     }
     Ok(())

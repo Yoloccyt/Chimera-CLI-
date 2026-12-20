@@ -83,14 +83,15 @@ async fn dense_hit_ids(store: &WikiStore, embedding: [f32; DIM]) -> Vec<String> 
         .collect()
 }
 
-/// 手动 poll 一次并断言挂起：把 insert future 推进到「已 send、等回执」状态。
-fn poll_pending<F: Future>(future: &mut Pin<Box<F>>) {
+/// 手动 poll 一次：返回是否挂起在 oneshot 回执上。
+///
+/// WHY 返回 bool 而非直接断言：send 与首次 poll 之间的纳秒窗口里，重载 CI 上
+/// 测试线程可能被抢占，写线程抢先完成 SQLite 提交并送回执 ⇒ 本次未命中窗口，
+/// 由调用方以全新 store 重试；若窗口命中则 drop future 即取消。
+fn poll_pending<F: Future>(future: &mut Pin<Box<F>>) -> bool {
     let waker = Waker::noop();
     let mut cx = Context::from_waker(waker);
-    assert!(
-        matches!(future.as_mut().poll(&mut cx), Poll::Pending),
-        "首次 poll 必须挂起在 oneshot 回执上（send 已发生、写线程尚未被调度）"
-    );
+    matches!(future.as_mut().poll(&mut cx), Poll::Pending)
 }
 
 /// 公共前置：写入 entry-a 并暖机 dense 索引（epoch == built，索引含 entry-a）。
@@ -110,10 +111,13 @@ async fn store_with_committed_a(tmp: &tempfile::TempDir) -> WikiStore {
 
 /// 命中取消窗口：entry-b 在 SQLite 已提交、回执未消费时被调用方取消。
 ///
-/// 返回前已旁证：entry-b 确已落库（`get` 经读连接池读到 = 事务已提交）。
-async fn cancel_insert_after_commit_before_receipt(store: &WikiStore) {
+/// 返回 `false` 表示首次 poll 已被写线程抢先完成（未命中窗口，调用方应换新 store 重试）；
+/// 返回 `true` 前已旁证：entry-b 确已落库（`get` 经读连接池读到 = 事务已提交）。
+async fn cancel_insert_after_commit_before_receipt(store: &WikiStore) -> bool {
     let mut insert_b = Box::pin(store.insert(entry("entry-b", "beta", [0.0, 1.0, 0.0, 0.0])));
-    poll_pending(&mut insert_b);
+    if !poll_pending(&mut insert_b) {
+        return false;
+    }
 
     // FIFO 探针：create_anchor 不改条目数/epoch，是无副作用的写线程排队证明。
     // 探针回执到达 ⇒ 排在它前面的 entry-b insert 已提交且 oneshot 回执已发出。
@@ -137,13 +141,30 @@ async fn cancel_insert_after_commit_before_receipt(store: &WikiStore) {
             .is_some(),
         "取消窗口构造失败：entry-b 未落库（探针顺序被违反）"
     );
+    true
+}
+
+const MAX_CANCEL_WINDOW_ATTEMPTS: usize = 16;
+
+/// 构造命中取消窗口的 store（entry-a 已提交并暖机 dense，entry-b 在回执前被取消）。
+///
+/// 重试只发生在首次 poll 未挂起（未命中窗口）时；16 次仍无法命中视作构造逻辑失效。
+async fn cancelled_store_after_commit() -> (tempfile::TempDir, WikiStore) {
+    for _ in 0..MAX_CANCEL_WINDOW_ATTEMPTS {
+        let tmp = tempfile::tempdir().expect("创建临时目录失败");
+        let store = store_with_committed_a(&tmp).await;
+        if cancel_insert_after_commit_before_receipt(&store).await {
+            return (tmp, store);
+        }
+        drop(store);
+        drop(tmp);
+    }
+    panic!("{MAX_CANCEL_WINDOW_ATTEMPTS} 次尝试均未命中取消窗口（首次 poll 均被写线程抢先完成）");
 }
 
 #[tokio::test]
 async fn cancelled_insert_must_not_leave_stale_dense_index() {
-    let tmp = tempfile::tempdir().expect("创建临时目录失败");
-    let store = store_with_committed_a(&tmp).await;
-    cancel_insert_after_commit_before_receipt(&store).await;
+    let (_tmp, store) = cancelled_store_after_commit().await;
 
     // 期望行为：派生状态与 SQLite 提交一致 ⇒ dense 索引必须包含 entry-b。
     // 当前实现：epoch 前移随 future 丢失，索引被判「新鲜」而静默漏条目 ⇒ 红。
@@ -156,9 +177,7 @@ async fn cancelled_insert_must_not_leave_stale_dense_index() {
 
 #[tokio::test]
 async fn cancelled_insert_must_not_lose_entry_count() {
-    let tmp = tempfile::tempdir().expect("创建临时目录失败");
-    let store = store_with_committed_a(&tmp).await;
-    cancel_insert_after_commit_before_receipt(&store).await;
+    let (_tmp, store) = cancelled_store_after_commit().await;
 
     assert_eq!(
         store.count().await.expect("count 失败"),
@@ -175,16 +194,27 @@ async fn cancelled_insert_must_not_lose_entry_count() {
 
 #[tokio::test]
 async fn cancelled_insert_must_not_lose_wiki_updated_event() {
-    let tmp = tempfile::tempdir().expect("创建临时目录失败");
-    let bus = event_bus::EventBus::new();
-    let mut rx = bus.subscribe();
-    let store = open_store(&tmp).with_event_bus(bus);
+    let (_tmp, _store, mut rx) = {
+        let mut hit = None;
+        for _ in 0..MAX_CANCEL_WINDOW_ATTEMPTS {
+            let tmp = tempfile::tempdir().expect("创建临时目录失败");
+            let bus = event_bus::EventBus::new();
+            let rx = bus.subscribe();
+            let store = open_store(&tmp).with_event_bus(bus);
 
-    store
-        .insert(entry("entry-a", "alpha", [1.0, 0.0, 0.0, 0.0]))
-        .await
-        .expect("写入 entry-a 失败");
-    cancel_insert_after_commit_before_receipt(&store).await;
+            store
+                .insert(entry("entry-a", "alpha", [1.0, 0.0, 0.0, 0.0]))
+                .await
+                .expect("写入 entry-a 失败");
+            if cancel_insert_after_commit_before_receipt(&store).await {
+                hit = Some((tmp, store, rx));
+                break;
+            }
+            drop(store);
+            drop(tmp);
+        }
+        hit.expect("未命中取消窗口：首次 poll 均被写线程抢先完成")
+    };
 
     // 期望行为：每次真实提交对应恰好一条 WikiUpdated（entry-a、entry-b 各一）。
     // 当前实现：entry-b 的事件发布在 future 尾部，随取消丢失 ⇒ 红。
