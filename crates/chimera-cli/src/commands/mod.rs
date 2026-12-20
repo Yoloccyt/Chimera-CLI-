@@ -305,9 +305,10 @@ pub async fn dispatch(cli: &Cli, cfg: &ChimeraConfig) -> Result<()> {
         // Task 2 of spec: LLM Provider 管理 — 全局 --json 传递;perm 供 set-default/strategy 使用
         Some(Commands::Llm { action }) => llm::execute(action, cfg, cli.json, &perm).await,
         // 价格向量一期可见性：只读展示，无副作用；不消费 ctx/perm/dry_run。
-        // CHIMERA_LAZY_CONFIG=1 时走 LazyConfig pilot（只解析 model_router section）。
+        // 默认走 LazyConfig 只解析 model_router section；CHIMERA_LAZY_CONFIG=0 或
+        // CHIMERA_CONFIG_EAGER=1 回退全量配置解析。
         Some(Commands::Cost) => {
-            if std::env::var("CHIMERA_LAZY_CONFIG").ok().as_deref() == Some("1") {
+            if crate::config::cost_lazy_enabled() {
                 cost::execute_lazy(cli.config.clone(), cli.json).await
             } else {
                 cost::execute(cfg, cli.json).await

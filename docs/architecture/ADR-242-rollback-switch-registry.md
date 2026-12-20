@@ -89,8 +89,8 @@
 |------|------|-------------|---------|---------|
 | `CHIMERA_SYSINFO_FULL_REFRESH=1` | TUI sysinfo 恢复全量采集（枚举全进程表/磁盘） | 定向采集（CPU 列表 + 内存 + 自身 PID） | `crates/chimera-tui/src/panels/sysinfo.rs` | `cargo test -p chimera-tui sysinfo` |
 | `CHIMERA_CONFIG_EAGER=1` | 强制全量加载配置（14 段 Figment 三源合并） | 按需加载（D5：4 类命令免解析） | `crates/chimera-cli/src/main.rs` | `cargo test -p chimera-cli` |
-| `CHIMERA_RT_FLAVOR=auto` | NoContext 命令走 current_thread runtime | 默认多线程 runtime | `crates/chimera-cli/src/main.rs` | `cargo bench -p chimera-cli --bench cli_parse` |
-| `CHIMERA_LAZY_CONFIG=1` | 启用 LazyConfig pilot（只解析 `model_router` section） | 全量配置解析 | `crates/chimera-cli/src/commands/cost.rs` | `cargo test -p chimera-cli config` |
+| `CHIMERA_RT_FLAVOR=multi` | 强制 NoContext 也走多线程 runtime（回退到默认多线程） | 默认：NoContext 走 current_thread | `crates/chimera-cli/src/main.rs` | `cargo bench -p chimera-cli --bench cli_parse` |
+| `CHIMERA_LAZY_CONFIG=0` | 关闭 `cost` 默认懒加载（只解析 `model_router` section） | 全量配置解析（`CHIMERA_CONFIG_EAGER=1` 同效） | `crates/chimera-cli/src/commands/cost.rs` | `cargo test -p chimera-cli config` |
 | `CHIMERA_NO_HNSW_MLC=1` | 全盘关闭 mlc-engine 的近似层 | 回到精确检索 | `crates/mlc-engine/src/l2_semantic.rs` | `cargo test -p mlc-engine` |
 
 ### 3.3 测试与诊断（非生产路径）

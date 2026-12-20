@@ -193,6 +193,13 @@ fn normalize_path(path: &Path) -> PathBuf {
     result
 }
 
+/// 是否对 `cost` 命令启用懒加载配置（默认启用；两项回退开关显式关闭时全量加载）。
+pub fn cost_lazy_enabled() -> bool {
+    let eager = std::env::var("CHIMERA_CONFIG_EAGER").ok().as_deref() == Some("1");
+    let lazy_off = std::env::var("CHIMERA_LAZY_CONFIG").ok().as_deref() == Some("0");
+    !eager && !lazy_off
+}
+
 /// 只解析并校验路径，不加载 16 段配置；供 `config path` / `config init` 使用。
 ///
 /// 语义：`--config` 显式路径优先；否则 `~/.chimera/omega.yaml`。
