@@ -4,7 +4,6 @@
 # An allowance must not outlive the debt it allowed.
 chimera-cli.NOT-IMPL-CN=7  # crates/chimera-cli/src/action_orchestrator.rs:15 (+1: exec_plan.rs:39「未实现」为 6475027/ADR-244 的 UnwiredToolExecutor fail-closed 文档声明——诚实失败注释而非未完成功能;基线 7b7e571 设于 10-26,晚于该提交 11-06,故计数滞后,2026-11-07 M0 补账)
 chimera-mas.NOT-IMPL-CN=6  # crates/chimera-mas/src/quadrant.rs:341
-chimera-mas.PLACEHOLDER-CN=2  # crates/chimera-mas/src/delegation.rs:1
 chimera-mas.SIMPLIFIED-CN=1  # crates/chimera-mas/src/archive/compressor.rs:325
 chimera-tui.SIMPLIFIED-CN=1  # crates/chimera-tui/src/viz/line_chart.rs:79
 chtc-bridge.MOCK-ONLY=5  # crates/chtc-bridge/src/adapters/emacs.rs:3

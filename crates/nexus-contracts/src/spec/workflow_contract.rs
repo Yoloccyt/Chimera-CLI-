@@ -364,7 +364,7 @@ pub enum WorkflowError {
 ///
 /// 双入口默认拒绝语义（x-23 计划 §3.2 权威）：handler 只实现与其资源类别
 /// 匹配的入口（`ResourceClass::Cpu` → `run_cpu`,`Io`/`DbRead`/`DbWrite`/
-/// `Subprocess` → `run_async`）;未实现的入口默认返回 `Permanent` 拒绝——
+/// `Subprocess` → `run_async`）;未提供实现的入口默认返回 `Permanent` 拒绝——
 /// 内核按 `NodeSpec.resource` 选路,选错即显式错误而非静默落入错误执行面。
 ///
 /// 默认实现内的异步面用 [`std::future::ready`] 表达（与 `async {}` 块语义
@@ -373,7 +373,7 @@ pub trait WorkflowTask: Send + Sync {
     /// 业务种类（`WorkflowSubmission.handlers` 的键控依据）
     fn kind(&self) -> WorkflowKind;
 
-    /// CPU 入口 — 同步执行;默认拒绝（handler 未实现本入口）
+    /// CPU 入口 — 同步执行;默认拒绝（handler 未提供本入口实现）
     fn run_cpu(
         &self,
         _input: &[u8],
@@ -384,7 +384,7 @@ pub trait WorkflowTask: Send + Sync {
         ))
     }
 
-    /// 异步入口 — 内核 drop future 实现取消;默认拒绝（handler 未实现本入口）
+    /// 异步入口 — 内核 drop future 实现取消;默认拒绝（handler 未提供本入口实现）
     fn run_async<'a>(
         &'a self,
         _input: &'a [u8],
