@@ -97,6 +97,10 @@ const SUBCOMMAND_EXAMPLES: &[(&str, &str)] = &[
         "EXAMPLES:\n  chimera cost              # 人类可读价格向量\n  chimera --json cost       # JSON envelope",
     ),
     (
+        "metrics",
+        "EXAMPLES:\n  chimera metrics           # 读取 CHIMERA_METRICS_DUMP_PATH 快照\n  chimera --json metrics    # JSON envelope",
+    ),
+    (
         "exec",
         "EXAMPLES:\n  chimera exec '修复编译错误'   # stdout 仅最终结果\n  chimera exec --json '列出文件'  # JSONL 事件流",
     ),
