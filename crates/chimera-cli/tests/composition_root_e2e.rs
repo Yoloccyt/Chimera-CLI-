@@ -100,6 +100,11 @@ async fn critical_bypass_registered_by_build_and_preserved_by_server() {
 }
 
 proptest! {
+    // WHY: 每个用例都完整 build() 一次 AppContext（含 DB/事件总线/子系统装配），
+    // 默认 256 用例在 debug 下需数分钟，会拖垮全量测试/发布测试 job。
+    // 16 例仍覆盖任意 version/用户输入空间，兼顾性质检验与运行时间。
+    #![proptest_config(ProptestConfig::with_cases(16))]
+
     /// P-2（M4-P2 重定基）：对任意 config（version 扫描），build() 之后
     /// `has_critical_subscribers()==true`（旁路注册已上提为标准装配步骤）；
     /// build_app_server() 移交后仍为 true。跨输入 sweep 复验 C3 接线不可被后人拆除。
