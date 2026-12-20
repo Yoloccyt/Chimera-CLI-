@@ -346,3 +346,13 @@ spec/tool_access::with_write
 spec/tool_access::write
 spec/tool_access::writes
 spec/l5_error::to_workflow_message  # W-V7 P3: RetryClass 五分类 -> WorkflowError 信封的集中映射(L5 错误分类契约 spec 5.2.1)
+# x-23 Task 8/9/10 工作流 DAG 契约（L0 spec/workflow_contract）：三组 ID newtype 的 new/as_str
+# 共 6 个 pub fn 经复核登记（此前未入账本 → G-105 报 6 NEW）。消费面（生产）：chimera-cli/evolve.rs、
+# chimera-cli/commands/wiki.rs、chimera-cli/composition.rs、repo-wiki workflow port、L5 driver/registry；
+# 收窄可见性/删 as_str 不可行（10+ 调用点；DagId/NodeId/WorkflowRunId 为工作流 DAG 公共契约 ID）。
+spec/workflow_contract::as_str  # x-23 Task 8: DagId/NodeId/WorkflowRunId::as_str（跨 crate 消费，经复核登记）
+spec/workflow_contract::as_str  # x-23 Task 8: DagId/NodeId/WorkflowRunId::as_str（跨 crate 消费，经复核登记）
+spec/workflow_contract::as_str  # x-23 Task 8: DagId/NodeId/WorkflowRunId::as_str（跨 crate 消费，经复核登记）
+spec/workflow_contract::new  # x-23 Task 8: DagId/NodeId/WorkflowRunId::new（跨 crate 消费，经复核登记）
+spec/workflow_contract::new  # x-23 Task 8: DagId/NodeId/WorkflowRunId::new（跨 crate 消费，经复核登记）
+spec/workflow_contract::new  # x-23 Task 8: DagId/NodeId/WorkflowRunId::new（跨 crate 消费，经复核登记）
